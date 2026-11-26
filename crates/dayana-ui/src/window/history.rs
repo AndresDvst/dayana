@@ -7,20 +7,28 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::db::{HISTORY_SHOWN, SessionRow};
-use dayana_ui::{channel_label, one_line, strip_unsafe};
+use dayana_ui::{channel_label, one_line, resume_offered, strip_unsafe};
 
 use super::text;
 use super::turns::{Unread, clear, clear_list, more_note, open_db, placeholder, turn_widget};
+
+/// Lo que hacer al pulsar «Retomar», con el id de la sesión elegida (PN2b).
+type ResumeCb = Box<dyn Fn(i64)>;
 
 pub struct History {
     pub root: gtk::Paned,
     list: gtk::ListBox,
     turns: gtk::Box,
+    resume: gtk::Button,
     db_path: Option<PathBuf>,
     /// Los ids de las filas de `list`, en el mismo orden.
     ids: RefCell<Vec<i64>>,
+    /// Los canales de esas filas, para saber si la elegida se puede retomar (PN2b).
+    channels: RefCell<Vec<String>>,
     /// La sesión elegida, que se vuelve a elegir al releer.
     selected: Cell<Option<i64>>,
+    /// Lo que hacer al pulsar «Retomar»: lo pone `mod.rs` (PN2b).
+    on_resume: RefCell<Option<ResumeCb>>,
 }
 
 impl History {
@@ -41,8 +49,25 @@ impl History {
             .margin_start(18)
             .margin_end(18)
             .build();
+        // El botón de retomar va sobre la lectura, oculto hasta que haya una retomable (PN2b).
+        let header = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .margin_top(12)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        let resume = gtk::Button::builder()
+            .label("Retomar esta conversación")
+            .tooltip_text("Lo que escribas continúa esta conversación")
+            .css_classes(["suggested-action"])
+            .visible(false)
+            .build();
+        header.append(&resume);
+        let reading_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        reading_box.append(&header);
+        reading_box.append(&turns);
         let reading = gtk::ScrolledWindow::builder()
-            .child(&turns)
+            .child(&reading_box)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .hexpand(true)
             .build();
@@ -56,9 +81,12 @@ impl History {
             root,
             list,
             turns,
+            resume,
             db_path,
             ids: RefCell::new(Vec::new()),
+            channels: RefCell::new(Vec::new()),
             selected: Cell::new(None),
+            on_resume: RefCell::new(None),
         });
         let weak = Rc::downgrade(&this);
         this.list.connect_row_selected(move |_, row| {
@@ -75,7 +103,28 @@ impl History {
                 this.show_session(id);
             }
         });
+        this.resume.connect_clicked({
+            let weak = Rc::downgrade(&this);
+            move |_| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                let Some(id) = this.selected.get() else {
+                    return;
+                };
+                // Se copia el `Fn` para no mantener el préstamo durante la llamada.
+                let cb = this.on_resume.borrow();
+                if let Some(cb) = cb.as_ref() {
+                    cb(id);
+                }
+            }
+        });
         this
+    }
+
+    /// Qué hacer al pulsar «Retomar»: recibe el id de la sesión elegida (PN2b).
+    pub fn connect_resume(&self, f: impl Fn(i64) + 'static) {
+        *self.on_resume.borrow_mut() = Some(Box::new(f));
     }
 
     /// Relee la lista de sesiones y, si sigue en ella, la elegida.
@@ -88,6 +137,7 @@ impl History {
             Err(e) => {
                 // Sin lista no queda ninguna elegida: tampoco a la derecha.
                 self.ids.borrow_mut().clear();
+                self.channels.borrow_mut().clear();
                 self.list
                     .set_placeholder(Some(&placeholder(&e.text("el historial"))));
                 self.unselect("No hay ninguna conversación que leer.");
@@ -98,6 +148,7 @@ impl History {
             "Todavía no hay conversaciones guardadas.",
         )));
         *self.ids.borrow_mut() = rows.iter().map(|r| r.id).collect();
+        *self.channels.borrow_mut() = rows.iter().map(|r| r.channel.clone()).collect();
         for row in &rows {
             self.list.append(&session_row(row, &rows));
         }
@@ -125,26 +176,45 @@ impl History {
 
     fn unselect(&self, message: &str) {
         self.selected.set(None);
+        self.resume.set_visible(false);
         clear(&self.turns);
         self.turns.append(&placeholder(message));
     }
 
-    /// Los turnos de la sesión `id`, en solo lectura.
+    /// Los turnos de la sesión `id` y de las que continúa, en solo lectura (PN2b). El botón de
+    /// retomar solo se ofrece en las conversaciones de texto o de voz.
     fn show_session(&self, id: i64) {
         clear(&self.turns);
+        self.resume.set_visible(self.resumable(id));
         let turns = open_db(self.db_path.as_deref())
-            .and_then(|db| db.conversation_turns(id).map_err(Unread::from));
+            .and_then(|db| db.conversation_chain(id).map_err(Unread::from));
         match turns {
-            Ok(turns) if turns.is_empty() => self.turns.append(&placeholder(
-                "Esta conversación no tiene turnos que mostrar.",
-            )),
-            Ok(turns) => {
-                for turn in &turns {
-                    self.turns.append(&turn_widget(turn));
+            Ok(page) => {
+                if page.rows.is_empty() {
+                    self.turns.append(&placeholder(
+                        "Esta conversación no tiene turnos que mostrar.",
+                    ));
+                } else {
+                    if page.more {
+                        self.turns.append(&more_note(HISTORY_SHOWN));
+                    }
+                    for turn in &page.rows {
+                        self.turns.append(&turn_widget(turn));
+                    }
                 }
             }
             Err(e) => self.turns.append(&placeholder(&e.text("la conversación"))),
         }
+    }
+
+    /// Si la sesión elegida es de texto o de voz (se puede retomar), por su canal en la lista.
+    fn resumable(&self, id: i64) -> bool {
+        let ids = self.ids.borrow();
+        let channels = self.channels.borrow();
+        ids.iter()
+            .position(|r| *r == id)
+            .and_then(|i| channels.get(i))
+            .is_some_and(|c| resume_offered(c))
     }
 }
 

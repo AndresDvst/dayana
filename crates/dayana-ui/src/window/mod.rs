@@ -278,6 +278,21 @@ fn build(app: &adw::Application) -> adw::Window {
             }
         }
     });
+    shell.history.connect_resume({
+        let shell = Rc::downgrade(&shell);
+        let conversation = Rc::downgrade(&conversation);
+        move |id| {
+            let (Some(shell), Some(conversation)) = (shell.upgrade(), conversation.upgrade())
+            else {
+                return;
+            };
+            // Retomar: lo próximo que se escriba continúa esa conversación, y se va a Conversación.
+            conversation.resume_request(id);
+            if let Some(index) = PAGES.iter().position(|(name, _)| *name == "conversation") {
+                shell.show(index);
+            }
+        }
+    });
     shell.notes.connect_changed({
         let summary = Rc::downgrade(&shell.summary);
         move || {

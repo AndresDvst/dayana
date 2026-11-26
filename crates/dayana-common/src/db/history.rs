@@ -5,6 +5,7 @@ use rusqlite::{OptionalExtension, params};
 use super::{
     ACTIONS_SHOWN, ActionRow, Db, DbError, HISTORY_SHOWN, Page, SessionRow, ShownRole, ShownTurn,
 };
+use crate::{RESUME_OPEN_PREFIX, SUMMARY_CLOSE};
 
 /// `kind` de la parte `p` (una fila de `json_each(parts_json)`): `text`, `tool` o `skip` (de tipo
 /// desconocido o mal formada), o NULL si el turno no tiene partes (`p.type` NULL, por el `LEFT
@@ -40,13 +41,16 @@ macro_rules! part_value {
 
 impl Db {
     /// La conversación más reciente de texto o de voz (D-16); `None` si no hay ninguna. Las de
-    /// compactación y los resúmenes de Meet no son conversaciones.
+    /// compactación y los resúmenes de Meet no son conversaciones. Es la sesión del **último
+    /// turno** guardado (PN2b): una sesión nueva sin turnos posteriores no gana a la que de verdad
+    /// se está usando ahora, aunque su `id` sea mayor.
     pub fn latest_session(&self) -> Result<Option<i64>, DbError> {
-        // `ORDER BY id DESC LIMIT 1` y no `MAX(id)`: baja por la clave primaria y para en la primera.
+        // `ORDER BY t.id DESC LIMIT 1` y no `MAX(s.id)`: la que tiene el turno más reciente.
         Ok(self
             .conn
             .query_row(
-                "SELECT id FROM sessions WHERE channel IN ('text', 'voice') ORDER BY id DESC LIMIT 1",
+                "SELECT t.session_id FROM turns t JOIN sessions s ON s.id = t.session_id \
+                 WHERE s.channel IN ('text', 'voice') ORDER BY t.id DESC LIMIT 1",
                 [],
                 |r| r.get(0),
             )
@@ -55,8 +59,71 @@ impl Db {
 
     /// Los turnos `user` y `assistant` de la sesión, por `seq`, como los muestra la ventana; los
     /// `tool` no salen. Vacío si la sesión no existe o no tiene turnos. Una parte que no se puede
-    /// mostrar no tumba la lectura: se salta y se cuenta en `skipped`.
+    /// mostrar no tumba la lectura: se salta y se cuenta en `skipped`. Si la sesión es una
+    /// continuación (`compacted_from`), su primer `user` lleva el marco del resumen y se recorta
+    /// (PN2b): la Conversación viva también lo enseña limpio.
     pub fn conversation_turns(&self, session_id: i64) -> Result<Vec<ShownTurn>, DbError> {
+        self.conversation_rows(session_id, self.follows_another(session_id)?)
+    }
+
+    /// Si la sesión continúa a otra (`compacted_from` no nulo): lleva el marco del resumen en su
+    /// primer `user`. `false` también si la sesión no existe.
+    fn follows_another(&self, session_id: i64) -> Result<bool, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT compacted_from IS NOT NULL FROM sessions WHERE id = ?1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// La conversación de `head` y la de sus antecesoras por `compacted_from`, de la más vieja a
+    /// la más nueva (PN2b, ADR-59 de PN.5). Corta en [`HISTORY_SHOWN`] turnos y dice si quedaron
+    /// más antiguos fuera. Los marcos internos no se enseñan: la parte `RESUME_OPEN` se omite y en
+    /// el primer `user` de una continuación solo sale lo escrito tras `SUMMARY_CLOSE`.
+    pub fn conversation_chain(&self, head: i64) -> Result<Page<ShownTurn>, DbError> {
+        // La cadena de sesiones de la vieja a la nueva, con `WITH RECURSIVE` hacia atrás.
+        // Se trae también `compacted_from` para saber cuáles continúan a otra (llevan el marco
+        // del resumen en su primer `user`).
+        let mut st = self.conn.prepare(
+            "WITH RECURSIVE chain(id, compacted_from, depth) AS ( \
+               SELECT id, compacted_from, 0 FROM sessions WHERE id = ?1 \
+               UNION ALL \
+               SELECT s.id, s.compacted_from, c.depth + 1 FROM sessions s \
+                 JOIN chain c ON s.id = c.compacted_from \
+                 WHERE c.depth < 128 \
+             ) \
+             SELECT id, compacted_from FROM chain ORDER BY depth DESC",
+        )?;
+        let sessions: Vec<(i64, Option<i64>)> = st
+            .query_map([head], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut all: Vec<ShownTurn> = Vec::new();
+        for (sid, compacted_from) in sessions {
+            // Toda sesión que continúa a otra lleva el marco del resumen en su primer `user`.
+            let strip_summary = compacted_from.is_some();
+            all.extend(self.conversation_rows(sid, strip_summary)?);
+        }
+        // Se enseñan los turnos MÁS RECIENTES: si sobran, se tiran los más antiguos y se dice
+        // que hay más (el `more` de Historia).
+        let shown = usize::try_from(HISTORY_SHOWN).unwrap_or(usize::MAX);
+        let more = all.len() > shown;
+        if more {
+            all.drain(..all.len() - shown);
+        }
+        Ok(Page { rows: all, more })
+    }
+
+    /// Los turnos mostrables de una sesión. Con `strip_summary`, al primer `user` se le quita el
+    /// marco del resumen (lo que va hasta `SUMMARY_CLOSE`).
+    fn conversation_rows(
+        &self,
+        session_id: i64,
+        strip_summary: bool,
+    ) -> Result<Vec<ShownTurn>, DbError> {
         // Una fila por parte, en el orden del arreglo, o una con `kind` NULL si el turno no tiene
         // partes (`p.type` NULL).
         let mut st = self.conn.prepare(concat!(
@@ -102,10 +169,25 @@ impl Db {
             match r.get::<_, Option<String>>(3)?.as_deref() {
                 None => {}
                 Some("text") => {
+                    let mut part: String = r.get(4)?;
+                    // La nota que se pone al retomar no se enseña (PN2b).
+                    if part.starts_with(RESUME_OPEN_PREFIX) {
+                        continue;
+                    }
+                    // Solo el primer `user` de una continuación: quitar el marco del resumen.
+                    if strip_summary && turn.text.is_empty() && turn.role == ShownRole::User {
+                        let after = part
+                            .split_once(SUMMARY_CLOSE)
+                            .map_or(part.as_str(), |(_, a)| a);
+                        part = after.trim_start_matches(['\n', '\r']).to_owned();
+                    }
+                    if part.is_empty() {
+                        continue;
+                    }
                     if !turn.text.is_empty() {
                         turn.text.push('\n');
                     }
-                    turn.text.push_str(&r.get::<_, String>(4)?);
+                    turn.text.push_str(&part);
                 }
                 Some("tool") => turn.tools.push(r.get(4)?),
                 Some(_) => turn.skipped += 1,
@@ -129,7 +211,8 @@ impl Db {
     }
 
     /// La vista previa es la primera línea no vacía del texto del primer turno `user` (sus
-    /// partes `text` unidas con `\n`, en orden; las partes raras se saltan).
+    /// partes `text` unidas con `\n`, en orden; las partes raras se saltan). En una continuación
+    /// (`compacted_from`), se salta el marco del resumen (PN2b).
     fn history_rows(&self, limit: i64) -> Result<Vec<SessionRow>, DbError> {
         let mut st = self.conn.prepare(concat!(
             "SELECT
@@ -157,13 +240,22 @@ impl Db {
         ))?;
         let rows = st.query_map([limit], |r| {
             let text: String = r.get(4)?;
+            let from: Option<i64> = r.get(3)?;
+            // El primer turno de una continuación lleva delante el resumen: la vista previa
+            // enseña lo escrito por el usuario, tras el marco (PN2b).
+            let body = if from.is_some() {
+                text.split_once(SUMMARY_CLOSE)
+                    .map_or(text.as_str(), |(_, after)| after)
+            } else {
+                text.as_str()
+            };
             Ok(SessionRow {
                 id: r.get(0)?,
                 started_local: r.get(1)?,
                 channel: r.get(2)?,
-                compacted_from: r.get(3)?,
+                compacted_from: from,
                 // Sin ninguna línea con texto, la vista previa queda vacía.
-                preview: text
+                preview: body
                     .lines()
                     .find(|line| !line.trim().is_empty())
                     .unwrap_or("")

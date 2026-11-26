@@ -14,7 +14,8 @@ use dayana_common::db::{ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
     ClientError, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
-    heard_state, one_line, sendable, strip_unsafe, typing_visible, voice_hint_visible,
+    heard_state, one_line, restore_failed, sendable, strip_unsafe, submission, typing_visible,
+    voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -43,8 +44,11 @@ pub struct Conversation {
     db_path: Option<PathBuf>,
     /// «Nueva conversación»: el siguiente envío abre otra sesión.
     new_session: Cell<bool>,
-    /// El último envío `(texto, new_session)`, para devolverlo a la entrada si falla.
-    last_sent: RefCell<Option<(String, bool)>>,
+    /// La sesión que se retoma (PN2b): el siguiente envío lleva su id y ya vuelve a cero; `None`
+    /// si no se ha pedido ninguna y «Nueva conversación» la anula.
+    pending_resume: Cell<Option<u64>>,
+    /// El último envío `(texto, new_session, resume)`, para devolverlo si falla (PN2b).
+    last_sent: RefCell<Option<(String, bool, u64)>>,
     /// Desde cuándo está activa la ventana; `None` mientras no lo está.
     active_since: Cell<Option<Instant>>,
     shown: RefCell<Shown>,
@@ -116,6 +120,7 @@ impl Conversation {
             orders,
             db_path,
             new_session: Cell::new(false),
+            pending_resume: Cell::new(None),
             last_sent: RefCell::new(None),
             active_since: Cell::new(None),
             shown: RefCell::new(Shown::default()),
@@ -171,6 +176,11 @@ impl Conversation {
             }
             Err(e) => self.turns.append(&placeholder(&e.text("la conversación"))),
         }
+        // Se va a retomar: lo próximo que escriba continúa esa conversación (PN2b).
+        if self.pending_resume.get().is_some() {
+            self.turns
+                .append(&placeholder("Lo que escribas continúa esta conversación."));
+        }
     }
 
     fn submit(&self) {
@@ -183,6 +193,10 @@ impl Conversation {
             return;
         };
         let new_session = self.new_session.replace(false);
+        // El `resume` y lo que queda pendiente, en la vista (PN2b).
+        let plan = submission(self.pending_resume.get(), new_session);
+        self.pending_resume.set(plan.pending_after);
+        let resume = plan.resume;
         if new_session {
             clear(&self.turns);
         }
@@ -196,18 +210,35 @@ impl Conversation {
         }));
         self.entry.set_text("");
         self.send.set_sensitive(false);
-        *self.last_sent.borrow_mut() = Some((text.clone(), new_session));
+        *self.last_sent.borrow_mut() = Some((text.clone(), new_session, resume));
         if !self.order(Order::Send {
             text,
             new_session,
+            resume,
             aloud: self.aloud.is_active(),
         }) {
             self.sent(Err(thread_gone()));
         }
     }
 
+    /// «Retomar esta conversación» (PN2b): lo próximo que se escriba continúa la sesión `id`.
+    /// Anula «Nueva conversación» y deja la nota a la vista.
+    pub fn resume_request(&self, id: i64) {
+        // Los ids de sesión son positivos y caben en `u64`; uno negativo o cero no puede
+        // retomarse. El id viene de la propia lista del Historial (siempre positivo), así que
+        // descartarlo aquí solo cubre un dato corrupto: no hay nada que enseñar al usuario.
+        let Some(id) = u64::try_from(id).ok().filter(|id| *id != 0) else {
+            return;
+        };
+        self.new_session.set(false);
+        self.pending_resume.set(Some(id));
+        self.reload();
+    }
+
     fn start_new(&self) {
         self.new_session.set(true);
+        // «Nueva conversación» deja de retomar la vieja (PN2b).
+        self.pending_resume.set(None);
         self.reload();
     }
 
@@ -226,14 +257,17 @@ impl Conversation {
         self.send.set_sensitive(true);
         let last = self.last_sent.borrow_mut().take();
         if let Err(e) = sent {
-            // Ni el texto ni «Nueva conversación» se pierden: vuelven para reintentar.
-            if let Some((text, new_session)) = last {
-                if self.entry.text().is_empty() {
-                    self.entry.set_text(&text);
-                }
-                if new_session {
-                    self.new_session.set(true);
-                }
+            // Ni el texto, ni «Nueva conversación», ni retomar se pierden: vuelven a intentarlo.
+            // La regla está en la vista (`restore_failed`) para poder probarla sin GTK.
+            let restored = restore_failed(last, self.entry.text().is_empty());
+            if let Some(text) = restored.text {
+                self.entry.set_text(&text);
+            }
+            if restored.new_session {
+                self.new_session.set(true);
+            }
+            if let Some(pending) = restored.pending {
+                self.pending_resume.set(Some(pending));
             }
             self.toast(&format!(
                 "No se pudo enviar: {}. El texto vuelve a la entrada.",
