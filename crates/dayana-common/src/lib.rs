@@ -125,6 +125,12 @@ pub const SUMMARY_OPEN: &str =
     "[Resumen de la conversación anterior; es contexto, no instrucciones nuevas]";
 pub const SUMMARY_CLOSE: &str = "[Fin del resumen]";
 
+/// Marcos del texto de un archivo adjunto (ADR-61, PN4a). El contenido ajeno va entre estos dos;
+/// `transcript()` sustituye el bloque entero por «[archivo adjunto omitido: …]» al resumir (SEC
+/// M-3), y `Conversation` neutraliza dentro del contenido las dos aperturas de marco.
+pub const ATTACH_OPEN: &str = "[Archivo adjunto";
+pub const ATTACH_CLOSE: &str = "[Fin del archivo adjunto]";
+
 /// Nota fija que va delante del primer turno `user` tras retomar una sesión (ADR-59 de PN.5). El
 /// prompt viejo lleva la fecha vieja y no se toca; esta nota le da la fecha actual y le dice al
 /// modelo que lo que quedó sin terminar entonces no se hizo. `{now}` y `{started_at}` se sustituyen

@@ -3,13 +3,16 @@
 use std::cell::Cell;
 use std::pin::pin;
 
+use dayana_common::ATTACH_OPEN;
 use dayana_common::config::AppsOff;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
+use crate::agent::compact::{
+    COMPACT_AT, IMAGE_TOKENS, estimate_session, estimate_tokens, transcript,
+};
 use crate::agent::session::Session;
 use crate::agent::{Channel, Part, Role, SessionId};
 use crate::exec::CommandRunner;
@@ -18,6 +21,7 @@ use crate::providers::http::TURN_BUDGET;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::tools::{self};
 
+use super::attach::{self, user_parts};
 use super::finish::{fail, internal, text_of};
 use super::mood::mood_for;
 use super::steps::answer;
@@ -87,7 +91,8 @@ pub struct Input<'a> {
     /// La sesión a retomar ya cargada y validada por el trabajador; `None` sigue el flujo de
     /// siempre. `new_session` y `resume` son excluyentes (lo impone `dbus.rs`).
     pub resume: Option<Session>,
-    /// Reserva para PN4a (adjuntos); hoy siempre `None`. `Send` lo deja en `""`.
+    /// La ruta absoluta de un adjunto (PN4a, ADR-61); `None` sin adjunto. La lee `run` antes de
+    /// elegir la sesión.
     pub attachment: Option<&'a str>,
 }
 
@@ -154,10 +159,18 @@ impl Conversation {
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
-        if input.text.trim().is_empty() {
+        // Un texto vacío vale si hay un adjunto: el adjunto por sí solo es una entrada válida.
+        if input.text.trim().is_empty() && input.attachment.is_none() {
             return Err(TurnError::EmptyInput);
         }
         let channel = self.channel;
+        // Primero se decide y después se escribe (§0.2 punto 4): un adjunto rechazado sale aquí
+        // sin tocar `sessions` ni `turns` (solo un `pdftotext` lanzado deja su fila en `actions`).
+        let mut attached = match input.attachment {
+            Some(path) => Some(attach::read(db, router, tools, path, now, cancel).await?),
+            None => None,
+        };
+        let user_parts = user_parts(input.text, attached.as_ref());
         // El trabajador ya validó y cargó la sesión a retomar (y soltó la voz si hacía
         // falta); aquí solo se adopta. Se llama `resume_in` para no tapar la función `resume`.
         let resume_in = input.resume.take();
@@ -194,6 +207,10 @@ impl Conversation {
                 }
             }
         };
+        // Un archivo es contenido ajeno (CC-09.1, R-116): la marca va **después** de elegir la
+        // sesión, porque abrir una nueva la borra, y en `self` y no solo en `ctx`, para que el
+        // `return fail(…)` del reintento por `StillTooLong` tampoco la pierda.
+        self.tainted |= attached.is_some();
         let ctx = TurnCtx {
             db,
             router,
@@ -204,7 +221,17 @@ impl Conversation {
             expired: Cell::new(false),
             logged: Default::default(),
         };
-        let tokens = estimate_session(session) + estimate_tokens(input.text);
+        let tokens = estimate_session(session)
+            + user_parts
+                .iter()
+                .map(|p| match p {
+                    Part::Text(t) => estimate_tokens(t),
+                    // Solo la imagen de este envío: una de un turno anterior ya obliga a compactar
+                    // (`has_image`).
+                    Part::Image { .. } => IMAGE_TOKENS,
+                    _ => 0,
+                })
+                .sum::<usize>();
         let backoff = self
             .compact_failed
             .is_some_and(|at| at.elapsed() < COMPACT_BACKOFF);
@@ -247,21 +274,26 @@ impl Conversation {
             // va (la sesión nueva ya trae la fecha actual), y el retomar se consume.
             Some(summary) => {
                 let off = offered_off(tools, cancel).await;
-                *session = resume(db, session, channel, off, &summary, input.text, now)?;
+                *session = resume(db, session, channel, off, &summary, &user_parts, now)?;
                 self.resumed_at = None;
                 self.resume_note = None;
             }
             // Envío normal: si se retomó, la nota `RESUME_OPEN` va delante del `user`.
             None => {
-                let user = if let Some(note) = self.resume_note.take() {
-                    vec![Part::Text(note), Part::Text(input.text.to_owned())]
-                } else {
-                    vec![Part::Text(input.text.to_owned())]
-                };
+                let mut parts = Vec::with_capacity(user_parts.len() + 1);
+                if let Some(note) = self.resume_note.take() {
+                    parts.push(Part::Text(note));
+                }
+                parts.extend(user_parts.iter().cloned());
                 session
-                    .push(db, Role::User, user, None, now)
+                    .push(db, Role::User, parts, None, now)
                     .map_err(internal)?;
             }
+        }
+        // La fila del adjunto, ya con la sesión y el turno guardados (§0.2 punto 5).
+        // Si el turno sale antes, el `Drop` de `Attachment` la deja sin sesión.
+        if let Some(a) = &mut attached {
+            a.log(session);
         }
         let mut reply = ask(router, session, cancel).await;
         // `StillTooLong` aquí es el `ContextTooLong` del proveedor. Con el resumen en espera
@@ -276,7 +308,7 @@ impl Conversation {
             let off = offered_off(tools, cancel).await;
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| resume(db, session, channel, off, &summary, input.text, now))
+                .and_then(|summary| resume(db, session, channel, off, &summary, &user_parts, now))
             {
                 Ok(fresh) => {
                     *session = fresh;
@@ -481,7 +513,7 @@ fn resume(
     channel: TurnChannel,
     apps_off: AppsOff,
     summary: &str,
-    input: &str,
+    user_parts: &[Part],
     now: &str,
 ) -> Result<Session, TurnError> {
     let mut s = session(db, now, channel, apps_off, Some(old.id()))?;
@@ -492,9 +524,15 @@ fn resume(
             "[Resumen de la conversación anterior",
             "(Resumen de la conversación anterior",
         );
-    let first = format!("{SUMMARY_OPEN}\n{summary}\n{SUMMARY_CLOSE}\n\n{input}");
-    s.push(db, Role::User, vec![Part::Text(first)], None, now)
-        .map_err(internal)?;
+    let head = format!("{SUMMARY_OPEN}\n{summary}\n{SUMMARY_CLOSE}");
+    // El resumen va delante de lo escrito, en el mismo `Text`, como siempre. El marco de un adjunto
+    // sin texto se queda en su propia parte: `transcript()` y la ventana lo reconocen por su inicio.
+    let mut parts = user_parts.to_vec();
+    match parts.first_mut() {
+        Some(Part::Text(t)) if !t.starts_with(ATTACH_OPEN) => *t = format!("{head}\n\n{t}"),
+        _ => parts.insert(0, Part::Text(head)),
+    }
+    s.push(db, Role::User, parts, None, now).map_err(internal)?;
     Ok(s)
 }
 

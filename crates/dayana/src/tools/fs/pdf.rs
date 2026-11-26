@@ -7,8 +7,6 @@
 //! Nunca se lanza `pdftotext` sin comprobar antes los topes (P2): el tamaño por `fstat` (20 MiB) y,
 //! luego, el volumen de la salida (32 KiB, G0-7 = B).
 
-//! `extract` aún no tiene llamador: lo integra PN4a en `attach.rs`.
-
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
 use crate::policy::blacklist::{SYSTEM_PATH, find_in_dirs};
 use dayana_common::is_unsafe_char;
@@ -30,8 +28,8 @@ const PDF_CAP: usize = 32 * 1024;
 /// para que la prueba de la barrera use exactamente el mismo valor que `pdf_spec`.
 ///
 /// R-130: Landlock con ABI 3 solo impide **escribir**; un poppler explotado todavía podría **leer**
-/// rutas sensibles (`~/.ssh`) o `connect()` al bus de sesión o a ssh-agent. Se cierra en PN4a con
-/// la ventana de aprobación y, a futuro, con un ABI que también restrinja la lectura.
+/// rutas sensibles (`~/.ssh`) o `connect()` al bus de sesión o a ssh-agent. Queda abierto hasta un
+/// ABI que también restrinja la lectura.
 const PDF_READ_ONLY: &str = "/";
 
 /// El nombre del programa, en un solo sitio (así la búsqueda literal del plan da una línea).
@@ -39,27 +37,34 @@ const PDF_PROGRAM: &str = "pdftotext";
 
 /// Por qué no se pudo devolver el texto de un PDF.
 ///
-/// Lo traduce PN4a al tipo de rechazo de `attach`/`Refusal`; aquí no existe ese tipo todavía. La
-/// separación importa: `Refused` son casos que el modelo puede explicar y el usuario corregir (sin
-/// `pdftotext`, PDF grande, escaneado, texto ilegible), y `Failed` son fallos de la extracción
-/// (no arrancó, plazo, señal, código desconocido). `Cancelled` es la parada del usuario.
+/// El turno lo traduce a `TurnError::AttachRefused`/`AttachFailed` (`agent/turn/attach.rs`). La
+/// separación importa por dos lados: si `pdftotext` **llegó a lanzarse** (todo salvo `Refused`), el
+/// turno deja su fila en `actions` (RF-08.3); y `Refused`/`Unusable` son casos que el modelo puede
+/// explicar y el usuario corregir, mientras que `Failed` son fallos de la extracción.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PdfError {
-    /// Nada que extraer y el modelo puede explicarlo: sin `pdftotext`, paso de tamaño, códigos 1 y
-    /// 3 de `pdftotext`, salida vacía o no UTF-8.
-    Refused(String),
-    /// La extracción no llegó a buen término: no arrancó, plazo agotado, señal u otro código.
+    /// Antes de lanzar nada: sin `pdftotext`, no es un archivo normal, pasa de 20 MiB o la ruta no
+    /// es texto. No se ejecutó nada.
+    Refused(&'static str),
+    /// `pdftotext` se lanzó y no dio texto útil: códigos 1 y 3, salida vacía o no UTF-8.
+    Unusable {
+        msg: &'static str,
+        exit_code: Option<i32>,
+    },
+    /// `pdftotext` se lanzó (o se intentó) y no llegó a buen término: no arrancó, plazo agotado,
+    /// señal u otro código.
     Failed { msg: String, exit_code: Option<i32> },
-    /// El usuario pidió parar.
+    /// El usuario pidió parar mientras corría `pdftotext`.
     Cancelled,
 }
 
 impl PdfError {
-    /// El texto que ve el modelo, sin depender del tipo que lo envuelva al final.
-    #[cfg_attr(not(test), allow(dead_code))] // shortcut: sin llamador hasta PN4a; quitar al integrarlo en attach.rs
+    /// El texto que ve el modelo, sin depender del tipo que lo envuelva al final. Solo lo usan las
+    /// pruebas: el demonio traduce el `PdfError` a `TurnError` y de ahí sale el mensaje.
+    #[cfg(test)]
     pub(crate) fn message(&self) -> &str {
         match self {
-            PdfError::Refused(msg) => msg,
+            PdfError::Refused(msg) | PdfError::Unusable { msg, .. } => msg,
             PdfError::Failed { msg, .. } => msg,
             PdfError::Cancelled => crate::tools::CANCELLED,
         }
@@ -71,15 +76,33 @@ impl PdfError {
 ///
 /// Vuelve a calcular el `fstat` del descriptor y exige que sea un archivo normal: `extract` no se
 /// fía del tipo que ya miró quien llama.
-#[cfg_attr(not(test), allow(dead_code))] // shortcut: sin llamador hasta PN4a; quitar al integrarlo en attach.rs
 pub(crate) async fn extract<R: CommandRunner>(
     runner: &R,
     fd: OwnedFd,
     real: &Path,
     cancel: &CancellationToken,
 ) -> Result<String, PdfError> {
-    let dirs: Vec<PathBuf> = SYSTEM_PATH.iter().map(PathBuf::from).collect();
-    extract_in(runner, fd, real, &dirs, cancel).await
+    extract_in(runner, fd, real, &search_dirs(), cancel).await
+}
+
+/// Dónde se busca `pdftotext`: `SYSTEM_PATH`.
+fn search_dirs() -> Vec<PathBuf> {
+    // Las pruebas del turno, dentro del crate, ponen una carpeta con un `pdftotext` que nunca se
+    // ejecuta (el *runner* es un doble): la VPS no tiene `poppler-utils`.
+    #[cfg(test)]
+    if let Some(dirs) = TEST_DIRS.with(|d| d.borrow().clone()) {
+        return dirs;
+    }
+    SYSTEM_PATH.iter().map(PathBuf::from).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Solo en pruebas: sustituye a `SYSTEM_PATH` en [`search_dirs`] en este hilo. Vale porque las
+    /// pruebas del turno corren en el *runtime* de un solo hilo de `#[tokio::test]`: con
+    /// `flavor = "multi_thread"` la búsqueda podría caer en otro hilo y no verlo.
+    pub(crate) static TEST_DIRS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`extract`], buscando `pdftotext` en `dirs` (como `trash` y `trash_in`). Prueba y real comparten
@@ -92,15 +115,11 @@ async fn extract_in<R: CommandRunner>(
     dirs: &[PathBuf],
     cancel: &CancellationToken,
 ) -> Result<String, PdfError> {
-    let st = match fstat(&fd) {
-        Ok(st) => st,
-        Err(e) => {
-            return Err(PdfError::Failed {
-                msg: format!("no se pudo mirar el PDF: {e}"),
-                exit_code: None,
-            });
-        }
-    };
+    // Aún no se lanzó nada: es un rechazo previo, sin fila (el detalle, al registro).
+    let st = fstat(&fd).map_err(|e| {
+        tracing::warn!("fs.pdf: no se pudo mirar el PDF: {e}");
+        PdfError::Refused("No se pudo mirar el PDF")
+    })?;
     check_regular(&st)?;
     check_size(&st)?;
     let spec = pdf_spec(real, dirs)?;
@@ -112,14 +131,14 @@ async fn extract_in<R: CommandRunner>(
 fn check_regular(st: &Stat) -> Result<(), PdfError> {
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => Ok(()),
-        _ => Err(PdfError::Refused("Eso no es un archivo normal".to_owned())),
+        _ => Err(PdfError::Refused("Eso no es un archivo normal")),
     }
 }
 
 /// P2: el paso de tamaño, antes de lanzar nada.
 fn check_size(st: &Stat) -> Result<(), PdfError> {
     if st.st_size < 0 || st.st_size as u64 > PDF_MAX_BYTES {
-        return Err(PdfError::Refused("El PDF pasa de 20 MiB".to_owned()));
+        return Err(PdfError::Refused("El PDF pasa de 20 MiB"));
     }
     Ok(())
 }
@@ -138,11 +157,11 @@ fn pdf_spec(real: &Path, dirs: &[PathBuf]) -> Result<CmdSpec, PdfError> {
     // El programa resuelto tiene que ser texto: si no, no se lanza.
     let prog = prog
         .to_str()
-        .ok_or_else(|| PdfError::Refused("no se pudo preparar `pdftotext`".to_owned()))?
+        .ok_or(PdfError::Refused("no se pudo preparar `pdftotext`"))?
         .to_owned();
     let path = real
         .to_str()
-        .ok_or_else(|| PdfError::Refused("la ruta del PDF no es texto; no se leyó".to_owned()))?;
+        .ok_or(PdfError::Refused("la ruta del PDF no es texto; no se leyó"))?;
     let env = vec![
         ("PATH".to_owned(), SYSTEM_PATH.join(":")),
         ("LANG".to_owned(), "C.UTF-8".to_owned()),
@@ -174,8 +193,7 @@ fn pdf_spec(real: &Path, dirs: &[PathBuf]) -> Result<CmdSpec, PdfError> {
 /// Lo que se le dice al modelo si no está `pdftotext`.
 fn no_pdftotext() -> PdfError {
     PdfError::Refused(
-        "Para adjuntar PDF hace falta `pdftotext` (paquete `poppler-utils`); vuelve a ejecutar el instalador"
-            .to_owned(),
+        "Para adjuntar PDF hace falta `pdftotext` (paquete `poppler-utils`); vuelve a ejecutar el instalador",
     )
 }
 
@@ -217,13 +235,15 @@ fn outcome(out: &CmdOutput) -> Result<String, PdfError> {
     }
     match out.exit_code {
         // 1: no se pudo abrir o leer el PDF.
-        Some(1) => Err(PdfError::Refused(
-            "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido".to_owned(),
-        )),
+        Some(1) => Err(PdfError::Unusable {
+            msg: "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido",
+            exit_code: Some(1),
+        }),
         // 3: el PDF no permite copiar el texto (permisos).
-        Some(3) => Err(PdfError::Refused(
-            "El PDF no permite copiar su texto".to_owned(),
-        )),
+        Some(3) => Err(PdfError::Unusable {
+            msg: "El PDF no permite copiar su texto",
+            exit_code: Some(3),
+        }),
         // Otro código distinto de 0.
         Some(code) if code != 0 => Err(PdfError::Failed {
             msg: format!("`pdftotext` falló (código {code}); no se leyó el PDF"),
@@ -247,17 +267,19 @@ fn text(out: &CmdOutput) -> Result<String, PdfError> {
         Ok(_) => raw.len(),
         Err(e) if more && e.error_len().is_none() => e.valid_up_to(),
         Err(_) => {
-            return Err(PdfError::Refused(
-                "El texto del PDF no es UTF-8 válido; no se leyó".to_owned(),
-            ));
+            return Err(PdfError::Unusable {
+                msg: "El texto del PDF no es UTF-8 válido; no se leyó",
+                exit_code: Some(0),
+            });
         }
     };
     let slice = raw.get(..len).unwrap_or(raw);
     let clean = clean_text(slice);
     if clean.trim().is_empty() {
-        return Err(PdfError::Refused(
-            "Ese PDF no tiene texto que pueda leer; puede ser escaneado".to_owned(),
-        ));
+        return Err(PdfError::Unusable {
+            msg: "Ese PDF no tiene texto que pueda leer; puede ser escaneado",
+            exit_code: Some(0),
+        });
     }
     if !more {
         return Ok(clean);
@@ -428,7 +450,6 @@ mod tests {
             err,
             PdfError::Refused(
                 "Para adjuntar PDF hace falta `pdftotext` (paquete `poppler-utils`); vuelve a ejecutar el instalador"
-                    .to_owned()
             )
         );
         assert!(
@@ -565,9 +586,10 @@ mod tests {
                     exit_code: Some(1),
                     ..empty()
                 },
-                PdfError::Refused(
-                    "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido".to_owned(),
-                ),
+                PdfError::Unusable {
+                    msg: "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido",
+                    exit_code: Some(1),
+                },
             ),
             // Código 3: permisos (rechazo).
             case(
@@ -575,7 +597,10 @@ mod tests {
                     exit_code: Some(3),
                     ..empty()
                 },
-                PdfError::Refused("El PDF no permite copiar su texto".to_owned()),
+                PdfError::Unusable {
+                    msg: "El PDF no permite copiar su texto",
+                    exit_code: Some(3),
+                },
             ),
             // Otro código: fallo, con el código guardado.
             case(
@@ -642,9 +667,10 @@ mod tests {
             let err = go(&fake, fd, &path).await.expect_err("debía rechazar");
             assert_eq!(
                 err,
-                PdfError::Refused(
-                    "Ese PDF no tiene texto que pueda leer; puede ser escaneado".to_owned()
-                )
+                PdfError::Unusable {
+                    msg: "Ese PDF no tiene texto que pueda leer; puede ser escaneado",
+                    exit_code: Some(0),
+                }
             );
         }
     }
@@ -717,7 +743,10 @@ mod tests {
         let err = go(&fake, fd, &path).await.expect_err("debía rechazar");
         assert_eq!(
             err,
-            PdfError::Refused("El texto del PDF no es UTF-8 válido; no se leyó".to_owned())
+            PdfError::Unusable {
+                msg: "El texto del PDF no es UTF-8 válido; no se leyó",
+                exit_code: Some(0),
+            }
         );
     }
 
@@ -791,10 +820,7 @@ mod tests {
         let err = extract_in(&fake, fd, &real, &dirs, &CancellationToken::new())
             .await
             .expect_err("una carpeta no es un PDF");
-        assert_eq!(
-            err,
-            PdfError::Refused("Eso no es un archivo normal".to_owned())
-        );
+        assert_eq!(err, PdfError::Refused("Eso no es un archivo normal"));
         assert!(fake.calls().is_empty(), "no debía lanzarse nada");
     }
 
@@ -837,7 +863,7 @@ mod tests {
         let err = go(&fake, fd, &big_path)
             .await
             .expect_err("20 MiB + 1 debe rechazarse");
-        assert_eq!(err, PdfError::Refused("El PDF pasa de 20 MiB".to_owned()));
+        assert_eq!(err, PdfError::Refused("El PDF pasa de 20 MiB"));
         assert!(fake.calls().is_empty(), "no debía lanzarse nada");
     }
 
@@ -1002,9 +1028,10 @@ mod tests {
         // no confundirlo con un fallo de la barrera o del lanzamiento.
         assert_eq!(
             err,
-            PdfError::Refused(
-                "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido".to_owned()
-            )
+            PdfError::Unusable {
+                msg: "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido",
+                exit_code: Some(1),
+            }
         );
     }
 }

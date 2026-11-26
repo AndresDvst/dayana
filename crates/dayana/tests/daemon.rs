@@ -301,6 +301,7 @@ async fn worker_rejects_a_blank_request_built_without_enqueue() {
         new_session: true,
         channel: TurnChannel::Text,
         resume: None,
+        attachment: None,
         reply,
         cancel: CancellationToken::new(),
     })

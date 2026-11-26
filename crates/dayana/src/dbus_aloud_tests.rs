@@ -332,13 +332,84 @@ async fn send_resume_over_i64_max_is_invalid_args() {
     assert!(fx.queue.try_recv().is_err(), "no se encola nada");
 }
 
-/// `path` es de PN4a (adjuntos): hasta entonces, cualquier valor no vacío es `InvalidArgs`.
+/// `path` es de PN4a (adjuntos): una ruta absoluta se acepta y se encola con el adjunto.
 #[tokio::test]
-async fn send_with_path_is_invalid_args_until_attachments() {
+async fn send_with_an_absolute_path_enqueues_the_attachment() {
     let (mut fx, service) = fx(CallerClass::Window);
     let (_server, client) = connect(service).await;
-    let reply = call_send_body(&client, "hola", false, 0, "/tmp/a.png", false).await;
-    assert_invalid_args(reply, "path");
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        assert_eq!(req.attachment.as_deref(), Some("/tmp/a.png"));
+        req.reply
+            .send(Ok((SessionId(1), "ok".into())))
+            .expect("responder");
+    };
+    let (reply, ()) = tokio::join!(
+        call_send_body(&client, "hola", false, 0, "/tmp/a.png", false),
+        worker
+    );
+    reply.expect("send válido");
+}
+
+/// `Send("", ruta)` con una ruta de justo 4096 bytes: se encola sin texto y con el adjunto, y la
+/// señal del usuario no sale vacía, sino «(adjunto: <nombre>)».
+#[tokio::test]
+async fn send_with_only_an_attachment_of_4096_bytes_signals_its_name() {
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use zbus::export::futures_core::Stream;
+
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let mut stream = zbus::MessageStream::from(&client);
+    let path = format!("/{}/foto.png", "a".repeat(4096 - "//foto.png".len()));
+    assert_eq!(path.len(), 4096);
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        assert_eq!(req.text, "");
+        assert_eq!(req.attachment.as_deref(), Some(path.as_str()));
+        req.reply
+            .send(Ok((SessionId(1), "ok".into())))
+            .expect("responder");
+    };
+    let (reply, ()) = tokio::join!(call_send_body(&client, "", false, 0, &path, false), worker);
+    reply.expect("send válido");
+    let user = loop {
+        let item = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx));
+        let msg = tokio::time::timeout(WAIT, item)
+            .await
+            .expect("la señal no llegó")
+            .expect("el flujo terminó")
+            .expect("mensaje ilegible");
+        if msg.header().member().map(|m| m.as_str()) == Some("Message") {
+            let (_, role, text): (u64, String, String) = msg.body().deserialize().expect("cuerpo");
+            if role == "user" {
+                break text;
+            }
+        }
+    };
+    assert_eq!(user, "(adjunto: foto.png)");
+}
+
+/// Una ruta relativa no es un adjunto válido: `InvalidArgs` y nada se encola.
+#[tokio::test]
+async fn send_with_a_relative_attachment_path_is_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let reply = call_send_body(&client, "hola", false, 0, "a.png", false).await;
+    assert_invalid_args(reply, "path relativo");
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
+}
+
+/// Una ruta de adjunto de más de 4096 bytes: `InvalidArgs` y nada se encola.
+#[tokio::test]
+async fn send_with_a_too_long_attachment_path_is_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    // 4097 bytes: uno más que el tope.
+    let long = format!("/{}", "a".repeat(4096));
+    let reply = call_send_body(&client, "hola", false, 0, &long, false).await;
+    assert_invalid_args(reply, "path largo");
     assert!(fx.queue.try_recv().is_err(), "no se encola nada");
 }
 

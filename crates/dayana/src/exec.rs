@@ -853,6 +853,12 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
+    /// El *runner* de comandos, para el adjunto de PDF (PN4p/PN4a): `pdf::extract` lo necesita
+    /// fuera de `run`. Una línea, como preveía C7.
+    pub(crate) fn runner(&self) -> &R {
+        &self.runner
+    }
+
     /// Lo reciente para `PolicyEnv::recent` (CC-12.4). Con el registro envenenado falla cerrado:
     /// todo cuenta como reciente y pide aprobación.
     pub fn recent(&self) -> Recent {

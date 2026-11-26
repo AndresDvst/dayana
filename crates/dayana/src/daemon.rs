@@ -484,6 +484,9 @@ pub struct Request {
     /// Id de la sesión que se quiere retomar dentro de ella misma (ADR-59 de PN.5); `None` sigue
     /// el flujo de siempre. La cabeza de la cadena la resuelve el trabajador con `Db::resume_target`.
     pub resume: Option<SessionId>,
+    /// Ruta absoluta de un archivo que el usuario adjuntó (PN4a, ADR-61); `None` sin adjunto. El
+    /// demonio la lee y la clasifica; la ventana no decide nada.
+    pub attachment: Option<String>,
     pub reply: oneshot::Sender<Reply>,
     /// Token de esta petición, hijo del de cierre del demonio (lo crea `enqueue_with`). Lo cancelan
     /// `Cancel()`, la desconexión de quien la pidió y SIGTERM.
@@ -582,6 +585,20 @@ pub fn enqueue(
     enqueue_with(tx, shutdown, text, new_session, channel, None)
 }
 
+/// Como `enqueue_with`, con la ruta de un adjunto (PN4a, ADR-61). El texto puede ir vacío: el
+/// adjunto por sí solo es una entrada válida.
+pub fn enqueue_attached(
+    tx: &mpsc::Sender<Request>,
+    shutdown: &CancellationToken,
+    text: &str,
+    new_session: bool,
+    channel: TurnChannel,
+    resume: Option<SessionId>,
+    attachment: Option<String>,
+) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
+    enqueue_full(tx, shutdown, text, new_session, channel, resume, attachment)
+}
+
 /// Como `enqueue`, pero además pide retomar la sesión `resume` dentro de la vieja (ADR-59 de
 /// PN.5). La voz no la usa: sigue llamando a `enqueue` con `resume = None`.
 pub fn enqueue_with(
@@ -592,13 +609,27 @@ pub fn enqueue_with(
     channel: TurnChannel,
     resume: Option<SessionId>,
 ) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
+    enqueue_full(tx, shutdown, text, new_session, channel, resume, None)
+}
+
+/// El tronco común de `enqueue_with` y `enqueue_attached`.
+fn enqueue_full(
+    tx: &mpsc::Sender<Request>,
+    shutdown: &CancellationToken,
+    text: &str,
+    new_session: bool,
+    channel: TurnChannel,
+    resume: Option<SessionId>,
+    attachment: Option<String>,
+) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
     if shutdown.is_cancelled() {
         return Err(EnqueueError::Closed);
     }
     if text.len() > MAX_TEXT_BYTES {
         return Err(EnqueueError::TooLong);
     }
-    if text.trim().is_empty() {
+    // Con un adjunto, un texto vacío vale (el adjunto por sí solo es la entrada).
+    if text.trim().is_empty() && attachment.is_none() {
         return Err(EnqueueError::Empty);
     }
     let (reply, rx) = oneshot::channel();
@@ -607,6 +638,7 @@ pub fn enqueue_with(
         new_session,
         channel,
         resume,
+        attachment,
         reply,
         cancel: shutdown.child_token(),
     };
@@ -739,7 +771,7 @@ pub async fn run_worker<R: CommandRunner>(
                             text: &req.text,
                             new_session: req.new_session,
                             resume,
-                            attachment: None,
+                            attachment: req.attachment.as_deref(),
                         };
                         // Hijo del de cierre (lo crea `enqueue`): SIGTERM también acaba este turno.
                         let conv = match channel {

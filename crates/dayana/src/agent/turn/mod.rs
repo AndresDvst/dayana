@@ -1,5 +1,6 @@
 //! Turno de conversación de texto con herramientas (arquitectura §5.3; ADR-08, ADR-20; F2-U07a).
 
+mod attach;
 mod conversation;
 mod finish;
 mod gate;
@@ -30,6 +31,8 @@ pub use conversation::{Conversation, Input, TurnChannel};
 pub use finish::close_cut_turn;
 pub(crate) use steps::cancelled_result;
 
+#[cfg(test)]
+mod attach_tests;
 #[cfg(test)]
 #[path = "resume_tests.rs"]
 mod resume_tests;
@@ -135,6 +138,17 @@ pub enum TurnError {
     /// detalle va al registro. A D-Bus va como `InvalidArgs` (no `Failed`). No se escribe nada.
     #[error("{0}")]
     Refused(&'static str),
+    /// Un adjunto no se puede leer (tipo no admitido, ruta sensible o del portal, sin visión, sin
+    /// `pdftotext`, o un PDF sin texto útil). Mensaje fijo, sin la ruta (`&'static str`). No se
+    /// guardó ningún turno; si se llegó a lanzar `pdftotext`, queda su fila en `actions` sin sesión
+    /// (RF-08.3). A D-Bus va como `InvalidArgs`.
+    #[error("{0}")]
+    AttachRefused(&'static str),
+    /// Un `pdftotext` que no arrancó o no acabó bien (plazo, señal, código N). No se guardó ningún
+    /// turno, pero sí su fila en `actions` (con el código). El mensaje nunca lleva el stderr. A
+    /// D-Bus va como `Failed`.
+    #[error("{0}")]
+    AttachFailed(String),
     /// Fallo de programación o de la BD; el detalle va al registro, no al usuario.
     #[error(
         "error interno (revisa el registro); la próxima petición empieza una conversación nueva"
