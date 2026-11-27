@@ -36,7 +36,44 @@ pub(super) fn claims_done(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::claims_done;
+    use super::{DONE_VERBS, claims_done};
+
+    // Lista fija a propósito: quitar un verbo de DONE_VERBS hace fallar esta prueba.
+    const EXPECTED: [&str; 18] = [
+        "moví",
+        "borré",
+        "eliminé",
+        "envié",
+        "mandé",
+        "guardé",
+        "creé",
+        "escribí",
+        "apagué",
+        "cerré",
+        "abrí",
+        "subí",
+        "compartí",
+        "renombré",
+        "copié",
+        "puse",
+        "activé",
+        "desactivé",
+    ];
+
+    #[test]
+    fn claims_done_detects_every_verb() {
+        assert_eq!(DONE_VERBS, EXPECTED);
+        for verb in EXPECTED {
+            assert!(claims_done(&format!("Ya lo {verb}.")), "{verb}");
+        }
+    }
+
+    #[test]
+    fn claims_done_handles_punctuation_and_accented_caps() {
+        assert!(claims_done("¡Borré!"));
+        assert!(claims_done("Los moví, y listo"));
+        assert!(claims_done("ENVIÉ el correo"));
+    }
 
     #[test]
     fn claims_done_detects_past_actions() {

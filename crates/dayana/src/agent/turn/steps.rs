@@ -80,6 +80,7 @@ pub(super) async fn answer<R: CommandRunner>(
         if calls.is_empty() {
             let text = finish(db, s, &turn, now)?;
             // MA-01: sin ninguna ronda de herramientas en el turno, una acción «hecha» no está comprobada.
+            // shortcut: steps cuenta rondas, no éxitos; contar solo resultados sin error si la G3 o el registro muestran que se cuela
             if steps == 0 && claims_done(&text_of(&turn)) {
                 return Ok(format!("{text}{UNVERIFIED}"));
             }
