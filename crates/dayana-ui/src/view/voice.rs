@@ -120,8 +120,13 @@ pub const LENGTH_SPIN: Spin = spin(&LENGTH_SCALE_RANGE, 0.05);
 pub const NOISE_SPIN: Spin = spin(&NOISE_SCALE_RANGE, 0.05);
 /// Variación del ritmo de Piper (`noise_w`).
 pub const NOISE_W_SPIN: Spin = spin(&NOISE_W_RANGE, 0.05);
-/// Umbral de «Dayana» (`wake_threshold`).
-pub const THRESHOLD_SPIN: Spin = spin(&WAKE_THRESHOLD_RANGE, 0.01);
+/// Sensibilidad de «Dayana»: 1 − el umbral (`wake_threshold`, 0,30–0,95), en 2 decimales exactos
+/// (`1.0 - 0.95_f32` no da 0,05 justo); una prueba lo ata a [`WAKE_THRESHOLD_RANGE`].
+pub const SENSITIVITY_SPIN: Spin = Spin {
+    min: 0.05,
+    max: 0.70,
+    step: 0.01,
+};
 
 /// Los decimales que enseñan los 4 `SpinRow`.
 pub const SPIN_DIGITS: u32 = 2;
@@ -182,9 +187,29 @@ pub fn is_preview_error(shown: &str) -> bool {
     PREVIEW_ERRORS.contains(&shown)
 }
 
-/// Lo que va a `with_wake_threshold` ([`param_to_save`]). `read` ya pasó por [`clamp_threshold`].
+/// Lo que enseña el control de sensibilidad para un umbral leído (o el de serie).
+pub fn sensitivity_shown(threshold: Option<f32>) -> f64 {
+    on_screen(1.0 - threshold.map_or(WAKE_THRESHOLD_DEFAULT, f64::from))
+}
+
+/// Lo que va a `with_wake_threshold`: `shown` es la sensibilidad del control. Sin tocar, `read`
+/// tal cual; si no, `1 − shown`. `read` ya pasó por [`clamp_threshold`].
 pub fn threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32> {
-    param_to_save(read, shown, WAKE_THRESHOLD_DEFAULT)
+    if (shown - sensitivity_shown(read)).abs() < UNTOUCHED_TOLERANCE {
+        read
+    } else {
+        // Del rango acotado del control, a 2 decimales: cabe en f32 sin más que el redondeo.
+        Some(on_screen(1.0 - shown) as f32)
+    }
+}
+
+/// Por debajo de esta sensibilidad (umbral por encima de 0,65) avisa.
+const LOW_SENSITIVITY: f64 = 0.35;
+
+/// El aviso bajo el control si la sensibilidad es tan baja que cuesta activarla.
+pub fn sensitivity_note(shown: f64) -> Option<&'static str> {
+    (shown < LOW_SENSITIVITY - UNTOUCHED_TOLERANCE)
+        .then_some("Con tan poca sensibilidad a muchas voces les cuesta activarla")
 }
 
 /// Lo que enseña un `SpinRow` con [`SPIN_DIGITS`] decimales.
@@ -212,11 +237,12 @@ pub fn clamp_threshold(read: Option<f32>) -> (Option<f32>, Option<String>) {
         Some(t) if !WAKE_THRESHOLD_RANGE.contains(&t) => {
             let near = t.clamp(low, high);
             let note = format!(
-                "El umbral de config.toml ({}) está fuera de {}–{}: se muestra {} y se guardará así.",
+                "El umbral de config.toml ({}) está fuera de {}–{}: se guardará {} (sensibilidad {}).",
                 comma(t),
                 comma(low),
                 comma(high),
-                comma(near)
+                comma(near),
+                comma(1.0 - near)
             );
             (Some(near), Some(note))
         }

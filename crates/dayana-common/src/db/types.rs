@@ -270,7 +270,7 @@ impl ShownRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     pub id: i64,
-    /// `started_at` en hora local, `AAAA-MM-DD HH:MM:SS`.
+    /// `started_at` tal cual: ya se guarda en hora local (`Db::local_now`, `AAAA-MM-DD HH:MM`).
     pub started_local: String,
     /// `voice`, `text` o `meet_summary` (las `compaction` no salen).
     pub channel: String,
@@ -283,7 +283,7 @@ pub struct SessionRow {
 /// Una fila del Registro de la ventana (F4-U06, RF-08.3), con los valores tal como se guardan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRow {
-    /// `ts` en hora local.
+    /// `ts` tal cual: ya se guarda en hora local (`AAAA-MM-DD HH:MM`).
     pub ts_local: String,
     pub tool: String,
     pub summary: String,
@@ -325,7 +325,7 @@ pub const ACTIONS_SHOWN: i64 = 500;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownTurn {
     pub role: ShownRole,
-    /// `created_at` en hora local, `AAAA-MM-DD HH:MM:SS`.
+    /// `created_at` tal cual: ya se guarda en hora local (`Db::local_now`, `AAAA-MM-DD HH:MM`).
     pub at_local: String,
     /// Las partes `text`, en orden y unidas con `\n`; vacío si no hay ninguna.
     pub text: String,

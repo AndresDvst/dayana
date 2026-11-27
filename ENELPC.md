@@ -441,6 +441,79 @@ Comprobar que `3c0c02d` está en `main`. Compara con `capturas-PC-2026-11-17-per
 
 Anota en AR-08: ✅ o ❌ en cada paso y las medidas reales. Si no se aplica `pixel_size`, plan B: `gtk::Picture` con `halign`/`valign` en `Start` y `can_shrink`.
 
+## AR-04a · Argumentos que faltan
+
+Comprobar que `f0002d5` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek.
+
+1. «Apúntame una nota: comprar pan».
+2. «Manda un correo a <tu dirección> con asunto prueba que diga hola»: debe pedir aprobación con el destinatario correcto.
+3. «Escribe ~/prueba-ar04.txt con el texto hola».
+4. Tras cada petición, mira la tabla `actions`: como mucho **1** rechazo de argumentos por petición (antes, hasta 9).
+
+Anota en AR-04a: ✅ o ❌ en cada paso y el número de rechazos de cada petición.
+
+## AR-17 · Personaje de la isla
+
+Comprobar que `f015414` está en `main` y que la extensión está recargada (cierra sesión y vuelve a entrar).
+
+1. C7: con la isla plegada en reposo, `utime+stime` de gnome-shell en 5 min: debe ser ≤ 30 (antes, +56).
+2. Pensar: se ve el brillo violeta y el salto de los puntos, sin recorte en la píldora.
+3. Hablar: los arcos van con ritmo irregular y se distinguen de escuchar.
+4. Con las animaciones del sistema apagadas: todo quieto.
+5. Al salir de pensar, el brillo desaparece.
+6. Mide la CPU de gnome-shell mientras Dayana piensa.
+
+Anota en AR-17: ✅ o ❌ en cada paso y los valores de los pasos 1 y 6.
+
+## AR-11 · Apps apagadas
+
+Comprobar que `5ec6143` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek y, si se puede, NVIDIA y AI Studio.
+
+1. Apaga Música, Calendar y Gmail en Ajustes → Apps y abre una conversación nueva.
+2. Pide «pon música en Spotify», «¿qué reuniones tengo hoy?» y «manda un correo a X»: las 3 deben responder «Eso está apagado en Ajustes → Apps».
+3. En `actions` no debe haber `desktop open_app`, `fs search` ni `run_command` en esos turnos.
+4. Enciende Calendar, abre una conversación nueva y vuelve a preguntar: debe listar los eventos.
+5. Una sesión abierta antes del cambio sigue sin la línea hasta pulsar «Nueva conversación».
+6. Repite lo anterior por voz.
+
+Anota en AR-11: ✅ o ❌ en cada paso y qué modelo se usó.
+
+## AR-13 · API de Google apagada
+
+Comprobar que `3f7fc76` está en `main` y que el demonio está reiniciado.
+
+1. En la consola de Google Cloud del proyecto, desactiva un momento la Gmail API.
+2. Pide «lista mis correos»: Dayana debe decir que actives la API, con el enlace de la Gmail API y `?project=` con el número de proyecto.
+3. Vuelve a activarla y repite: debe listar los correos.
+4. Si se puede, lo mismo con Drive.
+
+Anota en AR-13: ✅ o ❌ en cada paso y el texto exacto del aviso.
+
+## AR-09a · Horas
+
+Comprobar que `7026698` está en `main` y que la ventana está reiniciada.
+
+1. Envía un mensaje: sale con «Tú · HH:MM» y coincide con el reloj.
+2. Un turno de un día anterior sale como «dd/mm HH:MM».
+3. Historial y Registro muestran la hora sin desfase.
+4. Abre una conversación antigua (de la fase 1): se ve bien, sin 5 h de diferencia.
+5. Si se puede, prueba cerca de medianoche.
+
+Anota en AR-09a: ✅ o ❌ en cada paso.
+
+## AR-15v · Sensibilidad
+
+Comprobar que `6e3264f` está en `main`.
+
+1. Sin `wake_threshold` en `config.toml`: se ve 0,45 y no hay nota.
+2. Guardar sin tocar el control no escribe nada.
+3. En 0,34 sale la nota y en 0,35 no.
+4. 0,30 guarda `wake_threshold = 0.7` y 0,60 guarda 0.4.
+5. Con `wake_threshold = 0.8`, al abrir se ve 0,20 y la nota ya aparece.
+6. Más sensibilidad tiene que oírte más.
+
+Anota en AR-15v: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-05/AR-23, AR-07 y AR-08. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a y AR-15v. Sin claves.

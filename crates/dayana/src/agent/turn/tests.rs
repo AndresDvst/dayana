@@ -1530,3 +1530,95 @@ async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_appr
         assert!(only_reads(&seen));
     }
 }
+
+// ---------- AR-11 (CC-11, ADR-43, MA-01): las apps apagadas se dicen en el prompt ----------
+mod apps_off_prompt {
+    use dayana_common::config::{App, AppsOff};
+    use dayana_common::db::Db;
+
+    use super::super::conversation::{APPS_OFF_LINE, AppsState, TurnChannel, session};
+    use super::super::{SYSTEM_TEXT, SYSTEM_VOICE};
+    use crate::agent::compact::estimate_tokens;
+    use crate::tools::{self, notes};
+
+    fn db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+        (dir, db)
+    }
+
+    fn prompt(channel: TurnChannel, offered: AppsOff, config: AppsOff) -> String {
+        let (_dir, db) = db();
+        let apps = AppsState {
+            not_offered: offered,
+            off_in_settings: config,
+        };
+        session(&db, "2026-11-26 10:00", channel, apps, None)
+            .expect("sesión")
+            .system_prompt()
+            .to_owned()
+    }
+
+    #[test]
+    fn session_prompt_lists_apps_off_in_settings() {
+        let off = AppsOff::default().with(App::Music).with(App::Calendar);
+        let p = prompt(TurnChannel::Text, off, off);
+        // El orden es el de `App::ALL`: `music` va antes que `calendar`.
+        assert!(
+            p.contains("Apagadas en Ajustes → Apps: music, calendar."),
+            "{p}"
+        );
+        assert!(p.contains("«Eso está apagado en Ajustes → Apps»"), "{p}");
+        assert!(p.contains("no lo intentes con otra herramienta"), "{p}");
+    }
+
+    #[test]
+    fn session_prompt_without_apps_off_has_no_line() {
+        let p = prompt(TurnChannel::Text, AppsOff::default(), AppsOff::default());
+        assert!(!p.contains("Apagadas en Ajustes"), "{p}");
+    }
+
+    // MA-01: sin permiso no es «apagada»; Gmail no se ofrece, pero tampoco se dice apagada.
+    #[test]
+    fn gmail_without_permission_is_not_listed_as_off() {
+        let offered = AppsOff::default().with(App::Gmail);
+        let p = prompt(TurnChannel::Text, offered, AppsOff::default());
+        assert!(!p.contains("Apagadas en Ajustes"), "{p}");
+        let config = AppsOff::default().with(App::Music);
+        let p = prompt(TurnChannel::Text, offered.with(App::Music), config);
+        assert!(!p.contains(App::Gmail.name()), "{p}");
+        assert!(p.contains(App::Music.name()), "{p}");
+    }
+
+    #[test]
+    fn voice_session_also_lists_apps_off() {
+        let off = AppsOff::default().with(App::Gmail);
+        let p = prompt(TurnChannel::Voice, off, off);
+        assert!(
+            p.contains(&format!(
+                "Apagadas en Ajustes → Apps: {}.",
+                App::Gmail.name()
+            )),
+            "{p}"
+        );
+    }
+
+    // R-9: el peor caso de la línea (todas apagadas), con las herramientas que quedan y las notas.
+    // Medida el 2026-11-26: unos 1 150 tokens en texto y 1 162 en voz.
+    #[test]
+    fn budget_with_all_apps_off_still_fits_2000() {
+        let names: Vec<&str> = App::ALL.iter().map(|a| a.name()).collect();
+        let line = APPS_OFF_LINE.replace("{apps}", &names.join(", "));
+        let json = serde_json::to_string(&tools::specs_for(AppsOff::ALL)).expect("serializa");
+        let marcos =
+            estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
+        for base in [SYSTEM_TEXT, SYSTEM_VOICE] {
+            let total = estimate_tokens(base) + estimate_tokens(&line) + estimate_tokens(&json);
+            let con_notas = total * 13 / 10 + notes::ABOUT_USER_MAX_TOKENS + marcos;
+            assert!(
+                con_notas < 2000,
+                "presupuesto R-9 con la línea: {con_notas}"
+            );
+        }
+    }
+}

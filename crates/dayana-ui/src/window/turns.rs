@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
 use dayana_common::db::{Db, DbError, ShownRole, ShownTurn};
-use dayana_ui::{BubbleSide, bubble_side, one_line, skipped_text, strip_unsafe};
+use dayana_ui::{BubbleSide, bubble_side, one_line, skipped_text, strip_unsafe, turn_time};
 
 use super::character::avatar;
 use super::text;
@@ -117,7 +117,13 @@ pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
     let head = if turn.at_local.is_empty() {
         who.to_owned()
     } else {
-        format!("{who} · {}", one_line(&strip_unsafe(&turn.at_local)))
+        // Si el reloj de glib falla, `today` queda vacío y sale siempre la fecha.
+        let today = gtk::glib::DateTime::now_local()
+            .and_then(|t| t.format("%Y-%m-%d"))
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        let at = turn_time(&turn.at_local, &today);
+        format!("{who} · {}", one_line(&strip_unsafe(&at)))
     };
     bubble.append(&padded(text(&head, &[&["caption-heading"], dim].concat())));
     if !turn.text.is_empty() {

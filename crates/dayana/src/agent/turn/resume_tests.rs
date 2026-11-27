@@ -935,3 +935,79 @@ async fn internal_after_resume_drops_it() {
         "tras `Internal` no se sigue con la sesión retomada"
     );
 }
+
+// ---- AR-11 (CC-11, MA-01): la línea de apps apagadas llega al prompt guardado por `send` ----
+
+const APPS_LINE_START: &str = "Apagadas en Ajustes → Apps:";
+
+fn music_off_line() -> String {
+    format!("{APPS_LINE_START} {}.", App::Music.name())
+}
+
+/// Sesión nueva: con Música apagada el prompt lo dice; Gmail, sin cliente (sin permiso), no
+/// aparece como apagada (MA-01).
+#[tokio::test(start_paused = true)]
+async fn new_session_prompt_lists_apps_off() {
+    let mut e = env(vec![text_reply("hola")]);
+    e.apps_off = AppsOff::default().with(App::Music);
+    let _ = e.send_ok("hola").await;
+    let (_, prompt) = session_row(&e, e.current_id());
+    assert!(prompt.contains(&music_off_line()), "{prompt}");
+    assert!(!prompt.contains(App::Gmail.name()), "{prompt}");
+}
+
+/// Con la configuración por defecto, ninguna línea (Gmail sin permiso tampoco cuenta).
+#[tokio::test(start_paused = true)]
+async fn new_session_prompt_without_apps_off_has_no_line() {
+    let mut e = env(vec![text_reply("hola")]);
+    let _ = e.send_ok("hola").await;
+    let (_, prompt) = session_row(&e, e.current_id());
+    assert!(!prompt.contains(APPS_LINE_START), "{prompt}");
+}
+
+/// `new_session = true` abre otra sesión con la línea.
+#[tokio::test(start_paused = true)]
+async fn requested_new_session_prompt_lists_apps_off() {
+    let mut e = env(vec![text_reply("uno"), text_reply("dos")]);
+    let _ = e.send_ok("uno").await;
+    let first = e.current_id();
+    e.apps_off = AppsOff::default().with(App::Music);
+    let _ = e.send("dos", true, None).await.expect("nueva");
+    assert_ne!(e.current_id(), first);
+    let (_, prompt) = session_row(&e, e.current_id());
+    assert!(prompt.contains(&music_off_line()), "{prompt}");
+}
+
+/// Una sesión retomada que compacta abre otra con el prompt de hoy, línea incluida.
+#[tokio::test(start_paused = true)]
+async fn resumed_session_that_compacts_lists_apps_off() {
+    let mut e = env(vec![text_reply("resumen"), text_reply("respuesta")]);
+    e.apps_off = AppsOff::default().with(App::Music);
+    let id = seed_long_session(&e);
+    let _ = e.send("sigue", false, Some(id)).await.expect("retomar");
+    assert_ne!(e.current_id(), id);
+    let (_, prompt) = session_row(&e, e.current_id());
+    assert!(prompt.contains(&music_off_line()), "{prompt}");
+}
+
+/// El `ContextTooLong` del proveedor compacta y reintenta (ruta `StillTooLong`): la sesión nueva
+/// también lleva la línea.
+#[tokio::test(start_paused = true)]
+async fn context_too_long_compaction_lists_apps_off() {
+    let mut e = env(vec![
+        text_reply("hola"),
+        Err(ProviderError::ContextTooLong),
+        text_reply("resumen"),
+        text_reply("respuesta"),
+    ]);
+    let _ = e.send_ok("hola").await;
+    let first = e.current_id();
+    e.apps_off = AppsOff::default().with(App::Music);
+    let reply = e.send("otra", false, None).await.expect("reintento");
+    assert_eq!(reply, "respuesta");
+    let new_id = e.current_id();
+    assert_ne!(new_id, first, "compactó a otra sesión");
+    let (from, prompt) = session_row(&e, new_id);
+    assert_eq!(from, Some(first));
+    assert!(prompt.contains(&music_off_line()), "{prompt}");
+}
