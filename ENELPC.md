@@ -524,9 +524,21 @@ Comprobar que `2d8a206` está en `main` y que el demonio y la ventana están rei
 4. Una dirección sacada de un correo leído: aviso.
 5. `gmail reply`: nunca aviso.
 6. Un borrador con una dirección ajena pide aprobación.
-7. El resaltado en rojo es de A12b, que está pendiente.
 
 Anota en A12a: ✅ o ❌ en cada paso.
+
+## A12b · Aviso en rojo
+
+Comprobar que `e264925` está en `main` y que el demonio, la ventana y la isla están reiniciados.
+
+1. Repetir A12: compartir con una dirección distinta de la escrita. La línea roja sale arriba en la isla, fuera del área que se desplaza, y como primera línea en la ventana.
+2. Un «sí» por voz no la aprueba.
+3. Orca lee el título y el aviso.
+4. Con la dirección escrita, sin línea roja.
+5. Con más de 3 destinatarios ajenos, la isla muestra 3 y «y K más»; la ventana, todos.
+6. Con Contraste alto, el rojo se lee bien.
+
+Anota en A12b: ✅ o ❌ en cada paso.
 
 ## AR-04b · Campos ambiguos
 
@@ -613,4 +625,4 @@ Anota en AR-10b: ✅ o ❌ en cada paso.
 
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, A12b, AR-04b y AR-12. Sin claves.
