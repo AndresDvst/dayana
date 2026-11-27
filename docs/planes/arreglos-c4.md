@@ -324,3 +324,10 @@ Mandan sobre las opciones recomendadas del plan de arriba.
 - [ ] G1 completa (`cargo fmt`, `clippy -D warnings`, `cargo test --workspace`, `cargo deny check` y `gjs -m` de la isla), con la G2 que indica cada unidad.
 
 No reproduje AR-07: el camino del código parece correcto, así que su causa queda pendiente de la prueba del paso 0. Tampoco miré las capturas PNG ni medí la altura real de una línea monoespaciada para AR-21: el valor de 210 px es una estimación.
+
+## MEDIO justificados (2026-11-27)
+
+- **AR-10c, G2 (rust-reviewer) M1:** con P5 (Andrés: «Escuchando» en reposo, como el boceto), el texto bajo «Dayana» es el mismo en `idle` y en `listening`. El color del punto y el personaje sí los distinguen; un lector de pantalla no. Se acepta por la decisión P5 y se pregunta a Andrés en la G3 si `listening` pasa a «Te escucho». El texto de la unidad («En reposo») queda sustituido por P5.
+- **AR-10c M2:** con 0 notas el contador se oculta y la fila no anuncia «0 notas», igual que Avisos (`alerts_badge_name` da `None` con 0). Se acepta por coherencia.
+- **AR-10c M3:** el enlace GTK (`summary.rs` oculta el contador; `set_status` usa `sidebar_state_label`) no tiene prueba automática: en la VPS no hay escritorio. Lo cubre la captura de la G3 (`ENELPC.md`, AR-10c). Las funciones puras sí están probadas.
+- **AR-10c B5:** `style.css` ya tenía la fila a 44 px y radio 14 (`style.css:28`); `.dayana-tile` de 32 px es la loseta del icono, no la fila.
