@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 use dayana_ui::{
-    CardKind, LineKind, RUN_DELAY, approval_card, approve_enabled, diff_lines, sendable,
-    state_view, strip_unsafe,
+    CardKind, DETAIL_LINES, LineKind, RUN_DELAY, SCROLL_HINT, approval_card, approve_enabled,
+    detail_cut_height, diff_lines, sendable, state_view, strip_unsafe,
 };
 
 fn ms(n: u64) -> Duration {
@@ -4047,7 +4047,7 @@ fn the_island_moods_are_exactly_the_wire_moods() {
 // style.css declara en `:root`: --dayana-approve-bg/-fg y --dayana-user-bubble-bg/-fg (`#RRGGBB`),
 // y `button.dayana-approve` y `.dayana-bubble-user` pintan su fondo y su texto solo con ellas.
 // dayana-common: el proxy gana `fn meet(&self) -> zbus::Result<(String, i64, u32)>` (propiedad).
-// La lógica de Aprobar (approval_card, approve_enabled, RUN_DELAY...) NO cambia: sus pruebas de arriba.
+// La lógica de Aprobar (approval_card, approve_enabled, detail_cut_height, RUN_DELAY...) NO cambia: sus pruebas de arriba.
 mod mb17c {
     use dayana_common::db::ShownRole;
     use dayana_common::dbus_api::{MeetWire, Meeting, NextMeeting, WireState};
@@ -4435,4 +4435,20 @@ mod ar15v {
         assert_eq!(threshold_to_save(None, SENSITIVITY_SPIN.min), Some(high));
         assert_eq!(threshold_to_save(None, SENSITIVITY_SPIN.max), Some(low));
     }
+}
+
+#[test]
+fn scroll_hint_text_mentions_approve() {
+    assert_eq!(
+        SCROLL_HINT,
+        "Hay más abajo: baja hasta el final para poder aprobar"
+    );
+}
+
+#[test]
+fn detail_cut_height_cuts_the_next_line_in_half() {
+    let h = detail_cut_height(20, 8);
+    assert_eq!(h, 8 + DETAIL_LINES * 20 + 10);
+    // Ni en el borde de una línea ni en el siguiente.
+    assert_ne!((h - 8) % 20, 0);
 }

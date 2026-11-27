@@ -41,12 +41,11 @@ mod tests;
 use super::paths::{self, Access};
 use super::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk};
 use args::{each_path, on_args};
-use dayana_common::config::App;
 use opts::{Opts, has_long, has_short, is_long, long_name, split_value};
 use resolve::{kinds, parts};
 use segment::{escalates, segment};
 use std::path::PathBuf;
-use tables::{Kind, SUDO_ALONE, listed, program_app, word_app};
+use tables::{Kind, SUDO_ALONE, listed, program_off, word_off};
 
 pub(crate) use args::expand;
 pub use resolve::{find_in_dirs, find_program, install_packages};
@@ -111,7 +110,7 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
             let mut runner = false;
             for argv in &segments {
                 // ADR-43: el programa de una app apagada se niega, también con `sudo` y en una tubería.
-                if program_app(argv).is_some_and(|app| env.apps_off.is_off(app)) {
+                if program_off(argv, env.apps_off) {
                     return Risk::Deny(APP_OFF);
                 }
                 runner |= argv.first().is_some_and(|prog| {
@@ -146,28 +145,52 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
 
 /// Un comando sin analizar y una app apagada (ADR-43): `APP_OFF` si su programa es la primera palabra
 /// de una orden (tras `;`, `&`, `|`, `(`, `` ` ``, un salto de línea o una llave, mirando a través de
-/// `sudo` y los envoltorios de `program_app`), y `APP_OFF_UNPARSED` si solo aparece como palabra en
+/// `sudo` y los envoltorios de `program_off`), y `APP_OFF_UNPARSED` si solo aparece como palabra en
 /// otro sitio. Las comillas y las `\` se quitan antes, como en `escalates`.
 // shortcut: textual; niega de más lo que solo nombra el programa (`echo gh && ls` con GitHub apagado),
 // aunque sin analizar ya pedía aprobación, y no ve un nombre que se junta al ejecutarse (`g$x`, R-66);
 // si la G3 o el registro de acciones muestran negaciones de más o un nombre partido que se cuela, analizar el comando con el mismo troceo de `split_pipeline` en vez de mirar el texto.
 fn names_off_app(cmd: &str, env: &PolicyEnv) -> Option<&'static str> {
-    let off = |app: App| env.apps_off.is_off(app);
     let plain = cmd.replace(['\'', '"', '\\'], "");
     let runs = plain
         .split([';', '&', '|', '(', ')', '`', '\n', '{', '}'])
         .any(|order| {
             let argv: Vec<String> = order.split_whitespace().map(str::to_owned).collect();
-            program_app(&argv).is_some_and(off)
+            program_off(&argv, env.apps_off)
         });
     if runs {
         return Some(APP_OFF);
     }
     plain
         .split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)))
-        .filter_map(word_app)
-        .any(off)
+        .any(|w| word_off(w, env.apps_off))
         .then_some(APP_OFF_UNPARSED)
+}
+
+/// `open_app` con el nombre o el id `.desktop` de un programa de una app apagada (AR-11b): se mira
+/// cada trozo del nombre (`com.spotify.Client` → `spotify`), sin distinguir mayúsculas; también cada
+/// parte de un trozo con `-` (`spotify-launcher` → `spotify`) y sin sus cifras finales
+/// (`Rhythmbox3` → `rhythmbox`), y el último trozo de un id (`org.gnome.Calendar` → `gnome-calendar`).
+// shortcut: solo el texto pedido, no el `.desktop` que `pick` acabe eligiendo (un «thunder» parcial o
+// un nombre traducido pasan); si la G3 lo muestra, clasificar con la entrada ya resuelta.
+pub fn opens_off_app(name: &str, off: dayana_common::config::AppsOff) -> bool {
+    let name = name.to_lowercase();
+    let chunks: Vec<&str> = name
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .collect();
+    // `org.gnome.Calendar`: el par vendedor-programa da el binario (`gnome-calendar`).
+    let pairs = chunks.windows(2).map(|p| format!("{}-{}", p[0], p[1]));
+    let words = chunks
+        .iter()
+        .flat_map(|c| std::iter::once(*c).chain(c.split('-')))
+        .map(str::to_owned)
+        .chain(pairs);
+    words
+        .flat_map(|w| {
+            let bare = w.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+            [w, bare]
+        })
+        .any(|w| word_off(&w, off))
 }
 
 /// Motivo del `Deny` de un comando que puede cambiar la configuración de Dayana (ADR-43).

@@ -145,6 +145,12 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
     if a.app().is_some_and(|app| env.apps_off.is_off(app)) {
         return Risk::Deny(APP_OFF);
     }
+    // AR-11b: abrir el reproductor o el cliente de correo de una app apagada es usarla por otro camino.
+    if let Action::Desktop(DesktopAction::OpenApp { name }) = a
+        && super::blacklist::opens_off_app(name, env.apps_off)
+    {
+        return Risk::Deny(APP_OFF);
+    }
     // Con texto ajeno en la conversación, estas acciones pueden sacar datos o cumplir órdenes dictadas
     // por él (CC-09.1, ADR-18); sin ese texto, lo pidió el usuario.
     let external = if env.tainted {
@@ -185,6 +191,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // Abrir lo que no es un dato conocido puede ejecutarlo o instalarlo (CC-11.6). `opens_as`
             // hace E/S síncrona como `on_path`: `turn::gate` llama a `classify` dentro de `blocking`.
             // shortcut: un `metadata` en un FUSE o NFS colgado bloquea ese hilo de `blocking` (no el runtime); el turno lo abandona al parar.
+            // shortcut: con Música, Gmail o Calendar apagadas, un `.mp3`, `.eml` o `.ics` abre igual el
+            // reproductor o el cliente por defecto (AR-11b no lo mira); cerrarlo cuando la G3 lo pida,
+            // negando por extensión o por el `.desktop` que resuelva `opens_as`.
             DesktopAction::OpenPath { path } => {
                 let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)
@@ -408,5 +417,28 @@ mod tests {
     fn worst_con_dos_deny_devuelve_uno_de_los_dos() {
         let (a, b) = (Risk::Deny("a"), Risk::Deny("b"));
         assert!([a, b].contains(&a.worst(b)));
+    }
+
+    #[test]
+    fn open_app_de_un_programa_de_app_apagada_se_niega() {
+        use dayana_common::config::App;
+        let env = |app| PolicyEnv {
+            apps_off: AppsOff::default().with(app),
+            ..PolicyEnv::for_tests("/home/prueba", 4242)
+        };
+        let open = |name: &str| Action::Desktop(DesktopAction::OpenApp { name: name.into() });
+        assert_eq!(
+            classify(&open("spotify"), &env(App::Music)),
+            Risk::Deny(APP_OFF)
+        );
+        assert_eq!(classify(&open("firefox"), &env(App::Music)), Risk::Allow);
+        assert_eq!(
+            classify(&open("thunderbird"), &env(App::Calendar)),
+            Risk::Deny(APP_OFF)
+        );
+        assert_eq!(
+            classify(&open("thunderbird"), &env(App::Gmail)),
+            Risk::Deny(APP_OFF)
+        );
     }
 }
