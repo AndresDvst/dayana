@@ -158,7 +158,8 @@ assert(/hscrollbar_policy:\s*St\.PolicyType\.NEVER/.test(cardSrc), 'card.js: el 
 assert(/this\._detailLabel\.clutter_text\.line_wrap\s*=\s*true/.test(cardSrc), 'card.js: line_wrap va en clutter_text (ALTO 2)');
 assert(/this\._detailLabel\.clutter_text\.line_wrap_mode\s*=\s*Pango\.WrapMode\.WORD_CHAR/.test(cardSrc), 'card.js: line_wrap_mode va en clutter_text (ALTO 2)');
 assert(/this\._detailLabel\.clutter_text\.ellipsize\s*=\s*Pango\.EllipsizeMode\.NONE/.test(cardSrc), 'card.js: ellipsize va en clutter_text (ALTO 2)');
-assert(/this\._scroll\.set_child\(this\._detailLabel\)/.test(cardSrc), 'card.js: el detalle se añade con set_child (ALTO 3)');
+// ISLA48: la etiqueta va en un St.BoxLayout (StScrollable) y ese es el hijo del ScrollView.
+assert(/scrollBox\.add_child\(this\._detailLabel\)/.test(cardSrc) && /this\._scroll\.set_child\(scrollBox\)/.test(cardSrc), 'card.js: el detalle va en un St.BoxLayout puesto con set_child (ALTO 3, ISLA48)');
 assert(!/add_actor\(/.test(cardSrc), 'card.js: sin add_actor (ALTO 3, retirado en GS reciente)');
 assert(!/add_actor\(/.test(islandSrc), 'island.js: sin add_actor (ALTO 3)');
 assert(/accessible_name:\s*'Detalle de la aprobación'/.test(cardSrc), 'card.js: el ScrollView lleva accessible_name (MEDIO a11y)');

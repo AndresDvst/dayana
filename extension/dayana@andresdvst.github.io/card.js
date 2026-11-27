@@ -46,7 +46,7 @@ export class ApprovalCard {
         // para 'sudo'; en 'normal' se oculta y se ve el ScrollView.
         // ALTO 2 (G2 ronda 1): St.Label no tiene line_wrap/line_wrap_mode/ellipsize (lanza excepción en
         // GJS); van en clutter_text, como hace island.js con los avisos. Sin esto, la isla no arranca.
-        this._detailLabel = new St.Label({style_class: 'dayana-card-detail-text'});
+        this._detailLabel = new St.Label({style_class: 'dayana-card-detail-text', x_expand: true});
         this._detailLabel.clutter_text.line_wrap = true;
         this._detailLabel.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
         this._detailLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
@@ -58,7 +58,10 @@ export class ApprovalCard {
             accessible_name: 'Detalle de la aprobación',
         });
         this._scroll.accessible_role = Atk.Role.SCROLL_PANE;
-        this._scroll.set_child(this._detailLabel);
+        // ISLA48: en GNOME 48 el hijo del ScrollView tiene que ser StScrollable; un St.Label no lo es.
+        const scrollBox = new St.BoxLayout({name: 'dayana-card-scroll-box', orientation: Clutter.Orientation.VERTICAL});
+        scrollBox.add_child(this._detailLabel);
+        this._scroll.set_child(scrollBox);
         this._command = new St.Label({style_class: 'dayana-card-command'});
         // El bloque #17171A del boceto: el detalle (ScrollView) o el comando, sin el resto de la tarjeta.
         this._detail = new St.BoxLayout({name: 'dayana-card-detail', style_class: 'dayana-card-detail', vertical: true});

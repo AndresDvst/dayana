@@ -8,8 +8,10 @@ export default class DayanaExtension extends Extension {
         try {
             this._island = new Island(this.dir);
         } catch (e) {
+            // El constructor de Island ya se deshizo; se relanza para que GNOME la marque en ERROR y no ACTIVE.
             this._island = null;
-            console.error(`Dayana: no se pudo activar la isla: ${e.message}`);
+            console.error(`Dayana: no se pudo activar la isla: ${e.message}\n${e.stack}`);
+            throw e;
         }
     }
 
