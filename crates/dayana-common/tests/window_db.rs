@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use dayana_common::db::{
     ActionRow, Approval, ApprovedBy, Channel, Db, DbError, NewAction, NewNote, NoteSource, Outcome,
-    SessionRow, ShownRole, ShownTurn,
+    SessionRow, ShownRole, ShownTool, ShownTurn,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -308,6 +308,52 @@ fn tool_names_come_in_order_and_text_turns_have_none() {
 }
 
 #[test]
+fn tool_calls_bring_the_args_that_say_what_was_done_and_never_the_content() {
+    let dir = dir();
+    let db = created(&dir);
+    let s = session(&db, Channel::Text);
+    turn(
+        &db,
+        s,
+        0,
+        "assistant",
+        concat!(
+            r#"[{"type":"tool_call","data":{"call_id":"a","name":"gmail","args":{"#,
+            r#""action":"send","to":["ana@x.es","b@x.es","c@x.es"],"subject":"S","body":"CUERPO"}}},"#,
+            r#"{"type":"tool_call","data":{"call_id":"b","name":"system","args":{"action":"volume_set","value":40}}},"#,
+            r#"{"type":"tool_call","data":{"call_id":"c","name":"fs","args":{"action":"write","path":{"x":1},"content":"TEXTO"}}},"#,
+            r#"{"type":"tool_call","data":{"call_id":"d","name":"calendar","args":{"action":"range","from":"2026-11-01","to":"2026-11-02"}}},"#,
+            r#"{"type":"tool_call","data":{"call_id":"e","name":"x","args":"no objeto"}}]"#
+        ),
+    );
+    let shown = reader(&dir).conversation_turns(s).expect("turnos");
+    let tools = &shown[0].calls;
+    assert_eq!(shown[0].tools, ["gmail", "system", "fs", "calendar", "x"]);
+    assert_eq!(tools[0].action.as_deref(), Some("send"));
+    assert_eq!(tools[0].to.as_deref(), Some("ana@x.es"));
+    assert_eq!(tools[0].to_more, 2);
+    assert_eq!(tools[1].value.as_deref(), Some("40"));
+    assert_eq!(tools[2].path, None, "un objeto no sale como JSON crudo");
+    assert_eq!(
+        (
+            tools[3].from.as_deref(),
+            tools[3].to.as_deref(),
+            tools[3].to_more
+        ),
+        (Some("2026-11-01"), Some("2026-11-02"), 0)
+    );
+    assert_eq!(
+        tools[4],
+        ShownTool {
+            name: "x".into(),
+            ..ShownTool::default()
+        }
+    );
+    assert!(!format!("{shown:?}").contains("CUERPO"));
+    assert!(!format!("{shown:?}").contains("TEXTO"));
+}
+
+#[test]
 fn only_the_requested_session_is_returned() {
     let dir = dir();
     let db = created(&dir);
@@ -338,6 +384,7 @@ fn the_time_is_read_as_stored_and_the_text_keeps_unicode_and_sql_chars() {
             at_local: T0.into(),
             text: text.into(),
             tools: vec![],
+            calls: vec![],
             skipped: 0,
         }
     );

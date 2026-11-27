@@ -331,9 +331,34 @@ pub struct ShownTurn {
     pub text: String,
     /// Los nombres de las herramientas llamadas, en orden.
     pub tools: Vec<String>,
+    /// Las mismas llamadas, con lo que dicen que hicieron (AR-09b); en el orden de `tools`.
+    pub calls: Vec<ShownTool>,
     /// Partes que no se pueden mostrar: de tipo desconocido, mal formadas, un `text` que no es
     /// texto o un `tool_call` sin nombre.
     pub skipped: usize,
+}
+
+/// Una llamada a una herramienta tal como la pinta la Conversación (AR-09b): el nombre y los
+/// pocos argumentos que dicen **qué** hizo. Nunca el contenido (`body`, `content`, `command`):
+/// la consulta ni siquiera los lee. Son texto del modelo sin sanear; quien los pinta los sanea.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownTool {
+    pub name: String,
+    pub action: Option<String>,
+    pub path: Option<String>,
+    pub dest: Option<String>,
+    pub name_arg: Option<String>,
+    pub query: Option<String>,
+    pub folder: Option<String>,
+    pub url: Option<String>,
+    pub email: Option<String>,
+    pub title: Option<String>,
+    pub from: Option<String>,
+    /// `to`: el primer destinatario si es una lista, o el texto (Calendar).
+    pub to: Option<String>,
+    /// Cuántos destinatarios hay en `to` además del primero.
+    pub to_more: i64,
+    pub value: Option<String>,
 }
 
 /// Una nota nueva (F2-U18). `created_at` es la hora local del turno y `remind_local`, la hora local

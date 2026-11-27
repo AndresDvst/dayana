@@ -4,8 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
-use dayana_common::db::{Db, DbError, ShownRole, ShownTurn};
-use dayana_ui::{BubbleSide, bubble_side, one_line, skipped_text, strip_unsafe, turn_time};
+use dayana_common::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
+use dayana_ui::{
+    BubbleSide, bubble_side, one_line, skipped_text, strip_unsafe, tool_line, turn_time,
+};
 
 use super::character::avatar;
 use super::text;
@@ -95,10 +97,22 @@ pub fn placeholder(message: &str) -> gtk::Label {
     label
 }
 
-/// Un turno como burbuja (MB-17c, ADR-47 §1): quién y cuándo, su texto, sus herramientas como
-/// chips y lo que no se pudo mostrar. Las del usuario van a la derecha con el acento; las de Dayana,
+/// Un turno como burbuja (MB-17c, ADR-47 §1): quién y cuándo, su texto y lo que no se pudo
+/// mostrar; debajo, una línea discreta por llamada a una herramienta (AR-09b). Un turno con solo
+/// llamadas enseña solo esas líneas, sin burbuja vacía. Las del usuario van a la derecha con el acento; las de Dayana,
 /// a la izquierda con su avatar quieto (una sola textura para todos).
 pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    if !turn.text.is_empty() || turn.skipped > 0 || turn.calls.is_empty() {
+        column.append(&bubble_row(turn));
+    }
+    for tool in &turn.calls {
+        column.append(&tool_row(tool));
+    }
+    column
+}
+
+fn bubble_row(turn: &ShownTurn) -> gtk::Box {
     let side = bubble_side(turn.role);
     let (who, bubble_class) = match turn.role {
         ShownRole::User => ("Tú", "dayana-bubble-user"),
@@ -133,9 +147,6 @@ pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
         body.set_selectable(true);
         bubble.append(&padded(body));
     }
-    if !turn.tools.is_empty() {
-        bubble.append(&chips(&turn.tools));
-    }
     if let Some(note) = skipped_text(turn.skipped) {
         bubble.append(&padded(text(&note, &[&["caption"], dim].concat())));
     }
@@ -157,23 +168,24 @@ pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
     row
 }
 
-/// Los nombres de las herramientas, como chips de texto.
-fn chips(tools: &[String]) -> gtk::FlowBox {
-    let chips = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .column_spacing(6)
-        .row_spacing(6)
-        .margin_start(12)
-        .margin_end(12)
-        .margin_bottom(8)
-        .build();
-    for tool in tools {
-        chips.append(&text(
-            &one_line(&strip_unsafe(tool)),
-            &["caption", "monospace"],
-        ));
-    }
-    chips
+/// Una llamada como línea `caption dim-label` con el icono de su app, del lado de Dayana.
+fn tool_row(tool: &ShownTool) -> gtk::Box {
+    let (icon, line) = tool_line(tool);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    // Alineada con el texto de las burbujas de Dayana: avatar (32) + separación (10) + margen (12).
+    row.set_margin_start(54);
+    row.set_margin_end(48);
+    row.set_halign(gtk::Align::Start);
+    let image = gtk::Image::from_icon_name(icon);
+    image.add_css_class("dim-label");
+    // El icono es decorativo: la línea ya dice qué hizo.
+    image.set_accessible_role(gtk::AccessibleRole::Presentation);
+    row.append(&image);
+    let label = text(&line, &["caption", "dim-label"]);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    row.append(&label);
+    row
 }
 
 pub fn padded(label: gtk::Label) -> gtk::Label {
