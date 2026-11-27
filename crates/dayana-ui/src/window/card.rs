@@ -119,15 +119,8 @@ impl CardUi {
         self.diff_box.vadjustment().set_value(0.0);
         self.diff_box.set_visible(normal);
         self.buttons.set_visible(card.approve_id.is_some());
-        // Aún sin medir: tras medir, el aviso sale si el final no se ve; luego lo lleva
-        // `set_scroll_hint` cuando se mira Aprobar.
+        // El aviso lo pone `refresh_approve` justo después (sin medir, `seen_all` da `false`).
         self.scroll_hint.set_visible(false);
-        if normal && card.approve_id.is_some() {
-            let (adj, hint) = (self.diff_box.vadjustment(), self.scroll_hint.clone());
-            glib::idle_add_local_once(move || {
-                hint.set_visible(!seen_all(adj.value(), adj.page_size(), adj.upper()));
-            });
-        }
         self.approve.set_sensitive(false);
         self.reject.set_sensitive(true);
         self.set_expiry(expires_at);

@@ -4353,8 +4353,10 @@ mod ar15v {
 
 #[test]
 fn scroll_hint_text_mentions_approve() {
-    assert!(SCROLL_HINT.contains("aprobar"));
-    assert!(SCROLL_HINT.contains("más abajo"));
+    assert_eq!(
+        SCROLL_HINT,
+        "Hay más abajo: baja hasta el final para poder aprobar"
+    );
 }
 
 #[test]
