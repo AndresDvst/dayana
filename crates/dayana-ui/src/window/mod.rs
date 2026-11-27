@@ -217,7 +217,7 @@ impl Shell {
         // El id completo del modelo activo, por si el nombre bonito no basta.
         let model = rows
             .and_then(|r| r.iter().find(|(_, _, s)| s == "ok"))
-            .map(|(_, m, _)| strip_unsafe(m))
+            .map(|(_, m, _)| cut_chars(strip_unsafe(m).chars(), 200))
             .filter(|m| !m.trim().is_empty());
         self.side.provider.set_tooltip_text(model.as_deref());
     }

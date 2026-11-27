@@ -1190,7 +1190,7 @@ fn plan_save_checks_every_typed_key_and_repeated_providers_without_the_key() {
         (ProviderKind::Groq, GOOD),
     ])
     .expect_err("repetida");
-    assert!(e.contains("1 y 3") && e.contains("groq"), "{e}");
+    assert!(e.contains("1 y 3") && e.contains("los dos Groq"), "{e}");
     assert!(!e.contains("SECRETO"), "{e}");
     // El mismo tipo dos veces pero con una sola clave tecleada sí vale.
     assert_eq!(
@@ -2201,7 +2201,7 @@ mod mb17a {
                 .unwrap_or((k, "FALTA"));
             assert_eq!(provider_label(k.name()), label, "{k:?}");
         }
-        // El demonio dice «aistudio» en el bus.
+        // «aistudio» es un alias defensivo.
         assert_eq!(provider_label("aistudio"), "Google AI Studio");
     }
 
@@ -2225,6 +2225,35 @@ mod mb17a {
         assert_eq!(model_label("a/b/raro-1"), "raro-1");
         assert_eq!(model_label("sin-barra"), "sin-barra");
         assert_eq!(model_label(""), "");
+        // Acaba en «/»: el id entero, no un hueco.
+        assert_eq!(model_label("a/"), "a/");
+    }
+
+    #[test]
+    fn provider_line_unknown_model_with_slashes_shows_the_tail() {
+        let rows = [row("vertex", "a/b/raro-1", "ok")];
+        assert_eq!(provider_line(Some(&rows)), "Usando Vertex AI · raro-1");
+    }
+
+    #[test]
+    fn kind_combo_index_maps_to_all_and_labels() {
+        use dayana_common::config::ProviderKind;
+        use dayana_ui::{kind_at, kind_labels};
+        let labels = kind_labels();
+        assert_eq!(labels.len(), ProviderKind::ALL.len());
+        for (i, k) in ProviderKind::ALL.iter().enumerate() {
+            assert_eq!(kind_at(i), Some(*k), "{i}");
+            assert_eq!(labels[i], provider_label(k.name()), "{i}");
+        }
+        let mut sorted = labels.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            labels.len(),
+            "etiquetas repetidas: {labels:?}"
+        );
+        assert_eq!(kind_at(ProviderKind::ALL.len()), None);
     }
 
     #[test]

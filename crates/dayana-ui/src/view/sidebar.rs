@@ -1,6 +1,7 @@
 //! MB-17a (ADR-47 §1–3): las reglas puras de la barra lateral y del personaje de la ventana. Las
 //! pruebas están en `tests/window_view.rs` (módulo `mb17a`).
 
+use dayana_common::config::ProviderKind;
 use dayana_common::dbus_api::WireState;
 use dayana_common::{cut_chars, is_unsafe_char};
 
@@ -76,6 +77,7 @@ fn field(text: &str) -> String {
 /// El nombre visible de un proveedor (`ProviderKind::name` o lo que diga el bus); uno que no se
 /// conoce sale tal cual. La misma tabla que `PROVIDER_LABELS` de `model.js`.
 pub fn provider_label(name: &str) -> &str {
+    // «aistudio» es defensivo: ningún origen conocido lo manda, pero la isla lo acepta igual.
     match name {
         "nvidia" => "NVIDIA",
         "openrouter" => "OpenRouter",
@@ -95,8 +97,22 @@ pub fn model_label(id: &str) -> String {
         "deepseek-ai/deepseek-v4.1-flash-maas" => "DeepSeek V4.1 Flash".to_owned(),
         "nvidia/nemotron-3.5-lightning-30b-a3b" => "Nemotron 3.5 Lightning".to_owned(),
         "gemini-3.6-flash" => "Gemini 3.6 Flash".to_owned(),
-        other => other.rsplit('/').next().unwrap_or(other).to_owned(),
+        // Con «a/» lo de tras la barra queda vacío: entonces el id entero.
+        other => match other.rsplit('/').next() {
+            Some(tail) if !tail.is_empty() => tail.to_owned(),
+            _ => other.to_owned(),
+        },
     }
+}
+
+/// Las etiquetas del desplegable «Tipo» de Ajustes, en el orden de `ProviderKind::ALL`.
+pub fn kind_labels() -> [&'static str; ProviderKind::ALL.len()] {
+    ProviderKind::ALL.map(|k| provider_label(k.name()))
+}
+
+/// El tipo de la posición `i` del desplegable «Tipo»; `None` fuera de rango.
+pub fn kind_at(i: usize) -> Option<ProviderKind> {
+    ProviderKind::ALL.get(i).copied()
 }
 
 /// El pie de la barra lateral: la regla de `providerText` de la isla, más « · <modelo>». `None`

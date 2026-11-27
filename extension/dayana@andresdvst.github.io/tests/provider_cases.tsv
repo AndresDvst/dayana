@@ -17,3 +17,7 @@ aistudio|g|ok	Usando Google AI Studio
 nvidia|m|ok	Usando NVIDIA
 openrouter|m|sin clave	OpenRouter: sin clave
 raro|m|ok	Usando raro
+ai_studio|m|ok	Usando Google AI Studio
+openai|m|sin clave	OpenAI: sin clave
+anthropic|m|ok	Usando Anthropic
+groq|m|enfriando (5 min)	Groq: enfriando (5 min)

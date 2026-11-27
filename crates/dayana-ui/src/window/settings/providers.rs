@@ -7,8 +7,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_ui::{
-    can_add, can_remove, key_subtitle, kind_edit, live_status, move_down, move_row, move_up,
-    provider_label,
+    can_add, can_remove, key_subtitle, kind_at, kind_edit, kind_labels, live_status, move_down,
+    move_row, move_up,
 };
 
 use super::{Settings, combo, entry, icon_button};
@@ -33,9 +33,7 @@ pub(super) struct Row {
 
 impl Row {
     pub(super) fn kind(&self) -> ProviderKind {
-        let kind = usize::try_from(self.kind.selected())
-            .ok()
-            .and_then(|i| ProviderKind::ALL.get(i).copied());
+        let kind = usize::try_from(self.kind.selected()).ok().and_then(kind_at);
         // El desplegable solo tiene los 7: sin elección, el primero, como al crearlo.
         kind.unwrap_or_else(|| {
             warn("Ajustes: el desplegable de tipo no tiene elección; se toma el primero");
@@ -216,7 +214,7 @@ fn row_widgets(p: &ProviderConfig) -> Row {
     let kind = combo(
         "Tipo",
         // Se enseña el nombre visible; lo que se guarda sale del índice (`Row::kind`), no del texto.
-        &ProviderKind::ALL.map(|k| provider_label(k.name())),
+        &kind_labels(),
         kind_index,
     );
     let model = entry("Modelo", &p.model);
