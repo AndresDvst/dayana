@@ -18,12 +18,13 @@ use crate::tools::{
 };
 use crate::{drive, gmail};
 
+use super::claims::claims_done;
 use super::conversation::ask;
-use super::finish::{fail, finish, internal, push_marker};
+use super::finish::{fail, finish, internal, push_marker, text_of};
 use super::gate::{approval_of, gate, summary};
 use super::{
     CANCELLED_RESULT, MAX_STEPS, NO_VISION, ONE_SHOT, SHOT_NOTE, STOPPED, TurnCtx, TurnError,
-    UNCLASSIFIED, tool_result,
+    UNCLASSIFIED, UNVERIFIED, tool_result,
 };
 
 /// Cómo se lee en la salida de una herramienta que pudo dejar hecho algo que no se deshace, y el
@@ -78,7 +79,13 @@ pub(super) async fn answer<R: CommandRunner>(
             })
             .collect();
         if calls.is_empty() {
-            return finish(db, s, &turn, now);
+            let text = finish(db, s, &turn, now)?;
+            // MA-01: sin ninguna ronda de herramientas en el turno, una acción «hecha» no está comprobada.
+            // shortcut: steps cuenta rondas, no éxitos; contar solo resultados sin error si la G3 o el registro muestran que se cuela
+            if steps == 0 && claims_done(&text_of(&turn)) {
+                return Ok(format!("{text}{UNVERIFIED}"));
+            }
+            return Ok(text);
         }
         if steps == MAX_STEPS {
             // La ronda de más ni se ejecuta ni se guarda: el aviso cierra el turno.

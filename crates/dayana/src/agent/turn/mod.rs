@@ -1,6 +1,7 @@
 //! Turno de conversación de texto con herramientas (arquitectura §5.3; ADR-08, ADR-20; F2-U07a).
 
 mod attach;
+mod claims;
 mod conversation;
 mod finish;
 mod gate;
@@ -65,6 +66,8 @@ pub(crate) const CUT_REPLY: &str = "La respuesta se cortó; pide algo más corto
 pub(crate) const EMPTY_REPLY: &str = "No pude dar una respuesta. Prueba a reformular la petición.";
 /// Se añade al texto que recibe el usuario (no al guardado) si el modelo se cortó por longitud.
 const INCOMPLETE: &str = "\n\n[respuesta incompleta]";
+/// Se añade al texto devuelto (no al guardado) si el modelo da algo por hecho sin usar herramientas (MA-01).
+const UNVERIFIED: &str = "\n\n(Aviso: en este turno no usé ninguna herramienta, así que eso no está comprobado. Dime si lo hago ahora.)";
 
 /// Rondas de llamadas a herramientas por turno; si el modelo pide otra, no se ejecuta.
 const MAX_STEPS: usize = 8;
