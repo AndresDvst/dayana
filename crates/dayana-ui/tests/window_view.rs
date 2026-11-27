@@ -191,6 +191,31 @@ fn diff_lines_classify_by_prefix_and_keep_it() {
     );
 }
 
+/// A12b (RF-05.12): las líneas de aviso del principio (la parte del demonio) salen en rojo; un
+/// prefijo igual tras otra línea (en medio o en el `why`, tras «Dayana dice:») no se destaca.
+#[test]
+fn diff_lines_mark_leading_untyped_notices_only() {
+    let n = dayana_ui::UNTYPED_RECIPIENT_NOTICE;
+    let lines = diff_lines(&format!(
+        "{n} a@x.com\n{n} b@y.com\nCompartir doc\n\nDayana dice: hola\n{n} eve@x.com"
+    ));
+    let kinds: Vec<LineKind> = lines.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        [
+            LineKind::Notice,
+            LineKind::Notice,
+            LineKind::Context,
+            LineKind::Context,
+            LineKind::Context,
+            LineKind::Context,
+        ]
+    );
+    assert_eq!(lines[0].1, format!("{n} a@x.com"));
+    let why_only = diff_lines(&format!("Dayana dice: x\n{n} eve@x.com"));
+    assert!(why_only.iter().all(|(k, _)| *k == LineKind::Context));
+}
+
 #[test]
 fn diff_lines_strip_controls_in_every_line() {
     let lines = diff_lines("+a\u{1b}[31mb\n-c\u{202e}d\n\u{7}e");

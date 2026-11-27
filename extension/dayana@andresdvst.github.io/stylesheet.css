@@ -67,6 +67,7 @@
 /* PN3 (ADR-60, CC-13.7): el detalle en un St.ScrollView de alto máximo fijo (~10 líneas, 200 px); los
    botones van fuera del ScrollView y no se mueven al desplazarse. Sin barra horizontal
    (hscrollbar_policy: NEVER en card.js). */
+.dayana-card-warning { font-size: 13px; font-weight: bold; color: #ff5c5c; max-width: 330px; }
 .dayana-card-scroll { max-height: 200px; }
 .dayana-card-detail-text { font-size: 13px; color: #d4d4d8; max-width: 330px; }
 .dayana-card-command { font-family: monospace; font-size: 13px; color: #d4d4d8; max-width: 330px; }

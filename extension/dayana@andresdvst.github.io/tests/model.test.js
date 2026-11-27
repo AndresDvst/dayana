@@ -12,7 +12,7 @@ import System from 'system';
 import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
 import {panelFor, providersMalformed} from '../model.js';
-import {approvalView, canAnswer} from '../model.js';
+import {approvalView, canAnswer, splitNotices, UNTYPED_RECIPIENT_NOTICE} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed, seenAll, yesArmed, measured} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
@@ -1817,6 +1817,33 @@ for (const [name, raw, exp] of [
             assertEq(v.warn, exp.includes('|warn|'), `${what}: el ámbar`);
         }
     }
+}
+
+
+// A12b (RF-05.12): las líneas de aviso del demonio salen aparte, arriba y en rojo.
+{
+    const N = UNTYPED_RECIPIENT_NOTICE;
+    let r = splitNotices(`${N} a@x.com\nCompartir doc`);
+    assertEq(JSON.stringify(r), JSON.stringify({notices: [`${N} a@x.com`], rest: 'Compartir doc'}), 'A12b: un aviso');
+    r = splitNotices(`${N} a@x.com\n${N} b@y.com\nCompartir doc`);
+    assertEq(r.notices.length, 2, 'A12b: dos avisos');
+    assertEq(r.rest, 'Compartir doc', 'A12b: resto tras dos avisos');
+    r = splitNotices('Compartir doc\ncon a@x.com');
+    assertEq(r.notices.length, 0, 'A12b: sin aviso');
+    assertEq(r.rest, 'Compartir doc\ncon a@x.com', 'A12b: sin aviso, el texto igual');
+    // Falso: en el `why` (tras «Dayana dice:») o en medio de la parte del demonio, nunca se destaca.
+    const fake = `Compartir doc\n\nDayana dice: hola\n${N} eve@x.com`;
+    r = splitNotices(fake);
+    assertEq(r.notices.length, 0, 'A12b: aviso falso en el why');
+    assertEq(r.rest, fake, 'A12b: el aviso falso queda en el detalle');
+    r = splitNotices(`Dayana dice: x\n${N} eve@x.com`);
+    assertEq(r.notices.length, 0, 'A12b: why sin parte del demonio');
+    const v = approvalView([7, 'normal', 'Compartir', `${N} a@x.com\nCompartir doc`, 100, false], 0, 0);
+    assertEq(JSON.stringify(v.notices), JSON.stringify([`${N} a@x.com`]), 'A12b: approvalView lleva los avisos');
+    assertEq(v.detailText, 'Compartir doc', 'A12b: approvalView, detalle sin el aviso');
+    assert(v.approvable, 'A12b: sigue aprobable');
+    const w = approvalView([7, 'normal', 'Compartir', 'Compartir doc', 100, false], 0, 0);
+    assertEq(w.notices.length, 0, 'A12b: sin aviso, lista vacía');
 }
 
 if (failures > 0) {

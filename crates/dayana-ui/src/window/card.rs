@@ -162,7 +162,7 @@ impl CardUi {
     }
 }
 
-/// El `TextView` no editable del detalle, con las etiquetas `added` y `removed`.
+/// El `TextView` no editable del detalle, con las etiquetas `added`, `removed` y `warning` (A12b).
 fn diff_view() -> (gtk::TextView, gtk::ScrolledWindow) {
     let diff = gtk::TextView::builder()
         .editable(false)
@@ -178,6 +178,13 @@ fn diff_view() -> (gtk::TextView, gtk::ScrolledWindow) {
     for (name, color) in [("added", "#26a269"), ("removed", "#c01c28")] {
         tags.add(&gtk::TextTag::builder().name(name).foreground(color).build());
     }
+    tags.add(
+        &gtk::TextTag::builder()
+            .name("warning")
+            .foreground("#c01c28")
+            .weight(700)
+            .build(),
+    );
     let scroller = gtk::ScrolledWindow::builder()
         .child(&diff)
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -223,6 +230,7 @@ fn fill_diff(buffer: &gtk::TextBuffer, detail: &str) {
         match kind {
             LineKind::Added => buffer.insert_with_tags_by_name(&mut end, &line, &["added"]),
             LineKind::Removed => buffer.insert_with_tags_by_name(&mut end, &line, &["removed"]),
+            LineKind::Notice => buffer.insert_with_tags_by_name(&mut end, &line, &["warning"]),
             LineKind::Context => buffer.insert(&mut end, &line),
         }
     }

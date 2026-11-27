@@ -270,6 +270,21 @@ function detailText(detail) {
     return text;
 }
 
+// Copia de UNTYPED_RECIPIENT_NOTICE del demonio (policy/approval.rs) y de dayana-ui (RF-05.12, A12b);
+// tests/shared.test.js y untyped_notice.tsv comprueban que son iguales.
+export const UNTYPED_RECIPIENT_NOTICE = 'ATENCIÓN: esta dirección no la escribiste tú:';
+
+// A12b: separa las líneas de aviso del PRINCIPIO del detalle (las pone ahí el demonio, delante de su
+// parte). El `why` del modelo va siempre detrás, tras «Dayana dice:», así que un prefijo copiado en él
+// nunca está al principio y se queda en `rest`, sin destacar. Igual que diff_lines de dayana-ui.
+export function splitNotices(text) {
+    const lines = text.split('\n');
+    let n = 0;
+    while (n < lines.length && lines[n].startsWith(UNTYPED_RECIPIENT_NOTICE))
+        n++;
+    return {notices: lines.slice(0, n), rest: lines.slice(n).join('\n')};
+}
+
 // `approval` es la propiedad Approval (tsssxb): [id, kind, title, detail, expires_at en s, voice_ok].
 // voice_ok (MB-15v) dice si la voz puede contestarla; un demonio viejo sin él es mal formada (sin pista).
 // now, seenAt y barFrom en ms. seenAt cuenta el segundo de espera (se reinicia si la tarjeta vuelve a
@@ -298,11 +313,11 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
     // Un detalle vacío o de solo espacios no se aprueba y lleva el aviso fijo de «sin detalle».
     const tooLong = detail.length > DETAIL_MAX;
     const empty = detail.trim() === '';
-    const text = detailText(detail);
+    const {notices, rest: text} = splitNotices(detailText(detail));
     const notice = tooLong ? 'Detalle demasiado largo: revísalo en la ventana'
         : empty ? 'Sin detalle que revisar: ábrela en la ventana' : null;
     return {
-        ...common, kind: 'normal', detailText: text, tooLong, notice,
+        ...common, kind: 'normal', detailText: text, notices, tooLong, notice,
         approvable: !empty && !tooLong, fraction, buttons: true,
     };
 }
