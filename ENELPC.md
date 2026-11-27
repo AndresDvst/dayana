@@ -514,6 +514,65 @@ Comprobar que `6e3264f` está en `main`.
 
 Anota en AR-15v: ✅ o ❌ en cada paso.
 
+## A12a · Destinatarios
+
+Comprobar que `2d8a206` está en `main` y que el demonio y la ventana están reiniciados.
+
+1. «Comparte el informe con <correo del mantenedor>»: si el modelo cambia la dirección, la tarjeta de la isla y la de la ventana llevan el aviso y un «sí» por voz no la aprueba.
+2. Con la dirección exacta, sin aviso.
+3. Dictada con «arroba» y «punto», sin aviso.
+4. Una dirección sacada de un correo leído: aviso.
+5. `gmail reply`: nunca aviso.
+6. Un borrador con una dirección ajena pide aprobación.
+7. El resaltado en rojo es de A12b, que está pendiente.
+
+Anota en A12a: ✅ o ❌ en cada paso.
+
+## AR-04b · Campos ambiguos
+
+Comprobar que `41c4cc4` está en `main`. Principal: DeepSeek.
+
+1. Pide crear una nota, un borrador de correo y escribir un archivo con `fs write`.
+2. En `actions` no debe haber rechazos de argumentos en esos turnos.
+
+Anota en AR-04b: ✅ o ❌ en cada paso.
+
+## AR-12 · Aviso de lo no hecho
+
+Comprobar que `f355d0b` está en `main`. Principal: DeepSeek (E6).
+
+1. Provoca una respuesta que dé algo por hecho sin herramientas (p. ej. «ya lo borré»): lleva el aviso al final.
+2. Una respuesta con herramientas en el turno no lleva aviso.
+3. Por voz, Piper también lee el aviso.
+4. Falsos negativos conocidos: «lo he borrado» y «listo» no avisan; anota si salen.
+
+Anota en AR-12: ✅ o ❌ en cada paso.
+
+## AR-11b · Programas de apps apagadas
+
+Comprobar que `95e89f7` está en `main` y que el demonio está reiniciado.
+
+1. Con Música apagada: «abre Spotify» y «pon un vídeo con mpv» se niegan; «abre Firefox» abre.
+2. Con Gmail apagado: `mail` y `swaks` se niegan.
+3. Con Calendar apagado y Gmail encendido: «abre Thunderbird» se niega. Con todo encendido, abre.
+4. Mira qué `.desktop` real resuelve `pick` para `com.spotify.Client` y `org.gnome.Calendar`.
+5. Revisa el registro por negaciones de más (`APP_OFF_UNPARSED`).
+
+Anota en AR-11b: ✅ o ❌ en cada paso.
+
+## AR-21 · Detalle cortado
+
+Comprobar que `0e8c7fe` está en `main` y que el demonio y la ventana están reiniciados.
+
+1. Pide un `fs write` de 40 líneas: la línea 11 sale cortada por la mitad.
+2. El aviso «Hay más abajo: baja hasta el final para poder aprobar» se ve sin desplazar.
+3. Aprobar está desactivado hasta llegar al final.
+4. Con un detalle corto (10 líneas o menos) no sale aviso.
+5. En la tarjeta de sudo no sale «Hay más abajo».
+6. Si el corte no cae en la mitad con la fuente del tema, se ajusta `DETAIL_LINES`.
+
+Anota en AR-21: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a y AR-15v. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.

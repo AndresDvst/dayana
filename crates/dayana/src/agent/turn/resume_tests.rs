@@ -1011,3 +1011,62 @@ async fn context_too_long_compaction_lists_apps_off() {
     assert_eq!(from, Some(first));
     assert!(prompt.contains(&music_off_line()), "{prompt}");
 }
+
+// ---- AR-12 (MA-01): aviso si se da algo por hecho sin herramientas ----
+
+/// Partes del último turno `assistant` de la sesión y si guardó su nativo.
+fn last_assistant(e: &Env, session: i64) -> (Vec<Part>, bool) {
+    let conn = rusqlite::Connection::open(&e.db_path).expect("abrir");
+    let (json, native): (String, Option<String>) = conn
+        .query_row(
+            "SELECT parts_json, native_json FROM turns WHERE session_id = ?1 \
+             AND role = 'assistant' ORDER BY seq DESC LIMIT 1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("turno assistant");
+    (serde_json::from_str(&json).expect("json"), native.is_some())
+}
+
+/// La respuesta siguiente de la cola sale en el turno siguiente: el turno probado no pidió de más.
+async fn assert_no_extra_request(e: &mut Env) {
+    assert_eq!(e.send_ok("otra").await, "sentinela");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_claiming_an_action_without_tools_gets_the_notice() {
+    let claim = "Ya los moví a la papelera.";
+    let mut e = env(vec![text_reply(claim), text_reply("sentinela")]);
+    let out = e.send_ok("mueve los pdf a la papelera").await;
+    assert_eq!(out, format!("{claim}{}", super::UNVERIFIED));
+    let (parts, native) = last_assistant(&e, e.current_id());
+    assert!(
+        matches!(&parts[..], [Part::Text(t)] if t == claim),
+        "{parts:?}"
+    );
+    assert!(native, "el nativo se guarda sin tocar");
+    assert_no_extra_request(&mut e).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reply_after_a_tool_call_gets_no_notice() {
+    let unknown = Part::ToolCall {
+        call_id: "c1".into(),
+        name: "no_existe".into(),
+        args: json!({}),
+    };
+    let mut e = env(vec![
+        calls_reply(vec![unknown]),
+        text_reply("Ya los moví."),
+        text_reply("sentinela"),
+    ]);
+    assert_eq!(e.send_ok("muévelos").await, "Ya los moví.");
+    assert_no_extra_request(&mut e).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_answer_without_claims_gets_no_notice() {
+    let mut e = env(vec![text_reply("Son las diez."), text_reply("sentinela")]);
+    assert_eq!(e.send_ok("¿qué hora es?").await, "Son las diez.");
+    assert_no_extra_request(&mut e).await;
+}
