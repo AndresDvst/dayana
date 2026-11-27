@@ -634,6 +634,30 @@ Comprobar que `d404581` está en `main` y que la ventana está reiniciada.
 
 Anota en AR-09c: ✅ o ❌ en cada paso.
 
+## AR-10d y AR-20 · Ajustes
+
+Comprobar que `2fcb074` está en `main` y que la ventana está reiniciada.
+
+1. Con 3 proveedores, «Añadir» sale apagado y su tooltip dice «Como mucho 3 proveedores (uno principal y dos de respaldo)».
+2. Pulsar «Aplicar»: «Aplicado» aparece junto a los botones, a su izquierda.
+3. D7: dejar un modelo vacío y guardar. Sale el mensaje «Escribe el modelo del proveedor N…», la fila queda en rojo y no se escribe nada en la configuración.
+4. Escribir el modelo: se quita el rojo.
+
+Anota en AR-10d y AR-20: ✅ o ❌ en cada paso.
+
+## AR-10c · Barra lateral
+
+Comprobar que `d6fccb8` está en `main` (fusión pendiente) y que la ventana está reiniciada.
+
+1. Captura de la barra lateral frente al boceto (`Ventana.dc.html`, líneas 30-35): losetas en una columna, «Escuchando» bajo «Dayana», filas de 44 px y radio 14.
+2. Los contadores solo salen con más de 0 (Notas y Avisos).
+3. El personaje es violeta en reposo; si sale blanco, apuntarlo.
+4. El pie se corta con «…».
+5. Decidir si `listening` pasa a «Te escucho».
+6. Decidir si la isla también dice «Escuchando» en reposo.
+
+Anota en AR-10c: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-09c, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, A12b, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-10c, AR-10d (con AR-20), AR-09c, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, A12b, AR-04b y AR-12. Sin claves.
