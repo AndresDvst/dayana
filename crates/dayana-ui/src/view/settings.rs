@@ -241,7 +241,7 @@ pub fn plan_save(
                 "Los proveedores {} y {} son los dos {} y tienen una clave tecleada: deja solo una. No se guardó nada.",
                 i + 1,
                 j + 1,
-                rows[i].0.name()
+                crate::provider_label(rows[i].0.name())
             ));
         }
     }

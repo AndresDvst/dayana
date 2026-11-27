@@ -188,22 +188,24 @@ for (const [name, props] of [
 const ok = ['vertex', 'gemini-2.5-flash', 'ok'];
 const cool = ['nvidia', 'minimax', 'enfriando (5 min)'];
 for (const [name, rows, exp] of [
-    ['primero ok', [ok, ['aistudio', 'g', 'ok']], 'Usando vertex'],
-    ['salta el que enfría', [cool, ok], 'Usando vertex'],
-    ['ninguno ok', [cool, ['vertex', 'm', 'sin clave']], 'nvidia: enfriando (5 min)'],
+    ['primero ok', [ok, ['aistudio', 'g', 'ok']], 'Usando Vertex AI'],
+    ['salta el que enfría', [cool, ok], 'Usando Vertex AI'],
+    ['ninguno ok', [cool, ['vertex', 'm', 'sin clave']], 'NVIDIA: enfriando (5 min)'],
     ['vacío', [], 'Sin proveedores'],
     ['no array', undefined, 'Proveedores: estado ilegible'],
     ['null', null, ''],
     ['texto', '<s>', 'Proveedores: estado ilegible'],
     ['objeto', {}, 'Proveedores: estado ilegible'],
-    ['ok (lento) no es activo', [['nvidia', 'm', 'ok (lento)'], ok], 'Usando vertex'],
-    ['solo ok (lento)', [['nvidia', 'm', 'ok (lento)']], 'nvidia: ok (lento)'],
+    ['ok (lento) no es activo', [['nvidia', 'm', 'ok (lento)'], ok], 'Usando Vertex AI'],
+    ['solo ok (lento)', [['nvidia', 'm', 'ok (lento)']], 'NVIDIA: ok (lento)'],
     ['salto de línea saneado', [['nv\nidia', 'm', 'enfriando\n(5 min)']], 'nv idia: enfriando (5 min)'],
     ['campo largo recortado', [['p'.repeat(100), 'm', 'ok']], `Usando ${'p'.repeat(39)}…`],
     ['bidi saneado', [['a\u202Eb', 'm', 'ok']], 'Usando a b'],
-    ['mal formadas ignoradas', [null, 'x', ['a', 'b'], ['a', 'b', 3], ['a', 'b', 'c', 'd'], {}, ok], 'Usando vertex'],
+    ['mal formadas ignoradas', [null, 'x', ['a', 'b'], ['a', 'b', 3], ['a', 'b', 'c', 'd'], {}, ok], 'Usando Vertex AI'],
     ['solo mal formadas', [null, ['a'], [1, 2, 3]], 'Proveedores: estado ilegible'],
-    ['mal formada antes de no-ok', [['x'], cool], 'nvidia: enfriando (5 min)'],
+    ['ai_studio con nombre', [['ai_studio', 'g', 'ok']], 'Usando Google AI Studio'],
+    ['desconocido tal cual', [['raro', 'g', 'ok']], 'Usando raro'],
+    ['mal formada antes de no-ok', [['x'], cool], 'NVIDIA: enfriando (5 min)'],
 ]) {
     try {
         assertEq(providerText(rows), exp, `providerText: ${name}`);
@@ -299,7 +301,7 @@ assertEq(und.unknown, true, 'state undefined: unknown');
 const live = panelFor({state: 'thinking', owner: OWNER, transcript: 'hola\nmundo', providers: [ok]});
 assertEq(live.transcript, 'hola mundo', 'panelFor: transcript saneado');
 assertEq(live.transcriptVisible, true, 'panelFor: transcript visible');
-assertEq(live.provider, 'Usando vertex', 'panelFor: proveedor');
+assertEq(live.provider, 'Usando Vertex AI', 'panelFor: proveedor');
 assertEq(live.providerVisible, true, 'panelFor: proveedor visible');
 assertEq(live.providerWarn, false, 'panelFor: sin aviso de proveedores');
 assertEq(live.buttons.map(b => b.id).join(','), 'stop,mute', 'panelFor: botones');

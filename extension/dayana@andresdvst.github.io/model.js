@@ -71,6 +71,13 @@ export function providersMalformed(rows) {
 }
 
 // `rows` es la propiedad Providers, a(sss): [proveedor, modelo, estado legible]; null = aún sin leer.
+// El nombre visible de cada proveedor; la misma tabla que provider_label de la ventana.
+const PROVIDER_LABELS = {
+    nvidia: 'NVIDIA', openrouter: 'OpenRouter', ai_studio: 'Google AI Studio', aistudio: 'Google AI Studio',
+    vertex: 'Vertex AI', openai: 'OpenAI', anthropic: 'Anthropic', groq: 'Groq',
+};
+const providerLabel = name => Object.hasOwn(PROVIDER_LABELS, name) ? PROVIDER_LABELS[name] : name;
+
 export function providerText(rows) {
     if (rows === null)
         return '';
@@ -79,9 +86,9 @@ export function providerText(rows) {
     const valid = rows.filter(isRow).map(r => r.map(x => clean(x, FIELD_MAX)));
     const active = valid.find(r => r[2] === 'ok');
     if (active)
-        return `Usando ${active[0]}`;
+        return `Usando ${providerLabel(active[0])}`;
     if (valid.length > 0)
-        return `${valid[0][0]}: ${valid[0][2]}`;
+        return `${providerLabel(valid[0][0])}: ${valid[0][2]}`;
     return rows.length === 0 ? 'Sin proveedores' : 'Proveedores: estado ilegible';
 }
 

@@ -8,8 +8,8 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
     RELOAD_CONFIRM, SavePlan, SaveStep, alerts_merge, apply_voice_tab, apps_merge,
-    check_watch_repos, one_line, reload_outcome, run_steps, save_outcome, save_steps, strip_unsafe,
-    with_notes as notes,
+    check_watch_repos, one_line, provider_label, reload_outcome, run_steps, save_outcome,
+    save_steps, strip_unsafe, with_notes as notes,
 };
 use gtk::glib;
 
@@ -245,7 +245,7 @@ fn save_one_key(paths: &Paths, i: usize, kind: ProviderKind, key: &str) -> Resul
         format!(
             "proveedor {} ({}): {}",
             i + 1,
-            kind.name(),
+            provider_label(kind.name()),
             one_line(&strip_unsafe(&e.to_string()))
         )
     })
