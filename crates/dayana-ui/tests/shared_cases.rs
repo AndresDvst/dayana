@@ -131,3 +131,12 @@ fn unsafe_chars_match_the_island() {
         "Rust y unsafe_char_cases.tsv divergen: {wrong:?}"
     );
 }
+
+/// A12b: el prefijo del aviso (el de `dayana-common`, que usan el demonio y la ventana) es el de la
+/// isla (untyped_notice.tsv).
+#[test]
+fn untyped_notice_matches_the_island() {
+    let rows = cases("untyped_notice.tsv");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(dayana_ui::UNTYPED_RECIPIENT_NOTICE, rows[0][0]);
+}

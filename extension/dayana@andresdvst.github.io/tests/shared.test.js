@@ -2,7 +2,7 @@
 // unsafe_char_cases.tsv. Se ejecuta con: gjs -m extension/dayana@andresdvst.github.io/tests/shared.test.js
 import GLib from 'gi://GLib';
 import System from 'system';
-import {viewFor, poseFor, poseColor, transcriptText} from '../model.js';
+import {viewFor, poseFor, poseColor, transcriptText, UNTYPED_RECIPIENT_NOTICE} from '../model.js';
 
 const dir = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const decoder = new TextDecoder();
@@ -46,6 +46,11 @@ for (let c = 0; c <= 0x10FFFF; c++) {
         wrong.push(`U+${c.toString(16).toUpperCase().padStart(4, '0')} (la isla dice ${unsafeAt(c)})`);
 }
 check(wrong.length, 0, `la isla y unsafe_char_cases.tsv divergen: ${wrong.join(', ')}`);
+
+// A12b: el prefijo del aviso es el mismo en la isla, la ventana y el demonio.
+const untyped = cases('untyped_notice.tsv');
+check(untyped.length, 1, 'untyped_notice.tsv: una línea');
+check(UNTYPED_RECIPIENT_NOTICE, untyped[0][0], 'UNTYPED_RECIPIENT_NOTICE de la isla');
 
 if (failures > 0) {
     console.error(`${failures} fallos`);

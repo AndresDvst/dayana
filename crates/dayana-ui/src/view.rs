@@ -118,15 +118,29 @@ pub enum LineKind {
     Added,
     Removed,
     Context,
+    /// Aviso del demonio ([`UNTYPED_RECIPIENT_NOTICE`]), en rojo (A12b).
+    Notice,
 }
+
+/// El prefijo del aviso, el mismo del demonio (RF-05.12); `tests/shared_cases.rs` lo compara con la isla.
+pub use dayana_common::UNTYPED_RECIPIENT_NOTICE;
 
 /// Las líneas del detalle sin caracteres de control ni invisibles ([`strip_unsafe`]), cada una
 /// con su tipo según el prefijo (`+` o `-`), que se conserva. El detalle va entero, sin recortar.
+///
+/// A12b: solo las líneas del principio con [`UNTYPED_RECIPIENT_NOTICE`] son `Notice`. El demonio las
+/// pone delante de su parte; el `why` del modelo va siempre detrás de ella (tras «Dayana dice:»), así
+/// que un prefijo copiado ahí nunca está al principio y no se destaca.
 pub fn diff_lines(detail: &str) -> Vec<(LineKind, String)> {
+    let mut leading = true;
     detail
         .lines()
         .map(|line| {
             let line = strip_unsafe(line);
+            leading = leading && line.starts_with(UNTYPED_RECIPIENT_NOTICE);
+            if leading {
+                return (LineKind::Notice, line);
+            }
             let kind = match line.chars().next() {
                 Some('+') => LineKind::Added,
                 Some('-') => LineKind::Removed,

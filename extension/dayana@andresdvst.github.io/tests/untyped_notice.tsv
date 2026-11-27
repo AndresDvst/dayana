@@ -1,0 +1,4 @@
+# El principio del aviso de un destinatario que no escribió el usuario (A12b, RF-05.12): UNTYPED_RECIPIENT_NOTICE
+# del demonio (crates/dayana/src/policy/approval.rs), de la ventana (dayana-ui) y de la isla (model.js).
+# Lo comprueban tests/shared.test.js y crates/dayana-ui/tests/shared_cases.rs. Una sola línea: el prefijo.
+ATENCIÓN: esta dirección no la escribiste tú:

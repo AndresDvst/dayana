@@ -270,6 +270,36 @@ function detailText(detail) {
     return text;
 }
 
+// Copia de UNTYPED_RECIPIENT_NOTICE del demonio (policy/approval.rs) y de dayana-ui (RF-05.12, A12b);
+// tests/shared.test.js y untyped_notice.tsv comprueban que son iguales.
+export const UNTYPED_RECIPIENT_NOTICE = 'ATENCIÓN: esta dirección no la escribiste tú:';
+
+// A12b: separa las líneas de aviso del PRINCIPIO del detalle (las pone ahí el demonio, delante de su
+// parte). El `why` del modelo va siempre detrás, tras «Dayana dice:», así que un prefijo copiado en él
+// nunca está al principio y se queda en `rest`, sin destacar. Igual que diff_lines de dayana-ui.
+export function splitNotices(text) {
+    const lines = text.split('\n');
+    let n = 0;
+    while (n < lines.length && lines[n].startsWith(UNTYPED_RECIPIENT_NOTICE))
+        n++;
+    return {notices: lines.slice(0, n), rest: lines.slice(n).join('\n')};
+}
+
+// A12b MEDIO 1: la isla enseña como mucho `max` avisos y una línea con el resto; así, con hasta 10
+// destinatarios, Aprobar y Rechazar siguen en pantalla (la ventana los muestra todos).
+export const NOTICES_MAX = 3;
+export function noticeLines(notices, max = NOTICES_MAX) {
+    if (notices.length <= max)
+        return notices.slice();
+    return [...notices.slice(0, max), `y ${notices.length - max} más: ábrela en la ventana`];
+}
+
+// A12b MEDIO 3: el nombre accesible de la tarjeta; el título y, si hay, los avisos que se ven.
+export function accessibleNameFor(view) {
+    const lines = view.warnLines ?? [];
+    return lines.length > 0 ? `${view.title}. ${lines.join('. ')}` : view.title;
+}
+
 // `approval` es la propiedad Approval (tsssxb): [id, kind, title, detail, expires_at en s, voice_ok].
 // voice_ok (MB-15v) dice si la voz puede contestarla; un demonio viejo sin él es mal formada (sin pista).
 // now, seenAt y barFrom en ms. seenAt cuenta el segundo de espera (se reinicia si la tarjeta vuelve a
@@ -297,12 +327,13 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
     // MEDIO ronda 1: el plan dice «por encima de 16 KiB» (16 KiB + 1), es decir `> DETAIL_MAX`, no `>=`.
     // Un detalle vacío o de solo espacios no se aprueba y lleva el aviso fijo de «sin detalle».
     const tooLong = detail.length > DETAIL_MAX;
-    const empty = detail.trim() === '';
-    const text = detailText(detail);
+    // A12b MEDIO 2: «vacío» mira lo que queda tras los avisos; solo avisos no es nada que revisar.
+    const {notices, rest: text} = splitNotices(detailText(detail));
+    const empty = text.trim() === '';
     const notice = tooLong ? 'Detalle demasiado largo: revísalo en la ventana'
         : empty ? 'Sin detalle que revisar: ábrela en la ventana' : null;
     return {
-        ...common, kind: 'normal', detailText: text, tooLong, notice,
+        ...common, kind: 'normal', detailText: text, notices, warnLines: noticeLines(notices), tooLong, notice,
         approvable: !empty && !tooLong, fraction, buttons: true,
     };
 }

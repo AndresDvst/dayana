@@ -6,7 +6,7 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
-import {seenAll, SCROLL_HINT, measured} from './model.js';
+import {seenAll, SCROLL_HINT, measured, accessibleNameFor} from './model.js';
 
 // Un botón inerte no recibe clics ni foco; la pseudoclase la pone también aquí por si St no la
 // sincroniza con reactive.
@@ -62,6 +62,13 @@ export class ApprovalCard {
         this._command = new St.Label({style_class: 'dayana-card-command'});
         // El bloque #17171A del boceto: el detalle (ScrollView) o el comando, sin el resto de la tarjeta.
         this._detail = new St.BoxLayout({name: 'dayana-card-detail', style_class: 'dayana-card-detail', vertical: true});
+        // A12b (RF-05.12): los avisos del demonio, en rojo y arriba del detalle, sin desplazar.
+        this._warn = new St.Label({style_class: 'dayana-card-warning'});
+        this._warn.clutter_text.line_wrap = true;
+        this._warn.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        this._warn.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        this._warn.clutter_text.use_markup = false;
+        this._detail.add_child(this._warn);
         this._detail.add_child(this._scroll);
         this._detail.add_child(this._command);
         // MEDIO ronda 1: _measured evita que seenEnd se dé por visto con el ajuste viejo de la tarjeta
@@ -105,11 +112,16 @@ export class ApprovalCard {
             // pintar, para que seenEnd no mienta con el ajuste (upper/page_size) de la tarjeta anterior.
             this._measured = false;
             this._detailLabel.text = view.detailText;
+            // Texto plano (nunca markup); el nombre accesible lo lleva también para Orca.
+            const warn = view.warnLines ?? [];
+            this._warn.text = warn.join('\n');
+            this._warn.visible = warn.length > 0;
+            this.actor.accessible_name = accessibleNameFor(view);
             this._scroll.vadjustment.value = 0;
-            const hasDetail = view.detailText !== '';
+            const hasDetail = view.detailText.trim() !== '';
             this._scroll.visible = hasDetail;
             this._command.visible = false;
-            this._detail.visible = hasDetail || view.tooLong === true || (view.notice !== null && view.notice !== undefined);
+            this._detail.visible = hasDetail || warn.length > 0 || view.tooLong === true || (view.notice !== null && view.notice !== undefined);
             // tooLong (16 KiB +): el aviso fijo; si no, SCROLL_HINT cuando no se ha visto el final.
             this._tooLong = view.tooLong === true;
             this._noticeText = view.notice;
@@ -360,7 +372,7 @@ export class ApprovalCard {
         this._icon.icon_name = iconName;
         this._title.text = title;
         this.actor.accessible_name = title;
-        for (const a of [this._detail, this._scroll, this._command, this._text, this._notice, this._bar, this._hint])
+        for (const a of [this._detail, this._warn, this._scroll, this._command, this._text, this._notice, this._bar, this._hint])
             a.visible = false;
         // PN3 MEDIO 8: reconectar los handlers sueltos arriba (no acumular entre aprobaciones).
         this._reconnectScroll();
