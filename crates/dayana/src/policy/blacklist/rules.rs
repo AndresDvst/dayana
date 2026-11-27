@@ -52,6 +52,7 @@ pub(super) fn rule(
         Some(Kind::CodeInstall) => with(code_install(args), &[Read]),
         Some(Kind::Dpkg) => with(dpkg(args), &[Read]),
         Some(Kind::Flatpak) => [gui_paths(args, env), flatpak(args)],
+        Some(Kind::Snap) => with(snap(args), &[Read]),
         // El origen se mira como una búsqueda, igual que en `fs.copy` (SEC A1): se lleva lo que cuelga.
         Some(Kind::CopyMove) => with(copy_move(args), &[Search, Write]),
         Some(Kind::Ps) => with(ps(args), &[Read]),
@@ -255,6 +256,18 @@ pub(super) fn dpkg(args: &[String]) -> Risk {
         Some(a) if listed(DPKG_READ, a) => Risk::Allow,
         Some(_) | None => Risk::Confirm(Reason::Install),
     }
+}
+
+/// `snap run` (tras opciones) lanza un programa como `flatpak run`; lo demás, como `install`.
+pub(super) fn snap(args: &[String]) -> Risk {
+    if args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .is_some_and(|a| a == "run")
+    {
+        return Risk::Deny(GUI);
+    }
+    install(args)
 }
 
 pub(super) fn flatpak(args: &[String]) -> Risk {
