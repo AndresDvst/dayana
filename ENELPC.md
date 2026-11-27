@@ -548,6 +548,18 @@ Comprobar que `f355d0b` está en `main`. Principal: DeepSeek (E6).
 
 Anota en AR-12: ✅ o ❌ en cada paso.
 
+## AR-11b · Programas de apps apagadas
+
+Comprobar que `95e89f7` está en `main` y que el demonio está reiniciado.
+
+1. Con Música apagada: «abre Spotify» y «pon un vídeo con mpv» se niegan; «abre Firefox» abre.
+2. Con Gmail apagado: `mail` y `swaks` se niegan.
+3. Con Calendar apagado y Gmail encendido: «abre Thunderbird» se niega. Con todo encendido, abre.
+4. Mira qué `.desktop` real resuelve `pick` para `com.spotify.Client` y `org.gnome.Calendar`.
+5. Revisa el registro por negaciones de más (`APP_OFF_UNPARSED`).
+
+Anota en AR-11b: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
