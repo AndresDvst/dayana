@@ -27,7 +27,8 @@ use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::paths::Paths;
 use dayana_ui::{
     banner_text, became_idle, css_transition, dismiss_error_text, is_muted, mute_error_text,
-    mute_label, one_line, provider_line, sidebar_pages, state_view, strip_unsafe,
+    mute_label, one_line, provider_line, sidebar_pages, sidebar_state_label, state_view,
+    strip_unsafe,
 };
 use gtk::glib;
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -502,8 +503,10 @@ fn sidebar() -> Sidebar {
     for ((name, title), icon) in PAGES.iter().zip(ICONS) {
         let tile = gtk::Box::builder()
             .css_classes(["dayana-tile"])
-            .halign(gtk::Align::Center)
+            .halign(gtk::Align::Start)
             .valign(gtk::Align::Center)
+            // Explícito: si no, el `hexpand` del icono se propaga y la loseta se ensancha.
+            .hexpand(false)
             .build();
         tile.append(
             &gtk::Image::builder()
@@ -515,7 +518,10 @@ fn sidebar() -> Sidebar {
         );
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.append(&tile);
-        row.append(&text(title, &[]));
+        let label = text(title, &[]);
+        label.set_hexpand(true);
+        label.set_xalign(0.0);
+        row.append(&label);
         let badge = match *name {
             "notes" => Some(&notes_badge),
             "alerts" => Some(&alerts_badge),
@@ -523,7 +529,6 @@ fn sidebar() -> Sidebar {
         };
         if let Some(badge) = badge {
             badge.set_visible(false);
-            badge.set_hexpand(true);
             badge.set_halign(gtk::Align::End);
             badge.set_valign(gtk::Align::Center);
             row.append(badge);
@@ -665,7 +670,7 @@ async fn listen(
                         strip_unsafe(&now)
                     ));
                 }
-                shell.set_status(&view.label, &view.class, Some(&now));
+                shell.set_status(&sidebar_state_label(&now), &view.class, Some(&now));
                 conversation.set_state(Some(&now));
                 if became_idle(&state, &now) {
                     conversation.reload();

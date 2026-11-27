@@ -12,7 +12,7 @@ use dayana_common::db::NextReminder;
 use dayana_common::dbus_api::NextMeeting;
 use dayana_ui::{
     AlertsView, alerts_badge_name, alerts_badge_text, alerts_card_text, meeting_text,
-    notes_badge_name, one_line, reminder_line, strip_unsafe,
+    notes_badge_name, notes_badge_text, one_line, reminder_line, strip_unsafe,
 };
 use gtk::{gio, glib};
 
@@ -155,10 +155,11 @@ impl Summary {
     }
 
     fn show(&self, (notes, next): (i64, Option<NextReminder>)) {
-        self.notes_badge.set_text(&notes.to_string());
+        let badge = notes_badge_text(notes);
+        self.notes_badge.set_text(badge.as_deref().unwrap_or(""));
         self.notes_badge
             .update_property(&[gtk::accessible::Property::Label(&notes_badge_name(notes))]);
-        self.notes_badge.set_visible(true);
+        self.notes_badge.set_visible(badge.is_some());
         self.reminder.set_text(&reminder_line(
             next.as_ref()
                 .map(|r| (r.remind_local.as_str(), r.title.as_str())),
