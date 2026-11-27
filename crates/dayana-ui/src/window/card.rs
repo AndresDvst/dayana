@@ -4,7 +4,8 @@
 
 use adw::prelude::*;
 use dayana_ui::{
-    Card, CardKind, LineKind, SCROLL_HINT, VOICE_HINT, diff_lines, expiry_text, now_unix, seen_all,
+    Card, CardKind, LineKind, SCROLL_HINT, VOICE_HINT, detail_cut_height, diff_lines, expiry_text,
+    now_unix, seen_all,
 };
 
 use gtk::glib;
@@ -118,8 +119,15 @@ impl CardUi {
         self.diff_box.vadjustment().set_value(0.0);
         self.diff_box.set_visible(normal);
         self.buttons.set_visible(card.approve_id.is_some());
-        // Aún sin medir: lo pone `set_scroll_hint` cuando se mira Aprobar.
+        // Aún sin medir: tras medir, el aviso sale si el final no se ve; luego lo lleva
+        // `set_scroll_hint` cuando se mira Aprobar.
         self.scroll_hint.set_visible(false);
+        if normal && card.approve_id.is_some() {
+            let (adj, hint) = (self.diff_box.vadjustment(), self.scroll_hint.clone());
+            glib::idle_add_local_once(move || {
+                hint.set_visible(!seen_all(adj.value(), adj.page_size(), adj.upper()));
+            });
+        }
         self.approve.set_sensitive(false);
         self.reject.set_sensitive(true);
         self.set_expiry(expires_at);
@@ -180,10 +188,13 @@ fn diff_view() -> (gtk::TextView, gtk::ScrolledWindow) {
     let scroller = gtk::ScrolledWindow::builder()
         .child(&diff)
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .max_content_height(220)
         .propagate_natural_height(true)
         .css_classes(["card"])
         .build();
+    // El alto de línea real de la fuente monoespaciada, para cortar una por la mitad.
+    let metrics = diff.pango_context().metrics(None, None);
+    let line = (metrics.height() / gtk::pango::SCALE).max(1);
+    scroller.set_max_content_height(detail_cut_height(line, diff.top_margin()));
     (diff, scroller)
 }
 
