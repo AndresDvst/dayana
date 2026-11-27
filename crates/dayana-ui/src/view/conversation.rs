@@ -607,6 +607,48 @@ pub fn app_icon(app: dayana_common::config::App) -> &'static str {
     }
 }
 
+/// Markdown básico de las respuestas de Dayana (AR-09c, RF-06.1): escapa todo y después solo
+/// convierte `**x**` en negrita y `` `x` `` en código, emparejados dentro de una misma línea.
+/// Un signo sin pareja se queda tal cual; dentro del código no se interpreta nada.
+pub fn markdown_markup(raw: &str) -> String {
+    let escaped = gtk::glib::markup_escape_text(raw);
+    escaped
+        .split('\n')
+        .map(inline_markup)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn inline_markup(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '`' {
+            if let Some(end) = rest[1..].find('`').filter(|&e| e > 0) {
+                out.push_str("<tt>");
+                out.push_str(&rest[1..=end]);
+                out.push_str("</tt>");
+                rest = &rest[end + 2..];
+                continue;
+            }
+        } else if rest.starts_with("**") {
+            if let Some(end) = rest[2..].find("**").filter(|&e| e > 0) {
+                out.push_str("<b>");
+                out.push_str(&inline_markup(&rest[2..2 + end]));
+                out.push_str("</b>");
+                rest = &rest[end + 4..];
+                continue;
+            }
+            out.push_str("**");
+            rest = &rest[2..];
+            continue;
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,6 +1040,65 @@ mod tests {
         assert_eq!(heard_state(Some(Idle), Some("muted")), Some(Muted));
         assert_eq!(heard_state(Some(Idle), Some("algo-nuevo")), None);
         assert_eq!(heard_state(Some(Idle), None), None);
+    }
+
+    #[test]
+    fn markup_escapes_before_formatting() {
+        assert_eq!(markdown_markup("<b>hola</b>"), "&lt;b&gt;hola&lt;/b&gt;");
+    }
+
+    #[test]
+    fn markup_bold_and_code() {
+        assert_eq!(
+            markdown_markup("**Rust** usa `cargo build`"),
+            "<b>Rust</b> usa <tt>cargo build</tt>"
+        );
+        assert_eq!(markdown_markup("**a `b` c**"), "<b>a <tt>b</tt> c</b>");
+    }
+
+    #[test]
+    fn markup_unpaired_markers_stay() {
+        assert_eq!(markdown_markup("2 ** 3 y `x"), "2 ** 3 y `x");
+        assert_eq!(markdown_markup("****"), "****");
+        assert_eq!(markdown_markup("``"), "``");
+    }
+
+    #[test]
+    fn markup_no_cross_line_pairs() {
+        assert_eq!(markdown_markup("**a\nb**"), "**a\nb**");
+        assert_eq!(markdown_markup("`a\nb`"), "`a\nb`");
+    }
+
+    #[test]
+    fn markup_ampersand_and_quotes() {
+        assert_eq!(
+            markdown_markup("**A & B** \"c\" 'd'"),
+            "<b>A &amp; B</b> &quot;c&quot; &apos;d&apos;"
+        );
+    }
+
+    #[test]
+    fn markup_bold_inside_code_is_literal() {
+        assert_eq!(markdown_markup("`a ** b ** c`"), "<tt>a ** b ** c</tt>");
+        assert_eq!(markdown_markup("**a `b** c`"), "<b>a `b</b> c`");
+    }
+
+    #[test]
+    fn markup_survives_pango_parse() {
+        for raw in [
+            "**Rust** usa `cargo build`",
+            "<i>x</i> & **`**`**",
+            "**a `b** c`",
+            "`a ** b` **c",
+            "ñ **á**\n`é` ****",
+        ] {
+            let markup = markdown_markup(raw);
+            let parsed = gtk::pango::parse_markup(&markup, '\0');
+            assert!(parsed.is_ok(), "{raw:?} -> {markup:?}");
+            if let Ok((_, text, _)) = parsed {
+                assert!(!text.contains("<tt>") && !text.contains("<b>"));
+            }
+        }
     }
 }
 

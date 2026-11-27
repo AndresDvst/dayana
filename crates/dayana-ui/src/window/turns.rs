@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use adw::prelude::*;
 use dayana_common::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
 use dayana_ui::{
-    BubbleSide, bubble_side, bubble_visible, one_line, skipped_text, strip_unsafe, tool_line,
-    turn_time,
+    BubbleSide, bubble_side, bubble_visible, markdown_markup, one_line, skipped_text, strip_unsafe,
+    tool_line, turn_time,
 };
 
 use super::character::avatar;
@@ -142,7 +142,20 @@ fn bubble_row(turn: &ShownTurn) -> gtk::Box {
     };
     bubble.append(&padded(text(&head, &[&["caption-heading"], dim].concat())));
     if !turn.text.is_empty() {
-        let body = text(&strip_unsafe(&turn.text), &[]);
+        let clean = strip_unsafe(&turn.text);
+        let body = text(&clean, &[]);
+        // AR-09c: solo las respuestas de Dayana llevan negrita y código; las del usuario, tal cual.
+        if turn.role == ShownRole::Assistant {
+            let markup = markdown_markup(&clean);
+            if gtk::pango::parse_markup(&markup, '\0').is_ok() {
+                body.set_markup(&markup);
+            } else {
+                // dayana-ui no usa `tracing`: el aviso va al registro como en el resto de la ventana.
+                eprintln!(
+                    "dayana-ui: aviso: el markup de una respuesta no es válido; se muestra en texto plano"
+                );
+            }
+        }
         body.set_wrap(true);
         body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         body.set_selectable(true);
