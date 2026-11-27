@@ -560,6 +560,19 @@ Comprobar que `95e89f7` está en `main` y que el demonio está reiniciado.
 
 Anota en AR-11b: ✅ o ❌ en cada paso.
 
+## AR-21 · Detalle cortado
+
+Comprobar que `0e8c7fe` está en `main` y que el demonio y la ventana están reiniciados.
+
+1. Pide un `fs write` de 40 líneas: la línea 11 sale cortada por la mitad.
+2. El aviso «Hay más abajo: baja hasta el final para poder aprobar» se ve sin desplazar.
+3. Aprobar está desactivado hasta llegar al final.
+4. Con un detalle corto (10 líneas o menos) no sale aviso.
+5. En la tarjeta de sudo no sale «Hay más abajo».
+6. Si el corte no cae en la mitad con la fuente del tema, se ajusta `DETAIL_LINES`.
+
+Anota en AR-21: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
