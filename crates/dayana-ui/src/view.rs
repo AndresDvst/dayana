@@ -165,7 +165,16 @@ pub fn seen_all(value: f64, page: f64, upper: f64) -> bool {
 }
 
 /// El aviso bajo el detalle mientras Aprobar espera a que se vea entero.
-pub const SCROLL_HINT: &str = "Desplázate hasta el final para poder aprobar";
+pub const SCROLL_HINT: &str = "Hay más abajo: baja hasta el final para poder aprobar";
+
+/// Líneas enteras que enseña el detalle antes de desplazarse.
+pub const DETAIL_LINES: i32 = 10;
+
+/// Alto máximo del detalle con líneas de `line` píxeles y `margin` arriba: corta la siguiente
+/// línea por la mitad, para que se note que el texto sigue (AR-21).
+pub fn detail_cut_height(line: i32, margin: i32) -> i32 {
+    margin + DETAIL_LINES * line + line / 2
+}
 
 /// Cuánto falta para que [`approve_enabled`] pueda dar `true`; `None` si ya lo da o si la ventana
 /// no está activa (entonces lo vuelve a mirar `is-active`).
