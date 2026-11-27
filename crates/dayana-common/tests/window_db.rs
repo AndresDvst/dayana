@@ -302,8 +302,8 @@ fn tool_names_come_in_order_and_text_turns_have_none() {
         r#"[{"type":"tool_call","data":{"call_id":"a","name":"list_dir","args":{}}},{"type":"tool_call","data":{"call_id":"b","name":"get_time","args":{}}},{"type":"tool_call","data":{"call_id":"c","name":"list_dir","args":{}}}]"#,
     );
     let shown = reader(&dir).conversation_turns(s).expect("turnos");
-    assert!(shown[0].tools.is_empty());
-    assert_eq!(shown[1].tools, ["list_dir", "get_time", "list_dir"]);
+    assert!(shown[0].tools().is_empty());
+    assert_eq!(shown[1].tools(), ["list_dir", "get_time", "list_dir"]);
     assert_eq!(shown[1].text, "");
 }
 
@@ -323,12 +323,13 @@ fn tool_calls_bring_the_args_that_say_what_was_done_and_never_the_content() {
             r#"{"type":"tool_call","data":{"call_id":"b","name":"system","args":{"action":"volume_set","value":40}}},"#,
             r#"{"type":"tool_call","data":{"call_id":"c","name":"fs","args":{"action":"write","path":{"x":1},"content":"TEXTO"}}},"#,
             r#"{"type":"tool_call","data":{"call_id":"d","name":"calendar","args":{"action":"range","from":"2026-11-01","to":"2026-11-02"}}},"#,
-            r#"{"type":"tool_call","data":{"call_id":"e","name":"x","args":"no objeto"}}]"#
+            r#"{"type":"tool_call","data":{"call_id":"e","name":"x","args":"no objeto"}},"#,
+            r#""suelto"]"#
         ),
     );
     let shown = reader(&dir).conversation_turns(s).expect("turnos");
     let tools = &shown[0].calls;
-    assert_eq!(shown[0].tools, ["gmail", "system", "fs", "calendar", "x"]);
+    assert_eq!(shown[0].tools(), ["gmail", "system", "fs", "calendar", "x"]);
     assert_eq!(tools[0].action.as_deref(), Some("send"));
     assert_eq!(tools[0].to.as_deref(), Some("ana@x.es"));
     assert_eq!(tools[0].to_more, 2);
@@ -349,8 +350,80 @@ fn tool_calls_bring_the_args_that_say_what_was_done_and_never_the_content() {
             ..ShownTool::default()
         }
     );
+    assert_eq!(shown[0].skipped, 1, "la parte que no es objeto se cuenta");
     assert!(!format!("{shown:?}").contains("CUERPO"));
     assert!(!format!("{shown:?}").contains("TEXTO"));
+}
+
+#[test]
+fn every_tool_arg_lands_in_its_own_field() {
+    let dir = dir();
+    let db = created(&dir);
+    let s = session(&db, Channel::Text);
+    turn(
+        &db,
+        s,
+        0,
+        "assistant",
+        concat!(
+            r#"[{"type":"tool_call","data":{"call_id":"a","name":"n","args":{"#,
+            r#""action":"A","path":"P","dest":"D","name":"N","query":"Q","folder":"F","url":"U","#,
+            r#""email":"E","title":"T","from":"FR","to":["TO","t2","t3","t4"],"value":7}}}]"#
+        ),
+    );
+    let shown = reader(&dir).conversation_turns(s).expect("turnos");
+    let some = |v: &str| Some(v.to_owned());
+    assert_eq!(
+        shown[0].calls,
+        [ShownTool {
+            name: "n".into(),
+            action: some("A"),
+            path: some("P"),
+            dest: some("D"),
+            target_name: some("N"),
+            query: some("Q"),
+            folder: some("F"),
+            url: some("U"),
+            email: some("E"),
+            title: some("T"),
+            from: some("FR"),
+            to: some("TO"),
+            to_more: 3,
+            value: some("7"),
+            ok: None,
+        }]
+    );
+}
+
+#[test]
+fn each_call_carries_how_its_result_ended() {
+    let dir = dir();
+    let db = created(&dir);
+    let s = session(&db, Channel::Text);
+    turn(
+        &db,
+        s,
+        0,
+        "assistant",
+        concat!(
+            r#"[{"type":"tool_call","data":{"call_id":"ok","name":"fs","args":{}}},"#,
+            r#"{"type":"tool_call","data":{"call_id":"no","name":"gmail","args":{}}},"#,
+            r#"{"type":"tool_call","data":{"call_id":"cut","name":"system","args":{}}}]"#
+        ),
+    );
+    turn(
+        &db,
+        s,
+        1,
+        "tool",
+        concat!(
+            r#"[{"type":"tool_result","data":{"call_id":"ok","content":"hecho","is_error":false}},"#,
+            r#"{"type":"tool_result","data":{"call_id":"no","content":"el usuario rechazó esta acción","is_error":true}}]"#
+        ),
+    );
+    let shown = reader(&dir).conversation_turns(s).expect("turnos");
+    let ok: Vec<Option<bool>> = shown[0].calls.iter().map(|c| c.ok).collect();
+    assert_eq!(ok, [Some(true), Some(false), None]);
 }
 
 #[test]
@@ -383,7 +456,6 @@ fn the_time_is_read_as_stored_and_the_text_keeps_unicode_and_sql_chars() {
             role: ShownRole::User,
             at_local: T0.into(),
             text: text.into(),
-            tools: vec![],
             calls: vec![],
             skipped: 0,
         }
@@ -427,14 +499,14 @@ fn parts_that_cannot_be_shown_are_skipped_and_counted() {
     assert_eq!(shown.len(), 2);
     assert_eq!(shown[0].role, ShownRole::Assistant);
     assert_eq!(shown[0].text, "uno\ndos");
-    assert_eq!(shown[0].tools, ["get_time"]);
+    assert_eq!(shown[0].tools(), ["get_time"]);
     assert_eq!(shown[0].skipped, 9);
     assert_eq!(
         (shown[1].role, shown[1].text.as_str(), shown[1].skipped),
         (ShownRole::User, "", 0),
         "`[]` es un turno vacío, no un fallo"
     );
-    assert!(shown[1].tools.is_empty());
+    assert!(shown[1].tools().is_empty());
 }
 
 #[test]

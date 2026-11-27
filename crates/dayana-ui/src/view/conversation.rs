@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use dayana_common::db::{ShownRole, ShownTool};
+use dayana_common::db::{ShownRole, ShownTool, ShownTurn};
 use dayana_common::dbus_api::{MeetWire, NextMeeting, WireState};
 
 use super::{CardKind, sendable};
@@ -286,24 +286,116 @@ pub const FILE_FILTERS: &[AttachFilter] = &[
     },
 ];
 
+/// Si un turno pinta su burbuja (AR-09b): con texto o algo omitido, o si no tiene llamadas (un
+/// turno vacío sigue saliendo). Un turno con solo llamadas enseña solo sus líneas.
+#[must_use]
+pub fn bubble_visible(turn: &ShownTurn) -> bool {
+    !turn.text.is_empty() || turn.skipped > 0 || turn.calls.is_empty()
+}
+
+/// Un argumento del modelo para la línea: una línea, sin bidi ni controles, de 48 como mucho, o
+/// `None` si queda en blanco.
+fn tool_arg(v: Option<&str>) -> Option<String> {
+    v.map(|v| dayana_common::sanitize_line(v, 48))
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Solo `esquema://host` de una URL (o el host, si no trae esquema): sin `user:pass@`, ruta,
+/// query ni fragmento, que pueden llevar un token.
+fn url_host(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match scheme {
+        "" => host.to_owned(),
+        s => format!("{s}://{host}"),
+    }
+}
+
+/// El verbo en pasado con que empieza cada línea de [`tool_line`] y su infinitivo, para decir
+/// «Pidió …» o «No llegó a …» sin una segunda tabla de textos.
+const VERBS: &[(&str, &str)] = &[
+    ("Activó", "activar"),
+    ("Abrió", "abrir"),
+    ("Apagó", "apagar"),
+    ("Bajó", "bajar"),
+    ("Bloqueó", "bloquear"),
+    ("Buscó", "buscar"),
+    ("Cambió", "cambiar"),
+    ("Cerró", "cerrar"),
+    ("Compartió", "compartir"),
+    ("Conectó", "conectar"),
+    ("Continuó", "continuar"),
+    ("Copió", "copiar"),
+    ("Creó", "crear"),
+    ("Descargó", "descargar"),
+    ("Desconectó", "desconectar"),
+    ("Ejecutó", "ejecutar"),
+    ("Encendió", "encender"),
+    ("Envió", "enviar"),
+    ("Escribió", "escribir"),
+    ("Guardó", "guardar"),
+    ("Hizo", "hacer"),
+    ("Leyó", "leer"),
+    ("Miró", "mirar"),
+    ("Movió", "mover"),
+    ("Pasó", "pasar"),
+    ("Pausó", "pausar"),
+    ("Puso", "poner"),
+    ("Reanudó", "reanudar"),
+    ("Reinició", "reiniciar"),
+    ("Renombró", "renombrar"),
+    ("Respondió", "responder"),
+    ("Se conectó", "conectarse"),
+    ("Silenció", "silenciar"),
+    ("Subió", "subir"),
+    ("Suspendió", "suspender"),
+    ("Usó", "usar"),
+    ("Volvió", "volver"),
+];
+
+/// La línea en pasado si acabó bien; si no, «No llegó a <infinitivo> …» (error o rechazo: no
+/// afirma que se hiciera) o, sin resultado, «Pidió <infinitivo> …» (MA-01).
+fn with_outcome(done: String, ok: Option<bool>) -> String {
+    let lead = match ok {
+        Some(true) => return done,
+        Some(false) => "No llegó a",
+        None => "Pidió",
+    };
+    VERBS
+        .iter()
+        .find_map(|(past, inf)| {
+            done.strip_prefix(past)
+                .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+                .map(|rest| format!("{lead} {inf}{rest}"))
+        })
+        // Sin verbo conocido no se afirma nada (lo vigila `every_line_has_its_infinitive`).
+        .unwrap_or_else(|| format!("{lead} usar una herramienta"))
+}
+
 /// La línea discreta de una llamada (AR-09b, P1): el icono de su app y lo que hizo, en español.
 /// Solo usa los argumentos que nombran el objeto (ruta, destinatario, red…), nunca el contenido;
-/// cada uno y la línea entera pasan por `sanitize_line`. Lo desconocido sale neutro.
+/// cada uno va entre «» y, como la línea entera, pasa por `sanitize_line`. Lo desconocido sale
+/// neutro. Si la llamada falló, se rechazó o no tiene resultado, no se dice en pasado.
 pub fn tool_line(tool: &ShownTool) -> (&'static str, String) {
+    let (icon, done) = done_line(tool);
+    (
+        icon,
+        dayana_common::sanitize_line(&with_outcome(done, tool.ok), 80),
+    )
+}
+
+/// La línea en pasado, como si hubiera salido bien.
+fn done_line(tool: &ShownTool) -> (&'static str, String) {
     use dayana_common::config::App;
-    // Un argumento del modelo: una línea, sin bidi ni controles y corto.
-    let arg = |v: &Option<String>| {
-        v.as_deref()
-            .map(|v| dayana_common::sanitize_line(v, 48))
-            .filter(|v| !v.trim().is_empty())
-    };
+    let arg = |v: &Option<String>| tool_arg(v.as_deref()).map(|v| format!("«{v}»"));
     // `base` y, si hay argumento, `with` con él en lugar de `{}`.
     let or = |v: &Option<String>, with: &str, base: &str| match arg(v) {
         Some(v) => with.replace("{}", &v),
         None => base.to_owned(),
     };
     let path = |with: &str, base: &str| or(&tool.path, with, base);
-    let name = |with: &str, base: &str| or(&tool.name_arg, with, base);
+    let name = |with: &str, base: &str| or(&tool.target_name, with, base);
     let action = tool.action.as_deref().unwrap_or("");
     let (app, text) = match (tool.name.as_str(), action) {
         ("run_command", _) => (Some(App::Terminal), Some("Ejecutó un comando".to_owned())),
@@ -377,7 +469,7 @@ pub fn tool_line(tool: &ShownTool) -> (&'static str, String) {
         }
         ("notes", a) => {
             let text = match a {
-                "add" => Some(or(&tool.title, "Guardó la nota «{}»", "Guardó una nota")),
+                "add" => Some(or(&tool.title, "Guardó la nota {}", "Guardó una nota")),
                 "list" => Some("Miró las notas".to_owned()),
                 "search" => Some(or(
                     &tool.query,
@@ -416,7 +508,14 @@ pub fn tool_line(tool: &ShownTool) -> (&'static str, String) {
                 "screenshot" => (Some(App::Screen), "Hizo una captura de pantalla".to_owned()),
                 "wallpaper" => (None, "Cambió el fondo de pantalla".to_owned()),
                 "open_path" => (None, path("Abrió {}", "Abrió una carpeta")),
-                "open_url" => (None, or(&tool.url, "Abrió {}", "Abrió una web")),
+                "open_url" => (
+                    None,
+                    or(
+                        &tool.url.as_deref().map(url_host),
+                        "Abrió {}",
+                        "Abrió una web",
+                    ),
+                ),
                 "web_search" => (
                     None,
                     or(&tool.query, "Buscó en la web: {}", "Buscó en la web"),
@@ -434,7 +533,14 @@ pub fn tool_line(tool: &ShownTool) -> (&'static str, String) {
                 "volume_down" => (None, "Bajó el volumen".to_owned()),
                 "volume_set" => (
                     None,
-                    or(&tool.value, "Puso el volumen al {} %", "Cambió el volumen"),
+                    match tool_arg(tool.value.as_deref()) {
+                        // Un número JSON real llega como «40.0».
+                        Some(v) => format!(
+                            "Puso el volumen al {} %",
+                            v.strip_suffix(".0").unwrap_or(&v)
+                        ),
+                        None => "Cambió el volumen".to_owned(),
+                    },
                 ),
                 "mute" => (None, "Silenció el sonido".to_owned()),
                 "mic_mute" => (None, "Silenció el micrófono".to_owned()),
@@ -476,10 +582,7 @@ pub fn tool_line(tool: &ShownTool) -> (&'static str, String) {
         Some(app) => format!("Usó {}", super::app_label(app)),
         None => "Usó una herramienta".to_owned(),
     });
-    (
-        app.map_or(GENERIC_ICON, app_icon),
-        dayana_common::sanitize_line(&text, 80),
-    )
+    (app.map_or(GENERIC_ICON, app_icon), text)
 }
 
 /// El icono de lo que no es de ninguna app.
@@ -512,6 +615,7 @@ mod tests {
         ShownTool {
             name: name.into(),
             action: Some(action.into()),
+            ok: Some(true),
             ..ShownTool::default()
         }
     }
@@ -527,14 +631,14 @@ mod tests {
             tool_line(&mail),
             (
                 "mail-unread-symbolic",
-                "Envió un correo a ana@x.es y 2 más".into()
+                "Envió un correo a «ana@x.es» y 2 más".into()
             )
         );
         let draft = ShownTool {
             to: Some("ana@x.es".into()),
             ..call("gmail", "draft")
         };
-        assert_eq!(tool_line(&draft).1, "Guardó un borrador para ana@x.es");
+        assert_eq!(tool_line(&draft).1, "Guardó un borrador para «ana@x.es»");
         assert_eq!(
             tool_line(&call("gmail", "reply")).1,
             "Respondió a un correo"
@@ -546,18 +650,18 @@ mod tests {
         };
         assert_eq!(
             tool_line(&trash),
-            (GENERIC_ICON, "Movió ~/a.txt a la papelera".into())
+            (GENERIC_ICON, "Movió «~/a.txt» a la papelera".into())
         );
         let read = ShownTool {
             path: Some("~/b.md".into()),
             ..call("fs", "read")
         };
-        assert_eq!(tool_line(&read).1, "Leyó ~/b.md");
+        assert_eq!(tool_line(&read).1, "Leyó «~/b.md»");
         let write = ShownTool {
             path: Some("~/c.md".into()),
             ..call("fs", "write")
         };
-        assert_eq!(tool_line(&write).1, "Escribió ~/c.md");
+        assert_eq!(tool_line(&write).1, "Escribió «~/c.md»");
         assert_eq!(
             tool_line(&call("calendar", "today")),
             (
@@ -572,7 +676,7 @@ mod tests {
         };
         assert_eq!(
             tool_line(&range).1,
-            "Miró los eventos del 2026-11-01 al 2026-11-02"
+            "Miró los eventos del «2026-11-01» al «2026-11-02»"
         );
         let up = ShownTool {
             path: Some("~/x.pdf".into()),
@@ -580,7 +684,7 @@ mod tests {
         };
         assert_eq!(
             tool_line(&up),
-            ("folder-remote-symbolic", "Subió ~/x.pdf a Drive".into())
+            ("folder-remote-symbolic", "Subió «~/x.pdf» a Drive".into())
         );
         let note = ShownTool {
             title: Some("Pan".into()),
@@ -592,6 +696,7 @@ mod tests {
         );
         let run = ShownTool {
             name: "run_command".into(),
+            ok: Some(true),
             ..ShownTool::default()
         };
         assert_eq!(
@@ -603,14 +708,14 @@ mod tests {
             ("audio-x-generic-symbolic", "Pausó la música".into())
         );
         let wifi = ShownTool {
-            name_arg: Some("Casa".into()),
+            target_name: Some("Casa".into()),
             ..call("system", "wifi_connect")
         };
         assert_eq!(
             tool_line(&wifi),
             (
                 "network-wireless-symbolic",
-                "Se conectó a la red Casa".into()
+                "Se conectó a la red «Casa»".into()
             )
         );
         let vol = ShownTool {
@@ -625,7 +730,7 @@ mod tests {
             folder: Some("dayana".into()),
             ..call("claude_code", "new")
         };
-        assert_eq!(tool_line(&cc).1, "Abrió Claude Code en dayana");
+        assert_eq!(tool_line(&cc).1, "Abrió Claude Code en «dayana»");
     }
 
     #[test]
@@ -641,6 +746,7 @@ mod tests {
     fn unknown_tools_and_actions_are_neutral() {
         let odd = ShownTool {
             name: "rm_everything".into(),
+            ok: Some(true),
             ..ShownTool::default()
         };
         assert_eq!(
@@ -660,14 +766,172 @@ mod tests {
             path: Some("a\u{202E}b\nc\u{0007}d".into()),
             ..call("fs", "read")
         };
-        assert_eq!(tool_line(&evil).1, "Leyó ab cd");
+        assert_eq!(tool_line(&evil).1, "Leyó «ab cd»");
         let long = ShownTool {
             path: Some("x".repeat(500)),
             ..call("fs", "read")
         };
         let line = tool_line(&long).1;
-        assert!(line.chars().count() <= 80, "{line}");
-        assert!(line.ends_with('…'));
+        // El argumento se corta a 48 (47 «x» y «…»), entre «»: «Leyó «» + 48 + «»».
+        assert_eq!(line, format!("Leyó «{}…»", "x".repeat(47)));
+        let blank = ShownTool {
+            path: Some("\n\r\n".into()),
+            ..call("fs", "read")
+        };
+        assert_eq!(tool_line(&blank).1, "Leyó un archivo");
+    }
+
+    #[test]
+    fn open_url_shows_only_scheme_and_host() {
+        let url = ShownTool {
+            url: Some("https://u:p@x.com/a?token=SECRETO".into()),
+            ..call("desktop", "open_url")
+        };
+        let line = tool_line(&url).1;
+        assert_eq!(line, "Abrió «https://x.com»");
+        assert!(!line.contains("SECRETO") && !line.contains("u:p"), "{line}");
+        assert_eq!(url_host("x.com/a#f"), "x.com");
+    }
+
+    #[test]
+    fn a_float_volume_shows_as_an_integer() {
+        let vol = ShownTool {
+            value: Some("40.0".into()),
+            ..call("system", "volume_set")
+        };
+        assert_eq!(tool_line(&vol).1, "Puso el volumen al 40 %");
+    }
+
+    #[test]
+    fn a_failed_or_denied_call_is_not_told_as_done_and_one_without_result_is_neutral() {
+        let mail = |ok| ShownTool {
+            to: Some("ana@x.es".into()),
+            ok,
+            ..call("gmail", "send")
+        };
+        assert_eq!(
+            tool_line(&mail(Some(true))).1,
+            "Envió un correo a «ana@x.es»"
+        );
+        assert_eq!(
+            tool_line(&mail(Some(false))).1,
+            "No llegó a enviar un correo a «ana@x.es»"
+        );
+        assert_eq!(
+            tool_line(&mail(None)).1,
+            "Pidió enviar un correo a «ana@x.es»"
+        );
+        let off = ShownTool {
+            ok: Some(false),
+            ..call("system", "poweroff")
+        };
+        assert_eq!(tool_line(&off).1, "No llegó a apagar el equipo");
+        let wifi = ShownTool {
+            ok: None,
+            ..call("system", "wifi_connect")
+        };
+        assert_eq!(tool_line(&wifi).1, "Pidió conectarse a una red Wi-Fi");
+    }
+
+    #[test]
+    fn every_line_has_its_infinitive() {
+        let actions: &[(&str, &[&str])] = &[
+            ("gmail", &["send", "draft", "reply", "read", "list", "x"]),
+            ("calendar", &["today", "range", "x"]),
+            (
+                "drive",
+                &[
+                    "list", "upload", "download", "rename", "move", "trash", "share",
+                ],
+            ),
+            (
+                "fs",
+                &[
+                    "search", "read", "list", "mkdir", "move", "copy", "write", "trash",
+                ],
+            ),
+            ("notes", &["add", "list", "search"]),
+            (
+                "claude_code",
+                &["new", "continue", "resume", "list_sessions"],
+            ),
+            (
+                "desktop",
+                &[
+                    "youtube",
+                    "media_play",
+                    "media_pause",
+                    "media_next",
+                    "media_prev",
+                    "media_status",
+                    "open_app",
+                    "close_app",
+                    "list_apps",
+                    "screenshot",
+                    "wallpaper",
+                    "open_path",
+                    "open_url",
+                    "web_search",
+                    "clipboard_read",
+                    "clipboard_write",
+                ],
+            ),
+            (
+                "system",
+                &[
+                    "volume_up",
+                    "volume_down",
+                    "volume_set",
+                    "mute",
+                    "mic_mute",
+                    "mic_unmute",
+                    "wifi_list",
+                    "wifi_connect",
+                    "wifi_on",
+                    "wifi_off",
+                    "bt_list",
+                    "bt_connect",
+                    "bt_disconnect",
+                    "lock",
+                    "suspend",
+                    "poweroff",
+                    "reboot",
+                    "logout",
+                    "process_list",
+                    "process_kill",
+                    "battery",
+                ],
+            ),
+            ("run_command", &[""]),
+        ];
+        for (name, list) in actions {
+            for a in *list {
+                let asked = ShownTool {
+                    ok: None,
+                    ..call(name, a)
+                };
+                let line = tool_line(&asked).1;
+                assert!(
+                    line.starts_with("Pidió ") && !line.contains("usar una herramienta"),
+                    "{name}.{a}: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_visible_cases() {
+        let t = |text: &str, skipped, calls: usize| ShownTurn {
+            role: ShownRole::Assistant,
+            at_local: String::new(),
+            text: text.into(),
+            calls: vec![call("fs", "read"); calls],
+            skipped,
+        };
+        assert!(bubble_visible(&t("hola", 0, 1)), "texto y llamada");
+        assert!(bubble_visible(&t("", 1, 1)), "algo omitido");
+        assert!(bubble_visible(&t("", 0, 0)), "turno vacío");
+        assert!(!bubble_visible(&t("", 0, 1)), "solo llamadas");
     }
 
     #[test]
@@ -680,7 +944,7 @@ mod tests {
         };
         assert!(tool_line(&note).1.chars().count() <= 80);
         let clip = ShownTool {
-            name_arg: Some("SECRETO".into()),
+            target_name: Some("SECRETO".into()),
             ..call("desktop", "clipboard_write")
         };
         assert_eq!(tool_line(&clip).1, "Copió texto al portapapeles");

@@ -56,7 +56,7 @@ macro_rules! part_value {
 macro_rules! tool_arg {
     ($path:literal) => {
         concat!(
-            "CASE WHEN p.type = 'object'
+            "CASE WHEN p.type = 'object' AND p.value ->> '$.type' = 'tool_call'
                        AND json_type(p.value, '$.data.args",
             $path,
             "') IN ('text', 'integer', 'real')
@@ -67,7 +67,25 @@ macro_rules! tool_arg {
     };
 }
 
-/// Las columnas 6 a 19: los argumentos que dicen qué hizo una llamada, en el orden de los campos
+/// Columna 19: si la llamada `p` acabó bien (`0`/`1` de `NOT is_error`), según el primer
+/// `tool_result` con su `call_id` en un turno `tool` posterior de la sesión, o NULL si no hay.
+/// shortcut: un `call_id` repetido más adelante en la sesión no se distingue (se toma el primer
+/// resultado tras la llamada); bastaría si los proveedores lo reusan, mirar el `seq` siguiente.
+macro_rules! tool_outcome {
+    () => {
+        "CASE WHEN p.type = 'object' AND p.value ->> '$.type' = 'tool_call' THEN
+             (SELECT NOT (r.value ->> '$.data.is_error')
+                FROM turns t2, json_each(t2.parts_json) r
+               WHERE t2.session_id = t.session_id AND t2.role = 'tool' AND t2.seq > t.seq
+                 AND r.type = 'object' AND r.value ->> '$.type' = 'tool_result'
+                 AND r.value ->> '$.data.call_id' = p.value ->> '$.data.call_id'
+                 AND json_type(r.value, '$.data.is_error') IN ('true', 'false')
+               ORDER BY t2.seq LIMIT 1)
+         END"
+    };
+}
+
+/// Las columnas 6 a 18: los argumentos que dicen qué hizo una llamada, en el orden de los campos
 /// de [`ShownTool`](super::ShownTool). Nunca `body`, `content` ni `command`.
 macro_rules! tool_args {
     () => {
@@ -97,9 +115,12 @@ macro_rules! tool_args {
             ", ",
             tool_arg!(".to[0]"),
             "),\n",
-            "CASE WHEN p.type = 'object' AND json_type(p.value, '$.data.args.to') = 'array'
+            "CASE WHEN p.type = 'object' AND p.value ->> '$.type' = 'tool_call'
+                       AND json_type(p.value, '$.data.args.to') = 'array'
                   THEN max(json_array_length(p.value, '$.data.args.to') - 1, 0) ELSE 0 END,\n",
-            tool_arg!(".value")
+            tool_arg!(".value"),
+            ",\n",
+            tool_outcome!()
         )
     };
 }
@@ -249,7 +270,6 @@ impl Db {
                     role,
                     at_local: r.get(2)?,
                     text: String::new(),
-                    tools: Vec::new(),
                     calls: Vec::new(),
                     skipped: 0,
                 });
@@ -303,14 +323,12 @@ impl Db {
                     turn.text.push_str(&part);
                 }
                 Some("tool") => {
-                    let name: String = r.get(4)?;
-                    turn.tools.push(name.clone());
                     turn.calls.push(ShownTool {
-                        name,
+                        name: r.get(4)?,
                         action: r.get(6)?,
                         path: r.get(7)?,
                         dest: r.get(8)?,
-                        name_arg: r.get(9)?,
+                        target_name: r.get(9)?,
                         query: r.get(10)?,
                         folder: r.get(11)?,
                         url: r.get(12)?,
@@ -320,6 +338,7 @@ impl Db {
                         to: r.get(16)?,
                         to_more: r.get(17)?,
                         value: r.get(18)?,
+                        ok: r.get(19)?,
                     });
                 }
                 Some(_) => turn.skipped += 1,

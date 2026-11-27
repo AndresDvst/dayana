@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use adw::prelude::*;
 use dayana_common::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
 use dayana_ui::{
-    BubbleSide, bubble_side, one_line, skipped_text, strip_unsafe, tool_line, turn_time,
+    BubbleSide, bubble_side, bubble_visible, one_line, skipped_text, strip_unsafe, tool_line,
+    turn_time,
 };
 
 use super::character::avatar;
@@ -103,7 +104,7 @@ pub fn placeholder(message: &str) -> gtk::Label {
 /// a la izquierda con su avatar quieto (una sola textura para todos).
 pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    if !turn.text.is_empty() || turn.skipped > 0 || turn.calls.is_empty() {
+    if bubble_visible(turn) {
         column.append(&bubble_row(turn));
     }
     for tool in &turn.calls {
