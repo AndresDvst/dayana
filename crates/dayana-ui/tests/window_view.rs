@@ -942,8 +942,8 @@ use dayana_common::config::{ProviderKind, SttChoice};
 use dayana_common::dbus_api::UNVERIFIED_CALLER;
 use dayana_common::fsutil::Written;
 use dayana_ui::{
-    can_add, can_remove, key_subtitle, move_down, move_up, provider_status, reload_outcome,
-    save_outcome, stt_warning,
+    add_tooltip, can_add, can_remove, key_subtitle, missing_model, move_down, move_up,
+    provider_status, reload_outcome, save_outcome, stt_warning,
 };
 use zbus::fdo;
 
@@ -1493,6 +1493,36 @@ fn provider_rows_are_limited_to_one_to_three() {
     assert!(!can_add(3) && !can_add(4));
     assert!(!can_remove(0) && !can_remove(1));
     assert!(can_remove(2) && can_remove(3));
+}
+
+#[test]
+fn add_tooltip_only_when_full() {
+    // AR-10d: el tooltip solo cuando «Añadir» está apagado.
+    for n in 0..3 {
+        assert_eq!(add_tooltip(n), None);
+    }
+    let full = Some("Como mucho 3 proveedores (uno principal y dos de respaldo)");
+    assert_eq!(add_tooltip(3), full);
+    assert_eq!(add_tooltip(4), full);
+}
+
+#[test]
+fn missing_model_points_to_row() {
+    // AR-20: la primera fila sin modelo (vacío o solo espacios), con su número para el usuario.
+    let text = |n: usize| {
+        format!(
+            "Escribe el modelo del proveedor {n} (por ejemplo, el id que da la página de modelos de NVIDIA)"
+        )
+    };
+    assert_eq!(missing_model(&["m1", "", ""]), Some((1, text(2))));
+    assert_eq!(missing_model(&["", "m2"]), Some((0, text(1))));
+    assert_eq!(missing_model(&["m1", "  "]), Some((1, text(2))));
+}
+
+#[test]
+fn missing_model_none_when_all_filled() {
+    assert_eq!(missing_model(&["m1", "m2", "m3"]), None);
+    assert_eq!(missing_model(&[]), None);
 }
 
 #[test]
