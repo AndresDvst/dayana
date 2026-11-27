@@ -303,6 +303,25 @@ fn el_peor_caso_que_parse_acepta_cabe_siempre_en_describe() {
 }
 
 #[test]
+fn el_aviso_de_a12_cuenta_para_el_tope_y_falla_cerrado() {
+    // 10 destinatarios distintos que no escribió el usuario: con sus avisos ya no cabe (SEC B3).
+    let todos: Vec<String> = (b'a'..b'k')
+        .map(|c| format!("{}{}", c as char, &address_of(254)[1..]))
+        .collect();
+    let (to, cc) = todos.split_at(5);
+    let args = send(json!(to), json!(cc), &"s".repeat(100), &"a".repeat(4096));
+    let action = parse(&args).expect("el máximo válido se acepta");
+    let risk = Risk::Confirm(Reason::External);
+    assert!(describe(&action, &risk, "").is_ok());
+    let untyped = crate::policy::recipients::unverified(&action, &[]);
+    assert_eq!(untyped.iter().count(), 10);
+    assert!(matches!(
+        crate::policy::approval::describe_for(&action, &risk, "", &untyped),
+        Err(crate::policy::approval::DescribeError::TooLong)
+    ));
+}
+
+#[test]
 fn todo_lo_que_parse_acepta_lo_puede_mostrar_describe() {
     for body in [
         "x".to_owned(),
