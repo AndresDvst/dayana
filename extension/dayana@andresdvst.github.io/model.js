@@ -304,7 +304,7 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
 // `heard_state` y `voice_hint_visible` de crates/dayana-ui/src/view/conversation.rs; ADR-47 §6).
 export const VOICE_HINT = 'Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»';
 // PN3 (ADR-60): la pista de desplazamiento. El mismo texto que crates/dayana-ui/src/view.rs (SCROLL_HINT).
-export const SCROLL_HINT = 'Desplázate hasta el final para poder aprobar';
+export const SCROLL_HINT = 'Hay más abajo: baja hasta el final para poder aprobar';
 const HEARS = ['idle', 'listening', 'thinking', 'approval', 'speaking'];
 
 // El último estado que dice algo de la voz: `thinking` y `approval` tapan a la voz en State y se
