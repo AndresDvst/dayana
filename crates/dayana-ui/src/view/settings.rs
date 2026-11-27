@@ -167,6 +167,23 @@ pub fn can_add(rows: usize) -> bool {
     rows < 3
 }
 
+/// El tooltip de «Añadir» cuando está apagado (AR-10d); encendido, ninguno.
+pub fn add_tooltip(rows: usize) -> Option<&'static str> {
+    (!can_add(rows)).then_some("Como mucho 3 proveedores (uno principal y dos de respaldo)")
+}
+
+/// La primera fila sin modelo y qué decir (AR-20): sin modelo, el proveedor no arranca.
+pub fn missing_model(models: &[&str]) -> Option<(usize, String)> {
+    let i = models.iter().position(|m| m.trim().is_empty())?;
+    Some((
+        i,
+        format!(
+            "Escribe el modelo del proveedor {} (por ejemplo, el id que da la página de modelos de NVIDIA)",
+            i + 1
+        ),
+    ))
+}
+
 /// «Quitar» mientras quede más de uno.
 pub fn can_remove(rows: usize) -> bool {
     rows > 1

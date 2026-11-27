@@ -7,8 +7,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_ui::{
-    can_add, can_remove, key_subtitle, kind_at, kind_edit, kind_labels, live_status, move_down,
-    move_row, move_up,
+    add_tooltip, can_add, can_remove, key_subtitle, kind_at, kind_edit, kind_labels, live_status,
+    move_down, move_row, move_up,
 };
 
 use super::{Settings, combo, entry, icon_button};
@@ -20,7 +20,7 @@ pub(super) struct Row {
     kind: adw::ComboRow,
     /// El tipo que tenía la fila antes del último cambio del desplegable (para `on_kind_changed`).
     shown: Cell<ProviderKind>,
-    model: adw::EntryRow,
+    pub(super) model: adw::EntryRow,
     images: adw::SwitchRow,
     project: adw::EntryRow,
     location: adw::EntryRow,
@@ -109,7 +109,10 @@ impl Settings {
         });
         row.kind.connect_selected_notify(move |_| changed());
         let changed = on(|this, _| this.refresh());
-        row.model.connect_changed(move |_| changed());
+        row.model.connect_changed(move |m| {
+            m.remove_css_class("error");
+            changed()
+        });
         let up = on(|this, row| this.shift(row, true));
         row.up.connect_clicked(move |_| up());
         let down = on(|this, row| this.shift(row, false));
@@ -170,6 +173,7 @@ impl Settings {
             row.remove.set_sensitive(can_remove(n));
         }
         self.add.set_sensitive(can_add(n));
+        self.add.set_tooltip_text(add_tooltip(n));
         drop(rows);
         self.refresh();
     }

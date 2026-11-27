@@ -112,8 +112,10 @@ impl Settings {
             .build();
         let (voice_group, stt, stt_note, piper) = voice::widgets();
         let (repos_group, add_repo) = alerts::widgets();
-        let message = text("", &[]);
+        // Junto a los botones (AR-10d): ocupa lo que sobra a su izquierda.
+        let message = text("", &["caption"]);
         message.set_wrap(true);
+        message.set_hexpand(true);
         let (actions, apply, save) = save_buttons();
         let account = accounts::Account::new();
         let (apps_group, app_switches, apps_warn) = apps::widgets(&account);
@@ -149,9 +151,9 @@ impl Settings {
                 .margin_bottom(6)
                 .build(),
         );
-        // Abajo y fija, fuera de las pestañas: el mensaje, Aplicar y Guardar valen para las 4.
+        // Abajo y fija, fuera de las pestañas: el mensaje a la izquierda y Aplicar y Guardar en la misma fila; valen para las 4.
         let bar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
+            .orientation(gtk::Orientation::Horizontal)
             .spacing(12)
             .margin_top(12)
             .margin_bottom(12)
@@ -440,6 +442,7 @@ fn save_buttons() -> (gtk::Box, gtk::Button, gtk::Button) {
         .build();
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.set_halign(gtk::Align::End);
+    row.set_valign(gtk::Align::Center);
     row.append(&apply);
     row.append(&save);
     (row, apply, save)

@@ -8,8 +8,8 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
     RELOAD_CONFIRM, SavePlan, SaveStep, alerts_merge, apply_voice_tab, apps_merge,
-    check_watch_repos, one_line, provider_label, reload_outcome, run_steps, save_outcome,
-    save_steps, strip_unsafe, with_notes as notes,
+    check_watch_repos, missing_model, one_line, provider_label, reload_outcome, run_steps,
+    save_outcome, save_steps, strip_unsafe, with_notes as notes,
 };
 use gtk::glib;
 
@@ -80,6 +80,12 @@ impl Settings {
             self.sections_read.get(),
         );
         let rows = self.rows.borrow().clone();
+        let models: Vec<String> = rows.iter().map(|r| r.model.text().to_string()).collect();
+        let models: Vec<&str> = models.iter().map(String::as_str).collect();
+        if let Some((i, why)) = missing_model(&models) {
+            rows[i].model.add_css_class("error");
+            return self.say(&why);
+        }
         let typed: Vec<(ProviderKind, String)> = rows
             .iter()
             .map(|r| (r.kind(), r.key.text().to_string()))
