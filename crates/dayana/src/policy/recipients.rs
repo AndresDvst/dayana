@@ -36,7 +36,16 @@ impl UnverifiedRecipients {
 }
 
 /// Puntuación que puede pegarse a una dirección en una frase y no es parte de ella.
-const EDGE: [char; 12] = ['.', ',', ';', ':', '!', '?', ')', '(', '"', '\'', '«', '»'];
+const EDGE: [char; 20] = [
+    '.', ',', ';', ':', '!', '?', ')', '(', '"', '\'', '«', '»', '<', '>', '[', ']', '“', '”', '‘',
+    '’',
+];
+
+/// Una palabra sin la puntuación de sus bordes ni un `mailto:` delante (ya en minúsculas).
+fn clean(w: &str) -> &str {
+    let w = w.trim_matches(EDGE);
+    w.strip_prefix("mailto:").unwrap_or(w).trim_matches(EDGE)
+}
 
 /// Los destinatarios de `action` que no están entre las direcciones que escribió el usuario en
 /// `turns`, comparadas por igualdad exacta (no por subcadena: `ana@x.com` no está en `juana@x.com`).
@@ -97,10 +106,13 @@ fn typed_addresses(turns: &[Turn]) -> HashSet<String> {
                 },
                 None => t.as_str(),
             };
+            // Lo normalizado y también lo escrito tal cual: pegar no debe quitar una dirección.
+            let norm = normalize(own);
+            let raw = own.to_ascii_lowercase();
             out.extend(
-                normalize(own)
-                    .split_whitespace()
-                    .map(|w| w.trim_matches(EDGE))
+                norm.split_whitespace()
+                    .chain(raw.split_whitespace())
+                    .map(clean)
                     .filter(|w| is_address(w))
                     .map(str::to_owned),
             );
@@ -110,24 +122,42 @@ fn typed_addresses(turns: &[Turn]) -> HashSet<String> {
 }
 
 /// Minúsculas ASCII y lo dictado junto: «arroba» → `@` y «punto» → `.` como palabras sueltas, sin
-/// espacio a sus lados, para que «Ana Arroba gmail Punto com» dé `ana@gmail.com`. Un `.` o una `@`
-/// escritos no se tocan: «luis. maria@x.com» siguen siendo dos palabras.
+/// espacio a sus lados, para que «Ana Arroba gmail Punto com» dé `ana@gmail.com`. Solo se pega un
+/// grupo con un «arroba» dictado: «a las cinco en punto juan@x.com» no da `en.juan@x.com`. Un `.` o
+/// una `@` escritos no se tocan: «luis. maria@x.com» siguen siendo dos palabras.
 fn normalize(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(lower.len());
-    let mut glue = true;
-    for w in lower.split_whitespace() {
-        let (word, dictated) = match w.trim_matches(EDGE) {
-            "arroba" => ("@", true),
-            "punto" => (".", true),
-            _ => (w, false),
-        };
-        if !glue && !dictated {
-            out.push(' ');
+    // Grupo en curso: (palabra tal cual, símbolo si es dictada).
+    let mut group: Vec<(&str, Option<&str>)> = Vec::new();
+    let flush = |group: &mut Vec<(&str, Option<&str>)>, out: &mut String| {
+        let glue = group.iter().any(|(_, d)| *d == Some("@"));
+        for (i, (w, d)) in group.drain(..).enumerate() {
+            if glue {
+                out.push_str(d.unwrap_or(w));
+            } else {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(w);
+            }
         }
-        out.push_str(word);
-        glue = dictated;
+        out.push(' ');
+    };
+    for w in lower.split_whitespace() {
+        let dictated = match w.trim_matches(EDGE) {
+            "arroba" => Some("@"),
+            "punto" => Some("."),
+            _ => None,
+        };
+        // Dos palabras no dictadas seguidas cierran el grupo.
+        let prev_plain = group.last().is_some_and(|(_, d)| d.is_none());
+        if dictated.is_none() && prev_plain {
+            flush(&mut group, &mut out);
+        }
+        group.push((w, dictated));
     }
+    flush(&mut group, &mut out);
     out
 }
 
@@ -287,6 +317,33 @@ mod tests {
     fn dictation_with_capitals_and_punctuation_is_joined() {
         assert!(check(&[user("Ana Arroba gmail Punto com")], "ana@gmail.com").is_empty());
         assert!(check(&[user("ana arroba. gmail punto, com.")], "ana@gmail.com").is_empty());
+    }
+
+    #[test]
+    fn a_written_address_after_en_punto_is_not_glued() {
+        let turns = [user("a las cinco en punto juan@x.com")];
+        assert!(check(&turns, "juan@x.com").is_empty());
+        assert_eq!(check(&turns, "en.juan@x.com"), ["en.juan@x.com"]);
+        let turns = [user("ana punto lopez arroba x punto com")];
+        assert!(check(&turns, "ana.lopez@x.com").is_empty());
+    }
+
+    #[test]
+    fn brackets_curly_quotes_and_mailto_are_not_part_of_the_address() {
+        for typed in [
+            "Ana López <ana@x.com>",
+            "[ana@x.com]",
+            "“ana@x.com”",
+            "‘ana@x.com’",
+            "mailto:ana@x.com",
+            "MAILTO:ana@x.com",
+        ] {
+            assert!(check(&[user(typed)], "ana@x.com").is_empty(), "{typed}");
+        }
+        assert_eq!(
+            check(&[user("mailto:ana@x.com.evil.org")], "ana@x.com"),
+            ["ana@x.com"]
+        );
     }
 
     #[test]

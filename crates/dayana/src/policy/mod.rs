@@ -159,7 +159,8 @@ pub enum Denied {
 }
 
 /// Recalcula el riesgo con `classify`: nadie le pasa uno, así que no puede recibir uno equivocado.
-/// Consume la decisión: una aprobación autoriza una sola vez.
+/// Consume la decisión: una aprobación autoriza una sola vez. Es pública por las pruebas de
+/// `crates/dayana/tests/`: en producción solo se llama a [`authorize_for`] desde `gate`.
 pub fn authorize(a: Action, env: &PolicyEnv, d: Option<Decision>) -> Result<Authorized, Denied> {
     authorize_for(a, env, d, &recipients::UnverifiedRecipients::none())
 }
