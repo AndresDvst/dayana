@@ -191,6 +191,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // Abrir lo que no es un dato conocido puede ejecutarlo o instalarlo (CC-11.6). `opens_as`
             // hace E/S síncrona como `on_path`: `turn::gate` llama a `classify` dentro de `blocking`.
             // shortcut: un `metadata` en un FUSE o NFS colgado bloquea ese hilo de `blocking` (no el runtime); el turno lo abandona al parar.
+            // shortcut: con Música, Gmail o Calendar apagadas, un `.mp3`, `.eml` o `.ics` abre igual el
+            // reproductor o el cliente por defecto (AR-11b no lo mira); cerrarlo cuando la G3 lo pida,
+            // negando por extensión o por el `.desktop` que resuelva `opens_as`.
             DesktopAction::OpenPath { path } => {
                 let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)

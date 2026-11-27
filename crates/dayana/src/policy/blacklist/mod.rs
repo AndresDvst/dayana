@@ -168,13 +168,29 @@ fn names_off_app(cmd: &str, env: &PolicyEnv) -> Option<&'static str> {
 }
 
 /// `open_app` con el nombre o el id `.desktop` de un programa de una app apagada (AR-11b): se mira
-/// cada trozo del nombre (`com.spotify.Client` → `spotify`), sin distinguir mayúsculas.
+/// cada trozo del nombre (`com.spotify.Client` → `spotify`), sin distinguir mayúsculas; también cada
+/// parte de un trozo con `-` (`spotify-launcher` → `spotify`) y sin sus cifras finales
+/// (`Rhythmbox3` → `rhythmbox`), y el último trozo de un id (`org.gnome.Calendar` → `gnome-calendar`).
 // shortcut: solo el texto pedido, no el `.desktop` que `pick` acabe eligiendo (un «thunder» parcial o
 // un nombre traducido pasan); si la G3 lo muestra, clasificar con la entrada ya resuelta.
 pub fn opens_off_app(name: &str, off: dayana_common::config::AppsOff) -> bool {
-    name.to_lowercase()
+    let name = name.to_lowercase();
+    let chunks: Vec<&str> = name
         .split(|c: char| !(c.is_alphanumeric() || c == '-'))
-        .any(|w| word_off(w, off))
+        .collect();
+    // `org.gnome.Calendar`: el par vendedor-programa da el binario (`gnome-calendar`).
+    let pairs = chunks.windows(2).map(|p| format!("{}-{}", p[0], p[1]));
+    let words = chunks
+        .iter()
+        .flat_map(|c| std::iter::once(*c).chain(c.split('-')))
+        .map(str::to_owned)
+        .chain(pairs);
+    words
+        .flat_map(|w| {
+            let bare = w.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+            [w, bare]
+        })
+        .any(|w| word_off(&w, off))
 }
 
 /// Motivo del `Deny` de un comando que puede cambiar la configuración de Dayana (ADR-43).

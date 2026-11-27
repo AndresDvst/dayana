@@ -7,9 +7,7 @@ fn ningun_programa_esta_en_dos_filas_de_la_tabla() {
     let mut seen = HashSet::new();
     for (_, names) in TABLE {
         for n in names.split_whitespace() {
-            // Correo y calendario a la vez (AR-11b).
-            let shared = ["thunderbird", "evolution"].contains(&n);
-            assert!(shared || seen.insert(n), "repetido: {n}");
+            assert!(seen.insert(n), "repetido: {n}");
         }
     }
 }
@@ -324,12 +322,18 @@ fn cada_app_con_programa_esta_en_la_tabla_y_ninguno_se_repite() {
         let en_tabla = PROGRAM_APPS.iter().any(|(a, _)| *a == app);
         assert_ne!(en_tabla, sin_programa.contains(&app), "{}", app.name());
     }
-    let mut seen = HashSet::new();
-    for (_, names) in PROGRAM_APPS {
+    // Correo y calendario a la vez (AR-11b): solo esos dos, una vez en Calendar y otra en Gmail.
+    let mut seen = std::collections::HashMap::<&str, Vec<App>>::new();
+    for (app, names) in PROGRAM_APPS {
         for n in names.split_whitespace() {
-            // Correo y calendario a la vez (AR-11b).
-            let shared = ["thunderbird", "evolution"].contains(&n);
-            assert!(shared || seen.insert(n), "repetido: {n}");
+            seen.entry(n).or_default().push(*app);
+        }
+    }
+    for (n, apps) in seen {
+        if ["thunderbird", "evolution"].contains(&n) {
+            assert_eq!(apps, [App::Calendar, App::Gmail], "{n}");
+        } else {
+            assert_eq!(apps.len(), 1, "repetido: {n}");
         }
     }
 }
@@ -389,4 +393,52 @@ fn open_app_de_una_app_apagada_se_niega_por_su_nombre() {
     ));
     assert!(super::opens_off_app("Evolution", off(App::Gmail)));
     assert!(!super::opens_off_app("thunderbird", off(App::Music)));
+    // Ids reales (G2 de AR-11b, ronda 1).
+    assert!(super::opens_off_app(
+        "org.gnome.Calendar",
+        off(App::Calendar)
+    ));
+    assert!(super::opens_off_app(
+        "org.gnome.Rhythmbox3",
+        off(App::Music)
+    ));
+    assert!(super::opens_off_app("spotify-launcher", off(App::Music)));
+    assert!(super::opens_off_app("spotify-qt", off(App::Music)));
+    for app in App::ALL {
+        assert!(!super::opens_off_app("org.mozilla.firefox", off(app)));
+        assert!(!super::opens_off_app("firefox", off(app)));
+    }
+}
+
+#[test]
+fn snap_run_se_niega_como_flatpak_run_y_el_resto_de_snap_sigue_como_gestor() {
+    let env = PolicyEnv::for_tests("/home/prueba", 4242);
+    let at = |c: &str| classify_command_in(c, &env, &[]);
+    assert_eq!(at("snap run spotify"), Risk::Deny(GUI));
+    assert_eq!(at("snap --debug run spotify"), Risk::Deny(GUI));
+    assert_eq!(at("snap install x"), Risk::Confirm(Reason::Install));
+    // Fuera de `run`, igual que otro gestor de paquetes.
+    assert_eq!(at("snap list --all"), at("apt list --all"));
+}
+
+#[test]
+fn los_programas_nuevos_de_ar11b_se_niegan_con_su_app_apagada() {
+    use dayana_common::config::App;
+    let casos = [
+        (
+            App::Music,
+            "cvlc mplayer ffplay cmus mocp ncmpcpp totem celluloid spotify-launcher",
+        ),
+        (App::Gmail, "geary claws-mail alpine ssmtp sendemail"),
+        (App::Calendar, "korganizer calcurse"),
+    ];
+    for (app, list) in casos {
+        for c in list.split_whitespace() {
+            assert_eq!(
+                classify_command_in(c, &env_off(app), &[]),
+                Risk::Deny(APP_OFF),
+                "{c}"
+            );
+        }
+    }
 }

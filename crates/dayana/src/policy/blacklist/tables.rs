@@ -87,7 +87,7 @@ pub(super) const TAR_RUNS: &str = "to-command use-compress-program checkpoint-ac
 pub(super) const POWER: &str = "shutdown poweroff reboot halt init telinit gnome-session-quit";
 /// Gestores de paquetes (F2.3): todo es `Install` salvo la lectura.
 pub(super) const INSTALL: &str =
-    "apt apt-get aptitude snap pip pip3 pipx pnpm yarn gem rustup gnome-extensions";
+    "apt apt-get aptitude pip pip3 pipx pnpm yarn gem rustup gnome-extensions";
 /// En `cargo`, `npm` y `uv`, lo que no instala ejecuta código del proyecto (F2.3); igual en `poetry`
 /// y `conda` (G2 de U06a, ronda 2).
 pub(super) const CODE_INSTALL: &str = "cargo npm uv poetry conda";
@@ -118,6 +118,8 @@ pub(super) enum Kind {
     CodeInstall,
     Dpkg,
     Flatpak,
+    /// `snap run` lanza un programa como `flatpak run` (G2 de AR-11b); el resto, como un gestor.
+    Snap,
     CopyMove,
     Ps,
     Jq,
@@ -166,6 +168,7 @@ pub(super) const TABLE: &[(Kind, &str)] = &[
     (Kind::CodeInstall, CODE_INSTALL),
     (Kind::Dpkg, "dpkg"),
     (Kind::Flatpak, "flatpak"),
+    (Kind::Snap, "snap"),
     (Kind::CopyMove, "cp mv"),
     (Kind::Ps, "ps"),
     (Kind::Jq, "jq"),
@@ -292,7 +295,8 @@ pub(super) fn bad_tilde(word: &str) -> bool {
 pub(super) const PROGRAM_APPS: &[(App, &str)] = &[
     (
         App::Music,
-        "playerctl mpc cmus-remote spotify mpv vlc rhythmbox audacious clementine strawberry lollypop",
+        "playerctl mpc cmus-remote spotify mpv vlc rhythmbox audacious clementine strawberry lollypop \
+         cvlc mplayer ffplay cmus mocp ncmpcpp totem celluloid spotify-launcher",
     ),
     (App::Apps, "gtk-launch"),
     (
@@ -307,18 +311,24 @@ pub(super) const PROGRAM_APPS: &[(App, &str)] = &[
     // Thunderbird y Evolution son correo y calendario: están en las dos y basta con una apagada.
     (
         App::Calendar,
-        "gcalcli khal gnome-calendar thunderbird evolution",
+        "gcalcli khal gnome-calendar thunderbird evolution korganizer calcurse",
     ),
     (App::Github, "gh"),
     (App::Gitlab, "glab"),
     (
         App::Gmail,
-        "mutt neomutt msmtp mailx sendmail mail s-nail swaks xdg-email thunderbird evolution",
+        "mutt neomutt msmtp mailx sendmail mail s-nail swaks xdg-email thunderbird evolution \
+         geary claws-mail alpine ssmtp sendemail",
     ),
     (App::Drive, "rclone gdrive"),
 ];
 
 /// Envoltorios que ejecutan el programa que les sigue tras sus opciones; `program_app` mira a través.
+// shortcut: `ionice -c 2`, `chrt -r 10`, `taskset 0x3`, `systemd-run --unit x` y `flatpak-spawn
+// --host` llevan valores que no son cifras o un nombre por delante (`taskset -c 0 mpv` sí, `chrt -r 10
+// mpv` también, pero `systemd-run -p X=y`, `ionice -c idle` o `taskset f mpv` no): saltarlos a ciegas
+// podría tomar un valor por el programa; siguen en Confirm/UNV por `RUNNERS`/`LAUNCHERS` (R-66). Si la
+// G3 los ve, añadir un salto de opciones con valor por envoltorio.
 const APP_WRAPPERS: &str = "env nohup timeout nice command exec time setsid stdbuf";
 
 /// ¿Es `word` (por su `base`, `/usr/bin/gh` → `gh`) programa de alguna app de la tabla?
