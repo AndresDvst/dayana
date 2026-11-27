@@ -335,6 +335,9 @@ La tarjeta de aprobación de la isla enseña el detalle entero, con scroll, y Ap
 
 1. **C4:** en Looking Glass (`Alt+F2`, `lg`), `new St.ScrollView().vadjustment` debe dar un `St.Adjustment` con `value`, `page_size` y `upper`, y `new St.ScrollView().set_child` debe existir. Anota lo que devolvió Looking Glass.
 2. La isla arranca sin errores: `journalctl --user -b | grep -i dayana` tras `gnome-extensions disable/enable dayana@andresdvst.github.io` ×10.
+   - Comprueba en journalctl que no sale «no se pudo activar la isla». En la G3 del 2026-11-27 salió «Object is of type St.Label - cannot convert to StScrollable»; se arregló en ISLA48.
+   - `gnome-extensions info dayana@andresdvst.github.io` debe decir `State: ACTIVE`. Desde ISLA48, si la isla falla al activarse, sale `ERROR` en vez de un ACTIVE sin isla.
+   - En el paso 3, el texto del detalle largo se envuelve dentro de la tarjeta, sin cortarse por la derecha. Esto vale para el MEDIO de SEC en ISLA48.
 3. Pide un `fs write` con un diff de 100 líneas. Aprobar debe estar apagado con «Desplázate hasta el final para poder aprobar». Baja con la rueda, con ↓ y con Fin: se activa. Sube otra vez: se apaga. Los botones no deben moverse. Una aprobación nueva debe volver arriba.
 4. Pide una orden con un detalle de una línea. Aprobar debe activarse solo al pasar el segundo, sin desplazar. Repite la misma orden dos veces seguidas: se debe activar las dos veces.
 5. Pliega la isla y espera a que llegue una aprobación. Al desplegarla, Aprobar debe activarse.
