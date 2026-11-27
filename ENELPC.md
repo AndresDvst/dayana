@@ -599,6 +599,18 @@ Comprobar que `4986e44` está en `main` y que el demonio y la ventana están rei
 
 Anota en AR-09b: ✅ o ❌ en cada paso.
 
+## AR-10b · Títulos de página
+
+Comprobar que `fdcf31b` está en `main` y que el demonio y la ventana están reiniciados.
+
+1. Las 6 páginas muestran un solo título grande y ninguna lo tiene en la cabecera.
+2. En Conversación, la primera burbuja se ve entera bajo «Nueva conversación / Detener».
+3. Hacer una captura de cada página.
+4. ¿El margen del título casa con el del contenido? Anotar si desentona.
+5. Anotar qué anuncia Orca al cambiar de página.
+
+Anota en AR-10b: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.

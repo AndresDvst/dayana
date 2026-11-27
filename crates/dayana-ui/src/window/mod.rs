@@ -384,7 +384,7 @@ fn shell(conversation: &Conversation, pages: Pages, db: Option<PathBuf>) -> Shel
     conversation.root.set_vexpand(true);
     talk.append(&conversation.root);
     let stack = gtk::Stack::new();
-    for (name, _) in PAGES {
+    for (name, title) in PAGES {
         let page: gtk::Widget = match name {
             "conversation" => talk.clone().upcast(),
             "history" => history.root.clone().upcast(),
@@ -392,6 +392,20 @@ fn shell(conversation: &Conversation, pages: Pages, db: Option<PathBuf>) -> Shel
             "alerts" => alerts.root.clone().upcast(),
             "log" => actions.root.clone().upcast(),
             _ => settings.root.clone().upcast(),
+        };
+        // Conversación trae su título en la fila de botones; el resto lo recibe aquí (AR-10b).
+        let page = if name == "conversation" {
+            page
+        } else {
+            let heading = text(title, &["title-1"]);
+            heading.set_margin_top(28);
+            heading.set_margin_start(32);
+            heading.set_margin_end(32);
+            let framed = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            framed.append(&heading);
+            page.set_vexpand(true);
+            framed.append(&page);
+            framed.upcast()
         };
         stack.add_named(&page, Some(name));
     }
@@ -402,7 +416,7 @@ fn shell(conversation: &Conversation, pages: Pages, db: Option<PathBuf>) -> Shel
         .revealed(false)
         .build();
     let body = adw::ToolbarView::new();
-    body.add_top_bar(&adw::HeaderBar::new());
+    body.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
     body.add_top_bar(&banner);
     body.set_content(Some(&stack));
     let content = adw::NavigationPage::builder()
@@ -547,7 +561,7 @@ fn sidebar() -> Sidebar {
     column.append(&head);
     column.append(&list);
     let side = adw::ToolbarView::new();
-    side.add_top_bar(&adw::HeaderBar::new());
+    side.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
     side.set_content(Some(&column));
     side.add_bottom_bar(&foot);
     let page = adw::NavigationPage::builder()
