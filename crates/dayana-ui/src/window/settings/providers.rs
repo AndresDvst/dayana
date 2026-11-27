@@ -8,6 +8,7 @@ use adw::prelude::*;
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_ui::{
     can_add, can_remove, key_subtitle, kind_edit, live_status, move_down, move_row, move_up,
+    provider_label,
 };
 
 use super::{Settings, combo, entry, icon_button};
@@ -214,7 +215,8 @@ fn row_widgets(p: &ProviderConfig) -> Row {
         .unwrap_or(0);
     let kind = combo(
         "Tipo",
-        &ProviderKind::ALL.map(ProviderKind::name),
+        // Se enseña el nombre visible; lo que se guarda sale del índice (`Row::kind`), no del texto.
+        &ProviderKind::ALL.map(|k| provider_label(k.name())),
         kind_index,
     );
     let model = entry("Modelo", &p.model);

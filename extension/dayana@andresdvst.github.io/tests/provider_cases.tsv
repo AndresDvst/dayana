@@ -4,12 +4,16 @@
 # \uXXXX en las filas es un escape (para no esconder invisibles en el archivo). Un esperado vacío se escribe "".
 null	""
 []	Sin proveedores
-vertex|gemini-2.5-flash|ok;aistudio|g|ok	Usando vertex
-nvidia|minimax|enfriando (5 min);vertex|gemini-2.5-flash|ok	Usando vertex
-nvidia|minimax|enfriando (5 min);vertex|m|sin clave	nvidia: enfriando (5 min)
-nvidia|m|ok (lento);vertex|g|ok	Usando vertex
-nvidia|m|ok (lento)	nvidia: ok (lento)
+vertex|gemini-2.5-flash|ok;aistudio|g|ok	Usando Vertex AI
+nvidia|minimax|enfriando (5 min);vertex|gemini-2.5-flash|ok	Usando Vertex AI
+nvidia|minimax|enfriando (5 min);vertex|m|sin clave	NVIDIA: enfriando (5 min)
+nvidia|m|ok (lento);vertex|g|ok	Usando Vertex AI
+nvidia|m|ok (lento)	NVIDIA: ok (lento)
 nv\u000Aidia|m|enfriando\u000A(5 min)	nv idia: enfriando (5 min)
 pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp|m|ok	Usando ppppppppppppppppppppppppppppppppppppppp…
 a\u202Eb|m|ok	Usando a b
 a\u200Bb|m|ok	Usando a b
+aistudio|g|ok	Usando Google AI Studio
+nvidia|m|ok	Usando NVIDIA
+openrouter|m|sin clave	OpenRouter: sin clave
+raro|m|ok	Usando raro

@@ -2071,8 +2071,8 @@ mod mb17a {
     use dayana_common::dbus_api::WireState;
     use dayana_ui::{
         BadColor, LOOP_CLASS, STATE_COLORS, character_classes, character_layers, compose_layers,
-        loads_custom_css, mute_label, provider_line, sidebar_pages, state_color, state_view,
-        tint_svg,
+        loads_custom_css, model_label, mute_label, provider_label, provider_line, sidebar_pages,
+        state_color, state_view, tint_svg,
     };
     use std::path::PathBuf;
 
@@ -2119,7 +2119,7 @@ mod mb17a {
         ];
         assert_eq!(
             provider_line(Some(&rows)),
-            "Usando vertex · gemini-2.5-flash"
+            "Usando Vertex AI · gemini-2.5-flash"
         );
     }
 
@@ -2129,7 +2129,7 @@ mod mb17a {
             row("nvidia", "minimax", "enfriando (5 min)"),
             row("vertex", "m", "sin clave"),
         ];
-        assert_eq!(provider_line(Some(&rows)), "nvidia: enfriando (5 min)");
+        assert_eq!(provider_line(Some(&rows)), "NVIDIA: enfriando (5 min)");
     }
 
     #[test]
@@ -2141,19 +2141,19 @@ mod mb17a {
     #[test]
     fn provider_line_without_model_has_no_dangling_separator() {
         let rows = [row("vertex", "", "ok")];
-        assert_eq!(provider_line(Some(&rows)), "Usando vertex");
+        assert_eq!(provider_line(Some(&rows)), "Usando Vertex AI");
     }
 
     #[test]
     fn provider_line_trims_a_long_model_to_40_chars_with_ellipsis() {
         let rows = [row("vertex", &"m".repeat(100), "ok")];
-        let expected = format!("Usando vertex · {}…", "m".repeat(39));
+        let expected = format!("Usando Vertex AI · {}…", "m".repeat(39));
         assert_eq!(provider_line(Some(&rows)), expected);
         // Justo en el límite no se recorta.
         let rows = [row("vertex", &"m".repeat(40), "ok")];
         assert_eq!(
             provider_line(Some(&rows)),
-            format!("Usando vertex · {}", "m".repeat(40))
+            format!("Usando Vertex AI · {}", "m".repeat(40))
         );
     }
 
@@ -2161,7 +2161,7 @@ mod mb17a {
     fn provider_line_counts_chars_not_bytes() {
         // 41 emojis de 4 bytes: se recortan por caracteres, sin partir ninguno.
         let rows = [row("vertex", &"😀".repeat(41), "ok")];
-        let expected = format!("Usando vertex · {}…", "😀".repeat(39));
+        let expected = format!("Usando Vertex AI · {}…", "😀".repeat(39));
         assert_eq!(provider_line(Some(&rows)), expected);
     }
 
@@ -2177,6 +2177,63 @@ mod mb17a {
             );
         }
         assert!(line.starts_with("Usando ver"), "{line:?}");
+    }
+
+    // ---------- AR-10a: nombres visibles ----------
+
+    #[test]
+    fn provider_label_maps_all_seven_kinds() {
+        use dayana_common::config::ProviderKind;
+        let want = [
+            (ProviderKind::Nvidia, "NVIDIA"),
+            (ProviderKind::OpenRouter, "OpenRouter"),
+            (ProviderKind::AiStudio, "Google AI Studio"),
+            (ProviderKind::Vertex, "Vertex AI"),
+            (ProviderKind::OpenAi, "OpenAI"),
+            (ProviderKind::Anthropic, "Anthropic"),
+            (ProviderKind::Groq, "Groq"),
+        ];
+        for k in ProviderKind::ALL {
+            let (_, label) = want
+                .iter()
+                .find(|(w, _)| *w == k)
+                .copied()
+                .unwrap_or((k, "FALTA"));
+            assert_eq!(provider_label(k.name()), label, "{k:?}");
+        }
+        // El demonio dice «aistudio» en el bus.
+        assert_eq!(provider_label("aistudio"), "Google AI Studio");
+    }
+
+    #[test]
+    fn provider_label_unknown_passthrough() {
+        assert_eq!(provider_label("otro"), "otro");
+        assert_eq!(provider_label(""), "");
+    }
+
+    #[test]
+    fn model_label_known_and_unknown() {
+        assert_eq!(
+            model_label("deepseek-ai/deepseek-v4.1-flash-maas"),
+            "DeepSeek V4.1 Flash"
+        );
+        assert_eq!(
+            model_label("nvidia/nemotron-3.5-lightning-30b-a3b"),
+            "Nemotron 3.5 Lightning"
+        );
+        assert_eq!(model_label("gemini-3.6-flash"), "Gemini 3.6 Flash");
+        assert_eq!(model_label("a/b/raro-1"), "raro-1");
+        assert_eq!(model_label("sin-barra"), "sin-barra");
+        assert_eq!(model_label(""), "");
+    }
+
+    #[test]
+    fn provider_line_uses_both_labels() {
+        let rows = [row("vertex", "deepseek-ai/deepseek-v4.1-flash-maas", "ok")];
+        assert_eq!(
+            provider_line(Some(&rows)),
+            "Usando Vertex AI · DeepSeek V4.1 Flash"
+        );
     }
 
     // ---------- etiqueta de Silenciar según el estado ----------

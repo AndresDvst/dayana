@@ -73,6 +73,32 @@ fn field(text: &str) -> String {
     )
 }
 
+/// El nombre visible de un proveedor (`ProviderKind::name` o lo que diga el bus); uno que no se
+/// conoce sale tal cual. La misma tabla que `PROVIDER_LABELS` de `model.js`.
+pub fn provider_label(name: &str) -> &str {
+    match name {
+        "nvidia" => "NVIDIA",
+        "openrouter" => "OpenRouter",
+        "ai_studio" | "aistudio" => "Google AI Studio",
+        "vertex" => "Vertex AI",
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "groq" => "Groq",
+        other => other,
+    }
+}
+
+/// El nombre bonito de un modelo; uno que no se conoce sale con lo que va tras la última `/`.
+pub fn model_label(id: &str) -> String {
+    // shortcut: tabla de modelos en uso; añadir uno cuando se cambie de modelo
+    match id {
+        "deepseek-ai/deepseek-v4.1-flash-maas" => "DeepSeek V4.1 Flash".to_owned(),
+        "nvidia/nemotron-3.5-lightning-30b-a3b" => "Nemotron 3.5 Lightning".to_owned(),
+        "gemini-3.6-flash" => "Gemini 3.6 Flash".to_owned(),
+        other => other.rsplit('/').next().unwrap_or(other).to_owned(),
+    }
+}
+
 /// El pie de la barra lateral: la regla de `providerText` de la isla, más « · <modelo>». `None`
 /// es «aún sin leer» (nada que mostrar).
 pub fn provider_line(rows: Option<&[(String, String, String)]>) -> String {
@@ -81,7 +107,13 @@ pub fn provider_line(rows: Option<&[(String, String, String)]>) -> String {
     };
     let rows: Vec<[String; 3]> = rows
         .iter()
-        .map(|(p, m, s)| [field(p), field(m), field(s)])
+        .map(|(p, m, s)| {
+            [
+                provider_label(&field(p)).to_owned(),
+                field(&model_label(m)),
+                field(s),
+            ]
+        })
         .collect();
     if let Some([provider, model, _]) = rows.iter().find(|[_, _, s]| s == "ok") {
         return if model.trim().is_empty() {
