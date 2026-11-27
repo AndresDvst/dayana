@@ -489,6 +489,31 @@ Comprobar que `3f7fc76` está en `main` y que el demonio está reiniciado.
 
 Anota en AR-13: ✅ o ❌ en cada paso y el texto exacto del aviso.
 
+## AR-09a · Horas
+
+Comprobar que `7026698` está en `main` y que la ventana está reiniciada.
+
+1. Envía un mensaje: sale con «Tú · HH:MM» y coincide con el reloj.
+2. Un turno de un día anterior sale como «dd/mm HH:MM».
+3. Historial y Registro muestran la hora sin desfase.
+4. Abre una conversación antigua (de la fase 1): se ve bien, sin 5 h de diferencia.
+5. Si se puede, prueba cerca de medianoche.
+
+Anota en AR-09a: ✅ o ❌ en cada paso.
+
+## AR-15v · Sensibilidad
+
+Comprobar que `6e3264f` está en `main`.
+
+1. Sin `wake_threshold` en `config.toml`: se ve 0,45 y no hay nota.
+2. Guardar sin tocar el control no escribe nada.
+3. En 0,34 sale la nota y en 0,35 no.
+4. 0,30 guarda `wake_threshold = 0.7` y 0,60 guarda 0.4.
+5. Con `wake_threshold = 0.8`, al abrir se ve 0,20 y la nota ya aparece.
+6. Más sensibilidad tiene que oírte más.
+
+Anota en AR-15v: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07, AR-08 y AR-13. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a y AR-15v. Sin claves.
