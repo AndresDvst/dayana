@@ -8,10 +8,11 @@ use tokio::sync::watch;
 
 use crate::daemon::TurnState;
 use crate::exec::CommandRunner;
-use crate::policy::approval::{ApprovalId, Decision, DescribeError, describe};
+use crate::policy::approval::{ApprovalId, Decision, DescribeError, describe_for};
 use crate::policy::caller::{SudoLaunchError, SudoRequest, SudoWindowGuard, sudo_window_launch};
+use crate::policy::recipients::{self, UnverifiedRecipients};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
-use crate::policy::{Authorized, Denied, authorize};
+use crate::policy::{Authorized, Denied, authorize_for};
 use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
 use crate::tools::{
@@ -28,7 +29,12 @@ use super::{
 enum Checked {
     Decided(Result<Authorized, Denied>),
     /// Con lo que verá la ventana si es un `sudo`, y solo entonces.
-    Ask(Action, PolicyEnv, Option<Box<SudoRequest>>),
+    Ask(
+        Action,
+        PolicyEnv,
+        Option<Box<SudoRequest>>,
+        UnverifiedRecipients,
+    ),
     /// `prepare` la rechazó.
     Unprepared(PrepareError),
     /// Un `sudo` que no pasa la validación de F2-U11: el texto para el modelo.
@@ -43,6 +49,7 @@ pub(super) async fn gate<R: CommandRunner>(
     ctx: &TurnCtx<'_, R>,
     action: Action,
     env: PolicyEnv,
+    untyped: UnverifiedRecipients,
 ) -> Gate {
     let check = move || {
         // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
@@ -52,7 +59,7 @@ pub(super) async fn gate<R: CommandRunner>(
             // No se clasificó nada: lo que había era un nombre sin resolver, que `classify` niega.
             Err(e) => return (Risk::Deny(UNRESOLVED_FOLDER), Checked::Unprepared(e)),
         };
-        let risk = classify(&action, &env);
+        let risk = recipients::raise(classify(&action, &env), &action, &untyped);
         // Después de `classify`: lo prohibido no se lee ni para el diff (F2-U10).
         let action = match risk {
             Risk::Deny(_) => action,
@@ -65,13 +72,15 @@ pub(super) async fn gate<R: CommandRunner>(
             // Se valida antes de preguntar: lo que no se podría ejecutar no se le enseña al usuario.
             Risk::Confirm(Reason::Sudo) => match &action {
                 Action::Command(c) => match command::sudo_request(&c.command, &c.why, &env) {
-                    Ok(request) => Checked::Ask(action, env, Some(Box::new(request))),
+                    Ok(request) => Checked::Ask(action, env, Some(Box::new(request)), untyped),
                     Err(text) => Checked::BadSudo(text),
                 },
                 _ => Checked::BadSudo("solo un comando puede pedir sudo; no se ejecutó".into()),
             },
-            Risk::Confirm(_) => Checked::Ask(action, env, None),
-            Risk::Allow | Risk::Deny(_) => Checked::Decided(authorize(action, &env, None)),
+            Risk::Confirm(_) => Checked::Ask(action, env, None, untyped),
+            Risk::Allow | Risk::Deny(_) => {
+                Checked::Decided(authorize_for(action, &env, None, &untyped))
+            }
         };
         (risk, checked)
     };
@@ -91,7 +100,7 @@ pub(super) async fn gate<R: CommandRunner>(
                 entry,
             )
         }
-        Ok((risk, Checked::Ask(action, env, sudo))) => {
+        Ok((risk, Checked::Ask(action, env, sudo, untyped))) => {
             // Lo de Drive con `id` se pregunta con el archivo a la vista: nombre, tipo, tamaño y
             // dueño, leídos de la red antes de preguntar (MC-04), y la carpeta destino de `move` y
             // `upload` (MC-07); una respuesta de Gmail, con el destinatario y el asunto del original
@@ -109,7 +118,7 @@ pub(super) async fn gate<R: CommandRunner>(
                 Err(_) if ctx.cancel.is_cancelled() => return cancelled_unchecked(),
                 Err(e) => return unprepared(e, risk),
             };
-            approve(ctx, action, env, risk, sudo).await
+            approve(ctx, action, env, risk, sudo, untyped).await
         }
         Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
         Ok((risk, Checked::BadSudo(text))) => {
@@ -210,19 +219,20 @@ async fn approve<R: CommandRunner>(
     env: PolicyEnv,
     shown: Risk,
     sudo: Option<Box<SudoRequest>>,
+    untyped: UnverifiedRecipients,
 ) -> Gate {
     let why = match &action {
         Action::Command(c) => c.why.as_str(),
         _ => "",
     };
-    let text = match describe(&action, &shown, why) {
+    let text = match describe_for(&action, &shown, why, &untyped) {
         Ok(text) => text,
         // Lo que no cabe entero en la ventana no se pregunta: el usuario no lo vería todo.
         Err(DescribeError::TooLong) => {
             let out = tools::done(
                 Outcome::NotExecuted,
-                "la acción no cabe en la ventana de aprobación; no se ejecutó; divídela en partes \
-                 más pequeñas",
+                "la acción no cabe en la ventana de aprobación (demasiados destinatarios o un texto \
+                 demasiado largo); no se ejecutó; divídela en partes más pequeñas",
             );
             // No se le preguntó: nadie vio la ventana para cancelarla.
             let entry = Entry {
@@ -306,7 +316,7 @@ async fn approve<R: CommandRunner>(
         Decision::Expired => Some(Denied::Expired),
         Decision::Cancelled => Some(Denied::Cancelled),
     };
-    let check = move || authorize(action, &env, Some(decision));
+    let check = move || authorize_for(action, &env, Some(decision), &untyped);
     match tools::blocking(check, ctx.cancel, Duration::ZERO).await {
         Ok(Ok(a)) if a.risk() == shown => match shown_sudo {
             Some(request) => Gate::RunSudo(a, request),
