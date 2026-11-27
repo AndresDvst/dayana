@@ -235,6 +235,7 @@ fn los_prompts_no_dejan_al_modelo_afirmar_su_identidad_ni_inventar() {
 fn el_presupuesto_de_tokens_cabe_en_2000() {
     let json = serde_json::to_string(&specs()).expect("serializa");
     let total = estimate_tokens(SYSTEM_TEXT) + estimate_tokens(&json);
+    // AR-04b (2026-11-26): 1198 estimados, 1877 con margen y notas (1889 en la voz); antes 1811/1822.
     // Medido el 2026-11-15 (M13): 939 estimados, 1540 con margen y notas (1552 en la voz). Antes,
     // el 2026-11-09: ~842 (40 del prompt + 802 de herramientas). chars/4 se queda corto
     // con JSON (comillas, llaves y nombres cortos dan más tokens), así que se exige un 30 % de margen.
@@ -2046,4 +2047,21 @@ fn shown_keys_in_missing_error_are_sanitized_and_capped() {
     assert!(msg.contains('\u{FFFD}'), "{msg}");
     assert!(!msg.contains(&"k".repeat(40)), "{msg}");
     assert!(msg.contains(&format!("{}…", "k".repeat(39))), "{msg}");
+}
+
+// AR-04b: las propiedades que DeepSeek confundía llevan una pista breve.
+#[test]
+fn ambiguous_props_have_a_description() {
+    for (tool, prop) in [
+        ("fs", "query"),
+        ("fs", "content"),
+        ("notes", "title"),
+        ("notes", "body"),
+        ("gmail", "subject"),
+        ("gmail", "to"),
+    ] {
+        let s = find_spec(tool);
+        let d = props(&s)[prop]["description"].as_str().unwrap_or("");
+        assert!(!d.is_empty(), "{tool}.{prop} sin description");
+    }
 }
