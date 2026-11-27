@@ -1816,3 +1816,22 @@ fn an_assistant_turn_with_an_attach_frame_is_shown_as_it_is() {
     assert_eq!(turns[0].role, ShownRole::Assistant);
     assert_eq!(turns[0].text, fake);
 }
+
+#[test]
+fn conversation_rows_keep_stored_local_time() {
+    // AR-09a: `created_at` ya es hora local (`Db::local_now`); volver a pasarla a local la
+    // desplazaba (UTC−5 en el PC) y le añadía segundos.
+    let (_dir, db) = open_tmp();
+    let sid = session(&db);
+    db.insert_turn(
+        sid,
+        0,
+        "user",
+        r#"[{"type":"text","data":"hola"}]"#,
+        None,
+        "2026-11-17 16:03",
+    )
+    .unwrap();
+    let shown = db.conversation_turns(sid).unwrap();
+    assert_eq!(shown[0].at_local, "2026-11-17 16:03");
+}

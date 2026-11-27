@@ -340,3 +340,76 @@ mod tests {
         assert_eq!(heard_state(Some(Idle), None), None);
     }
 }
+
+#[cfg(test)]
+mod turn_time_tests {
+    use super::turn_time;
+
+    #[test]
+    fn turn_time_today_shows_only_hhmm() {
+        assert_eq!(turn_time("2026-11-17 16:03", "2026-11-17"), "16:03");
+    }
+
+    #[test]
+    fn turn_time_other_day_shows_date() {
+        assert_eq!(turn_time("2026-11-16 16:03", "2026-11-17"), "16/11 16:03");
+    }
+
+    #[test]
+    fn turn_time_drops_seconds() {
+        assert_eq!(turn_time("2026-11-17 16:03:59", "2026-11-17"), "16:03");
+        assert_eq!(
+            turn_time("2026-11-16 16:03:59", "2026-11-17"),
+            "16/11 16:03"
+        );
+    }
+
+    #[test]
+    fn turn_time_malformed_is_passed_through() {
+        assert_eq!(turn_time("ayer", "2026-11-17"), "ayer");
+        assert_eq!(
+            turn_time("2026-11-17T16:03", "2026-11-17"),
+            "2026-11-17T16:03"
+        );
+        assert_eq!(turn_time("", "2026-11-17"), "");
+        // casi válida pero corta: sale tal cual
+        assert_eq!(
+            turn_time("2026-11-17 16:0", "2026-11-17"),
+            "2026-11-17 16:0"
+        );
+    }
+
+    #[test]
+    fn turn_time_non_ascii_in_the_first_16_bytes_does_not_panic() {
+        // la ñ ocupa los bytes 15-16: sin `is_ascii`, cortar en 16 partiría el carácter
+        assert_eq!(
+            turn_time("2026-11-17 16:0ñ", "2026-11-17"),
+            "2026-11-17 16:0ñ"
+        );
+        assert_eq!(
+            turn_time("2026-11-1ñ 16:03", "2026-11-17"),
+            "2026-11-1ñ 16:03"
+        );
+    }
+}
+
+/// Hora corta de un turno (AR-09a): `HH:MM` si es de `today` (`AAAA-MM-DD`) y `DD/MM HH:MM` si
+/// no; sin segundos. Lo que no tenga la forma `AAAA-MM-DD HH:MM[...]` sale tal cual.
+pub fn turn_time(at_local: &str, today: &str) -> String {
+    let b = at_local.as_bytes();
+    let shaped = b.len() >= 16
+        && b[..16].is_ascii()
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':';
+    if !shaped {
+        return at_local.to_owned();
+    }
+    let (day, hhmm) = (&at_local[..10], &at_local[11..16]);
+    if day == today {
+        hhmm.to_owned()
+    } else {
+        format!("{}/{} {hhmm}", &at_local[8..10], &at_local[5..7])
+    }
+}
