@@ -12,7 +12,8 @@ import System from 'system';
 import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
 import {panelFor, providersMalformed} from '../model.js';
-import {approvalView, canAnswer, splitNotices, UNTYPED_RECIPIENT_NOTICE} from '../model.js';
+import {approvalView, canAnswer, splitNotices, UNTYPED_RECIPIENT_NOTICE,
+    noticeLines, accessibleNameFor} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed, seenAll, yesArmed, measured} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
@@ -1844,6 +1845,29 @@ for (const [name, raw, exp] of [
     assert(v.approvable, 'A12b: sigue aprobable');
     const w = approvalView([7, 'normal', 'Compartir', 'Compartir doc', 100, false], 0, 0);
     assertEq(w.notices.length, 0, 'A12b: sin aviso, lista vacía');
+    // BAJO: el prefijo a mitad de una línea no se destaca.
+    r = splitNotices(`Compartir con ${N} eve@x.com`);
+    assertEq(r.notices.length, 0, 'A12b: prefijo a mitad de línea');
+    // MEDIO 1: como mucho 3 avisos y una línea con el resto.
+    const ten = Array.from({length: 10}, (_, i) => `${N} u${i}@x.com`);
+    let l = noticeLines(ten);
+    assertEq(l.length, 4, 'A12b: 10 avisos, 3 y el resto');
+    assertEq(l[3], 'y 7 más: ábrela en la ventana', 'A12b: la línea del resto');
+    assertEq(JSON.stringify(l.slice(0, 3)), JSON.stringify(ten.slice(0, 3)), 'A12b: los 3 primeros');
+    assertEq(JSON.stringify(noticeLines(ten.slice(0, 3))), JSON.stringify(ten.slice(0, 3)), 'A12b: 3 avisos, sin resto');
+    assertEq(noticeLines([]).length, 0, 'A12b: sin avisos');
+    const many = approvalView([7, 'normal', 'Compartir', `${ten.join('\n')}\nCompartir doc`, 100, false], 0, 0);
+    assertEq(many.warnLines.length, 4, 'A12b: approvalView recorta');
+    assertEq(many.notices.length, 10, 'A12b: approvalView guarda todos');
+    // MEDIO 2: solo avisos es «sin detalle», no aprobable.
+    const only = approvalView([7, 'normal', 'Compartir', `${N} a@x.com\n${N} b@y.com`, 100, false], 0, 0);
+    assertEq(only.detailText, '', 'A12b: solo avisos, sin resto');
+    assert(!only.approvable, 'A12b: solo avisos no se aprueba');
+    assertEq(only.notice, 'Sin detalle que revisar: ábrela en la ventana', 'A12b: solo avisos, aviso fijo');
+    // MEDIO 3: el nombre accesible, y sin restos de la tarjeta anterior.
+    assertEq(accessibleNameFor(v), `Compartir. ${N} a@x.com`, 'A12b: nombre con aviso');
+    assertEq(accessibleNameFor(w), 'Compartir', 'A12b: nombre sin aviso tras uno con aviso');
+    assertEq(accessibleNameFor(many), `Compartir. ${many.warnLines.join('. ')}`, 'A12b: nombre con el recorte');
 }
 
 if (failures > 0) {

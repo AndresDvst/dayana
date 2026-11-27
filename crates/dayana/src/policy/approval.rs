@@ -825,8 +825,8 @@ fn drive_text(a: &DriveAction, s: &Said) -> Result<(&'static str, String), Descr
 /// Principio del aviso de un destinatario que no aparece en lo que escribió el usuario (RF-05.12,
 /// A12); detrás va la dirección. Va en `ApprovalText::action` (la parte del demonio, no solo en
 /// `detail`): la ventana y la isla lo destacan por este prefijo leyendo ese campo (A12b). Cuenta
-/// para `MAX_ACTION_BYTES`.
-pub const UNTYPED_RECIPIENT_NOTICE: &str = "ATENCIÓN: esta dirección no la escribiste tú:";
+/// para `MAX_ACTION_BYTES`. Vive en `dayana-common`, compartido con la ventana.
+pub use dayana_common::UNTYPED_RECIPIENT_NOTICE;
 
 /// Lo que el usuario debe saber al compartir: Dayana no apaga el aviso de Google (MC-04, decisión 5).
 pub const SHARE_NOTICE: &str = "Google le enviará un aviso por correo.";

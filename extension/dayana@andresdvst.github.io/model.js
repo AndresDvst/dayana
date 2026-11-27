@@ -285,6 +285,21 @@ export function splitNotices(text) {
     return {notices: lines.slice(0, n), rest: lines.slice(n).join('\n')};
 }
 
+// A12b MEDIO 1: la isla enseña como mucho `max` avisos y una línea con el resto; así, con hasta 10
+// destinatarios, Aprobar y Rechazar siguen en pantalla (la ventana los muestra todos).
+export const NOTICES_MAX = 3;
+export function noticeLines(notices, max = NOTICES_MAX) {
+    if (notices.length <= max)
+        return notices.slice();
+    return [...notices.slice(0, max), `y ${notices.length - max} más: ábrela en la ventana`];
+}
+
+// A12b MEDIO 3: el nombre accesible de la tarjeta; el título y, si hay, los avisos que se ven.
+export function accessibleNameFor(view) {
+    const lines = view.warnLines ?? [];
+    return lines.length > 0 ? `${view.title}. ${lines.join('. ')}` : view.title;
+}
+
 // `approval` es la propiedad Approval (tsssxb): [id, kind, title, detail, expires_at en s, voice_ok].
 // voice_ok (MB-15v) dice si la voz puede contestarla; un demonio viejo sin él es mal formada (sin pista).
 // now, seenAt y barFrom en ms. seenAt cuenta el segundo de espera (se reinicia si la tarjeta vuelve a
@@ -312,12 +327,13 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
     // MEDIO ronda 1: el plan dice «por encima de 16 KiB» (16 KiB + 1), es decir `> DETAIL_MAX`, no `>=`.
     // Un detalle vacío o de solo espacios no se aprueba y lleva el aviso fijo de «sin detalle».
     const tooLong = detail.length > DETAIL_MAX;
-    const empty = detail.trim() === '';
+    // A12b MEDIO 2: «vacío» mira lo que queda tras los avisos; solo avisos no es nada que revisar.
     const {notices, rest: text} = splitNotices(detailText(detail));
+    const empty = text.trim() === '';
     const notice = tooLong ? 'Detalle demasiado largo: revísalo en la ventana'
         : empty ? 'Sin detalle que revisar: ábrela en la ventana' : null;
     return {
-        ...common, kind: 'normal', detailText: text, notices, tooLong, notice,
+        ...common, kind: 'normal', detailText: text, notices, warnLines: noticeLines(notices), tooLong, notice,
         approvable: !empty && !tooLong, fraction, buttons: true,
     };
 }

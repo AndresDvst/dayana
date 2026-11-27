@@ -122,9 +122,8 @@ pub enum LineKind {
     Notice,
 }
 
-/// Copia de `UNTYPED_RECIPIENT_NOTICE` del demonio (`crates/dayana/src/policy/approval.rs`, RF-05.12);
-/// `tests/shared_cases.rs` comprueba que es igual allí y en la isla.
-pub const UNTYPED_RECIPIENT_NOTICE: &str = "ATENCIÓN: esta dirección no la escribiste tú:";
+/// El prefijo del aviso, el mismo del demonio (RF-05.12); `tests/shared_cases.rs` lo compara con la isla.
+pub use dayana_common::UNTYPED_RECIPIENT_NOTICE;
 
 /// Las líneas del detalle sin caracteres de control ni invisibles ([`strip_unsafe`]), cada una
 /// con su tipo según el prefijo (`+` o `-`), que se conserva. El detalle va entero, sin recortar.

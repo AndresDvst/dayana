@@ -6,7 +6,7 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
-import {seenAll, SCROLL_HINT, measured} from './model.js';
+import {seenAll, SCROLL_HINT, measured, accessibleNameFor} from './model.js';
 
 // Un botón inerte no recibe clics ni foco; la pseudoclase la pone también aquí por si St no la
 // sincroniza con reactive.
@@ -67,6 +67,7 @@ export class ApprovalCard {
         this._warn.clutter_text.line_wrap = true;
         this._warn.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
         this._warn.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        this._warn.clutter_text.use_markup = false;
         this._detail.add_child(this._warn);
         this._detail.add_child(this._scroll);
         this._detail.add_child(this._command);
@@ -112,16 +113,15 @@ export class ApprovalCard {
             this._measured = false;
             this._detailLabel.text = view.detailText;
             // Texto plano (nunca markup); el nombre accesible lo lleva también para Orca.
-            const notices = view.notices ?? [];
-            this._warn.text = notices.join('\n');
-            this._warn.visible = notices.length > 0;
-            if (notices.length > 0)
-                this.actor.accessible_name = `${view.title}. ${notices.join('. ')}`;
+            const warn = view.warnLines ?? [];
+            this._warn.text = warn.join('\n');
+            this._warn.visible = warn.length > 0;
+            this.actor.accessible_name = accessibleNameFor(view);
             this._scroll.vadjustment.value = 0;
-            const hasDetail = view.detailText !== '';
+            const hasDetail = view.detailText.trim() !== '';
             this._scroll.visible = hasDetail;
             this._command.visible = false;
-            this._detail.visible = hasDetail || notices.length > 0 || view.tooLong === true || (view.notice !== null && view.notice !== undefined);
+            this._detail.visible = hasDetail || warn.length > 0 || view.tooLong === true || (view.notice !== null && view.notice !== undefined);
             // tooLong (16 KiB +): el aviso fijo; si no, SCROLL_HINT cuando no se ha visto el final.
             this._tooLong = view.tooLong === true;
             this._noticeText = view.notice;

@@ -216,6 +216,26 @@ fn diff_lines_mark_leading_untyped_notices_only() {
     assert!(why_only.iter().all(|(k, _)| *k == LineKind::Context));
 }
 
+/// A12b BAJO: un `fs write` con aviso delante; tras el aviso, `+` y `-` se clasifican como siempre.
+#[test]
+fn diff_lines_notice_before_a_diff_keeps_added_and_removed() {
+    let n = dayana_ui::UNTYPED_RECIPIENT_NOTICE;
+    let kinds: Vec<LineKind> =
+        diff_lines(&format!("{n} a@x.com\nEscribir notas.md\n-viejo\n+nuevo"))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+    assert_eq!(
+        kinds,
+        [
+            LineKind::Notice,
+            LineKind::Context,
+            LineKind::Removed,
+            LineKind::Added
+        ]
+    );
+}
+
 #[test]
 fn diff_lines_strip_controls_in_every_line() {
     let lines = diff_lines("+a\u{1b}[31mb\n-c\u{202e}d\n\u{7}e");
