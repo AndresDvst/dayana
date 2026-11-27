@@ -31,6 +31,20 @@ pub const fn sidebar_pages() -> [(&'static str, &'static str); 6] {
     ]
 }
 
+/// El estado bajo «Dayana» en la barra lateral: en reposo «Escuchando», como el boceto (P5); el
+/// resto, como [`state_view`].
+pub fn sidebar_state_label(state: &str) -> String {
+    match WireState::parse(state) {
+        Some(WireState::Idle) => "Escuchando".to_owned(),
+        _ => state_view(state).label,
+    }
+}
+
+/// El contador de Notas: oculto (`None`) a cero, como el de Avisos.
+pub fn notes_badge_text(n: i64) -> Option<String> {
+    (n > 0).then(|| n.to_string())
+}
+
 /// Con Contraste alto manda el tema del sistema: el CSS propio no se carga (D-60).
 pub fn loads_custom_css(high_contrast: bool) -> bool {
     !high_contrast

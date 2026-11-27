@@ -4527,3 +4527,40 @@ fn detail_cut_height_cuts_the_next_line_in_half() {
     // Ni en el borde de una línea ni en el siguiente.
     assert_ne!((h - 8) % 20, 0);
 }
+
+/// AR-10c: el estado bajo «Dayana» y el contador de Notas de la barra lateral.
+mod ar10c {
+    use dayana_ui::{notes_badge_text, sidebar_state_label, state_view};
+
+    #[test]
+    fn sidebar_state_idle_is_escuchando() {
+        assert_eq!(sidebar_state_label("idle"), "Escuchando");
+    }
+
+    #[test]
+    fn sidebar_state_others_match_state_view() {
+        for s in [
+            "listening",
+            "thinking",
+            "approval",
+            "speaking",
+            "muted",
+            "paused_locked",
+            "deaf",
+            "voice_off",
+            "raro",
+        ] {
+            assert_eq!(sidebar_state_label(s), state_view(s).label, "{s}");
+        }
+    }
+
+    #[test]
+    fn notes_badge_hidden_at_zero() {
+        assert_eq!(notes_badge_text(0), None);
+    }
+
+    #[test]
+    fn notes_badge_shows_count() {
+        assert_eq!(notes_badge_text(3).as_deref(), Some("3"));
+    }
+}
