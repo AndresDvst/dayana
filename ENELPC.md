@@ -573,6 +573,32 @@ Comprobar que `0e8c7fe` está en `main` y que el demonio y la ventana están rei
 
 Anota en AR-21: ✅ o ❌ en cada paso.
 
+## AR-10a · Nombres visibles
+
+Comprobar que `faf903b` está en `main` y que el demonio y la ventana están reiniciados.
+
+1. El pie dice «Usando Vertex AI · DeepSeek V4.1 Flash»; el *tooltip* trae el id completo y se corta con «…» si es muy largo.
+2. Ajustes → Proveedores: el desplegable «Tipo» enseña los 7 nombres.
+3. Guardar sin cambios sigue escribiendo `kind = "vertex"` en `config.toml`.
+4. La isla dice «Usando Vertex AI».
+5. Un enfriamiento de proveedor sale con el nombre visible.
+
+Anota en AR-10a: ✅ o ❌ en cada paso.
+
+## AR-09b · Líneas de herramientas
+
+Comprobar que `4986e44` está en `main` y que el demonio y la ventana están reiniciados.
+
+1. «¿Qué correos tengo?» da una línea con el icono del sobre, sin burbuja «gmail».
+2. Un correo aprobado da «Envió un correo a «…»», sin asunto ni cuerpo.
+3. Uno rechazado da «No llegó a enviar…».
+4. Probar también la papelera y el volumen.
+5. Abrir el Historial de una sesión vieja: las líneas salen igual.
+6. Los iconos `*-symbolic` existen en el tema (ninguno sale roto).
+7. Orca lee la línea y no el icono.
+
+Anota en AR-09b: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, AR-04b y AR-12. Sin claves.
