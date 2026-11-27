@@ -1854,13 +1854,7 @@ fn la_ventana_lee_lo_que_guarda_session_push() {
     let shown = reader.conversation_turns(latest).expect("turnos");
     let view: Vec<(&str, &str, Vec<&str>)> = shown
         .iter()
-        .map(|t: &ShownTurn| {
-            (
-                t.role.as_str(),
-                t.text.as_str(),
-                t.tools.iter().map(String::as_str).collect(),
-            )
-        })
+        .map(|t: &ShownTurn| (t.role.as_str(), t.text.as_str(), t.tools()))
         .collect();
     assert_eq!(
         view,

@@ -25,7 +25,8 @@ pub use summary::NextReminder;
 pub use types::{
     ACTIONS_SHOWN, ActionRow, Approval, ApprovedBy, Channel, DbError, HISTORY_SHOWN, NOTES_SHOWN,
     NOTES_WINDOW_SHOWN, NativeTurn, NewAction, NewNote, NoteFailure, NotePage, NoteSource, Outcome,
-    Page, ResumeRows, ResumeTurn, SessionRow, ShownRole, ShownTurn, StoredNote, StoredTurn,
+    Page, ResumeRows, ResumeTurn, SessionRow, ShownRole, ShownTool, ShownTurn, StoredNote,
+    StoredTurn,
 };
 
 /// Conexión abierta a la base de datos de Dayana.

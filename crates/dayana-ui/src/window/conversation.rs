@@ -283,7 +283,7 @@ impl Conversation {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("\n"),
-            tools: Vec::new(),
+            calls: Vec::new(),
             skipped: 0,
         }));
         self.entry.set_text("");

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use dayana_common::db::ShownRole;
+use dayana_common::db::{ShownRole, ShownTool, ShownTurn};
 use dayana_common::dbus_api::{MeetWire, NextMeeting, WireState};
 
 use super::{CardKind, sendable};
@@ -286,9 +286,669 @@ pub const FILE_FILTERS: &[AttachFilter] = &[
     },
 ];
 
+/// Si un turno pinta su burbuja (AR-09b): con texto o algo omitido, o si no tiene llamadas (un
+/// turno vacío sigue saliendo). Un turno con solo llamadas enseña solo sus líneas.
+#[must_use]
+pub fn bubble_visible(turn: &ShownTurn) -> bool {
+    !turn.text.is_empty() || turn.skipped > 0 || turn.calls.is_empty()
+}
+
+/// Un argumento del modelo para la línea: una línea, sin bidi ni controles, de 48 como mucho, o
+/// `None` si queda en blanco.
+fn tool_arg(v: Option<&str>) -> Option<String> {
+    v.map(|v| dayana_common::sanitize_line(v, 48))
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Solo `esquema://host` de una URL (o el host, si no trae esquema): sin `user:pass@`, ruta,
+/// query ni fragmento, que pueden llevar un token.
+fn url_host(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match scheme {
+        "" => host.to_owned(),
+        s => format!("{s}://{host}"),
+    }
+}
+
+/// El verbo en pasado con que empieza cada línea de [`tool_line`] y su infinitivo, para decir
+/// «Pidió …» o «No llegó a …» sin una segunda tabla de textos.
+const VERBS: &[(&str, &str)] = &[
+    ("Activó", "activar"),
+    ("Abrió", "abrir"),
+    ("Apagó", "apagar"),
+    ("Bajó", "bajar"),
+    ("Bloqueó", "bloquear"),
+    ("Buscó", "buscar"),
+    ("Cambió", "cambiar"),
+    ("Cerró", "cerrar"),
+    ("Compartió", "compartir"),
+    ("Conectó", "conectar"),
+    ("Continuó", "continuar"),
+    ("Copió", "copiar"),
+    ("Creó", "crear"),
+    ("Descargó", "descargar"),
+    ("Desconectó", "desconectar"),
+    ("Ejecutó", "ejecutar"),
+    ("Encendió", "encender"),
+    ("Envió", "enviar"),
+    ("Escribió", "escribir"),
+    ("Guardó", "guardar"),
+    ("Hizo", "hacer"),
+    ("Leyó", "leer"),
+    ("Miró", "mirar"),
+    ("Movió", "mover"),
+    ("Pasó", "pasar"),
+    ("Pausó", "pausar"),
+    ("Puso", "poner"),
+    ("Reanudó", "reanudar"),
+    ("Reinició", "reiniciar"),
+    ("Renombró", "renombrar"),
+    ("Respondió", "responder"),
+    ("Se conectó", "conectarse"),
+    ("Silenció", "silenciar"),
+    ("Subió", "subir"),
+    ("Suspendió", "suspender"),
+    ("Usó", "usar"),
+    ("Volvió", "volver"),
+];
+
+/// La línea en pasado si acabó bien; si no, «No llegó a <infinitivo> …» (error o rechazo: no
+/// afirma que se hiciera) o, sin resultado, «Pidió <infinitivo> …» (MA-01).
+fn with_outcome(done: String, ok: Option<bool>) -> String {
+    let lead = match ok {
+        Some(true) => return done,
+        Some(false) => "No llegó a",
+        None => "Pidió",
+    };
+    VERBS
+        .iter()
+        .find_map(|(past, inf)| {
+            done.strip_prefix(past)
+                .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+                .map(|rest| format!("{lead} {inf}{rest}"))
+        })
+        // Sin verbo conocido no se afirma nada (lo vigila `every_line_has_its_infinitive`).
+        .unwrap_or_else(|| format!("{lead} usar una herramienta"))
+}
+
+/// La línea discreta de una llamada (AR-09b, P1): el icono de su app y lo que hizo, en español.
+/// Solo usa los argumentos que nombran el objeto (ruta, destinatario, red…), nunca el contenido;
+/// cada uno va entre «» y, como la línea entera, pasa por `sanitize_line`. Lo desconocido sale
+/// neutro. Si la llamada falló, se rechazó o no tiene resultado, no se dice en pasado.
+pub fn tool_line(tool: &ShownTool) -> (&'static str, String) {
+    let (icon, done) = done_line(tool);
+    (
+        icon,
+        dayana_common::sanitize_line(&with_outcome(done, tool.ok), 80),
+    )
+}
+
+/// La línea en pasado, como si hubiera salido bien.
+fn done_line(tool: &ShownTool) -> (&'static str, String) {
+    use dayana_common::config::App;
+    let arg = |v: &Option<String>| tool_arg(v.as_deref()).map(|v| format!("«{v}»"));
+    // `base` y, si hay argumento, `with` con él en lugar de `{}`.
+    let or = |v: &Option<String>, with: &str, base: &str| match arg(v) {
+        Some(v) => with.replace("{}", &v),
+        None => base.to_owned(),
+    };
+    let path = |with: &str, base: &str| or(&tool.path, with, base);
+    let name = |with: &str, base: &str| or(&tool.target_name, with, base);
+    let action = tool.action.as_deref().unwrap_or("");
+    let (app, text) = match (tool.name.as_str(), action) {
+        ("run_command", _) => (Some(App::Terminal), Some("Ejecutó un comando".to_owned())),
+        ("gmail", a) => {
+            let to = arg(&tool.to).map(|to| match tool.to_more {
+                n if n > 0 => format!("{to} y {n} más"),
+                _ => to,
+            });
+            let text = match (a, to) {
+                ("send", Some(to)) => Some(format!("Envió un correo a {to}")),
+                ("send", None) => Some("Envió un correo".to_owned()),
+                ("draft", Some(to)) => Some(format!("Guardó un borrador para {to}")),
+                ("draft", None) => Some("Guardó un borrador".to_owned()),
+                ("reply", _) => Some("Respondió a un correo".to_owned()),
+                ("read", _) => Some("Leyó un correo".to_owned()),
+                ("list", _) => Some(or(&tool.query, "Buscó correos: {}", "Miró los correos")),
+                _ => None,
+            };
+            (Some(App::Gmail), text)
+        }
+        ("calendar", a) => {
+            let text = match (a, arg(&tool.from), arg(&tool.to)) {
+                ("today", ..) => Some("Miró los eventos de hoy".to_owned()),
+                ("range", Some(from), Some(to)) => {
+                    Some(format!("Miró los eventos del {from} al {to}"))
+                }
+                ("range", ..) => Some("Miró los eventos del calendario".to_owned()),
+                _ => None,
+            };
+            (Some(App::Calendar), text)
+        }
+        ("drive", a) => {
+            let text = match a {
+                "list" => Some(or(&tool.query, "Buscó en Drive: {}", "Miró Drive")),
+                "upload" => Some(path("Subió {} a Drive", "Subió un archivo a Drive")),
+                "download" => Some(path(
+                    "Descargó un archivo de Drive a {}",
+                    "Descargó un archivo de Drive",
+                )),
+                "rename" => Some(name(
+                    "Renombró un archivo de Drive a {}",
+                    "Renombró un archivo de Drive",
+                )),
+                "move" => Some("Movió un archivo de Drive".to_owned()),
+                "trash" => Some("Movió un archivo de Drive a la papelera".to_owned()),
+                "share" => Some(or(
+                    &tool.email,
+                    "Compartió un archivo de Drive con {}",
+                    "Compartió un archivo de Drive",
+                )),
+                _ => None,
+            };
+            (Some(App::Drive), text)
+        }
+        ("fs", a) => {
+            let text = match a {
+                "search" => Some(or(&tool.query, "Buscó archivos: {}", "Buscó archivos")),
+                "read" => Some(path("Leyó {}", "Leyó un archivo")),
+                "list" => Some(path("Miró la carpeta {}", "Miró una carpeta")),
+                "mkdir" => Some(path("Creó la carpeta {}", "Creó una carpeta")),
+                "move" => Some(path("Movió {}", "Movió un archivo")),
+                "copy" => Some(path("Copió {}", "Copió un archivo")),
+                "write" => Some(path("Escribió {}", "Escribió un archivo")),
+                "trash" => Some(path(
+                    "Movió {} a la papelera",
+                    "Movió un archivo a la papelera",
+                )),
+                _ => None,
+            };
+            (None, text)
+        }
+        ("notes", a) => {
+            let text = match a {
+                "add" => Some(or(&tool.title, "Guardó la nota {}", "Guardó una nota")),
+                "list" => Some("Miró las notas".to_owned()),
+                "search" => Some(or(
+                    &tool.query,
+                    "Buscó en las notas: {}",
+                    "Buscó en las notas",
+                )),
+                _ => None,
+            };
+            (None, text)
+        }
+        ("claude_code", a) => {
+            let folder = |with: &str, base: &str| or(&tool.folder, with, base);
+            let text = match a {
+                "new" => Some(folder("Abrió Claude Code en {}", "Abrió Claude Code")),
+                "continue" => Some(folder("Continuó Claude Code en {}", "Continuó Claude Code")),
+                "resume" => Some("Reanudó una sesión de Claude Code".to_owned()),
+                "list_sessions" => Some("Miró las sesiones de Claude Code".to_owned()),
+                _ => None,
+            };
+            (Some(App::ClaudeCode), text)
+        }
+        ("desktop", a) => {
+            let (app, text) = match a {
+                "youtube" => (
+                    Some(App::Music),
+                    or(&tool.query, "Buscó en YouTube: {}", "Abrió YouTube"),
+                ),
+                "media_play" => (Some(App::Music), "Puso la música".to_owned()),
+                "media_pause" => (Some(App::Music), "Pausó la música".to_owned()),
+                "media_next" => (Some(App::Music), "Pasó a la siguiente canción".to_owned()),
+                "media_prev" => (Some(App::Music), "Volvió a la canción anterior".to_owned()),
+                "media_status" => (Some(App::Music), "Miró qué está sonando".to_owned()),
+                "open_app" => (Some(App::Apps), name("Abrió {}", "Abrió una app")),
+                "close_app" => (Some(App::Apps), name("Cerró {}", "Cerró una app")),
+                "list_apps" => (Some(App::Apps), "Miró las apps abiertas".to_owned()),
+                "screenshot" => (Some(App::Screen), "Hizo una captura de pantalla".to_owned()),
+                "wallpaper" => (None, "Cambió el fondo de pantalla".to_owned()),
+                "open_path" => (None, path("Abrió {}", "Abrió una carpeta")),
+                "open_url" => (
+                    None,
+                    or(
+                        &tool.url.as_deref().map(url_host),
+                        "Abrió {}",
+                        "Abrió una web",
+                    ),
+                ),
+                "web_search" => (
+                    None,
+                    or(&tool.query, "Buscó en la web: {}", "Buscó en la web"),
+                ),
+                "clipboard_read" => (None, "Leyó el portapapeles".to_owned()),
+                "clipboard_write" => (None, "Copió texto al portapapeles".to_owned()),
+                _ => (None, String::new()),
+            };
+            (app, (!text.is_empty()).then_some(text))
+        }
+        ("system", a) => {
+            let wifi = Some(App::WifiBluetooth);
+            let (app, text) = match a {
+                "volume_up" => (None, "Subió el volumen".to_owned()),
+                "volume_down" => (None, "Bajó el volumen".to_owned()),
+                "volume_set" => (
+                    None,
+                    match tool_arg(tool.value.as_deref()) {
+                        // Un número JSON real llega como «40.0».
+                        Some(v) => format!(
+                            "Puso el volumen al {} %",
+                            v.strip_suffix(".0").unwrap_or(&v)
+                        ),
+                        None => "Cambió el volumen".to_owned(),
+                    },
+                ),
+                "mute" => (None, "Silenció el sonido".to_owned()),
+                "mic_mute" => (None, "Silenció el micrófono".to_owned()),
+                "mic_unmute" => (None, "Activó el micrófono".to_owned()),
+                "wifi_list" => (wifi, "Miró las redes Wi-Fi".to_owned()),
+                "wifi_connect" => (
+                    wifi,
+                    name("Se conectó a la red {}", "Se conectó a una red Wi-Fi"),
+                ),
+                "wifi_on" => (wifi, "Encendió el Wi-Fi".to_owned()),
+                "wifi_off" => (wifi, "Apagó el Wi-Fi".to_owned()),
+                "bt_list" => (wifi, "Miró los dispositivos Bluetooth".to_owned()),
+                "bt_connect" => (
+                    wifi,
+                    name(
+                        "Conectó {} por Bluetooth",
+                        "Conectó un dispositivo Bluetooth",
+                    ),
+                ),
+                "bt_disconnect" => (
+                    wifi,
+                    name("Desconectó {}", "Desconectó un dispositivo Bluetooth"),
+                ),
+                "lock" => (None, "Bloqueó la sesión".to_owned()),
+                "suspend" => (None, "Suspendió el equipo".to_owned()),
+                "poweroff" => (None, "Apagó el equipo".to_owned()),
+                "reboot" => (None, "Reinició el equipo".to_owned()),
+                "logout" => (None, "Cerró la sesión".to_owned()),
+                "process_list" => (None, "Miró los procesos".to_owned()),
+                "process_kill" => (None, "Cerró un proceso".to_owned()),
+                "battery" => (None, "Miró la batería".to_owned()),
+                _ => (None, String::new()),
+            };
+            (app, (!text.is_empty()).then_some(text))
+        }
+        _ => (None, None),
+    };
+    let text = text.unwrap_or_else(|| match app {
+        Some(app) => format!("Usó {}", super::app_label(app)),
+        None => "Usó una herramienta".to_owned(),
+    });
+    (app.map_or(GENERIC_ICON, app_icon), text)
+}
+
+/// El icono de lo que no es de ninguna app.
+pub const GENERIC_ICON: &str = "applications-system-symbolic";
+
+/// El icono de cada app. Sin `_ =>`: una app nueva no compila sin el suyo.
+#[must_use]
+pub fn app_icon(app: dayana_common::config::App) -> &'static str {
+    use dayana_common::config::App;
+    match app {
+        App::Music => "audio-x-generic-symbolic",
+        App::Apps => "view-app-grid-symbolic",
+        App::WifiBluetooth => "network-wireless-symbolic",
+        App::ClaudeCode => "applications-engineering-symbolic",
+        App::Screen => "camera-photo-symbolic",
+        App::Meet => "camera-video-symbolic",
+        App::Terminal => "utilities-terminal-symbolic",
+        App::Calendar => "x-office-calendar-symbolic",
+        App::Gmail => "mail-unread-symbolic",
+        App::Drive => "folder-remote-symbolic",
+        App::Github | App::Gitlab => "emblem-shared-symbolic",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(name: &str, action: &str) -> ShownTool {
+        ShownTool {
+            name: name.into(),
+            action: Some(action.into()),
+            ok: Some(true),
+            ..ShownTool::default()
+        }
+    }
+
+    #[test]
+    fn tool_line_for_each_main_tool() {
+        let mail = ShownTool {
+            to: Some("ana@x.es".into()),
+            to_more: 2,
+            ..call("gmail", "send")
+        };
+        assert_eq!(
+            tool_line(&mail),
+            (
+                "mail-unread-symbolic",
+                "Envió un correo a «ana@x.es» y 2 más".into()
+            )
+        );
+        let draft = ShownTool {
+            to: Some("ana@x.es".into()),
+            ..call("gmail", "draft")
+        };
+        assert_eq!(tool_line(&draft).1, "Guardó un borrador para «ana@x.es»");
+        assert_eq!(
+            tool_line(&call("gmail", "reply")).1,
+            "Respondió a un correo"
+        );
+        assert_eq!(tool_line(&call("gmail", "read")).1, "Leyó un correo");
+        let trash = ShownTool {
+            path: Some("~/a.txt".into()),
+            ..call("fs", "trash")
+        };
+        assert_eq!(
+            tool_line(&trash),
+            (GENERIC_ICON, "Movió «~/a.txt» a la papelera".into())
+        );
+        let read = ShownTool {
+            path: Some("~/b.md".into()),
+            ..call("fs", "read")
+        };
+        assert_eq!(tool_line(&read).1, "Leyó «~/b.md»");
+        let write = ShownTool {
+            path: Some("~/c.md".into()),
+            ..call("fs", "write")
+        };
+        assert_eq!(tool_line(&write).1, "Escribió «~/c.md»");
+        assert_eq!(
+            tool_line(&call("calendar", "today")),
+            (
+                "x-office-calendar-symbolic",
+                "Miró los eventos de hoy".into()
+            )
+        );
+        let range = ShownTool {
+            from: Some("2026-11-01".into()),
+            to: Some("2026-11-02".into()),
+            ..call("calendar", "range")
+        };
+        assert_eq!(
+            tool_line(&range).1,
+            "Miró los eventos del «2026-11-01» al «2026-11-02»"
+        );
+        let up = ShownTool {
+            path: Some("~/x.pdf".into()),
+            ..call("drive", "upload")
+        };
+        assert_eq!(
+            tool_line(&up),
+            ("folder-remote-symbolic", "Subió «~/x.pdf» a Drive".into())
+        );
+        let note = ShownTool {
+            title: Some("Pan".into()),
+            ..call("notes", "add")
+        };
+        assert_eq!(
+            tool_line(&note),
+            (GENERIC_ICON, "Guardó la nota «Pan»".into())
+        );
+        let run = ShownTool {
+            name: "run_command".into(),
+            ok: Some(true),
+            ..ShownTool::default()
+        };
+        assert_eq!(
+            tool_line(&run),
+            ("utilities-terminal-symbolic", "Ejecutó un comando".into())
+        );
+        assert_eq!(
+            tool_line(&call("desktop", "media_pause")),
+            ("audio-x-generic-symbolic", "Pausó la música".into())
+        );
+        let wifi = ShownTool {
+            target_name: Some("Casa".into()),
+            ..call("system", "wifi_connect")
+        };
+        assert_eq!(
+            tool_line(&wifi),
+            (
+                "network-wireless-symbolic",
+                "Se conectó a la red «Casa»".into()
+            )
+        );
+        let vol = ShownTool {
+            value: Some("40".into()),
+            ..call("system", "volume_set")
+        };
+        assert_eq!(
+            tool_line(&vol),
+            (GENERIC_ICON, "Puso el volumen al 40 %".into())
+        );
+        let cc = ShownTool {
+            folder: Some("dayana".into()),
+            ..call("claude_code", "new")
+        };
+        assert_eq!(tool_line(&cc).1, "Abrió Claude Code en «dayana»");
+    }
+
+    #[test]
+    fn a_missing_target_leaves_the_action_alone() {
+        assert_eq!(tool_line(&call("gmail", "send")).1, "Envió un correo");
+        assert_eq!(
+            tool_line(&call("fs", "trash")).1,
+            "Movió un archivo a la papelera"
+        );
+    }
+
+    #[test]
+    fn unknown_tools_and_actions_are_neutral() {
+        let odd = ShownTool {
+            name: "rm_everything".into(),
+            ok: Some(true),
+            ..ShownTool::default()
+        };
+        assert_eq!(
+            tool_line(&odd),
+            (GENERIC_ICON, "Usó una herramienta".into())
+        );
+        assert_eq!(
+            tool_line(&call("gmail", "explode")),
+            ("mail-unread-symbolic", "Usó Gmail".into())
+        );
+        assert_eq!(tool_line(&call("fs", "explode")).1, "Usó una herramienta");
+    }
+
+    #[test]
+    fn tool_line_sanitizes_what_comes_from_the_model() {
+        let evil = ShownTool {
+            path: Some("a\u{202E}b\nc\u{0007}d".into()),
+            ..call("fs", "read")
+        };
+        assert_eq!(tool_line(&evil).1, "Leyó «ab cd»");
+        let long = ShownTool {
+            path: Some("x".repeat(500)),
+            ..call("fs", "read")
+        };
+        let line = tool_line(&long).1;
+        // El argumento se corta a 48 (47 «x» y «…»), entre «»: «Leyó «» + 48 + «»».
+        assert_eq!(line, format!("Leyó «{}…»", "x".repeat(47)));
+        let blank = ShownTool {
+            path: Some("\n\r\n".into()),
+            ..call("fs", "read")
+        };
+        assert_eq!(tool_line(&blank).1, "Leyó un archivo");
+    }
+
+    #[test]
+    fn open_url_shows_only_scheme_and_host() {
+        let url = ShownTool {
+            url: Some("https://u:p@x.com/a?token=SECRETO".into()),
+            ..call("desktop", "open_url")
+        };
+        let line = tool_line(&url).1;
+        assert_eq!(line, "Abrió «https://x.com»");
+        assert!(!line.contains("SECRETO") && !line.contains("u:p"), "{line}");
+        assert_eq!(url_host("x.com/a#f"), "x.com");
+    }
+
+    #[test]
+    fn a_float_volume_shows_as_an_integer() {
+        let vol = ShownTool {
+            value: Some("40.0".into()),
+            ..call("system", "volume_set")
+        };
+        assert_eq!(tool_line(&vol).1, "Puso el volumen al 40 %");
+    }
+
+    #[test]
+    fn a_failed_or_denied_call_is_not_told_as_done_and_one_without_result_is_neutral() {
+        let mail = |ok| ShownTool {
+            to: Some("ana@x.es".into()),
+            ok,
+            ..call("gmail", "send")
+        };
+        assert_eq!(
+            tool_line(&mail(Some(true))).1,
+            "Envió un correo a «ana@x.es»"
+        );
+        assert_eq!(
+            tool_line(&mail(Some(false))).1,
+            "No llegó a enviar un correo a «ana@x.es»"
+        );
+        assert_eq!(
+            tool_line(&mail(None)).1,
+            "Pidió enviar un correo a «ana@x.es»"
+        );
+        let off = ShownTool {
+            ok: Some(false),
+            ..call("system", "poweroff")
+        };
+        assert_eq!(tool_line(&off).1, "No llegó a apagar el equipo");
+        let wifi = ShownTool {
+            ok: None,
+            ..call("system", "wifi_connect")
+        };
+        assert_eq!(tool_line(&wifi).1, "Pidió conectarse a una red Wi-Fi");
+    }
+
+    #[test]
+    fn every_line_has_its_infinitive() {
+        let actions: &[(&str, &[&str])] = &[
+            ("gmail", &["send", "draft", "reply", "read", "list", "x"]),
+            ("calendar", &["today", "range", "x"]),
+            (
+                "drive",
+                &[
+                    "list", "upload", "download", "rename", "move", "trash", "share",
+                ],
+            ),
+            (
+                "fs",
+                &[
+                    "search", "read", "list", "mkdir", "move", "copy", "write", "trash",
+                ],
+            ),
+            ("notes", &["add", "list", "search"]),
+            (
+                "claude_code",
+                &["new", "continue", "resume", "list_sessions"],
+            ),
+            (
+                "desktop",
+                &[
+                    "youtube",
+                    "media_play",
+                    "media_pause",
+                    "media_next",
+                    "media_prev",
+                    "media_status",
+                    "open_app",
+                    "close_app",
+                    "list_apps",
+                    "screenshot",
+                    "wallpaper",
+                    "open_path",
+                    "open_url",
+                    "web_search",
+                    "clipboard_read",
+                    "clipboard_write",
+                ],
+            ),
+            (
+                "system",
+                &[
+                    "volume_up",
+                    "volume_down",
+                    "volume_set",
+                    "mute",
+                    "mic_mute",
+                    "mic_unmute",
+                    "wifi_list",
+                    "wifi_connect",
+                    "wifi_on",
+                    "wifi_off",
+                    "bt_list",
+                    "bt_connect",
+                    "bt_disconnect",
+                    "lock",
+                    "suspend",
+                    "poweroff",
+                    "reboot",
+                    "logout",
+                    "process_list",
+                    "process_kill",
+                    "battery",
+                ],
+            ),
+            ("run_command", &[""]),
+        ];
+        for (name, list) in actions {
+            for a in *list {
+                let asked = ShownTool {
+                    ok: None,
+                    ..call(name, a)
+                };
+                let line = tool_line(&asked).1;
+                assert!(
+                    line.starts_with("Pidió ") && !line.contains("usar una herramienta"),
+                    "{name}.{a}: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_visible_cases() {
+        let t = |text: &str, skipped, calls: usize| ShownTurn {
+            role: ShownRole::Assistant,
+            at_local: String::new(),
+            text: text.into(),
+            calls: vec![call("fs", "read"); calls],
+            skipped,
+        };
+        assert!(bubble_visible(&t("hola", 0, 1)), "texto y llamada");
+        assert!(bubble_visible(&t("", 1, 1)), "algo omitido");
+        assert!(bubble_visible(&t("", 0, 0)), "turno vacío");
+        assert!(!bubble_visible(&t("", 0, 1)), "solo llamadas");
+    }
+
+    #[test]
+    fn tool_line_never_shows_the_content() {
+        // `ShownTool` no tiene `body` ni `content`; lo que llega como título o nombre sí se
+        // recorta: una nota con un título larguísimo no se convierte en su cuerpo.
+        let note = ShownTool {
+            title: Some("t".repeat(300)),
+            ..call("notes", "add")
+        };
+        assert!(tool_line(&note).1.chars().count() <= 80);
+        let clip = ShownTool {
+            target_name: Some("SECRETO".into()),
+            ..call("desktop", "clipboard_write")
+        };
+        assert_eq!(tool_line(&clip).1, "Copió texto al portapapeles");
+    }
 
     #[test]
     fn voice_hint_visible_table() {
