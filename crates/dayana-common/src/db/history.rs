@@ -154,7 +154,7 @@ impl Db {
             "SELECT
                  t.id,
                  t.role = 'user',
-                 datetime(t.created_at, 'localtime'),
+                 t.created_at,
                  ",
             part_kind!(),
             ",
@@ -271,7 +271,7 @@ impl Db {
         let mut st = self.conn.prepare(concat!(
             "SELECT
                  s.id,
-                 COALESCE(datetime(s.started_at, 'localtime'), s.started_at),
+                 s.started_at,
                  s.channel,
                  s.compacted_from,
                  COALESCE((
@@ -336,7 +336,7 @@ impl Db {
 
     fn action_rows(&self, only_critical: bool, limit: i64) -> Result<Vec<ActionRow>, DbError> {
         let mut st = self.conn.prepare(
-            "SELECT COALESCE(datetime(ts, 'localtime'), ts), tool, summary, risk, approval,
+            "SELECT ts, tool, summary, risk, approval,
                     approved_by, outcome, exit_code
              FROM actions
              WHERE NOT ?1 OR approval != 'no_requerida'
