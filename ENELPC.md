@@ -623,6 +623,17 @@ Comprobar que `fdcf31b` está en `main` y que el demonio y la ventana están rei
 
 Anota en AR-10b: ✅ o ❌ en cada paso.
 
+## AR-09c · Negrita y código
+
+Comprobar que `d404581` está en `main` y que la ventana está reiniciada.
+
+1. Pedir «explícame en negrita qué es Rust y pon `cargo build` como código»: se ve el formato, sin los signos.
+2. El mensaje del usuario sale literal.
+3. Orca lo lee sin los signos.
+4. Pedir que repita `<b>hola</b> & "x"`: sale literal.
+
+Anota en AR-09c: ✅ o ❌ en cada paso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, A12b, AR-04b y AR-12. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-11b, AR-21, AR-10a, AR-09b, AR-10b, AR-09c, AR-17, AR-05/AR-23, AR-07, AR-08, AR-13, AR-09a, AR-15v, A12a, A12b, AR-04b y AR-12. Sin claves.
