@@ -318,7 +318,7 @@ Toda la documentación vive en **`docs/`**, para no perder el hilo. Cada unidad 
 ## 8. Git
 
 - **Rama:** `main`. Los agentes **no hacen commits**. Yo hago uno por unidad, cuando pasa G1, G2 y G3.
-- **Formato del mensaje**, en español: `tipo(ámbito): descripción [RF-xx]`. Tipos: `feat`, `fix`, `test`, `docs`, `refactor`, `chore`.
+- **Formato del mensaje**, en español: `tipo(ámbito): descripción [RF-xx] (#n)`, donde `#n` es el issue (§13). El commit que lo termina en `main` lleva `Closes #n`. Tipos: `feat`, `fix`, `test`, `docs`, `refactor`, `chore`.
 - **Todo mensaje de commit termina con:**
   ```
   Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -487,6 +487,7 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - la IA se permite si se declara.
   
   El repositorio sigue privado hasta que el usuario lo apruebe. Todo en [`docs/planes/codigo-abierto.md`](docs/planes/codigo-abierto.md).
+- **2026-12-03: todo cambio con su issue (regla del usuario, §13).** Se crearon las etiquetas en inglés y 5 hitos. Lo pendiente quedó registrado del #2 al #19, y el tablero lleva el número de cada uno.
 
 ---
 
@@ -512,7 +513,7 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
 - **Sin `--auto`:** los permisos los aprueba el usuario en su ventana de opencode.
 - **Cabecera obligatoria** (regla del usuario): la primera línea de cada mensaje lleva **el id de mi sesión de Claude**, que es el uuid de la carpeta del scratchpad, para que opencode sepa a quién contestar:
   `De: Claude Code · sesión <uuid> · unidad <ID>`
-  En Dayana no hay *issues*: `<ID>` es la unidad del tablero (p. ej. `PN2a`). Ejemplo, la sesión del carril aa: `De: Claude Code · sesión 0cba21bf-0a73-49c8-9046-05a6b0bee76b · unidad PN4b`.
+  Desde el 2026-12-03, `<ID>` es el issue y la unidad del tablero (p. ej. `#8 AR-24`, §13). Ejemplo anterior, la sesión del carril aa: `De: Claude Code · sesión 0cba21bf-0a73-49c8-9046-05a6b0bee76b · unidad PN4b`.
 - **El mensaje es un encargo completo con la plantilla de §6** (OBJETIVO, REQUISITOS, PLAN, ENTORNO, ARCHIVOS / NO TOCAR, RESTRICCIONES, ponytail, HECHO CUANDO, DEVOLVER), más esto:
   - trabaja **solo en su worktree** (`.worktrees/<ID>`, rama `<id>`, creado por mí antes del encargo);
   - **nunca `git stash`**, ni commits, ni `push`, ni fusiones;
@@ -531,3 +532,32 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
 - **Opencode no hace commits, no fusiona ni sube nada.** Los commits, la fusión del worktree en `main` y el `push` los hago yo tras las puertas (§8), salvo que yo se lo pida expresamente por escrito en el encargo.
 - **Carril:** lo que lleva opencode se anota en la fila de su unidad del tablero («lo lleva opencode, sesión `ses_…`»), para que ni yo ni las otras sesiones de Claude nos pongamos encima.
 - **La bitácora** (`docs/construccion/<ID>.md`) dice que la unidad la implementó opencode y con qué sesión.
+
+---
+
+## 13. Issues (regla del usuario, 2026-12-03, #1)
+
+**Todo cambio se registra como issue de GitHub antes de trabajarlo.** Nada se trabaja sin issue: si no hay issue, ese error o cambio no existe. Vale para mí, para los subagentes, para opencode y para quien contribuya.
+
+- **Antes de empezar:** busco el issue (`gh issue list`). Si no existe, lo creo con sus etiquetas y su hito. Cada encargo (§6) lleva su número: `ISSUE: #n`.
+- **El estado se actualiza mientras se trabaja.** Lleva una sola etiqueta `status:` a la vez:
+  - el camino normal: `todo` → `in progress` → `in review` (G1 y G2) → cerrado;
+  - además, `waiting` (espera una decisión o una acción del usuario) y `blocked`;
+  - `lane: opencode` si lo lleva opencode (§12.4).
+- **Se cierra al fusionarlo en `main`**, con `Closes #n` (decisión del usuario).
+  - Si hay que probarlo en el equipo real, lleva además `needs real test`.
+  - Si la G3 falla, se abre un issue nuevo.
+- **Hallazgos de las puertas:** los que se arreglan dentro de la unidad van como comentario en su issue. Los que se aplazan abren un issue propio.
+- **Etiquetas** (en inglés, decisión del usuario):
+  - `type:` bug, feature, design, docs, security, performance, chore, accessibility;
+  - `status:` todo, in progress, in review, waiting, blocked;
+  - `needs real test`;
+  - `priority:` critical, high, medium, low;
+  - `os:` common, windows, linux, macos;
+  - `desktop:` gnome (los demás escritorios, cuando lleguen);
+  - `area:` providers, voice, tools, approvals, window, island, google, data, installer;
+  - `lane: opencode`;
+  - y las dos que reconoce GitHub para quien quiere colaborar: `good first issue` y `help wanted`.
+- **Hitos:** Windows, Open source, Multi-OS, G3 fixes y Phase 6 · Installer.
+- **El tablero se mantiene** (§10). Cada fila pendiente lleva su `#n`, y si no coinciden, manda el issue.
+- **Los issues serán públicos** cuando se abra el repositorio. En ellos no van datos personales, rutas de casa, IP ni secretos.
