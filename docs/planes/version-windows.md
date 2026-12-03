@@ -72,3 +72,39 @@ Salen de la G3 del 2026-11-27 (`docs/guias/resultados-PC-2026-11-27.md`). Siguen
 - **PN-7:** icono del tipo de archivo (texto, imagen, PDF) en la burbuja del adjunto, con nombre accesible.
 
 **Decisiones pendientes de Andrés** (de la G3): AR-10c «Escuchando» o «Te escucho»; la isla en reposo «Escuchando» o «Dayana»; AR-11b (arriba).
+
+## 6. Dayana multi-SO (decisión de Andrés, 2026-12-03)
+
+**Dayana pasa a ser multi-SO: Windows, Linux y macOS.**
+- Lo que hace funcionar a Dayana y no depende del sistema es común.
+- Cada SO tiene su parte propia.
+
+Andrés va a dar más indicaciones antes de empezar: **todavía no se encarga nada**.
+
+**Cuatro documentos de progreso nuevos, en la raíz, junto al README y enlazados desde él** (decisión de Andrés: excepción a la regla de que toda la documentación vive en `docs/`):
+
+| Archivo | Contenido |
+|---|---|
+| `PROGRESO-GENERAL.md` | **Progreso de lo común**, lo que no depende del SO: proveedores y respaldo (RF-01), la conversación, SQLite (notas, recordatorios y registro), la política y las aprobaciones (RF-05), el detector de «Dayana», Whisper y Piper, Google (Gmail, Drive y Calendar)… |
+| `PROGRESO-WINDOWS.md` | Progreso de la versión de Windows (este plan, que va primero) |
+| `PROGRESO-LINUX.md` | **El progreso de Linux hasta hoy** (fases 0 a 6, con la G3 en pausa). Además, que **en el futuro se adaptará a otros escritorios, no solo a GNOME: KDE Plasma, Hyprland, XFCE y Cinnamon** |
+| `PROGRESO-MACOS.md` | Progreso de macOS (sin empezar) |
+
+**Orden de los SO:** primero Windows, después Linux (terminar su G3) y después macOS.
+
+**Un instalador para todos los SO** (cambia CC-05 y la fase 6). El instalador:
+- detecta el **sistema operativo**;
+- si es Linux, detecta también el **escritorio** (GNOME, KDE Plasma, Hyprland, XFCE, Cinnamon…);
+- lee la **RAM del equipo** y calcula el **tope de RAM**: comprueba que el equipo tiene RAM suficiente para que Dayana funcione y para lo que necesita al trabajar (Whisper, Piper y lo demás que se carga bajo demanda). Guarda el tope en `config.toml`. **Solo es un tope:** no cambia qué se instala, y el reposo sigue en ≤ 100 MB (CC-01);
+- instala lo que corresponda a ese SO y ese escritorio.
+
+**Consecuencias para el diseño** (para `architect` y `planner`, cuando Andrés dé la señal):
+- La separación por plataforma de W-ARQ se piensa para los tres SO, aunque ahora solo se construya Windows.
+- El plan de la fase 6 se rehace: el `install.sh` actual es solo para Debian y GNOME.
+- Los 4 documentos los escribe `doc-updater` a partir del tablero y de las bitácoras.
+
+**Escritorios de Linux** (cuando le toque a Linux, después de Windows; se hacen **en paralelo**):
+1. Primero se adapta **lo que hoy es exclusivo de GNOME**: la isla, que es una extensión de GNOME Shell; `gsettings`; el portal y lo demás que solo existe en GNOME.
+2. Después, **las dependencias de cada escritorio**: KDE Plasma, Hyprland, XFCE y Cinnamon.
+
+**Dudas para el G0:** las cifras del tope de RAM (cuánto necesita Dayana para funcionar y para trabajar) y qué hace el instalador si el equipo no llega. Las propone `architect`.

@@ -153,6 +153,7 @@
 | W-ARQ | `architect`: sección «Versión Windows» en `arquitectura.md` y ADR (convivencia con Linux, ventana e isla con su RAM, IPC, UAC, barrera, secretos, compilar desde la VPS) | CC-01, RNF-04, RF-05 | alto | — | ⬜ |
 | W-PLAN | `planner`: `docs/planes/fase-W.md` en unidades, y REQUERIMIENTOS con Windows (cambia CC-05) | — | medio | — | ⬜ |
 | W-G0 | Aprobación de la arquitectura y el plan de Windows | CC-02 | — | Aprobar o corregir | ⬜ |
+| MULTI-SO | Dayana para Windows, Linux y macOS. `PROGRESO-GENERAL.md`, `-WINDOWS`, `-LINUX` (con KDE, Hyprland, XFCE y Cinnamon en el futuro) y `-MACOS`, en la raíz y enlazados desde el README. Orden: Windows → Linux → macOS. Escritorios en paralelo: primero lo exclusivo de GNOME, luego las dependencias de cada uno. Instalador que detecta el SO y el escritorio, y comprueba que hay RAM suficiente para funcionar y trabajar, con el tope guardado en `config.toml` (`version-windows.md` §6) | CC-05, CC-01 | medio | Terminar de dar las indicaciones | ⬜ anotado (2026-12-03) · espera tu señal |
 | **ARREGLOS G3 PC** | **Arreglos de la G3 en el PC** (`docs/planes/arreglos-G3-PC-2026-11-17.md`); cada carril edita sus filas | varios | — | Volver a probar en el PC (`ENELPC.md`) | 🔄 |
 | AR-24 | No se puede adjuntar un PDF: el diálogo abre con el filtro «Texto» (`conversation.rs:342-360`) | RF-06.1, PN4 | alto | — | ⬜ (G3 2026-11-27; `version-windows.md` §5) |
 | AR-25 | Los puntos de «escribiendo» no se mueven: `0%, 100% {` en `style.css:102`, más una prueba que cargue el CSS | RF-06.1 | medio | — | ⬜ (G3 2026-11-27) |
