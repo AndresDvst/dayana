@@ -477,6 +477,7 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **Lección:** con un solo despachador de `tracing` vivo, el «interés» de cada evento se guarda en caché y deja pruebas intermitentes. Las pruebas que capturan el registro llaman a `pin_dispatchers()` (`crates/dayana/tests/alerts.rs`).
   - **Regla R-6 aplicada (2026-11-16):** con carga 24 en 8 vCPU, cada sesión baja a 1 `cargo` a la vez con `CARGO_BUILD_JOBS=3 nice -n 10` para compilar, y las pruebas sin `nice`.
   - **Pendiente:** la G3 de Meet real en el PC (U04, U08a, U08b y U10), la sesión 2 de U02, la renovación de U05b, Orca en U11 y el cliente OAuth en «Producción».
+- **2026-12-03: versión para Windows, primero (decisión del usuario).** El PC del usuario pasó a Windows 11 (Enterprise LTSC 2024, mismo i5-7300U). Se hace una versión de Windows con diseño propio que no rompa la de Linux, de bajo consumo (CC-01) y con aspecto de Windows 11; Linux queda en segundo plano y su G3 en pausa. Además se corrigen los errores de la G3 del 2026-11-27. Todo en [`docs/planes/version-windows.md`](docs/planes/version-windows.md). Flujo: `architect` → `planner` → G0; **nada de código de Windows antes del G0**.
 
 ---
 
