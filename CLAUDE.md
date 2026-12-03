@@ -479,6 +479,14 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **Pendiente:** la G3 de Meet real en el PC (U04, U08a, U08b y U10), la sesión 2 de U02, la renovación de U05b, Orca en U11 y el cliente OAuth en «Producción».
 - **2026-12-03: versión para Windows, primero (decisión del usuario).** El PC del usuario pasó a Windows 11 (Enterprise LTSC 2024, mismo i5-7300U). Se hace una versión de Windows con diseño propio que no rompa la de Linux, de bajo consumo (CC-01) y con aspecto de Windows 11; Linux queda en segundo plano y su G3 en pausa. Además se corrigen los errores de la G3 del 2026-11-27. Todo en [`docs/planes/version-windows.md`](docs/planes/version-windows.md). Flujo: `architect` → `planner` → G0; **nada de código de Windows antes del G0**.
 - **2026-12-03: Dayana multi-SO (decisión del usuario).** Windows, Linux y macOS, compartiendo lo común. Orden: Windows → Linux → macOS. Se añaden 4 documentos de progreso **en la raíz** (`PROGRESO-GENERAL.md`, `-WINDOWS`, `-LINUX` y `-MACOS`) enlazados desde el README: es una excepción a §7.1. Linux se adaptará en el futuro a KDE Plasma, Hyprland, XFCE y Cinnamon, no solo a GNOME. Los escritorios se hacen en paralelo: primero lo que hoy es exclusivo de GNOME y después las dependencias de cada escritorio. El instalador detecta el SO y el escritorio, y comprueba que el equipo tiene RAM suficiente para que Dayana funcione y trabaje. Ese tope se guarda en `config.toml`; no cambia qué se instala, y el reposo sigue en ≤ 100 MB. Anotado en [`docs/planes/version-windows.md`](docs/planes/version-windows.md) §6; espera más indicaciones del usuario.
+- **2026-12-03: Dayana será de código abierto (decisión del usuario).** Las reglas para contribuir se ponen ya:
+  - GPL-3.0-or-later con atribución obligatoria por la sección 7(b) y donaciones voluntarias;
+  - lo comercial (una licencia aparte, y si se pide CLA o DCO) queda para después, pero se decide antes de la primera contribución de fuera;
+  - este CLAUDE.md se divide en uno público y uno privado;
+  - README y CONTRIBUTING, bilingües;
+  - la IA se permite si se declara.
+  
+  El repositorio sigue privado hasta que el usuario lo apruebe. Todo en [`docs/planes/codigo-abierto.md`](docs/planes/codigo-abierto.md).
 
 ---
 
