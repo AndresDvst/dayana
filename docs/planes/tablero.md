@@ -11,7 +11,7 @@
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | 🔄 E1 (GREEN) |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main (dcf8fe9); C tras W-05 (E4) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | 🔄 E2 (G1 de T0, después T1) |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | 🔄 E2 (T0 fusionada en local, G1 en curso; T1: ronda 1 por 2 ALTO de SEC, A1 espera la sonda en el PC) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ E1 |
 | #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | 🔄 E4 (RED con el #78 primero; decisiones del #40 aceptadas) |
