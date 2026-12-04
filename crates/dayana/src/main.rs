@@ -27,6 +27,65 @@ fn detect_if_asked() -> Option<std::process::ExitCode> {
     })
 }
 
+/// Las rutas del usuario y si el proceso va elevado, para las dos órdenes de `install.ps1`.
+#[cfg(target_os = "linux")]
+fn setup_env() -> Result<(dayana_common::paths::Paths, bool), dayana::setup::SetupError> {
+    let io = |e: dayana::daemon::StartError| dayana::setup::SetupError::Io(e.to_string());
+    let home = dayana::daemon::check_home(std::env::var_os("HOME")).map_err(io)?;
+    let paths = dayana_common::paths::Paths::resolve(
+        &home,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    );
+    Ok((paths, false))
+}
+
+#[cfg(windows)]
+fn setup_env() -> Result<(dayana_common::paths::Paths, bool), dayana::setup::SetupError> {
+    use dayana::setup::SetupError;
+    use dayana_win32::KnownFolder::{LocalAppData, Profile, RoamingAppData};
+    // M3: ninguna DLL de fuera de System32 y de la carpeta del exe, también para DPAPI.
+    dayana_win32::harden_dll_search().map_err(|e| SetupError::Io(e.to_string()))?;
+    let folder = |f| dayana_win32::known_folder(f).map_err(|e| SetupError::Io(e.to_string()));
+    let paths = dayana_common::paths::Paths::resolve_windows(
+        &folder(Profile)?,
+        &folder(RoamingAppData)?,
+        &folder(LocalAppData)?,
+    );
+    // Si no se puede saber, se trata como elevado (falla cerrado, como `daemon::refuse_elevated`).
+    Ok((paths, dayana_win32::is_elevated().unwrap_or(true)))
+}
+
+/// `dayana --set-key <proveedor>` y `dayana --init-config` (W-13b-1, CC-05): los datos entran por
+/// stdin. Van antes del registro y de cualquier configuración, para que una clave no acabe en un log.
+/// El error sale por stderr con su `Display`, que nunca lleva la clave ni valores de la entrada.
+fn setup_if_asked() -> Option<std::process::ExitCode> {
+    use dayana::setup::{EXIT_USAGE, SetupCommand};
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let command = match dayana::setup::parse_args(&args)? {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("dayana: {e}");
+            return Some(std::process::ExitCode::from(EXIT_USAGE));
+        }
+    };
+    let done = setup_env().and_then(|(paths, elevated)| match command {
+        SetupCommand::SetKey(kind) => {
+            dayana::setup::set_key(&paths, kind, std::io::stdin().lock(), elevated)
+        }
+        SetupCommand::InitConfig => dayana::setup::init_config(&paths, std::io::stdin().lock()),
+    });
+    Some(match done {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dayana: {e}");
+            std::process::ExitCode::from(e.exit_code())
+        }
+    })
+}
+
 fn main() -> std::process::ExitCode {
-    detect_if_asked().unwrap_or_else(imp::main)
+    detect_if_asked()
+        .or_else(setup_if_asked)
+        .unwrap_or_else(imp::main)
 }

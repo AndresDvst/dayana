@@ -1,0 +1,294 @@
+#![allow(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::disallowed_methods
+)]
+// Un `dayana` de corta vida que se espera aquí mismo; el cliente puede cortar antes de leer stdin.
+
+//! W-13b-1 (CC-05, RF-05, CLAUDE.md §3.4): `dayana --set-key <proveedor>` y `dayana --init-config`
+//! con el binario real, como las llama `install.ps1`. Códigos de salida: 2 uso, administrador o
+//! E/S; 3 `config.toml` ya existe; 4 entrada no válida. La clave solo entra por stdin y no sale en
+//! stdout, stderr ni en ningún archivo salvo `secrets.toml`.
+//!
+//! Redirección de rutas: en Linux, con `HOME` (sin `XDG_*`). En Windows las rutas las da el shell
+//! (`SHGetKnownFolderPath`, A8) y no se pueden redirigir: aquí solo van las pruebas que no llegan a
+//! ellas o que no escriben. Lo que escribe se cubre con las pruebas puras de `src/setup_tests.rs`,
+//! que reciben las `Paths`.
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+const KEY: &str = "fake-key-0123456789";
+
+/// El binario con el entorno vacío más lo que pida la prueba y `stdin` como entrada.
+fn run(args: &[&str], stdin: &[u8], envs: &[(&str, &std::path::Path)]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dayana"))
+        .args(args)
+        .env_clear()
+        .envs(envs.iter().map(|(k, v)| (*k, *v)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lanzar dayana");
+    let mut input = child.stdin.take().expect("stdin");
+    let _ = input.write_all(stdin);
+    drop(input);
+    child.wait_with_output().expect("esperar")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn assert_silent_about(out: &Output, secret: &str) {
+    assert!(
+        !text(&out.stdout).contains(secret),
+        "stdout lleva el secreto"
+    );
+    assert!(
+        !text(&out.stderr).contains(secret),
+        "stderr lleva el secreto"
+    );
+}
+
+/// Pasa solo en Linux y en Windows: los argumentos mal formados no llegan a ninguna ruta.
+mod usage {
+    use super::*;
+
+    #[test]
+    fn set_key_with_the_key_in_argv_exits_2_and_never_repeats_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for args in [
+            &["--set-key", "vertex", KEY][..],
+            &["--set-key", KEY],
+            &["--set-key", "VERTEX", KEY],
+            &["--set-key", "desconocido"],
+            &["--set-key"],
+        ] {
+            let out = run(args, b"", &[("HOME", dir.path())]);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{args:?}: {}",
+                text(&out.stderr)
+            );
+            assert_silent_about(&out, KEY);
+            assert_silent_about(&out, "desconocido");
+        }
+    }
+
+    #[test]
+    fn init_config_with_extra_arguments_exits_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = run(&["--init-config", KEY], b"", &[("HOME", dir.path())]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        assert_silent_about(&out, KEY);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use dayana_common::config::{Config, ProviderKind, SttChoice};
+    use dayana_common::secrets::Secrets;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    const GOOD: &str = "provider=vertex deepseek-ai/deepseek-v4.1-flash-maas\n\
+provider=nvidia nvidia/nemotron-3.5-lightning-30b-a3b\n\
+provider=ai_studio gemini-3.6-flash\n\
+vertex_project=mi-proyecto\n\
+vertex_location=global\n\
+stt=local\n\
+ram_total_mb=16000\n";
+
+    /// Un `HOME` de prueba con `~/.config/dayana` ya creada (la crea el instalador).
+    fn home() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join(".config/dayana");
+        std::fs::create_dir_all(&config).expect("config");
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        (dir, config)
+    }
+
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                out.extend(files(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn set_key_stores_the_key_in_a_600_secrets_file_and_prints_nothing() {
+        let (home, config) = home();
+        let out = run(
+            &["--set-key", "vertex"],
+            format!("{KEY}\r\n").as_bytes(),
+            &[("HOME", home.path())],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(
+            out.stdout.is_empty() && out.stderr.is_empty(),
+            "{}",
+            text(&out.stderr)
+        );
+        let secrets_file = config.join("secrets.toml");
+        let mode = std::fs::metadata(&secrets_file)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let secrets = Secrets::load(&secrets_file).expect("cargar");
+        assert_eq!(
+            secrets.get(ProviderKind::Vertex).map(|k| k.expose()),
+            Some(KEY)
+        );
+        // En ningún otro archivo (registro, base de datos, configuración...).
+        for file in files(home.path()) {
+            let bytes = std::fs::read(&file).expect("leer");
+            let has_key = bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes());
+            assert!(
+                !has_key || file == secrets_file,
+                "la clave está en {}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn set_key_keeps_the_key_of_another_provider() {
+        let (home, config) = home();
+        let env = [("HOME", home.path())];
+        assert_eq!(
+            run(&["--set-key", "groq"], b"fake-groq-0123456789\n", &env)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run(&["--set-key", "nvidia"], b"fake-nvidia-0123456789", &env)
+                .status
+                .code(),
+            Some(0)
+        );
+        let secrets = Secrets::load(&config.join("secrets.toml")).expect("cargar");
+        assert_eq!(
+            secrets.get(ProviderKind::Groq).map(|k| k.expose()),
+            Some("fake-groq-0123456789")
+        );
+        assert_eq!(
+            secrets.get(ProviderKind::Nvidia).map(|k| k.expose()),
+            Some("fake-nvidia-0123456789")
+        );
+    }
+
+    #[test]
+    fn set_key_with_bad_stdin_exits_4_writes_nothing_and_does_not_echo_it() {
+        let big = format!("{}\n", "a".repeat(4096));
+        for input in ["", "\n", "bad key 123\n", "una\ndos\n", big.as_str()] {
+            let (home, config) = home();
+            let out = run(
+                &["--set-key", "vertex"],
+                input.as_bytes(),
+                &[("HOME", home.path())],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(4),
+                "{:?}: {}",
+                &input[..input.len().min(12)],
+                text(&out.stderr)
+            );
+            assert!(!config.join("secrets.toml").exists());
+            assert_silent_about(&out, "bad key");
+            assert_silent_about(&out, "dos");
+        }
+    }
+
+    #[test]
+    fn init_config_writes_what_was_asked_and_never_touches_the_secrets() {
+        let (home, config) = home();
+        let out = run(
+            &["--init-config"],
+            GOOD.replace('\n', "\r\n").as_bytes(),
+            &[("HOME", home.path())],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let written = std::fs::read_to_string(config.join("config.toml")).expect("config.toml");
+        let parsed = Config::parse(&written).expect("válido");
+        let kinds: Vec<_> = parsed.providers().iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ProviderKind::Vertex,
+                ProviderKind::Nvidia,
+                ProviderKind::AiStudio
+            ]
+        );
+        assert_eq!(
+            parsed.providers()[0].project.as_deref(),
+            Some("mi-proyecto")
+        );
+        assert_eq!(parsed.voice().stt, SttChoice::Local);
+        assert_eq!(parsed.ram().total_mb, Some(16000));
+        assert!(!config.join("secrets.toml").exists());
+    }
+
+    #[test]
+    fn init_config_with_an_existing_config_exits_3_and_leaves_it_identical() {
+        let (home, config) = home();
+        let original = b"# lo mio\n[[providers]]\nkind = \"groq\"\nmodel = \"x\"\n";
+        std::fs::write(config.join("config.toml"), original).expect("escribir");
+        let out = run(
+            &["--init-config"],
+            GOOD.as_bytes(),
+            &[("HOME", home.path())],
+        );
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+        assert_eq!(
+            std::fs::read(config.join("config.toml")).expect("leer"),
+            original
+        );
+    }
+
+    #[test]
+    fn init_config_with_a_secret_pasted_by_mistake_exits_4_without_echoing_it() {
+        let (home, config) = home();
+        for input in [format!("{GOOD}api_key={KEY}\n"), format!("{GOOD}{KEY}\n")] {
+            let out = run(
+                &["--init-config"],
+                input.as_bytes(),
+                &[("HOME", home.path())],
+            );
+            assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
+            assert_silent_about(&out, KEY);
+            assert!(!config.join("config.toml").exists());
+        }
+    }
+}
+
+/// Windows: no se puede redirigir `Roaming` ni `Local`, así que no se escribe nada. Con `#[ignore]`
+/// para el PC: sin administrador (por SSH el token va elevado y el código sería 2) y sin depender de
+/// qué haya en las carpetas reales.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    #[test]
+    #[ignore = "PC de pruebas, sesión sin administrador: la entrada se valida antes de tocar disco"]
+    fn set_key_with_bad_stdin_exits_4_without_echoing_it() {
+        for input in ["", "bad key 123\n", "una\ndos\n"] {
+            let out = run(&["--set-key", "vertex"], input.as_bytes(), &[]);
+            assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
+            assert_silent_about(&out, "bad key");
+            assert_silent_about(&out, "dos");
+        }
+    }
+}

@@ -82,6 +82,7 @@ fn save(
         apps_off: plan.apps_off,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
     .map(|_| ())
