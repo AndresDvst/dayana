@@ -62,10 +62,10 @@ mod stream;
 mod testing;
 
 pub use dayana_common::sha256::sha256;
+pub(crate) use files::current_owner;
 #[cfg(unix)]
 pub use files::open_owned;
 pub(crate) use files::read_owned;
-pub(crate) use files::{Owner, current_owner};
 
 /// Detector de voz que recibe el hilo de audio, trama a trama. En producción, [`Vad`]; en las
 /// pruebas, un doble.
@@ -129,7 +129,8 @@ impl Vad {
         expected_sha256: &str,
     ) -> Result<Vad, VadError> {
         check_library(ort_lib, LIBRARY_OWNER)?;
-        let bytes = read_model(model, current_owner(), expected_sha256, MODEL_MAX_BYTES)?;
+        let owner = current_owner().map_err(VadError::Model)?;
+        let bytes = read_model(model, owner, expected_sha256, MODEL_MAX_BYTES)?;
         let env = environment(ort_lib)?;
         let opts = |e: ort::Error<_>| VadError::Library(format!("opciones de la sesión: {e}"));
         let session = Session::builder(&env)
@@ -364,17 +365,24 @@ mod windows_tests {
     }
 
     #[test]
-    fn load_falla_en_windows_con_error_de_biblioteca_aunque_el_modelo_sea_bueno() {
-        // Hasta W-04c la biblioteca se rechaza antes de leer el modelo: `Library`, no `Model`.
+    fn load_con_una_dll_sin_version_falla_antes_de_leer_el_modelo_y_sin_el_fallo_cerrado_fijo() {
+        // La DLL «x» pasa las ACL (es un temporal propio) pero no tiene recurso de versión: el error
+        // es de la biblioteca o de su versión, nunca `Model` (la biblioteca va primero) y nunca el
+        // texto del esqueleto que falla siempre.
         let d = crate::vad::testing::TempDir::new("w-load");
-        let model = d.file("m.onnx", b"abc", 0);
+        let bad_model = d.file("m.onnx", b"abd", 0);
         let lib = d.file("onnxruntime.dll", b"x", 0);
         let abc = crate::vad::testing::ABC_SHA;
-        for r in [Vad::load_with(&lib, &model, abc), Vad::load(&model)] {
-            let Err(VadError::Library(msg)) = r else {
-                panic!("debía ser VadError::Library: {r:?}");
+        for r in [
+            Vad::load_with(&lib, &bad_model, abc),
+            // `Vad::load` busca `onnxruntime.dll` junto al binario de pruebas: no existe.
+            Vad::load(&bad_model),
+        ] {
+            let msg = match r {
+                Err(VadError::Library(msg) | VadError::Version(msg)) => msg,
+                other => panic!("debía ser Library o Version: {other:?}"),
             };
-            assert!(msg.contains("W-04c"), "{msg}");
+            assert!(!msg.contains("W-04c"), "{msg}");
         }
     }
 }

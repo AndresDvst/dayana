@@ -14,28 +14,29 @@ use rustix::fs::{FileType, Mode, OFlags};
 use super::VadError;
 use dayana_common::sha256::sha256_hex;
 
-/// Dueño que se exige a un archivo: el uid en Unix. En Windows no se comprueba todavía (el SID y la
-/// ACL llegan con W-04c), así que no lleva nada; es un tipo y no `()` para no pasar unidades a mano.
+/// Dueño que se exige a un archivo: el uid en Unix y el SID completo del usuario en Windows.
 #[cfg(unix)]
 pub(crate) type Owner = u32;
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Owner;
+pub(crate) type Owner = String;
 
 /// Dueño que se exige a la biblioteca de ONNX Runtime: root.
 #[cfg(unix)]
 pub(crate) const LIBRARY_OWNER: Owner = 0;
+/// En Windows no se pide un SID concreto a la DLL: se le pide D-95 (nadie de fuera puede escribirla),
+/// así que `check_library` ignora este valor.
 #[cfg(windows)]
-pub(crate) const LIBRARY_OWNER: Owner = Owner;
+pub(crate) const LIBRARY_OWNER: Owner = String::new();
 
-/// El dueño que se exige a los archivos del usuario (modelos y referencias): el propio.
+/// El dueño que se exige a los archivos del usuario (modelos y referencias): el propio. En Windows,
+/// si no se sabe quién es el usuario, falla cerrado.
 #[cfg(unix)]
-pub(crate) fn current_owner() -> Owner {
-    rustix::process::getuid().as_raw()
+pub(crate) fn current_owner() -> Result<Owner, String> {
+    Ok(rustix::process::getuid().as_raw())
 }
 #[cfg(windows)]
-pub(crate) fn current_owner() -> Owner {
-    Owner
+pub(crate) fn current_owner() -> Result<Owner, String> {
+    dayana_win32::current_user_sid().map_err(|e| format!("no se pudo saber el usuario actual: {e}"))
 }
 
 /// Condición 2 de SEC: ruta ABSOLUTA, archivo regular (se siguen los enlaces: en Debian
@@ -543,14 +544,22 @@ mod tests {
     }
 }
 
-// Windows (W-09a, ADR-69): sin dueño ni modos; se rechazan enlaces (puntos de reanálisis), lo que no
-// es un archivo regular y lo que pasa del tope. El SID dueño y la ACL llegan con W-04c.
+// Windows (W-09a, ADR-69): el SID dueño y la ACL (D-95); se rechazan enlaces (puntos de reanálisis), lo
+// que no es un archivo regular y lo que pasa del tope.
 #[cfg(all(test, windows))]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod windows_tests {
     use super::*;
-    use crate::vad::testing::{ABC_SHA, TempDir, is_lib_err, is_model_err};
+    use crate::vad::testing::{ABC_SHA, TempDir, is_model_err};
     use std::fs;
+
+    /// El dueño que se exige en las pruebas: el propio, como en producción.
+    fn owner() -> Owner {
+        current_owner().unwrap()
+    }
+
+    /// Un SID de otro usuario (con forma válida) que nunca es el del que corre la prueba.
+    const OTHER_SID: &str = "S-1-5-21-111-222-333-1999";
 
     /// Los mensajes llevan el nombre del archivo, nunca la ruta de la carpeta.
     fn assert_error_without_path(msg: &str, d: &TempDir) {
@@ -565,13 +574,13 @@ mod windows_tests {
     fn read_owned_lee_un_archivo_correcto() {
         let d = TempDir::new("w-own-ok");
         let f = d.file("a.wav", b"abc", 0);
-        assert_eq!(read_owned(&f, current_owner(), 1000).unwrap(), b"abc");
+        assert_eq!(read_owned(&f, owner(), 1000).unwrap(), b"abc");
     }
 
     #[test]
     fn read_owned_rechaza_un_archivo_inexistente() {
         let d = TempDir::new("w-own-falta");
-        let msg = read_owned(&d.0.join("no.wav"), current_owner(), 1000).unwrap_err();
+        let msg = read_owned(&d.0.join("no.wav"), owner(), 1000).unwrap_err();
         assert!(msg.contains("no.wav"), "lleva el nombre: {msg}");
         assert_error_without_path(&msg, &d);
     }
@@ -581,7 +590,7 @@ mod windows_tests {
         let d = TempDir::new("w-own-dir");
         let sub = d.0.join("carpeta.wav");
         fs::create_dir(&sub).unwrap();
-        let msg = read_owned(&sub, current_owner(), 1000).unwrap_err();
+        let msg = read_owned(&sub, owner(), 1000).unwrap_err();
         // Hoy falla en `open` (sin FILE_FLAG_BACKUP_SEMANTICS); si cambiara, el texto lo delata.
         assert!(
             msg.contains("carpeta.wav") && msg.contains("no se pudo abrir"),
@@ -666,12 +675,8 @@ mod windows_tests {
     #[test]
     fn read_owned_rechaza_una_ruta_unc_antes_de_abrir() {
         // Sin tocar la red: `check_path` corta antes de `open`.
-        let msg = read_owned(
-            Path::new(r"\\servidor-que-no-existe\r\a.wav"),
-            current_owner(),
-            10,
-        )
-        .unwrap_err();
+        let msg =
+            read_owned(Path::new(r"\\servidor-que-no-existe\r\a.wav"), owner(), 10).unwrap_err();
         assert!(msg.contains("disco local"), "{msg}");
     }
 
@@ -679,18 +684,18 @@ mod windows_tests {
     fn read_owned_rechaza_lo_que_pasa_del_tope_y_acepta_el_tamano_justo() {
         let d = TempDir::new("w-own-tope");
         let f = d.file("a.wav", b"abc", 0);
-        let msg = read_owned(&f, current_owner(), 2).unwrap_err();
+        let msg = read_owned(&f, owner(), 2).unwrap_err();
         assert!(msg.contains("pasa de 2 bytes"), "{msg}");
         assert_error_without_path(&msg, &d);
-        assert_eq!(read_owned(&f, current_owner(), 3).unwrap(), b"abc");
-        assert_eq!(read_owned(&f, current_owner(), 4).unwrap(), b"abc");
+        assert_eq!(read_owned(&f, owner(), 3).unwrap(), b"abc");
+        assert_eq!(read_owned(&f, owner(), 4).unwrap(), b"abc");
     }
 
     #[test]
     fn read_owned_acepta_un_archivo_vacio_con_tope_cero() {
         let d = TempDir::new("w-own-vacio");
         let f = d.file("vacio.wav", b"", 0);
-        assert!(read_owned(&f, current_owner(), 0).unwrap().is_empty());
+        assert!(read_owned(&f, owner(), 0).unwrap().is_empty());
     }
 
     #[test]
@@ -708,7 +713,7 @@ mod windows_tests {
             b"abc",
             "el enlace creado no se puede seguir"
         );
-        let msg = read_owned(&link, current_owner(), 1000).unwrap_err();
+        let msg = read_owned(&link, owner(), 1000).unwrap_err();
         assert!(msg.contains("link.wav"), "lleva el nombre: {msg}");
         assert!(msg.contains("no es un archivo regular"), "{msg}");
         assert_error_without_path(&msg, &d);
@@ -718,7 +723,7 @@ mod windows_tests {
     fn read_model_con_otro_sha256_da_error_explicito() {
         let d = TempDir::new("w-mod-sha");
         let m = d.file("m.onnx", b"abd", 0);
-        let Err(VadError::Model(msg)) = read_model(&m, current_owner(), ABC_SHA, 1000) else {
+        let Err(VadError::Model(msg)) = read_model(&m, owner(), ABC_SHA, 1000) else {
             panic!("debía ser VadError::Model");
         };
         assert!(msg.contains("sha256"), "{msg}");
@@ -730,32 +735,194 @@ mod windows_tests {
     fn read_model_correcto_da_sus_bytes_y_los_demas_fallos_son_de_modelo() {
         let d = TempDir::new("w-mod-ok");
         let m = d.file("m.onnx", b"abc", 0);
-        assert_eq!(
-            read_model(&m, current_owner(), ABC_SHA, 1000).unwrap(),
-            b"abc"
-        );
-        assert!(is_model_err(read_model(&m, current_owner(), ABC_SHA, 2)));
-        assert!(is_model_err(read_model(&m, current_owner(), "", 1000)));
+        assert_eq!(read_model(&m, owner(), ABC_SHA, 1000).unwrap(), b"abc");
+        assert!(is_model_err(read_model(&m, owner(), ABC_SHA, 2)));
+        assert!(is_model_err(read_model(&m, owner(), "", 1000)));
         assert!(is_model_err(read_model(
             &d.0.join("no.onnx"),
-            current_owner(),
+            owner(),
+            ABC_SHA,
+            1000
+        )));
+    }
+
+    // ---- dueño y ACL (W-09a, 2a) ----
+
+    #[test]
+    fn el_dueno_que_se_exige_es_el_sid_completo_del_usuario() {
+        let sid = owner();
+        assert_eq!(sid, dayana_win32::current_user_sid().unwrap());
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+    }
+
+    #[test]
+    fn read_owned_rechaza_un_archivo_de_otro_dueno_sin_el_sid_ni_la_ruta() {
+        let d = TempDir::new("w-own-otro");
+        let f = d.file("a.wav", b"abc", 0);
+        let msg = read_owned(&f, OTHER_SID.to_owned(), 1000).unwrap_err();
+        assert!(
+            msg.contains("a.wav") && msg.contains("otro usuario"),
+            "{msg}"
+        );
+        assert!(!msg.contains("S-1-"), "el SID no va en el mensaje: {msg}");
+        assert_error_without_path(&msg, &d);
+    }
+
+    #[test]
+    fn read_model_rechaza_un_modelo_de_otro_dueno_aunque_el_sha256_coincida() {
+        let d = TempDir::new("w-mod-otro");
+        let m = d.file("m.onnx", b"abc", 0);
+        assert!(is_model_err(read_model(
+            &m,
+            OTHER_SID.to_owned(),
             ABC_SHA,
             1000
         )));
     }
 
     #[test]
-    fn check_library_en_windows_falla_siempre_hasta_w_04c() {
-        let d = TempDir::new("w-lib");
-        // Un archivo absoluto, existente y propio: en Unix pasaría; aquí falla cerrado igualmente.
-        let dll = d.file("onnxruntime.dll", b"x", 0);
-        for path in [dll, d.0.join("no-existe.dll"), "onnxruntime.dll".into()] {
-            let r = check_library(&path, current_owner());
-            assert!(is_lib_err(r), "{path:?}");
-            let msg = check_library(&path, current_owner())
-                .unwrap_err()
-                .to_string();
-            assert!(msg.contains("W-04c"), "{msg}");
+    fn un_dueno_vacio_nunca_es_el_del_archivo() {
+        // Fallo cerrado: un dueño «desconocido» (vacío) no se acepta como comodín.
+        let d = TempDir::new("w-own-vacio-sid");
+        let f = d.file("a.wav", b"abc", 0);
+        assert!(read_owned(&f, String::new(), 1000).is_err());
+    }
+
+    #[test]
+    #[ignore = "PC real: sin elevar. Elevado (SSH), el dueño es Administradores y se rechaza, por diseño"]
+    fn read_owned_lee_un_temporal_propio_en_el_pc_real() {
+        let d = TempDir::new("w-own-pc");
+        let f = d.file("a.wav", b"abc", 0);
+        assert!(
+            !dayana_win32::is_elevated().unwrap(),
+            "hay que correrla sin elevar"
+        );
+        assert_eq!(read_owned(&f, owner(), 1000).unwrap(), b"abc");
+    }
+
+    #[test]
+    #[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre un temporal propio"]
+    #[allow(clippy::disallowed_methods)] // sin `reaper`; solo toca el temporal de la propia prueba
+    fn read_owned_rechaza_un_archivo_que_otros_usuarios_pueden_escribir() {
+        let d = TempDir::new("w-own-acl");
+        let f = d.file("abierto.wav", b"abc", 0);
+        grant_users(&f, "F");
+        // Se usa el dueño real del archivo, para que solo falle la ACL (D-95).
+        let file = fs::File::open(&f).unwrap();
+        let real_owner = dayana_win32::file_owner_sid(&file).unwrap();
+        let msg = read_owned(&f, real_owner, 1000).unwrap_err();
+        assert!(msg.contains("admite escritura de otros usuarios"), "{msg}");
+        assert_error_without_path(&msg, &d);
+    }
+
+    /// Da a Users (`S-1-5-32-545`) el derecho `rights` sobre `path` con `icacls`. Solo para temporales.
+    #[allow(clippy::disallowed_methods)] // sin `reaper`; solo toca el temporal de la propia prueba
+    fn grant_users(path: &Path, rights: &str) {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", &format!("*S-1-5-32-545:{rights}")])
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls falló");
+    }
+
+    // ---- check_library: todo antes de `ort::init_from` (W-09a, 2a) ----
+
+    fn lib_msg<T: std::fmt::Debug>(r: Result<T, VadError>) -> String {
+        match r {
+            Err(VadError::Library(msg) | VadError::Version(msg)) => msg,
+            other => panic!("debía ser Library o Version: {other:?}"),
         }
+    }
+
+    #[test]
+    fn check_library_rechaza_una_ruta_relativa_con_su_causa() {
+        let msg = lib_msg(check_library(Path::new("onnxruntime.dll"), LIBRARY_OWNER));
+        assert!(msg.contains("no es absoluta"), "{msg}");
+    }
+
+    #[test]
+    fn check_library_rechaza_una_dll_que_no_existe() {
+        let d = TempDir::new("w-lib-falta");
+        let msg = lib_msg(check_library(&d.0.join("no-existe.dll"), LIBRARY_OWNER));
+        assert!(!msg.contains("W-04c"), "sigue el fallo cerrado fijo: {msg}");
+    }
+
+    #[test]
+    fn check_library_rechaza_una_carpeta() {
+        let d = TempDir::new("w-lib-carpeta");
+        let dir = d.0.join("onnxruntime.dll");
+        fs::create_dir(&dir).unwrap();
+        let msg = lib_msg(check_library(&dir, LIBRARY_OWNER));
+        assert!(msg.contains("no es un archivo regular"), "{msg}");
+    }
+
+    #[test]
+    fn check_library_rechaza_una_ruta_unc_o_con_flujo_alternativo() {
+        for p in [
+            r"\\servidor\r\onnxruntime.dll",
+            r"C:\d\onnxruntime.dll:flujo",
+        ] {
+            let msg = lib_msg(check_library(Path::new(p), LIBRARY_OWNER));
+            assert!(
+                !msg.contains("W-04c"),
+                "{p}: sigue el fallo cerrado fijo: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_library_con_un_archivo_sin_recurso_de_version_nunca_da_ok() {
+        // «x» es un temporal propio: pasa la ACL, y la versión no se puede leer.
+        let d = TempDir::new("w-lib-sin-version");
+        let dll = d.file("onnxruntime.dll", b"x", 0);
+        let msg = lib_msg(check_library(&dll, LIBRARY_OWNER));
+        assert!(msg.to_lowercase().contains("versi"), "{msg}");
+        assert!(!msg.contains("W-04c"), "{msg}");
+    }
+
+    #[test]
+    fn check_library_no_depende_del_dueno_que_se_le_pasa() {
+        // En Windows se decide por D-95, no por un SID: el mismo veredicto con cualquier valor.
+        let d = TempDir::new("w-lib-dueno");
+        let dll = d.file("onnxruntime.dll", b"x", 0);
+        let a = lib_msg(check_library(&dll, LIBRARY_OWNER));
+        let b = lib_msg(check_library(&dll, OTHER_SID.to_owned()));
+        assert_eq!(a, b);
+        assert!(!a.contains("W-04c"), "{a}");
+    }
+
+    #[test]
+    #[ignore = "PC real: solo lectura. kernel32.dll pasa las ACL (DLL y System32) y llega a la versión"]
+    fn check_library_sobre_kernel32_llega_a_la_version_y_la_rechaza() {
+        let r = check_library(
+            Path::new(r"C:\Windows\System32\kernel32.dll"),
+            LIBRARY_OWNER,
+        );
+        assert!(matches!(r, Err(VadError::Version(_))), "{r:?}");
+    }
+
+    #[test]
+    #[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre un temporal propio"]
+    fn check_library_rechaza_una_dll_que_otros_usuarios_pueden_escribir() {
+        let d = TempDir::new("w-lib-acl-dll");
+        let dll = d.file("onnxruntime.dll", b"x", 0);
+        grant_users(&dll, "F");
+        let msg = lib_msg(check_library(&dll, LIBRARY_OWNER));
+        assert!(msg.contains("escritura"), "{msg}");
+    }
+
+    #[test]
+    #[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre un temporal propio"]
+    fn check_library_rechaza_una_carpeta_que_otros_usuarios_pueden_escribir() {
+        // `(CI)` sin `(OI)`: la DLL no hereda el permiso; solo la carpeta lo tiene.
+        let d = TempDir::new("w-lib-acl-carpeta");
+        let dll = d.file("onnxruntime.dll", b"x", 0);
+        grant_users(&d.0, "(CI)F");
+        let msg = lib_msg(check_library(&dll, LIBRARY_OWNER));
+        assert!(
+            msg.contains("carpeta") && msg.contains("escritura"),
+            "{msg}"
+        );
     }
 }

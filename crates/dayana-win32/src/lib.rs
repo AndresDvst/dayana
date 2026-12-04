@@ -1050,6 +1050,37 @@ pub fn check_not_writable_by_others(path: &Path) -> io::Result<()> {
         .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))
 }
 
+/// El SID dueño de `file`, un archivo YA ABIERTO: se lee de su handle con `GetSecurityInfo`, sin
+/// volver a resolver la ruta (sin TOCTOU). Es el SID completo, para comparar y nunca para mostrar.
+// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
+pub fn file_owner_sid(_file: &File) -> io::Result<String> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// D-95 sobre un archivo YA ABIERTO (`check_not_writable_by_others` por handle): mismo criterio y
+/// mismos errores, sin volver a resolver la ruta.
+// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
+pub fn check_file_not_writable_by_others(_file: &File) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Firma de `VS_FIXEDFILEINFO` (`dwSignature`).
+pub const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
+
+/// La versión de `VS_FIXEDFILEINFO`, decisión pura: `[mayor, menor, compilación, privada]` si la firma
+/// es la buena (`HIWORD(ms)`, `LOWORD(ms)`, `HIWORD(ls)`, `LOWORD(ls)`), o `None`.
+// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
+pub fn fixed_file_version(_signature: u32, _ms: u32, _ls: u32) -> Option<[u16; 4]> {
+    None
+}
+
+/// La versión del recurso de versión de un ejecutable o DLL (`VS_FIXEDFILEINFO`), sin cargarlo. `Err` si
+/// no se puede leer o no tiene recurso de versión (nunca un valor inventado).
+// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
+pub fn file_version(_path: &Path) -> io::Result<[u16; 4]> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// Abre un archivo o carpeta con solo `READ_CONTROL` (sin compartir nada en contra). Sigue enlaces.
 fn open_read_control(path: &Path) -> io::Result<OwnedHandle> {
     let wide = to_wide(path.as_os_str())?;
@@ -3096,5 +3127,119 @@ mod tests {
             create_private_dir(&link).is_err(),
             "un punto de reanálisis no vale"
         );
+    }
+
+    // W-09a (2a): dueño por handle, D-95 por handle y versión del recurso.
+    // Para la GREEN: `GetFileVersionInfoSizeW` y `GetFileVersionInfoW` son de tamaño variable (doble
+    // llamada documentada), pero `VerQueryValueW("\\")` debe devolver una longitud >= `size_of::<VS_FIXEDFILEINFO>()`
+    // (Wine no es Windows: se comprueba la longitud, no solo el puntero).
+
+    const GOOD_SIG: u32 = 0xFEEF_04BD;
+
+    #[test]
+    fn fixed_file_version_reads_the_four_words_when_the_signature_is_good() {
+        // 1.21 en ms; compilación 2 y privada 3 en ls.
+        assert_eq!(
+            fixed_file_version(GOOD_SIG, 0x0001_0015, 0x0002_0003),
+            Some([1, 21, 2, 3])
+        );
+        assert_eq!(
+            fixed_file_version(GOOD_SIG, 0xFFFF_FFFF, 0),
+            Some([0xFFFF, 0xFFFF, 0, 0])
+        );
+    }
+
+    #[test]
+    fn fixed_file_version_rejects_a_bad_signature() {
+        for sig in [0, GOOD_SIG ^ 1, u32::MAX] {
+            assert_eq!(fixed_file_version(sig, 0x0001_0015, 0), None, "{sig:#x}");
+        }
+    }
+
+    #[test]
+    fn file_version_of_a_file_without_a_version_resource_is_an_error_about_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.dll");
+        std::fs::write(&f, b"x").expect("write");
+        let err = file_version(&f).expect_err("«x» no tiene recurso de versión");
+        // `Unsupported` es el esqueleto: el error tiene que venir de leer el archivo.
+        assert_ne!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert!(file_version(&dir.path().join("no-existe.dll")).is_err());
+        assert_ne!(
+            file_version(&dir.path().join("no-existe.dll"))
+                .expect_err("no existe")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    #[ignore = "PC real: lee el recurso de versión de kernel32.dll; en Wine lo decide la DLL falsa"]
+    fn file_version_of_kernel32_has_a_major_of_at_least_6() {
+        let v = file_version(Path::new(r"C:\Windows\System32\kernel32.dll")).expect("versión");
+        assert!(v[0] >= 6, "{v:?}");
+    }
+
+    #[test]
+    fn file_owner_sid_of_a_fresh_temp_file_is_the_user_or_the_admins_when_elevated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        let owner = file_owner_sid(&file).expect("dueño del handle");
+        // Elevado, Windows pone de dueño a Administradores; sin elevar, al usuario.
+        let expected = if is_elevated().expect("elevación") {
+            ADMINS_SID.to_owned()
+        } else {
+            current_user_sid().expect("usuario")
+        };
+        assert_eq!(owner, expected);
+    }
+
+    #[test]
+    fn file_owner_sid_does_not_depend_on_the_path_after_opening() {
+        // El dueño sale del handle: renombrar el archivo abierto no lo cambia.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        let before = file_owner_sid(&file).expect("antes");
+        std::fs::rename(&f, dir.path().join("b.txt")).expect("renombrar");
+        assert_eq!(file_owner_sid(&file).expect("después"), before);
+    }
+
+    #[test]
+    fn check_file_not_writable_by_others_accepts_a_fresh_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        check_file_not_writable_by_others(&file).expect("un temporal propio es seguro");
+    }
+
+    #[test]
+    #[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre un temporal propio"]
+    // Prueba sin reaper y sin efectos fuera del tempdir.
+    #[allow(clippy::disallowed_methods)]
+    fn check_file_not_writable_by_others_refuses_a_file_that_users_can_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("abierto.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let status = std::process::Command::new("icacls")
+            .arg(&f)
+            .args(["/grant", "*S-1-5-32-545:F"])
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "icacls falló");
+        let file = File::open(&f).expect("open");
+        let err = check_file_not_writable_by_others(&file).expect_err("Users con control total");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    #[ignore = "PC real: solo lectura sobre una DLL de System32"]
+    fn check_file_not_writable_by_others_accepts_a_system32_dll() {
+        let file = File::open(r"C:\Windows\System32\kernel32.dll").expect("abrir kernel32");
+        check_file_not_writable_by_others(&file).expect("System32 no es escribible por otros");
     }
 }

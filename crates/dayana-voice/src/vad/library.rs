@@ -63,6 +63,15 @@ pub(crate) fn check_loaded(
     check_version(version)
 }
 
+/// R-27 en Windows: la versión sale del recurso de versión de la DLL, `[mayor, menor, compilación, _]`,
+/// y se juzga como «mayor.menor.compilación» con `check_version`. El nombre `onnxruntime.dll` no la lleva.
+// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa y lo llama `check_library`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn check_file_version(_version: [u16; 4]) -> Result<(), VadError> {
+    Err(VadError::Version("sin implementar".into()))
+}
+
 /// `ort::init_from` (la PRIMERA llamada a `ort`) y el `Environment` compartido. `ort` solo admite un
 /// `Environment` por proceso, y ni siquiera tras soltarlo; se guarda el primero para que un segundo
 /// `Vad::load` (tras soltar el anterior) no falle. La biblioteca tampoco se descarga nunca
@@ -117,6 +126,7 @@ pub(crate) fn real_file_name(ort_lib: &Path) -> Result<String, VadError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::vad::testing::is_lib_err;
     #[cfg(unix)]
     use crate::vad::testing::{ABC_SHA, TempDir, is_model_err};
@@ -192,6 +202,7 @@ mod tests {
         assert!(msg.contains("ya está cargada"), "{msg}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn tras_init_from_se_comprueban_la_ruta_cargada_y_la_version() {
         let a = Path::new("/usr/lib/libonnxruntime.so.1.21");
@@ -312,5 +323,59 @@ mod tests {
             }
         }
         assert!(is_lib_err(real_file_name(&d.0.join("no-existe"))));
+    }
+}
+
+// Windows (W-09a, 2a): la versión sale del recurso de versión, no del nombre; el nombre no la lleva.
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod windows_tests {
+    use super::*;
+    use crate::vad::testing::is_lib_err;
+
+    #[test]
+    fn solo_vale_la_version_1_21_del_recurso() {
+        for ok in [
+            [1, 21, 0, 0],
+            [1, 21, 0, 7],
+            [1, 21, 10, 3],
+            [1, 21, 65535, 0],
+        ] {
+            assert!(check_file_version(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            [1, 20, 1, 0],
+            [1, 22, 0, 0],
+            [2, 21, 0, 0],
+            [0, 21, 0, 0],
+            [0, 0, 0, 0],
+            [21, 1, 0, 0],
+            [1, 210, 0, 0],
+        ] {
+            assert!(
+                matches!(check_file_version(bad), Err(VadError::Version(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn una_firma_mala_del_recurso_da_version_aunque_los_numeros_sean_1_21() {
+        // `fixed_file_version` da `None` con la firma mala: nunca se llega a juzgar «1.21».
+        assert!(dayana_win32::fixed_file_version(0, 0x0001_0015, 0).is_none());
+        let good = dayana_win32::FIXED_FILE_INFO_SIGNATURE;
+        let [major, minor, build, _] =
+            dayana_win32::fixed_file_version(good, 0x0001_0015, 0).expect("firma buena");
+        assert!(check_file_version([major, minor, build, 0]).is_ok());
+    }
+
+    #[test]
+    fn tras_init_from_en_windows_se_comprueba_la_ruta_y_no_la_version_del_nombre() {
+        let a = Path::new(r"C:\app\onnxruntime.dll");
+        let b = Path::new(r"C:\otra\onnxruntime.dll");
+        // El nombre `onnxruntime.dll` no lleva versión: la versión ya se comprobó antes de cargar.
+        assert!(check_loaded(None, a, "onnxruntime.dll").is_ok());
+        assert!(check_loaded(Some(a), a, "onnxruntime.dll").is_ok());
+        assert!(is_lib_err(check_loaded(Some(a), b, "onnxruntime.dll")));
     }
 }
