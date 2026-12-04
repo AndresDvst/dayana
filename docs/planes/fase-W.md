@@ -237,6 +237,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Si falla:** **se paran W-07b, W-09b y W-12c**, y se escala. Se ajusta la lista de SID; nunca se quita la restricción (ADR-67).
 - **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-03. **G3:** la prueba del PC de arriba (es la puerta).
+- **Prueba en el PC (SEC, 2026-12-04):** por SSH puede no valer como puerta. El token de sshd puede no tener `TokenLogonSid`, el proceso ya va dentro de un *job* de sshd y no es la sesión interactiva. Por SSH es orientativa. Si falla por esas causas, se repite en la sesión interactiva de Andrés: o la lanza él en su PowerShell, o la orquestadora la lanza en esa sesión con una tarea programada `/IT`, que se borra después.
 
 ### W-04a · `dayana-common` compila en Windows
 > **W-04 se divide en W-04a, W-04b y W-04c** (orquestadora, 2026-12-04, a partir del análisis de E1 en el #31): tal como estaba, «`cargo build -p dayana` en verde» quedaba muy lejos. Donde el plan dice «depende de W-04», se entiende **W-04c**.
@@ -429,6 +430,12 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** G1-W en verde; el registro de acciones guarda cada comando y si se aprobó.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
 - **Depende de:** W-07s (pasado en el PC), W-04 y W-07a. **G3:** S6 a S8 en G3-E1.
+- **De la G2 de W-07s (E2 y SEC, 2026-12-04):**
+  - `restricted_spawn(exe, args)` crece, o tiene una variante, para capturar stdout y stderr (`STARTF_USESTDHANDLES` + `STARTUPINFOEX` con `HANDLE_LIST`);
+  - el hijo recibe un **entorno mínimo** (`CREATE_UNICODE_ENVIRONMENT`), **stdin cerrado** y `CREATE_NO_WINDOW` o el escritorio privado; no hereda la carpeta actual ni la consola;
+  - **`cmd /c`:** `quote_arg` no cubre `%`, `^`, `&` ni `|`. Hacen falta pruebas de que `a&b` y `%X%` no se expanden, o se rechazan;
+  - `kill()` con `TerminateJobObject`;
+  - **`winget`:** el alias de `WindowsApps` (un *reparse point*) puede fallar con el error 1920 con el token restringido. Si falta algún SID (INTERACTIVE S-1-5-4 o LOCAL S-1-2-0), se ajusta la lista; **nunca se quita la restricción**.
 
 ### W-08a · `--shell-op` (papelera y `open`) y `sudo` con UAC
 - **Requisitos:** RF-05.5, RF-05 (borrar y abrir) y RF-08.3 · ADR-66 y ADR-70 · R-133 · D-93. **Riesgo:** RF-05.
