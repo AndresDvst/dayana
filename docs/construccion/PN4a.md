@@ -6,7 +6,7 @@
 
 **Estado:** en `main`. G1 ✅ (×3) y G2 completa ✅ tras dos rondas de arreglos. G3 en el PC pendiente, junto con PN4c, PN4p y PN4b: la ventana aún no tiene el botón Adjuntar.
 
-**Quién lo construyó:** opencode (sesión `ses_dea1ba0deffeXvIw5TJcag4I2C`, DeepSeek V4.1 Flash), encargado por Claude (CLAUDE.md §12). El turno de opencode se cortó dos veces por llamadas a herramienta mal formadas, y la terminó `gan-generator`, que también hizo las dos rondas de arreglos. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
+**Quién lo construyó:** opencode (DeepSeek V4.1 Flash), encargado por Claude (CLAUDE.md §12). El turno de opencode se cortó dos veces por llamadas a herramienta mal formadas, y la terminó `gan-generator`, que también hizo las dos rondas de arreglos. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
 
 ## Qué se construyó y por qué
 

@@ -1,6 +1,6 @@
 ## Exploración: MB-10a, cuenta de Google en el demonio
 
-Solo pude leer con Read, Grep y Glob, porque no tengo Bash. No he ejecutado `git worktree list` ni `git diff --stat`. El punto 7 es una inferencia por estructura de archivos. Todas las rutas son relativas a `/home/<usuario>/Documentos/Proyecto Dayana/.worktrees/MB-10a/crates/`.
+Solo pude leer con Read, Grep y Glob, porque no tengo Bash. No he ejecutado `git worktree list` ni `git diff --stat`. El punto 7 es una inferencia por estructura de archivos. Todas las rutas son relativas a `.worktrees/MB-10a/crates/`.
 
 ### 1. `dayana/src/calendar.rs`
 

@@ -6,7 +6,7 @@
 
 **Estado:** en `main`. G1 ✅ (×3) y G2 completa ✅ tras una ronda de arreglos y una re-revisión. G3 en el PC pendiente, junto con PN2a: el cableado de GTK no tiene prueba automática.
 
-**Quién lo construyó:** opencode (sesión `ses_deb950b2fffe5TLbDQ1s3frPR8`, DeepSeek V4.1 Flash), encargado por Claude (sesión aa, CLAUDE.md §12). El turno de opencode se cortó por una llamada a herramienta mal formada, y la ronda 1 de arreglos la terminó `gan-generator`. Antes, opencode había dejado restos de sus herramientas en `history.rs`, que él mismo limpió. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
+**Quién lo construyó:** opencode (DeepSeek V4.1 Flash), encargado por Claude (sesión aa, CLAUDE.md §12). El turno de opencode se cortó por una llamada a herramienta mal formada, y la ronda 1 de arreglos la terminó `gan-generator`. Antes, opencode había dejado restos de sus herramientas en `history.rs`, que él mismo limpió. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
 
 ## Qué se construyó y por qué
 

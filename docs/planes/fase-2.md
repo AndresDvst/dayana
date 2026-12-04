@@ -1764,10 +1764,9 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
   - **RAM (CC-01) ✅:** 9,8 MB en reposo y **13,1 MB tras la conversación**, con 1 hilo. SIGTERM sale con 0.
   - **BAJO (cosmético):** «\\ No newline at end of file» sale con la barra doble, porque `shown` escapa `\`. Se mira en la ventana de F4.
   - **Veredicto del orquestador: G3 de U10 ✅.**
-- **Migración a la VPS «proyectos» (2026-11-11),** pedida por el usuario: GCP `graceful-mile-501215-r1`, `us-central1-f`, e2-standard-4, Debian 13.
-  - **Acceso:** la etiqueta `iap-ssh` (la regla `allow-iap-ssh`) para el primer acceso por IAP. Luego Tailscale 1.104.6: `proyectos`, `<IP de Tailscale>`. En el PC, el alias `ssh proyectos` usa la clave de gcloud, y la huella del servidor se metió en `known_hosts` por IAP.
+- **Migración a una VPS de desarrollo (2026-11-11),** pedida por el usuario: Debian 13. Los datos de acceso están fuera del repositorio.
   - **Disco de 100 GB** (`sdb`, ext4 «datos») montado en `~/Documentos` con `nofail` en `fstab`. El proyecto está en la **misma ruta**.
-  - **Instalado:** Claude Code 2.1.322 (instalador oficial, con sha256) y code-server 4.145.2 (`.deb` de GitHub, con sha256). code-server escucha solo en `<IP de Tailscale>:8080`, con contraseña, como `systemd` `code-server@andresdvst`, después de `tailscaled`.
+  - **Instalado:** Claude Code 2.1.322 (instalador oficial, con sha256) y code-server 4.145.2 (`.deb` de GitHub, con sha256), con contraseña.
   - **Copiado:**
     - el proyecto sin `target/`, con el mismo HEAD `bdb4fd7` y 1 234 archivos;
     - `~/.config/dayana` (600/700);

@@ -1436,9 +1436,9 @@ async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_appr
     use crate::policy::approval::UNTYPED_RECIPIENT_NOTICE;
     // El borrador es `Allow` sin A12 (D-44): con una dirección ajena también pregunta (RF-05.12).
     for (tool, email, warned) in [
-        ("drive", "<correo del mantenedor>", true),
-        ("drive", "<correo del mantenedor>", false),
-        ("gmail", "<correo del mantenedor>", true),
+        ("drive", "fieldsdemo@example.com", true),
+        ("drive", "camposdemo@example.com", false),
+        ("gmail", "fieldsdemo@example.com", true),
     ] {
         let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
         let executor = drive_executor(&base);
@@ -1457,7 +1457,7 @@ async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_appr
             &db,
             Role::User,
             vec![Part::Text(
-                "comparte el informe con <correo del mantenedor>".into(),
+                "comparte el informe con camposdemo@example.com".into(),
             )],
             None,
             "2026-11-26 10:00",

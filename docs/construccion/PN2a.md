@@ -6,7 +6,7 @@
 
 **Estado:** en `main`. G1 ✅ (×3) y G2 completa ✅ tras dos rondas y un ajuste. G3 en el PC pendiente: necesita PN2b (el botón «Retomar» de la ventana). Riesgo alto (historial, RF-05 y `tainted`): no se da por buena hasta la G3.
 
-**Quién lo construyó:** opencode (sesión `ses_deb950b2fffe5TLbDQ1s3frPR8`; GLM 5.2 y, desde el 2026-11-26, DeepSeek V4.1 Flash), encargado por Claude (sesión aa, CLAUDE.md §12). El ajuste final de la voz lo hizo `gan-generator`. La unidad estaba asignada al carril ef, pero el usuario la pasó a opencode el 2026-11-26. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
+**Quién lo construyó:** opencode (GLM 5.2 y, desde el 2026-11-26, DeepSeek V4.1 Flash), encargado por Claude (sesión aa, CLAUDE.md §12). El ajuste final de la voz lo hizo `gan-generator`. La unidad estaba asignada al carril ef, pero el usuario la pasó a opencode el 2026-11-26. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
 
 ## Qué se construyó y por qué
 
