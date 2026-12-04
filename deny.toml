@@ -1,10 +1,18 @@
 # Política de la cadena de suministro (CC-03, CLAUDE.md §4). Se comprueba con `cargo deny check`.
 # Sin `all-features = true`. Desde F3-U04a la feature `bench` de dayana-voice no añade dependencias.
+# Reglas endurecidas para Windows en W-00 (M12, docs/arquitectura-windows.md §11).
+
+# El grafo se comprueba para Linux y para Windows (compilación cruzada con mingw, ADR-75).
+# Al añadir otro SO (p. ej. macOS) hay que ampliar `targets`, o sus avisos y licencias quedan fuera de la comprobación.
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]
 
 # Valores por defecto de cargo-deny 0.20.2: falla con cualquier aviso de RustSec
 # (vulnerabilidad, sin mantenimiento, retirada) y no ignora ninguno.
 [advisories]
 ignore = []
+# Una versión retirada (*yanked*) de crates.io es un error (M12).
+yanked = "deny"
 
 [licenses]
 # Lista exacta de las licencias que aparecen hoy en el grafo. Una nueva obliga a revisarla.
@@ -13,7 +21,6 @@ allow = [
     "Apache-2.0 WITH LLVM-exception", # Apache-2.0 con la excepción de LLVM (rustix, linux-raw-sys, wasi)
     "BSD-3-Clause",                   # permisiva (aws-lc-sys, subtle)
     "CC0-1.0",                        # dominio público (dunce)
-    "CDLA-Permissive-2.0",            # licencia permisiva de datos (webpki-root-certs: los certificados raíz)
     "ISC",                            # permisiva, equivalente a MIT (rustls, aws-lc-rs, untrusted)
     "MIT",                            # permisiva; la más común
     "MIT-0",                          # MIT sin atribución (aws-lc-sys, dunce)
@@ -26,8 +33,11 @@ private = { ignore = true }
 
 [bans]
 multiple-versions = "warn"
-# Rutas internas sin versión: las dependencias `path = "../…"` entre crates del workspace.
-wildcards = "allow"
+# Ninguna dependencia con versión comodín (M12).
+wildcards = "deny"
+# Exime solo las dependencias `path = "../…"` sin versión entre crates privados del workspace
+# (`publish = false`); las de crates.io y git siguen prohibidas.
+allow-wildcard-paths = true
 
 # Solo crates.io; cualquier otro registro o repositorio git es un error.
 [sources]
