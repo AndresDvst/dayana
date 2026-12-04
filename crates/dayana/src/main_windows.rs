@@ -211,7 +211,6 @@ async fn serve(
 struct PipeSetup {
     server: NamedPipeServer,
     name: String,
-    own_exe: PathBuf,
     ui_exe: PathBuf,
 }
 
@@ -221,16 +220,17 @@ fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
     let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
     let name = format!(r"\\.\pipe\dayana-{sid}");
     let server = dayana_win32::create_pipe_server(&name, true).map_err(StartError::Pipe)?;
-    // La ruta como la ve el sistema del cliente (ADR-68).
-    let own_exe = dayana_win32::final_path(exe).map_err(StartError::Exe)?;
-    let ui_exe = exe
+    // Imagen esperada del cliente Y exe que se lanza: la interfaz, no el demonio (ADR-65). La carpeta se
+    // resuelve como la ve el sistema (ADR-68); el exe no tiene que existir para que el demonio arranque.
+    let dir = exe
         .parent()
-        .ok_or_else(|| StartError::Exe(std::io::Error::other("el ejecutable no tiene carpeta")))?
+        .ok_or_else(|| StartError::Exe(std::io::Error::other("el ejecutable no tiene carpeta")))?;
+    let ui_exe = dayana_win32::final_path(dir)
+        .map_err(StartError::Exe)?
         .join("dayana-win-ui.exe");
     Ok(PipeSetup {
         server,
         name,
-        own_exe,
         ui_exe,
     })
 }
@@ -252,7 +252,7 @@ async fn serve_pipe(
         slot: Arc::clone(slot),
         launcher: WindowLauncher::new(setup.ui_exe),
     });
-    let accepted = serve_connections(setup.server, &setup.name, &setup.own_exe, shared).await;
+    let accepted = serve_connections(setup.server, &setup.name, shared).await;
     // Sin aceptar no hay demonio: que el trabajador termine y `serve` salga con el error.
     shutdown.cancel();
     match accepted {

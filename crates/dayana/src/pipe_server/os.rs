@@ -83,12 +83,13 @@ impl Transport for PipeTransport {
 
 /// Lo que dice el sistema del cliente conectado. Falla cerrado: sin poder comprobarlo todo, `exe_ok` es
 /// `false` y `handle_connection` rechaza la conexión sin leer nada. El PID y la hora de creación salen
-/// del MISMO *handle* que la ruta del exe.
-fn client_info(pipe: &NamedPipeServer, own_exe: &Path) -> ClientInfo {
+/// del MISMO *handle* que la ruta del exe. `ui_exe` es la imagen esperada: la de la interfaz
+/// (`dayana-win-ui.exe`), la misma que lanza `WindowLauncher`; no la del demonio (ADR-65).
+fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     let checked = (|| -> io::Result<ClientInfo> {
         let (process, exe) = pipe_client_exe(pipe)?;
         Ok(ClientInfo {
-            exe_ok: same_image(&exe, own_exe),
+            exe_ok: same_image(&exe, ui_exe),
             pid: process_id(&process)?,
             creation_time: process_creation_time(&process)?,
         })
@@ -110,12 +111,17 @@ pub struct WindowLauncher {
 }
 
 impl WindowLauncher {
-    /// `ui_exe`: ruta absoluta de `dayana-win-ui.exe`.
+    /// `ui_exe`: ruta absoluta de `dayana-win-ui.exe`, en la forma de `final_path`. Es a la vez lo que
+    /// se lanza y la imagen que se exige a los clientes de la tubería: un solo campo.
     pub fn new(ui_exe: PathBuf) -> Self {
         Self {
             ui_exe,
             child: Mutex::new(None),
         }
+    }
+
+    pub fn ui_exe(&self) -> &Path {
+        &self.ui_exe
     }
 
     /// Orden: tubería anónima, hijo con SOLO la lectura en su lista de *handles*, se suelta la lectura,
@@ -169,7 +175,6 @@ pub struct Shared {
 pub async fn serve_pipe(
     mut server: NamedPipeServer,
     name: &str,
-    own_exe: &Path,
     shared: Arc<Shared>,
 ) -> io::Result<()> {
     let limit = ConnLimit::new(MAX_CONNECTIONS);
@@ -186,9 +191,9 @@ pub async fn serve_pipe(
             tracing::warn!("tubería: demasiadas conexiones abiertas; se rechaza la nueva");
             continue;
         };
-        let (shared, own_exe) = (Arc::clone(&shared), own_exe.to_owned());
+        let shared = Arc::clone(&shared);
         conns.spawn(async move {
-            let info = client_info(&connected, &own_exe);
+            let info = client_info(&connected, shared.launcher.ui_exe());
             let mut transport = PipeTransport::new(connected);
             let open = || shared.launcher.open(&shared.nonces);
             let ctx = Ctx {
@@ -299,6 +304,32 @@ mod tests {
         );
         drop(transport);
         client.join().expect("el cliente termina");
+    }
+
+    /// A1: la imagen que se exige es la de la interfaz, la que también lanza `WindowLauncher`. Aquí el
+    /// cliente es este mismo proceso de pruebas.
+    #[tokio::test]
+    async fn the_client_is_checked_against_the_launchers_image_and_its_pid_and_time_are_read() {
+        let (transport, client) = connected("imagen", |file| file).await;
+        let _client = client.join().expect("el cliente termina");
+        let me = dayana_win32::final_path(&std::env::current_exe().expect("current_exe"))
+            .expect("final_path");
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+
+        let launcher = WindowLauncher::new(me);
+        let info = client_info(&transport.pipe, launcher.ui_exe());
+        assert!(info.exe_ok, "la imagen esperada es la de este proceso");
+        assert_eq!(info.pid, std::process::id());
+        let (process, _) = pipe_client_exe(&transport.pipe).expect("pipe_client_exe");
+        assert_eq!(
+            info.creation_time,
+            process_creation_time(&process).expect("hora de creación")
+        );
+        assert_ne!(info.creation_time, 0);
+
+        // Otra imagen (la del demonio en vez de la de la interfaz, por ejemplo): se rechaza.
+        let other = WindowLauncher::new(dir.path().join("dayana-win-ui.exe"));
+        assert!(!client_info(&transport.pipe, other.ui_exe()).exe_ok);
     }
 
     #[tokio::test]
