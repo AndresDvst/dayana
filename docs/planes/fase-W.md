@@ -15,7 +15,7 @@
 **Comandos de la G1:**
 - **G1-L** (G1 completa de Linux, ADR-71): `cargo fmt --all -- --check` · `cargo clippy --all-targets --all-features -- -D warnings` · `cargo test --workspace` (con el **mismo número de pruebas que antes o más**) · `cargo deny check` · `grep -rn "allow(unsafe_code)" crates` (solo las excepciones de ADR-22, las pruebas con `set_var` y, desde W-03, `crates/dayana-win32/src/lib.rs`).
   - **+banco:** `cargo test -p dayana-voice --features bench`, si la unidad toca `dayana-voice`.
-  - **+gjs:** `gjs -m tests/*.test.js`, si toca `dayana-ui` o `extension/`.
+  - **+gjs:** `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que salen las cinco líneas «todo bien» (con `gjs -m tests/*.test.js` solo corre el primero), si toca `dayana-ui` o `extension/`.
 - **G1-W:**
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --target-dir target/win -- -D warnings`;
   - `cargo build --target x86_64-pc-windows-gnu --target-dir target/win -p dayana` (más `-p dayana-win-ui` desde W-06b);
