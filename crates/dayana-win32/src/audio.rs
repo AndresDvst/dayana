@@ -252,4 +252,18 @@ mod tests {
         assert!(volume <= 100, "{volume}");
         speaker_muted().expect("silencio del altavoz");
     }
+
+    // Solo lectura: nunca `set_*`, `step_*` ni `toggle_*`. Cubre el mismo fallo de COM que `radio`.
+    #[test]
+    #[ignore = "lee el volumen real del altavoz (solo lectura); se comprueba en el PC"]
+    fn speaker_reads_survive_20_reads_each_on_a_new_thread() {
+        for _ in 0..20 {
+            std::thread::spawn(|| {
+                speaker_volume().expect("volumen del altavoz");
+                speaker_muted().expect("silencio del altavoz");
+            })
+            .join()
+            .expect("el hilo no debe caerse");
+        }
+    }
 }

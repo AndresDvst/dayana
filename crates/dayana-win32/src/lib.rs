@@ -12,6 +12,7 @@ pub mod audio;
 mod com;
 pub mod input_guard;
 pub mod media;
+pub mod notify;
 mod pipe;
 pub mod power;
 pub mod window_style;
@@ -107,6 +108,14 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
     KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
+
+mod bt;
+mod radio;
+mod wlan;
+
+pub use bt::{BtDevice, bt_connect, bt_devices, bt_disconnect};
+pub use radio::{RadioKind, radio_set, radio_state};
+pub use wlan::{WifiNetwork, wifi_connect, wifi_list};
 
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
 /// Las tres subautoridades se eligieron al azar una sola vez; no se cambian nunca.
@@ -1410,6 +1419,23 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
 // shortcut: el código del SO queda en el texto y en el ErrorKind, pero raw_os_error() da None; si W-07b necesita el código numérico, envolver el original como source
 fn with_api(api: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{api}: {err}"))
+}
+
+/// Copia de `dayana_common::is_control_or_bidi` (`crates/dayana-common/src/lib.rs`): aquí no se puede
+/// importar, porque `dayana-common` depende de este crate. Es lo que no debe llegar a una terminal ni
+/// a un texto que se aprueba (SSID y nombres Bluetooth vienen del aire).
+pub(crate) fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
 }
 
 /// El último error de Win32 con el nombre de la API. Hay que llamarla justo después de la llamada.
