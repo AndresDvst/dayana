@@ -15,6 +15,7 @@ pub mod media;
 pub mod notify;
 mod pipe;
 pub mod power;
+pub mod session_lock;
 pub mod window_style;
 
 pub use pipe::{
