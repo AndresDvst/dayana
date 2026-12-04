@@ -1,0 +1,3 @@
+data/icons/*.svg -text
+data/icons/*.sha256 text eol=lf
+data/icons/*.ico binary
