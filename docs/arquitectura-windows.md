@@ -126,7 +126,7 @@
 
 - **Contexto.** D-Bus no existe en Windows. RNF-04 pide comprobar quién llama. En Linux, `verify_caller` usa `/proc/<pid>/exe` y la isla está anclada al dueño de `org.gnome.Shell` (ADR-28).
 - **Decisión.**
-  - **Contrato:** el trait `Dayana` (`dbus_api.rs:188`) y sus tipos se quedan en `dayana-common`. En Windows, el transporte son **mensajes JSON por línea** sobre `tokio::net::windows::named_pipe`: `{"call":"Approve","id":7}` → `{"ok":…}`. Las propiedades llegan como `{"prop":"State","value":…}` en la misma conexión, que hace de suscripción. La tabla de permisos por método (`dbus.rs:46`) se lleva a `dayana-common` y la comparten los dos servidores.
+  - **Contrato:** el trait `Dayana` (`dbus_api.rs:188`) y sus tipos se quedan en `dayana-common`. En Windows, el transporte son **mensajes JSON por línea** sobre `tokio::net::windows::named_pipe`: `{"call":"Approve","id":7}` → `{"ok":…}`. Las propiedades llegan como `{"prop":"State","value":…}` en la misma conexión, que hace de suscripción. La tabla de permisos por método (`Method`, `allowed` y `approver`, hoy en `policy/caller.rs`) se lleva a `dayana-common` y la comparten los dos servidores.
   - **Nombre:** `\\.\pipe\dayana-<SID-del-usuario>`. Se crea con `first_pipe_instance(true)` (si otro proceso ya lo tiene, el demonio no arranca y lo registra) y con `reject_remote_clients(true)`.
   - **La DACL** (SDDL `D:P(A;;GA;;;<SID-usuario>)(A;;GA;;;SY)`) solo deja entrar al usuario y a SYSTEM.
   - **Comprobación del cliente**, en cada conexión:

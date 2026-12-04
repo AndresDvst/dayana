@@ -9,7 +9,7 @@
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero** (`docs/planes/version-windows.md`) | | | |
 | #2 W-ARQ | Arquitectura de la versión de Windows, con PN-5/6/7 y el tope de RAM (`docs/arquitectura-windows.md`) | alta | — | 🔄 orquestadora (revisión de seguridad) |
-| #3 W-PLAN | Plan de la fase W y nueva versión de REQUERIMIENTOS | alta | — | 🔄 orquestadora (`planner` en curso) |
+| #3 W-PLAN | Plan de la fase W (`docs/planes/fase-W.md`) y nueva versión de REQUERIMIENTOS | alta | — | 🔄 orquestadora (plan listo; REQUERIMIENTOS tras el G0) |
 | #4 W-G0 | Aprobación del diseño y del plan de Windows | alta | Aprobar o corregir | ⬜ |
 | #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | ⬜ |
 | #6 PN-6 | La carita de Dayana como icono de la app | baja | — | ⬜ |
