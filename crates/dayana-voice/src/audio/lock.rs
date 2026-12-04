@@ -1,10 +1,8 @@
 //! Bloqueo de sesión visto desde la voz: `LockState` propio (el de `dayana` va en W-09b) y las
 //! reglas de «falla cerrado» (RF-05): todo lo que no se sabe es `Unknown`, nunca `Unlocked`.
-//!
-//! ESQUELETO (RED): `resolve_initial` y `LockFeed` son `todo!()` y `LockWatcher::start` no emite.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// Estado del bloqueo. `Unknown` = la voz no aprueba nada.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,32 +27,52 @@ impl From<dayana_win32::session_lock::SessionLock> for LockState {
 /// Estado inicial: solo es el consultado si el vigilante arrancó Y la consulta salió bien; si
 /// no, `Unknown` (nunca `Unlocked`).
 #[must_use]
-pub fn resolve_initial(_watcher_started: bool, _query: io::Result<LockState>) -> LockState {
-    todo!("W-09a 2b GREEN")
+pub fn resolve_initial(watcher_started: bool, query: io::Result<LockState>) -> LockState {
+    match query {
+        Ok(state) if watcher_started => state,
+        _ => LockState::Unknown,
+    }
 }
 
 /// Ordena lo que sale: primero el estado inicial y después cada cambio. Se registra el vigilante
 /// ANTES de consultar el estado inicial (así no se pierde un bloqueo entre medias), y si un cambio
 /// llega antes que el inicial, el inicial (más viejo) se descarta.
 pub struct LockFeed<F: Fn(LockState) + Send + Sync> {
-    _emit: F,
-    _seen_change: Mutex<bool>,
+    emit: F,
+    /// Se emite con el cerrojo tomado: así el orden de salida es el de llegada (`emit` no debe
+    /// volver a entrar en el feed).
+    seen_change: Mutex<bool>,
 }
 
 impl<F: Fn(LockState) + Send + Sync> LockFeed<F> {
     #[must_use]
-    pub fn new(_emit: F) -> LockFeed<F> {
-        todo!("W-09a 2b GREEN")
+    pub fn new(emit: F) -> LockFeed<F> {
+        LockFeed {
+            emit,
+            seen_change: Mutex::new(false),
+        }
     }
 
     /// Emite el estado inicial, salvo que ya haya salido un cambio.
-    pub fn initial(&self, _state: LockState) {
-        todo!("W-09a 2b GREEN")
+    pub fn initial(&self, state: LockState) {
+        // Un pánico ajeno no cambia lo que guarda el cerrojo (un bool).
+        let seen = self
+            .seen_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*seen {
+            (self.emit)(state);
+        }
     }
 
     /// Emite un cambio.
-    pub fn change(&self, _state: LockState) {
-        todo!("W-09a 2b GREEN")
+    pub fn change(&self, state: LockState) {
+        let mut seen = self
+            .seen_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *seen = true;
+        (self.emit)(state);
     }
 }
 
@@ -69,8 +87,21 @@ pub struct LockWatcher {
 #[cfg(windows)]
 impl LockWatcher {
     /// `emit` corre en el hilo del vigilante (y el inicial, en el de quien llama).
-    pub fn start(_emit: impl Fn(LockState) + Send + Sync + 'static) -> LockWatcher {
-        LockWatcher { _watcher: None }
+    pub fn start(emit: impl Fn(LockState) + Send + Sync + 'static) -> LockWatcher {
+        use dayana_win32::session_lock::{SessionLockWatcher, current_session_lock};
+
+        let feed = std::sync::Arc::new(LockFeed::new(emit));
+        let on_change = std::sync::Arc::clone(&feed);
+        // Primero el vigilante y después la consulta: un bloqueo entre las dos no se pierde.
+        let watcher = SessionLockWatcher::start(move |s| on_change.change(s.into()));
+        let query = current_session_lock().map(LockState::from);
+        feed.initial(resolve_initial(watcher.is_ok(), query));
+        // shortcut: sin reintentos si WTS no arranca (Linux usa 2/5/15/30 s); W-09b decide al conectarlo al bucle de voz
+        match watcher {
+            Ok(w) => LockWatcher { _watcher: Some(w) },
+            // El fallo ya salió como `Unknown`; este crate no registra (sin `tracing`).
+            Err(_) => LockWatcher { _watcher: None },
+        }
     }
 }
 

@@ -2,16 +2,31 @@
 //!
 //! Formato pedido a WASAPI (con `AUTOCONVERTPCM`, sin remuestreo propio): f32 mono a 16 kHz, en
 //! bytes little-endian, igual que `pw-record` en Linux.
-//!
-//! ESQUELETO (RED): `CaptureBuffer` es `todo!()` y `WasapiSource::open` devuelve un error.
 
+use std::collections::VecDeque;
 use std::io;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Frecuencia que se pide a WASAPI.
 pub const CAPTURE_RATE: u32 = 16_000;
 /// Bytes de una muestra f32.
 pub const SAMPLE_BYTES: usize = 4;
+
+#[derive(Default)]
+struct State {
+    data: VecDeque<u8>,
+    finished: bool,
+    /// `io::Error` no es `Clone`: se guarda lo que hace falta para darlo siempre igual.
+    error: Option<(io::ErrorKind, String)>,
+    dropped: u64,
+}
+
+impl State {
+    fn readable(&self) -> bool {
+        !self.data.is_empty() || self.finished || self.error.is_some()
+    }
+}
 
 /// Cola acotada de muestras f32 (bytes LE) con espera sin girar. Contrato igual al de `Source`:
 /// - vacía: `wait_readable` espera hasta `timeout` y da `Ok(false)`;
@@ -21,69 +36,176 @@ pub const SAMPLE_BYTES: usize = 4;
 ///
 /// `read` sin datos, sin EOF y sin error da `WouldBlock`: quien lee espera antes con `wait_readable`.
 /// Llena, descarta lo más viejo en muestras enteras (el flujo no se desalinea) y lo cuenta.
+/// El aviso por lo descartado lo da W-09b leyendo `dropped_samples` (este crate no usa `tracing`).
 pub struct CaptureBuffer {
-    _private: (),
+    state: Mutex<State>,
+    ready: Condvar,
+    capacity_bytes: usize,
 }
 
 impl CaptureBuffer {
     /// Cola con espacio para `capacity_samples` muestras.
     #[must_use]
-    pub fn new(_capacity_samples: usize) -> CaptureBuffer {
-        todo!("W-09a 2b GREEN")
+    pub fn new(capacity_samples: usize) -> CaptureBuffer {
+        CaptureBuffer {
+            state: Mutex::new(State::default()),
+            ready: Condvar::new(),
+            capacity_bytes: capacity_samples * SAMPLE_BYTES,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Un pánico ajeno no invalida la cola: los datos siguen siendo coherentes.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Añade muestras al final (como bytes LE) y despierta a quien espera. Si no caben, descarta las más viejas.
-    pub fn push(&self, _samples: &[f32]) {
-        todo!("W-09a 2b GREEN")
+    pub fn push(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut st = self.lock();
+        if bytes.len() > self.capacity_bytes {
+            let skip = bytes.len() - self.capacity_bytes;
+            bytes.drain(..skip);
+            st.dropped += (skip / SAMPLE_BYTES) as u64;
+        }
+        // Se tira de 4 en 4 bytes: tras una lectura parcial el frente puede quedar a medias, y así
+        // el lector conserva su fase dentro del flujo.
+        let excess = (st.data.len() + bytes.len()).saturating_sub(self.capacity_bytes);
+        let drop_bytes = (excess.next_multiple_of(SAMPLE_BYTES)).min(st.data.len());
+        st.data.drain(..drop_bytes);
+        st.dropped += drop_bytes.div_ceil(SAMPLE_BYTES) as u64;
+        st.data.extend(bytes);
+        drop(st);
+        self.ready.notify_all();
     }
 
     /// El productor terminó: tras vaciarse, `read` da 0.
     pub fn finish(&self) {
-        todo!("W-09a 2b GREEN")
+        self.lock().finished = true;
+        self.ready.notify_all();
     }
 
     /// El productor falló: tras vaciarse, `read` y `wait_readable` devuelven este error, siempre.
-    pub fn fail(&self, _error: io::Error) {
-        todo!("W-09a 2b GREEN")
+    pub fn fail(&self, error: io::Error) {
+        self.lock().error = Some((error.kind(), error.to_string()));
+        self.ready.notify_all();
     }
 
     /// Muestras descartadas por cola llena desde el principio.
     #[must_use]
     pub fn dropped_samples(&self) -> u64 {
-        todo!("W-09a 2b GREEN")
+        self.lock().dropped
     }
 
     /// Copia hasta `out.len()` bytes. `WouldBlock` si no hay nada, ni EOF ni error.
-    pub fn read(&self, _out: &mut [u8]) -> io::Result<usize> {
-        todo!("W-09a 2b GREEN")
+    pub fn read(&self, out: &mut [u8]) -> io::Result<usize> {
+        let mut st = self.lock();
+        if !st.data.is_empty() {
+            let n = out.len().min(st.data.len());
+            for (o, b) in out.iter_mut().zip(st.data.drain(..n)) {
+                *o = b;
+            }
+            return Ok(n);
+        }
+        if let Some((kind, msg)) = &st.error {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        if st.finished {
+            return Ok(0);
+        }
+        Err(io::ErrorKind::WouldBlock.into())
     }
 
     /// Espera hasta `timeout` a que haya datos, EOF o error.
-    pub fn wait_readable(&self, _timeout: Duration) -> io::Result<bool> {
-        todo!("W-09a 2b GREEN")
+    pub fn wait_readable(&self, timeout: Duration) -> io::Result<bool> {
+        let (st, _) = self
+            .ready
+            .wait_timeout_while(self.lock(), timeout, |s| !s.readable())
+            .unwrap_or_else(PoisonError::into_inner);
+        if !st.data.is_empty() {
+            return Ok(true);
+        }
+        if let Some((kind, msg)) = &st.error {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        Ok(st.finished)
     }
 }
+
+/// Muestras de la cola de la fuente real: ~2 s a 16 kHz (128 KB), para respetar CC-01.
+#[cfg(windows)]
+const QUEUE_SAMPLES: usize = 2 * CAPTURE_RATE as usize;
+/// Espera máxima a que el hilo diga «arrancado» o «error al abrir».
+#[cfg(windows)]
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Búfer pedido a WASAPI (100 ns por unidad): 100 ms.
+#[cfg(windows)]
+const BUFFER_HNS: i64 = 1_000_000;
 
 /// Fuente WASAPI: abre el micrófono por defecto en un hilo propio (COM en MTA) que alimenta la cola.
 /// `Drop` pide parar y espera al hilo (`join`). `impl Source` va en W-09b.
 #[cfg(windows)]
 pub struct WasapiSource {
     buffer: std::sync::Arc<CaptureBuffer>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(windows)]
 impl WasapiSource {
     /// Abre el micrófono por defecto. Error claro (nunca un pánico) si no hay dispositivo o audio.
+    /// No devuelve `Ok` hasta que el flujo arrancó.
     pub fn open() -> io::Result<WasapiSource> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "WasapiSource: esqueleto sin implementar",
-        ))
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let buffer = Arc::new(CaptureBuffer::new(QUEUE_SAMPLES));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let thread = {
+            let (buffer, stop) = (Arc::clone(&buffer), Arc::clone(&stop));
+            std::thread::Builder::new()
+                .name("dayana-wasapi-capture".into())
+                .spawn(move || capture_thread(&buffer, &stop, &tx))?
+        };
+        match rx.recv_timeout(OPEN_TIMEOUT) {
+            Ok(Ok(())) => Ok(WasapiSource {
+                buffer,
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                // El hilo ya salió tras avisar del error: el `join` no espera.
+                if thread.join().is_err() {
+                    return Err(io::Error::other(
+                        "el hilo de captura entró en pánico al abrir",
+                    ));
+                }
+                Err(e)
+            }
+            Err(_) => {
+                // Atascado dentro de WASAPI: no se espera (colgaría); verá `stop` y saldrá solo.
+                stop.store(true, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "el micrófono no respondió al abrirlo",
+                ))
+            }
+        }
     }
 
     /// Igual que `Source::wait_readable`.
     pub fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
         self.buffer.wait_readable(timeout)
+    }
+
+    /// Muestras descartadas por cola llena (lo lee W-09b para avisar).
+    #[must_use]
+    pub fn dropped_samples(&self) -> u64 {
+        self.buffer.dropped_samples()
     }
 }
 
@@ -92,6 +214,144 @@ impl io::Read for WasapiSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.buffer.read(out)
     }
+}
+
+#[cfg(windows)]
+impl Drop for WasapiSource {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            // El hilo ya dejó el error en la cola; en `Drop` no hay a quién más avisar.
+            self.buffer
+                .fail(io::Error::other("el hilo de captura entró en pánico"));
+        }
+    }
+}
+
+/// Cuerpo del hilo: COM, abrir, avisar a `open` y capturar hasta `stop` o error.
+#[cfg(windows)]
+fn capture_thread(
+    buffer: &CaptureBuffer,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &std::sync::mpsc::Sender<io::Result<()>>,
+) {
+    use super::ComGuard;
+
+    let _com = match ComGuard::init() {
+        Ok(c) => c,
+        Err(e) => {
+            // Si `open` ya no escucha (tope vencido), no hay a quién decírselo.
+            started.send(Err(e)).ok();
+            return;
+        }
+    };
+    let result = run_capture(buffer, stop, started);
+    match result {
+        Ok(()) => buffer.finish(),
+        Err(e) => buffer.fail(e),
+    }
+}
+
+#[cfg(windows)]
+fn run_capture(
+    buffer: &CaptureBuffer,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &std::sync::mpsc::Sender<io::Result<()>>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+
+    use super::{NO_EVENT_LIMIT, wasapi_err as werr};
+
+    let opened = (|| {
+        let device = DeviceEnumerator::new()
+            .and_then(|e| e.get_default_device(&Direction::Capture))
+            .map_err(|e| werr("micrófono por defecto", e))?;
+        let mut client = device
+            .get_iaudioclient()
+            .map_err(|e| werr("IAudioClient", e))?;
+        let format = WaveFormat::new(32, 32, &SampleType::Float, CAPTURE_RATE as usize, 1, None);
+        let mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: BUFFER_HNS,
+        };
+        client
+            .initialize_client(&format, &Direction::Capture, &mode)
+            .map_err(|e| werr("Initialize", e))?;
+        let event = client
+            .set_get_eventhandle()
+            .map_err(|e| werr("SetEventHandle", e))?;
+        let reader = client
+            .get_audiocaptureclient()
+            .map_err(|e| werr("IAudioCaptureClient", e))?;
+        client.start_stream().map_err(|e| werr("Start", e))?;
+        Ok::<_, io::Error>((client, event, reader, format.get_blockalign() as usize))
+    })();
+    let (client, event, reader, frame_bytes) = match opened {
+        Ok(o) => o,
+        Err(e) => {
+            started.send(Err(e)).ok(); // sin oyente = tope vencido; nada más que hacer
+            return Ok(());
+        }
+    };
+    if started.send(Ok(())).is_err() {
+        // `open` se rindió: se para sin capturar.
+        return client.stop_stream().map_err(|e| werr("Stop", e));
+    }
+
+    let mut idle = Instant::now();
+    let mut raw: Vec<u8> = Vec::new();
+    let mut samples: Vec<f32> = Vec::new();
+    let result = (|| {
+        while !stop.load(Ordering::SeqCst) {
+            // `Err` = no hubo evento en 100 ms (u otro retorno): se mira la parada y se sigue.
+            if event.wait_for_event(100).is_err() {
+                if idle.elapsed() > NO_EVENT_LIMIT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "el dispositivo de audio no responde",
+                    ));
+                }
+                continue;
+            }
+            idle = Instant::now();
+            loop {
+                let frames = reader
+                    .get_next_packet_size()
+                    .map_err(|e| werr("GetNextPacketSize", e))?
+                    .ok_or_else(|| io::Error::other("GetNextPacketSize: sin tamaño de paquete"))?;
+                if frames == 0 {
+                    break;
+                }
+                raw.resize(frames as usize * frame_bytes, 0);
+                let (read, info) = reader
+                    .read_from_device(&mut raw)
+                    .map_err(|e| werr("GetBuffer", e))?;
+                samples.clear();
+                if info.flags.silent {
+                    // Con SILENT el contenido no vale: son ceros.
+                    samples.resize(read as usize, 0.0);
+                } else {
+                    samples.extend(
+                        raw[..read as usize * frame_bytes]
+                            .as_chunks::<SAMPLE_BYTES>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c)),
+                    );
+                }
+                buffer.push(&samples);
+            }
+        }
+        Ok(())
+    })();
+    // Parar el flujo; un fallo al pararlo solo cuenta si la captura iba bien.
+    let stopped = client.stop_stream().map_err(|e| werr("Stop", e));
+    result.and(stopped)
 }
 
 #[cfg(test)]
