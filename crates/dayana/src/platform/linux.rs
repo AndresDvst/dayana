@@ -7,3 +7,4 @@ pub(crate) mod policy_caller;
 pub mod procfs;
 pub mod reaper;
 pub mod tools;
+pub mod voice;

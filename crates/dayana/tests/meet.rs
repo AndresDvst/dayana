@@ -2288,6 +2288,7 @@ fn no_model_tool_or_executor_code_mentions_start_or_stop_meet() {
         "agent",
         "policy",
         "voice",
+        "platform/linux/voice",
     ] {
         rs_files(&src.join(sub), &skip, &mut files);
     }
