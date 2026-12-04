@@ -103,6 +103,17 @@ function ConvertTo-CanonicalAces {
     return $got
 }
 
+# sha256 en hexadecimal con .NET. El cmdlet de hash de PowerShell 5.1 es una función de script que usa
+# ForEach-Object -MemberName, y con -WhatIf heredado no devuelve nada.
+function Get-Sha256Hex {
+    param([string]$Path)
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '') } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 # Fase 2, elevada. Devuelve el código de salida (tabla en la cabecera). No usa nada del script.
 # Los argumentos llegan en base64 (UTF-8). Solo escribe en %ProgramFiles%\Dayana, nunca en rutas del usuario.
 function Invoke-Phase2 {
@@ -163,7 +174,7 @@ function Invoke-Phase2 {
         }
         # El sha256 se calcula sobre la copia ya protegida, no sobre el original.
         foreach ($f in $files) {
-            $hash = (Get-FileHash -LiteralPath (Join-Path $dest ($f.Name + '.new')) -Algorithm SHA256).Hash
+            $hash = Get-Sha256Hex (Join-Path $dest ($f.Name + '.new'))
             if ($hash -ine $f.Sha) { return 14 }
         }
         $fail = 15
@@ -258,7 +269,7 @@ function Read-Manifest {
 
 function Assert-FileHash {
     param([string]$Path, [string]$Expected)
-    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $actual = Get-Sha256Hex $Path
     if ($actual -ine $Expected) {
         throw "El sha256 de $Path no coincide con SHA256SUMS (esperado $Expected, calculado $actual). Paquete corrupto o manipulado: no se instala nada."
     }
@@ -381,7 +392,7 @@ function Invoke-ElevatedPhase {
     param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha)
     # Lo primero que hace el proceso elevado: que no se autocarguen módulos de carpetas del usuario.
     $text = "`$env:PSModulePath = Join-Path `$PSHOME 'Modules'`n`$ErrorActionPreference = 'Stop'`nSet-StrictMode -Version Latest`n"
-    foreach ($name in 'Get-InstallDir', 'Test-Elevated', 'Test-IsLink', 'Get-FolderState', 'Get-DaclParts', 'ConvertTo-CanonicalAces', 'Invoke-Phase2') {
+    foreach ($name in 'Get-InstallDir', 'Test-Elevated', 'Test-IsLink', 'Get-FolderState', 'Get-DaclParts', 'ConvertTo-CanonicalAces', 'Get-Sha256Hex', 'Invoke-Phase2') {
         $body = (Get-Command -Name $name -CommandType Function).ScriptBlock.ToString()
         $body = $body -replace '(?m)^[ \t]*#[^\r\n]*\r?\n', ''
         $text += "function $name {`n$body`n}`n"
