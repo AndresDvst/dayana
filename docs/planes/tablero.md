@@ -8,32 +8,34 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main; C desbloqueada (W-05 en main) (E4) |
+| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main; C en marcha (E4) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 E2 (T1: A1, A2 y A3 cerrados en el PC, 196/0; LISTA en camino. T2 en G2) |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T1 en main (241/241 en el PC); T2 aprobada, trae main; T3 en GREEN (E2) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
-| #39 W-08b | Bandeja, toast e icono .ico | media | — | 🔄 E1 (decisiones cerradas; .ico con rsvg-convert) |
-| #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | 🔄 E4 (LISTA recibida; en el PC, `-WhatIf` falla: Get-FileHash no corre con WhatIf en PS 5.1 (ALTO), en arreglo) |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 partes 1 y 2a en main (probadas en el PC); 2b: GREEN hecho, G1 y G2 en marcha (E3) |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ E3 |
+| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 partes 1 y 2a en main; 2b probada en el PC (34/34 y 8/8); E3 trae main tras el push y re-LISTA |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (pasos 0-0c hechos y 24/24 en el PC; el resto espera a W-07b) |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
-| #46 W-11a | Ventana: historial y notas | media | — | ⬜ E1 |
+| #46 W-11a | Ventana: historial y notas | media | — | ⏸ E1 (espera a M-RAM y W-10a) |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
 | #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
-| #49 W-12b | Wi-Fi y Bluetooth | baja | — | 🔄 E3 (main traído; uniendo el Cargo.toml de dayana-win32; después la RED) |
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
-| #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 (tras W-08c; análisis ya) |
+| #52 W-13b-1 | install.ps1: preguntas de CC-05, claves, aviso de RAM, AUMID y desinstalación completa | media | — | 🔄 E4 (W-08b ya en main: puede seguir con el AUMID) |
+| #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ E2 |
 | #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⬜ |
-| #78 | Las carpetas de datos de Windows no llevan la ACE de OWNER RIGHTS: un hijo con la barrera podría cambiar su DACL | alta | — | 🔄 E4 (arreglado en W-08c; se fusiona con ella) |
 | #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |
 | #80 | W-09a: hallazgos MEDIO y BAJO de la G2 (parte 2a) | media | — | ⬜ |
 | #81 | W-08c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #82 | W-07b: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #83 | W-10b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
-| #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
+| #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 E1 (los MEDIO que importan a la tanda C) |
 | #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | Decidir cuándo | ⬜ |
+| #86 | W-09a 2b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
+| #87 | W-12b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
+| #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
+| #91 | W-08b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ E1 (después del #84) |
+| #93 | W-13b-1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |

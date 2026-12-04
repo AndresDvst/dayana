@@ -50,6 +50,9 @@ landlock = "0.4.7"
 dayana-win32 = { path = "../dayana-win32" }
 # La tubería con nombre (`NamedPipeServer`, W-05); ya la trae dayana-win32.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
+# La bandeja (W-08b, ADR-64). Se fija la 0.26 porque usa `muda` 0.21, el mismo que ya trae Slint: la 0.27 y
+# la 0.28 traen `muda` 0.22 y duplicarían el crate. Sin las features por defecto (`libxdo` es de Linux).
+tray-icon = { version = "=0.26.0", default-features = false }
 
 [features]
 # Solo pruebas: `RealRunner::run_with_signal`, para simular un grupo que no se puede matar (M2). La

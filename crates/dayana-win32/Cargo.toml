@@ -13,8 +13,14 @@ workspace = true
 # `net` da `NamedPipeServer` (firma de `pipe_client_exe`); versión ya fijada en el workspace.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
 windows-sys = { version = "0.61", default-features = false, features = [
+    # Dispositivos Bluetooth emparejados: BluetoothFindFirstDevice y compañía (W-12b).
+    "Win32_Devices_Bluetooth",
     # HANDLE, BOOL, LocalFree y los códigos de error.
     "Win32_Foundation",
+    # WlanOpenHandle, WlanEnumInterfaces, WlanGetAvailableNetworkList y WlanConnect (Wi-Fi, W-12b).
+    "Win32_NetworkManagement_WiFi",
+    # WLAN_CONNECTION_PARAMETERS solo existe con esta feature (arrastra DOT11_BSSID_LIST).
+    "Win32_NetworkManagement_Ndis",
     # SECURITY_ATTRIBUTES y GetTokenInformation (TokenUser).
     "Win32_Security",
     # Convertir SDDL y SID de y a texto (DACL al crear, MARKER_SID).
@@ -27,10 +33,13 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_UI_Shell",
     # CoTaskMemFree: libera la ruta que devuelve SHGetKnownFolderPath.
     "Win32_System_Com",
-    # SetDefaultDllDirectories y SetDllDirectoryW (búsqueda de DLL endurecida, M3).
+    # SetDefaultDllDirectories y SetDllDirectoryW (búsqueda de DLL endurecida, M3) y GetModuleHandleW
+    # (módulo de los *hooks* de `input_guard`).
     "Win32_System_LibraryLoader",
     # CreateJobObjectW, SetInformationJobObject y AssignProcessToJobObject (barrera, W-07s).
     "Win32_System_JobObjects",
+    # CreateDesktopW, CloseDesktop y EnumDesktopsW (escritorio privado de la barrera, W-07b).
+    "Win32_System_StationsAndDesktops",
     # GetNamedPipeClientProcessId y CreatePipe (tubería anónima del nonce, W-05).
     "Win32_System_Pipes",
     # CompareStringOrdinal (`same_image`, comparar rutas sin distinguir mayúsculas, W-05).
@@ -39,8 +48,6 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Power",
     # LockWorkStation y ExitWindowsEx con sus indicadores EWX_* (bloquear, apagar y reiniciar, W-10b).
     "Win32_System_Shutdown",
-    # GetModuleHandleW (módulo de los *hooks* de `input_guard`).
-    "Win32_System_LibraryLoader",
     # DwmSetWindowAttribute (barra oscura y Mica) y DwmGetWindowAttribute (DWMWA_CLOAKED), `window_style`.
     "Win32_Graphics_Dwm",
     # ClientToScreen y MonitorFromWindow (`window_style`, W-06b; en windows-sys viven en el módulo Gdi).
@@ -49,16 +56,23 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_SystemInformation",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
+    # CreateToolhelp32Snapshot, Thread32First y Thread32Next: los hilos del propio proceso
+    # (`protect_own_process`, W-07b).
+    "Win32_System_Diagnostics_ToolHelp",
     # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
     "Win32_UI_Input_KeyboardAndMouse",
-    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
+    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10), y el bucle de mensajes
+    # de la bandeja (GetMessageW, PostThreadMessageW; `notify`, W-08b).
     "Win32_UI_WindowsAndMessaging",
+    # WTSQuerySessionInformationW (¿sesión bloqueada?, `notify`, W-08b).
+    "Win32_System_RemoteDesktop",
 ] }
 
-# COM y WinRT (W-10b): `IAudioEndpointVolume` y SMTC no existen en `windows-sys`. 0.62 comparte
-# `windows-link` 0.2 con `windows-sys` 0.61, así que no entra un segundo juego de bibliotecas de importación.
+# COM y WinRT (W-10b: `IAudioEndpointVolume` y SMTC; W-12b: `Windows.Devices.Radios`): nada de eso existe en
+# `windows-sys`. 0.62 comparte `windows-link` 0.2 con `windows-sys` 0.61, así que no entra un segundo juego de
+# bibliotecas de importación.
 windows = { version = "0.62", default-features = false, features = [
-    # CoInitializeEx, CoUninitialize y CoCreateInstance.
+    # CoInitializeEx, CoUninitialize y CoCreateInstance (MTA para WinRT y COM).
     "Win32_System_Com",
     # `IMMDevice::Activate` pide PROPVARIANT (aunque se pase nulo) y, con él, `Win32_System_Variant`.
     "Win32_System_Com_StructuredStorage",
@@ -71,10 +85,16 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_Foundation",
     # SMTC: GlobalSystemMediaTransportControlsSessionManager y sus sesiones.
     "Media_Control",
+    # Radio, RadioState, RadioKind y RadioAccessStatus (leer, encender y apagar el Wi-Fi y el Bluetooth, W-12b).
+    "Devices_Radios",
     # IAsyncOperation y AsyncStatus (las esperas con plazo).
     "Foundation",
-    # IVectorView, que devuelve `GetSessions`.
+    # IVectorView, que devuelven `GetSessions` y `GetRadiosAsync`.
     "Foundation_Collections",
+    # ToastNotificationManager y ToastNotification: los avisos (W-08b).
+    "UI_Notifications",
+    # XmlDocument: el XML del toast (W-08b).
+    "Data_Xml_Dom",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.

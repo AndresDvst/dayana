@@ -13,6 +13,7 @@ use dayana_common::db::Outcome;
 use dayana_win32::audio::{self, VolumeStep};
 use dayana_win32::media::{self as smtc, MediaOrder, MediaSession};
 use dayana_win32::power::{self, PowerStatus, SessionEnd};
+use dayana_win32::{BtDevice, RadioKind, WifiNetwork};
 use tokio_util::sync::CancellationToken;
 
 pub mod media;
@@ -21,7 +22,6 @@ pub mod system;
 
 /// El sistema operativo visto por las herramientas: una función por cada llamada de `dayana-win32`.
 /// Es síncrono y bloqueante (cada llamada va en `tools::blocking`). `Debug` porque lo guarda `Executor`.
-// W-12b añadirá aquí los métodos de red (Wi-Fi, radio y Bluetooth).
 pub trait Os: Debug + Send + Sync + 'static {
     fn power_status(&self) -> io::Result<PowerStatus>;
     fn lock(&self) -> io::Result<()>;
@@ -37,6 +37,20 @@ pub trait Os: Debug + Send + Sync + 'static {
     fn media_sessions(&self) -> io::Result<Vec<MediaSession>>;
     /// `Ok(false)` si el reproductor rechazó la orden.
     fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool>;
+    /// Redes Wi-Fi visibles; el SSID es texto ajeno.
+    fn wifi_list(&self) -> io::Result<Vec<WifiNetwork>>;
+    /// Pide conectar a la red guardada con ese nombre: `Ok` es que Windows aceptó, no que ya esté conectado.
+    fn wifi_connect(&self, ssid: &str) -> io::Result<()>;
+    /// Si alguna radio de esa clase está encendida.
+    fn radio_state(&self, kind: RadioKind) -> io::Result<bool>;
+    /// Enciende o apaga las radios de esa clase; un `Err` puede haberse aplicado a una parte.
+    fn radio_set(&self, kind: RadioKind, on: bool) -> io::Result<()>;
+    /// Dispositivos Bluetooth emparejados; el nombre es texto ajeno.
+    fn bt_devices(&self) -> io::Result<Vec<BtDevice>>;
+    /// Hoy siempre `Unsupported` (o `InvalidInput` si el nombre no vale): Windows no conecta por nombre.
+    fn bt_connect(&self, name: &str) -> io::Result<()>;
+    /// Igual que [`Os::bt_connect`].
+    fn bt_disconnect(&self, name: &str) -> io::Result<()>;
 }
 
 /// El sistema de verdad, con `dayana-win32`.
@@ -76,6 +90,27 @@ impl Os for RealOs {
     }
     fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool> {
         smtc::media_send(app_id, order)
+    }
+    fn wifi_list(&self) -> io::Result<Vec<WifiNetwork>> {
+        dayana_win32::wifi_list()
+    }
+    fn wifi_connect(&self, ssid: &str) -> io::Result<()> {
+        dayana_win32::wifi_connect(ssid)
+    }
+    fn radio_state(&self, kind: RadioKind) -> io::Result<bool> {
+        dayana_win32::radio_state(kind)
+    }
+    fn radio_set(&self, kind: RadioKind, on: bool) -> io::Result<()> {
+        dayana_win32::radio_set(kind, on)
+    }
+    fn bt_devices(&self) -> io::Result<Vec<BtDevice>> {
+        dayana_win32::bt_devices()
+    }
+    fn bt_connect(&self, name: &str) -> io::Result<()> {
+        dayana_win32::bt_connect(name)
+    }
+    fn bt_disconnect(&self, name: &str) -> io::Result<()> {
+        dayana_win32::bt_disconnect(name)
     }
 }
 

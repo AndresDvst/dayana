@@ -2,11 +2,14 @@
 
 use std::io;
 use std::marker::PhantomData;
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize,
+};
 use windows::core::RuntimeType;
 use windows_future::{AsyncStatus, IAsyncOperation};
 
@@ -30,8 +33,25 @@ pub(crate) struct ComGuard {
     _not_send: PhantomData<*const ()>,
 }
 
+/// Resultado de mantener vivo el MTA: se calcula una sola vez por proceso.
+static MTA_KEPT_ALIVE: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// Mantiene el MTA vivo todo el proceso. `windows-core` guarda en un `static` las fábricas ágiles de WinRT
+/// (p. ej. la de `Radio`); si el último hilo del MTA llama a `CoUninitialize`, COM descarga las DLL y ese
+/// puntero queda colgando (0xC0000005 en la segunda llamada). La cookie no se suelta nunca, a propósito.
+fn keep_mta_alive() -> io::Result<()> {
+    let done = MTA_KEPT_ALIVE.get_or_init(|| {
+        // SAFETY: no recibe punteros; la cookie devuelta se descarta a propósito (ver arriba).
+        unsafe { CoIncrementMTAUsage() }
+            .map(|_cookie| ())
+            .map_err(|e| com_err("CoIncrementMTAUsage", e).to_string())
+    });
+    done.clone().map_err(io::Error::other)
+}
+
 impl ComGuard {
     pub(crate) fn init() -> io::Result<Self> {
+        keep_mta_alive()?;
         // SAFETY: no hay puntero reservado (`None`) y `COINIT_MULTITHREADED` es un modo válido.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         // `S_OK` y `S_FALSE` (ya iniciado con el mismo modo) suman una cuenta que hay que deshacer.
