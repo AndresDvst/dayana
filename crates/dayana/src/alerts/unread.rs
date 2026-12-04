@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dayana_common::fsutil::write_atomic;
+use dayana_common::fsutil::{FileAccess, write_atomic};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
@@ -32,7 +32,7 @@ impl AlertStore {
             ensure_private_dir(dir).map_err(io::Error::other)?;
         }
         let bytes = serde_json::to_vec(&rows)?;
-        let written = write_atomic(path, &bytes, 0o600, |_| Ok(()))?;
+        let written = write_atomic(path, &bytes, FileAccess::Private, |_| Ok(()))?;
         if !written.dir_synced {
             tracing::debug!("avisos guardados sin sincronizar la carpeta (está en memoria)");
         }
