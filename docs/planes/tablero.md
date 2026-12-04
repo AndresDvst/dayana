@@ -3,24 +3,24 @@
 > Se muestra **al final de cada mensaje** al usuario. **Solo tiene lo que está abierto**, una fila por issue de GitHub (`#n`). Si no coinciden, manda el issue (CLAUDE.md §13).
 > - Cuando un issue se cierra, su fila sale del tablero.
 > - Lo anterior al 2026-12-04 está en [`tablero-historico.md`](tablero-historico.md).
-> - Estados: ⬜ pendiente · 🔄 en curso · ⏸ esperando a Andrés · ❌ bloqueado. E1 a E4 son las sesiones empleadas que lo llevan; la orquestadora fusiona en `main`.
+> - Estados: ⬜ pendiente · 🔄 en curso · ⏸ esperando a Andrés · ❌ bloqueado.
 
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | ⏸ PARADA. T2-T4: el fallo de win_real era de la prueba (enlaces duros de System32); falta la G1 y win_real en el PC |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⏸ PARADA. Parte 1: G2 bloqueada por 2 ALTO (OpenUrl, winget_exe); parte 2 en RED (wip). Decisión pendiente: lista blanca de extensiones para open |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | ⏸ PARADA (VPS). Pasos 0-0c hechos, 24/24 en el PC; el paso 1, tras W-10a C; el resto, tras W-07b |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⏸ PARADA (VPS). Tanda A ✅ (G2 sin CRÍTICO; MEDIO/BAJO en #100); B1 (proceso --island) en RED a medias (wip); después B2 y C |
-| #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ E3 (sale de W-10a) |
-| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | ⏸ En pausa. Pasos 0-0c hechos, 24/24 en el PC; el paso 1, tras W-10a C; el resto, tras W-07b |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⏸ En pausa. Tanda A ✅ (G2 sin CRÍTICO; MEDIO/BAJO en #100); B1 (proceso --island) en RED a medias (wip); después B2 y C |
+| #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ (sale de W-10a) |
+| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ |
 | #46 W-11a | Ventana: historial y notas | media | — | ⏸ espera a W-10a |
-| #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
-| #48 W-12a | Meet con loopback por proceso | media | — | ⏸ PARADA (VPS). Tanda A: RED+GREEN hechas; G2 con 1 ALTO (el loopback muerto no se detecta) → arreglo, G1 y re-revisión al volver; la tanda B, tras W-09b y W-10a |
-| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⏸ PARADA (E1). Análisis hecho; la RED al volver |
+| #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
+| #48 W-12a | Meet con loopback por proceso | media | — | ⏸ En pausa. Tanda A: RED+GREEN hechas; G2 con 1 ALTO (el loopback muerto no se detecta) → arreglo, G1 y re-revisión al volver; la tanda B, tras W-09b y W-10a |
+| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⏸ En pausa. Análisis hecho; la RED al volver |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
-| #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ E2 |
-| #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⏸ LISTA (E1): falta la fusión con su G1 (solo Linux) |
+| #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ |
+| #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⏸ Lista: falta la fusión con su G1 (solo Linux) |
 | #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |
 | #80 | W-09a: hallazgos MEDIO y BAJO de la G2 (parte 2a) | media | — | ⬜ |
 | #81 | W-08c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
@@ -48,11 +48,11 @@
 | #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | El visto bueno final | 🔄 README, donaciones, redes, CLA y contacto ✅ · falta tu visto bueno; después, limpieza de planes internos, filter-repo y gitleaks, el repositorio nuevo y los ajustes |
 | #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | — | ✅ en main (falta solo la URL del instalador y las capturas reales) |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 y **aprobado en el G0 (#54)** | | | |
-| #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #56 F6-U02a | install.sh: estructura, apt, compilación y binarios | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #57 F6-U02b | install.sh: preguntas y secretos en 600 | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #58 F6-U03a | install.sh: descargas con sha256 y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #59 F6-U02c | install.sh: escritorio, GNOME 48 y RAM con `dayana --detect` | media | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #60 F6-U03b | install.sh: PipeWire, servicio, extensión de la isla y README | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #61 F6-U04 | install.sh --uninstall | media | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
-| #62 F6-cierre | Cierre de la fase 6 y G3 en el PC con Linux | media | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
+| #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #56 F6-U02a | install.sh: estructura, apt, compilación y binarios | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #57 F6-U02b | install.sh: preguntas y secretos en 600 | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #58 F6-U03a | install.sh: descargas con sha256 y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #59 F6-U02c | install.sh: escritorio, GNOME 48 y RAM con `dayana --detect` | media | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #60 F6-U03b | install.sh: PipeWire, servicio, extensión de la isla y README | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #61 F6-U04 | install.sh --uninstall | media | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+| #62 F6-cierre | Cierre de la fase 6 y G3 en el PC con Linux | media | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
