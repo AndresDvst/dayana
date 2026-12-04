@@ -7,7 +7,7 @@ Lista de comprobación. Se marca al ejecutar. **Nada de esto se hace sin el vist
 - [ ] Correo corporativo creado y puesto en `CODE_OF_CONDUCT.md` (#16).
 - [ ] `CLA.md` y `CLA.en.md` se publican tal cual (decidido por Andrés). La consulta legal no bloquea la publicación: ver §2.
 - [ ] README público aprobado (#99).
-- [ ] Enlaces de donaciones en `.github/FUNDING.yml` (o el archivo se queda comentado).
+- [x] Donaciones (2026-12-04): GitHub Sponsors, Buy Me a Coffee y Patreon, en `.github/FUNDING.yml` y los README. Al publicar, comprobar que el botón *Sponsor* sale y que los tres enlaces abren.
 - [ ] Ramas y worktrees en curso fusionados en `main`. `filter-repo` cambia todos los hashes: lo que quede fuera habrá que trasladarlo con `git format-patch` y `git am`.
 - [x] Atribución de `NOTICE`, `README*.md` y `codigo-abierto.md`: `AndresDvst/dayana` (decidido por Andrés).
 - [ ] El día de publicar, cambiar las demás URL `AndresDvst/Dayana-Agent` en `.github/ISSUE_TEMPLATE/config.yml`, `docs/en/install.md`, `docs/guia/instalar.md` y `docs/guia/problemas.md` (incluida la carpeta `cd Dayana-Agent`). Comprobación: `git grep -n "Dayana-Agent" -- NOTICE README*.md .github docs/guia docs/en` sale vacío.
