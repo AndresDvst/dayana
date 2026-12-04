@@ -9,7 +9,7 @@
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | ⏸ PARADA. T2-T4: el fallo de win_real era de la prueba (enlaces duros de System32); falta la G1 y win_real en el PC |
-| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⏸ PARADA. Parte 1: G2 bloqueada por 2 ALTO (OpenUrl, winget_exe); parte 2 en RED (wip). Decisión pendiente: lista blanca de extensiones para open |
+| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⏸ En pausa. Parte 1: la revisión pidió cambios (detalle en privado); parte 2 en RED |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | ⏸ En pausa. Pasos 0-0c hechos, 24/24 en el PC; el paso 1, tras W-10a C; el resto, tras W-07b |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⏸ En pausa. Tanda A ✅ (G2 sin CRÍTICO; MEDIO/BAJO en #100); B1 (proceso --island) en RED a medias (wip); después B2 y C |
 | #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ (sale de W-10a) |
