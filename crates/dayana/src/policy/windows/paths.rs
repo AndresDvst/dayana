@@ -42,7 +42,7 @@ pub struct KnownFolders {
 }
 
 impl KnownFolders {
-    /// Valida cada carpeta: con unidad, ni UNC ni relativa, sin `\` ni `/` al final. Una vacía o rara
+    /// Valida cada carpeta: con unidad, ni UNC ni relativa, sin `\` ni `/` al final y sin `.` ni `..`. Una vacía o rara
     /// daría una raíz protegida que no protege nada.
     pub fn new(
         profile: &str,
@@ -60,10 +60,14 @@ impl KnownFolders {
             ("program_files", program_files),
             ("system32", system32),
         ] {
-            if !has_drive(dir) || dir.ends_with(['\\', '/']) {
+            // `.` y `..` harían que la raíz protegida apuntara a otra carpeta.
+            let dotted = components(dir).iter().any(|c| matches!(*c, "." | ".."));
+            if !has_drive(dir) || dir.ends_with(['\\', '/']) || dotted {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("carpeta conocida `{what}` inválida: sin unidad o con barra final"),
+                    format!(
+                        "carpeta conocida `{what}` inválida: sin unidad, con barra final o con `.`/`..`"
+                    ),
                 ));
             }
         }
@@ -245,7 +249,7 @@ pub fn protected_roots_windows(paths: &Paths, kf: &KnownFolders) -> Vec<String> 
 /// Una raíz o una ruta: sus componentes en minúsculas, con `.` y `..` quitados como texto.
 // shortcut: minúsculas de Unicode; NTFS usa su propia tabla ($UpCase), no la de Unicode. Usar
 // CompareStringOrdinal en el adaptador real si aparece un caso.
-fn norm(path: &str) -> Vec<String> {
+pub(super) fn norm(path: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in components(path) {
         match c {
@@ -453,7 +457,8 @@ pub(crate) fn protection_windows(
         return p;
     }
     let Some(roots) = Roots::new(kf, paths) else {
-        return Protection::Confirm;
+        // Sin raíces se pregunta por todo, pero `secrets.bin` y `gcloud` siguen siendo `Never` por su nombre.
+        return worst(unc_protection(input), unc_protection(&resolved.final_path));
     };
     worst(
         classify(input, access, resolved.links, &roots),
@@ -485,6 +490,11 @@ fn with_resolved_parent(input: &str, resolver: &dyn PathResolver) -> Option<Reso
             links: 1,
             handle: None,
         }),
+        // Un padre que tampoco existe es lo normal al crear una ruta nueva: no es un aviso.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!(path = ?dir, "la carpeta padre tampoco existe");
+            None
+        }
         Err(e) => {
             tracing::warn!(path = ?dir, error = %e, "no se pudo resolver la carpeta padre");
             None
@@ -1335,6 +1345,9 @@ mod tests {
             "C:",
             r"C:\Users\x\",
             "C:foo",
+            r"C:\a\..\b",
+            r"C:\x\.",
+            r"\\?\C:\Users\x",
         ] {
             for i in 0..6 {
                 let mut v = ok;
@@ -1369,6 +1382,26 @@ mod tests {
         );
         assert_eq!(
             broken(|p| p.secrets_file = PathBuf::new()),
+            Protection::Confirm
+        );
+    }
+
+    #[test]
+    fn con_una_raiz_rota_secrets_y_gcloud_siguen_siendo_never_por_su_nombre() {
+        let mut broken = paths();
+        broken.config_dir = PathBuf::new();
+        let r = FakeResolver::identity();
+        let via_broken = |input: &str| protection_via(input, Access::Read, &kf(), &broken, &r);
+        for never in [
+            format!(r"{LOCAL}\Dayana\secrets.bin"),
+            format!(r"{ROAM}\GCLOUD\x"),
+            format!("{ROAM}/gcloud"),
+        ] {
+            assert_eq!(via_broken(&never), Protection::Never, "{never}");
+        }
+        // Lo demás sigue preguntando.
+        assert_eq!(
+            via_broken(&format!(r"{U}\Documents\a.txt")),
             Protection::Confirm
         );
     }

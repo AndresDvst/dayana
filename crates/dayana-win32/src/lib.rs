@@ -338,8 +338,9 @@ fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
 /// El *handle* es de SOLO LECTURA (`GENERIC_READ`). Escribir con el mismo *handle* necesitará una
 /// variante con acceso de escritura, que llegará en W-07b.
 pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
-    let text = path.to_string_lossy();
-    if text.starts_with(r"\\") || text.starts_with("//") {
+    // `\/srv\x` y `/\srv\x` también son UNC: Win32 trata las dos barras igual.
+    let text = path.to_string_lossy().replace('/', r"\");
+    if text.starts_with(r"\\") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ruta rechazada: una UNC no se abre (conecta por SMB y filtra NTLM)",
@@ -1557,6 +1558,8 @@ mod tests {
             r"\\srv\share\x".to_string(),
             "//srv/share/x".to_string(),
             r"\\localhost\c$\x".to_string(),
+            r"\/srv\x".to_string(),
+            r"/\srv\x".to_string(),
         ] {
             let err = open_final(Path::new(&p)).expect_err(&p);
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{p}");
@@ -1569,9 +1572,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"original").expect("write");
-        let (mut handle, _, _) = open_final(&file).expect("open_final");
+        let (mut handle, opened, links) = open_final(&file).expect("open_final");
         // Se comparte DELETE: renombrar con el handle abierto es posible, y el handle sigue en el archivo.
         std::fs::rename(&file, dir.path().join("b.txt")).expect("rename");
+        // La ruta que devolvió `open_final` es una foto del momento de abrir: lleva el nombre VIEJO y no
+        // sigue al archivo. Quien la use después del renombrado ve `a.txt`. (Wine 10 tampoco actualiza el
+        // nombre del handle tras renombrar, así que el nombre vivo no se comprueba aquí.)
+        assert!(opened.ends_with("a.txt"), "{opened:?}");
+        assert_eq!(links, 1);
         std::fs::write(&file, b"otro").expect("un archivo nuevo con el nombre viejo");
         let mut text = String::new();
         handle

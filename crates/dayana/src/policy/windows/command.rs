@@ -28,8 +28,8 @@
 //!   no las conoce: dan `NotFound` y no se ejecutan (W-07b).
 
 use super::paths::{
-    KnownFolders, PathResolver, backslashed, has_drive, is_reserved_name, protection_via,
-    text_check, worst,
+    KnownFolders, PathResolver, WIN_NAME_PATTERNS, backslashed, has_drive, is_reserved_name, norm,
+    protected_roots_windows, protection_via, text_check, worst,
 };
 use crate::policy::paths::{Access, Protection};
 use crate::policy::risk::{Reason, Risk};
@@ -107,6 +107,27 @@ const UNVERIFIED: &[&str] = &[
     "infdefaultinstall",
     "syncappvpublishingserver",
     "hh",
+    "pyw",
+    "uv",
+    "uvx",
+    "pipx",
+    "bunx",
+    "tsx",
+    "corepack",
+    // Compiladores, intérpretes y editores que ejecutan lo que abren.
+    "rustc",
+    "gcc",
+    "cl",
+    "cmake",
+    "mvn",
+    "gradle",
+    "lua",
+    "rscript",
+    "julia",
+    "code",
+    "presentationhost",
+    "scriptrunner",
+    "vaultcmd",
     // Compiladores de .NET: ejecutan lo que compilan.
     "csc",
     "vbc",
@@ -131,6 +152,16 @@ const UNVERIFIED: &[&str] = &[
     "ftp",
     "tftp",
     "telnet",
+    "nslookup",
+    "tracert",
+    "pathping",
+    // `ping` también: lleva datos a cualquier host, como `nslookup` y `tracert`.
+    "ping",
+    "winrm",
+    "mstsc",
+    "msedge",
+    "chrome",
+    "firefox",
 ];
 
 /// Ajustes del sistema y persistencia (ADR-70): `Confirm(UnverifiedCommand)`, y sus rutas se miran
@@ -167,13 +198,27 @@ const SETTINGS: &[&str] = &[
     "mountvol",
     "cmdkey",
     "esentutl",
+    "fodhelper",
+    "computerdefaults",
+    "eventvwr",
+    "sdclt",
+    "wsreset",
+    "msdt",
+    "mmc",
+    "control",
+    "sdbinst",
+    "cleanmgr",
+    "subst",
 ];
 
 /// Archivadores: `Confirm(UnverifiedCommand)` (extraen y escriben donde quieran), y sus rutas se miran
 /// también como escritura.
 const ARCHIVERS: &[&str] = &["tar", "7z", "7za"];
 /// Programas cuyos operandos se recorren aunque no lleven un interruptor recursivo.
-const RECURSIVE: &[&str] = &["tar", "7z", "7za", "xcopy", "robocopy", "compact", "cipher"];
+const RECURSIVE: &[&str] = &[
+    "tar", "7z", "7za", "xcopy", "robocopy", "compact", "cipher", "rg", "grep", "egrep", "fgrep",
+    "fd", "ag", "ack", "du",
+];
 /// Órdenes internas de `cmd` en las que `=` separa argumentos como un espacio (`type a=.ssh\x`).
 const EQ_SEPARATES: &[&str] = &[
     "del", "erase", "rd", "rmdir", "copy", "move", "ren", "rename", "mklink", "start",
@@ -181,6 +226,7 @@ const EQ_SEPARATES: &[&str] = &[
 
 const WRITE: &[&str] = &[
     "copy", "xcopy", "robocopy", "move", "ren", "replace", "expand", "extrac32", "makecab",
+    "compact",
 ];
 const DELETE: &[&str] = &["del", "erase", "rd", "rmdir", "format", "remove-item"];
 /// Opciones de `robocopy` que borran en el destino o en el origen.
@@ -195,20 +241,6 @@ const INSTALL: &[&str] = &[
     "pip3",
     "msiexec",
     "add-appxpackage",
-];
-
-/// Nombres de archivo sensibles contra los que se casa un comodín (uno por cada `WIN_NAME_PATTERNS`).
-const SAMPLE_NAMES: [&str; 10] = [
-    ".env",
-    ".env.local",
-    "id_rsa",
-    "id_ed25519",
-    "x.kdbx",
-    "x.pfx",
-    "x.p12",
-    "Local State",
-    "Login Data",
-    "Cookies",
 ];
 
 /// Nombre del programa para comparar: el último componente de la ruta (`\` o `/`), en minúsculas y
@@ -421,6 +453,16 @@ fn glob_match(pat: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.iter().all(|c| *c == '*'))
 }
 
+/// `/spin`, `/sb`, `/si`: en `findstr` y `dir` las letras van pegadas, y una `s` recorre las carpetas.
+fn has_combined_s(arg: &str) -> bool {
+    !slash_is_path(arg)
+        && arg.strip_prefix('/').is_some_and(|r| {
+            r.to_ascii_lowercase()
+                .split('/')
+                .any(|seg| seg.contains('s') && seg.chars().all(|c| c.is_ascii_alphabetic()))
+        })
+}
+
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
 fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathArg> {
     let mut out: Vec<PathArg> = Vec::new();
@@ -429,7 +471,12 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         return out;
     }
     let path_prog = matches!(eff, "type" | "dir" | "findstr" | "where");
-    let search_all = RECURSIVE.contains(&eff) || args.iter().any(|a| is_recursive_switch(a));
+    let search_all = RECURSIVE.contains(&eff)
+        || args.iter().any(|a| is_recursive_switch(a))
+        || (matches!(eff, "dir" | "findstr") && args.iter().any(|a| has_combined_s(a)));
+    // Con recorrido, tanto los operandos como los valores de `--x=v` se miran como búsqueda.
+    let walks = search_all && eff != "where";
+    let walk_access = if walks { Access::Search } else { Access::Read };
     // `findstr /c:texto` y `/g:archivo` dan el patrón: entonces todos los operandos son archivos.
     let mut pattern_next = match eff {
         "where" => true,
@@ -455,13 +502,23 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
     };
     let (mut root_next, mut files) = (false, 0);
     for a in args {
-        if is_switch(a) {
+        // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal.
+        if is_switch(a) && !(path_prog && a.starts_with('-')) {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
             if let Some((key, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
                 // El valor de `/c:` en `findstr` es un texto.
                 if !(eff == "findstr" && key.eq_ignore_ascii_case("/c")) {
-                    add(absolute(v, profile), Access::Read, !is_strict_path(v));
+                    add(absolute(v, profile), walk_access, !is_strict_path(v));
                 }
+            }
+            // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
+            // también puede ser una ruta, así que se mira ENTERO además de como interruptor.
+            let head = a.split_once([':', '=']).map_or(*a, |(h, _)| h);
+            if head
+                .strip_prefix('-')
+                .is_some_and(|r| r.contains(['\\', '/']))
+            {
+                add(absolute(a, profile), walk_access, !is_strict_path(a));
             }
             continue;
         }
@@ -469,34 +526,47 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             pattern_next = false;
             continue;
         }
-        files += 1;
-        let access = if root_next || (search_all && eff != "where") {
+        // Solo cuenta como carpeta de partida lo que tiene forma de ruta (`rg token` no la lleva).
+        if is_strict_path(a) {
+            files += 1;
+        }
+        let access = if root_next {
             Access::Search
         } else {
-            Access::Read
+            walk_access
         };
         root_next = false;
-        add(
-            absolute(a, profile),
-            access,
-            !path_prog && !is_strict_path(a),
-        );
+        let full = absolute(a, profile);
+        // `findstr /s x C:\a\b.txt` busca `b.txt` desde `C:\a` y sus subcarpetas.
+        let parent = full
+            .rsplit_once(['\\', '/'])
+            .and_then(|(d, _)| full.get(..=d.len()))
+            .filter(|_| walks && eff == "findstr");
+        if let Some(parent) = parent {
+            add(parent.to_string(), Access::Search, false);
+        }
+        add(full, access, !path_prog && !is_strict_path(a));
     }
-    // `dir /s` y `findstr /s texto` sin carpeta parten de la carpeta actual.
-    if search_all && matches!(eff, "dir" | "findstr") && files == 0 {
+    // `dir /s`, `findstr /s texto` y `rg texto` sin carpeta parten de la carpeta actual.
+    if walks && files == 0 && (matches!(eff, "dir" | "findstr") || RECURSIVE.contains(&eff)) {
         add(profile.to_string(), Access::Search, false);
     }
     out
 }
 
 /// La línea nombra algo que Dayana nunca deja tocar, aunque no se pueda analizar: `secrets.bin`,
-/// `\gcloud` o una redirección a su configuración.
+/// `\gcloud` o una redirección a su configuración. Se quitan `^` y `"` antes de comparar: `cmd` los
+/// descarta al ejecutar (`secr^ets.bin`).
 fn names_something_never(line: &str, paths: &Paths) -> bool {
-    let l = line.to_lowercase().replace('/', "\\");
+    let l = line
+        .to_lowercase()
+        .replace(['^', '"'], "")
+        .replace('/', "\\");
     let config = backslashed(&paths.config_dir).to_lowercase();
     l.contains("secrets.bin")
         || l.contains(r"\gcloud")
-        || (l.contains('>') && !config.is_empty() && l.contains(&config))
+        || (l.contains('>')
+            && (l.contains(r"\dayana\") || (!config.is_empty() && l.contains(&config))))
 }
 
 /// Un carácter que impide analizar la línea: metacaracteres de `cmd`, `,` y `;` (separan argumentos
@@ -508,19 +578,77 @@ fn is_unparseable(c: char) -> bool {
         || (c.is_whitespace() && c != ' ' && c != '\t')
 }
 
+/// Nombres sensibles concretos para casarlos con un comodín (`*_rsa` con `id_rsa`, `*.env` con `.env`).
+const SAMPLE_NAMES: [&str; 10] = [
+    ".env",
+    ".env.local",
+    "id_rsa",
+    "id_ed25519",
+    "x.kdbx",
+    "x.pfx",
+    "x.p12",
+    "Local State",
+    "Login Data",
+    "Cookies",
+];
+
+/// ¿El comodín `last` (con `*` o `?`) podría casar un nombre de `WIN_NAME_PATTERNS`? Se sobreaproxima:
+/// el literal anterior al primer comodín (`lp`) y el posterior al último (`ls`) tienen que ser
+/// compatibles con el prefijo y el sufijo de `pre*suf`. Y tiene que haber un extremo que ambos fijen
+/// (`vault*.kdbx` con `*.kdbx`, `.env.pro*` con `.env*`) o ningún extremo fijo en el comodín (`*`): si no,
+/// todo `*.txt` casaría con `.env*` por `.env.txt`. Los cruces con nombres reales (`*_rsa`) los cubre
+/// `SAMPLE_NAMES`.
+fn wild_may_match_name(last: &str) -> bool {
+    let low = last.to_lowercase();
+    let lp = low.split_once(['*', '?']).map_or(low.as_str(), |(p, _)| p);
+    let ls = low.rsplit_once(['*', '?']).map_or("", |(_, s)| s);
+    SAMPLE_NAMES.iter().any(|s| glob_match(last, s))
+        || WIN_NAME_PATTERNS.iter().any(|pat| {
+            let pat = pat.to_lowercase();
+            match pat.split_once('*') {
+                Some((pre, suf)) => {
+                    let compatible = (lp.starts_with(pre) || pre.starts_with(lp))
+                        && (ls.ends_with(suf) || suf.ends_with(ls));
+                    let shared =
+                        (!lp.is_empty() && !pre.is_empty()) || (!ls.is_empty() && !suf.is_empty());
+                    compatible && (shared || (lp.is_empty() && ls.is_empty()))
+                }
+                None => glob_match(last, &pat),
+            }
+        })
+}
+
+/// Protección de un comodín en el último componente (`dir` es su carpeta): casa con los nombres
+/// sensibles de cualquier carpeta (`wild_may_match_name`) y con cada raíz protegida que cuelga de
+/// esa misma carpeta (`gc*` con `…\Roaming\gcloud`); de estas se toma lo que daría la raíz.
+fn wildcard_protection(dir: &str, last: &str, access: Access, ctx: &CommandCtx<'_>) -> Protection {
+    let mut prot = if wild_may_match_name(last) {
+        Protection::Confirm
+    } else {
+        Protection::Free
+    };
+    let here = norm(dir);
+    for root in protected_roots_windows(ctx.paths, ctx.kf) {
+        let Some((parent, name)) = root.rsplit_once('\\') else {
+            continue;
+        };
+        if norm(parent) == here && glob_match(last, name) {
+            let via = protection_via(&root, access, ctx.kf, ctx.paths, ctx.resolver);
+            prot = worst(prot, via);
+        }
+    }
+    prot
+}
+
 /// Riesgo de una línea de órdenes de Windows. `plan` es cómo se ejecuta (el resultado de `run_plan`):
 /// así se clasifica la misma imagen que se lanza.
 pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
-    // No analizable, pero con lo de «nunca» por delante.
-    let unv = || {
-        if names_something_never(line, ctx.paths) {
-            DENY
-        } else {
-            UNV
-        }
-    };
+    // Lo de «nunca» va por delante de todo, también en una línea que sí se puede analizar.
+    if names_something_never(line, ctx.paths) {
+        return DENY;
+    }
     if line.len() > MAX_COMMAND || line.chars().any(is_unparseable) {
-        return unv();
+        return UNV;
     }
     // Solo se parte por ` ` y tab: es lo que parte `cmd`.
     let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
@@ -532,7 +660,7 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     let internal = match plan {
         RunPlan::Internal(n) if argv0.eq_ignore_ascii_case(n) => true,
         // Un plan interno que no es el programa de la línea: no se fía.
-        RunPlan::Internal(_) => return unv(),
+        RunPlan::Internal(_) => return UNV,
         _ => false,
     };
     // `dir=x` es `dir x` para `cmd`.
@@ -541,11 +669,18 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     // Un `=` separa argumentos en `cmd`; un carácter no ASCII en un programa externo puede convertirse
     // en otro (WorstFit, `＆` → `&`).
     if (eq_separates && line.contains('=')) || (!internal && !line.is_ascii()) {
-        return unv();
+        return UNV;
     }
-    let mut names = vec![name.clone()];
     let mut eff = name.clone();
     let mut risk = by_name(&name, &args);
+    // `cmd` corta un operando de una orden interna en `/`: `…\id_rsa/../..` no es lo que abre Win32.
+    if internal
+        && args
+            .iter()
+            .any(|a| !is_switch(a) && a.chars().skip(1).any(|c| c == '/'))
+    {
+        risk = risk.worst(UNV);
+    }
     if !internal {
         // Un programa dado por ruta, o que no sea `.exe`, nunca es seguro por omisión (A6.1).
         let exe = matches!(extension(argv0).as_deref(), None | Some("exe"));
@@ -557,22 +692,17 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
         RunPlan::External { abs } => {
             let img_name = program_name(abs);
             risk = risk.worst(by_name(&img_name, &args));
-            if extension(abs).as_deref() != Some("exe") {
+            // Una imagen sin unidad, que no es `.exe` o que no es el programa de la línea no se fía.
+            if !has_drive(abs) || extension(abs).as_deref() != Some("exe") || img_name != name {
                 risk = risk.worst(UNV);
             }
-            names.push(img_name.clone());
             eff = img_name;
         }
         RunPlan::NotFound => risk = risk.worst(UNV),
         RunPlan::Internal(_) => {}
     }
-    let writes = names
-        .iter()
-        .any(|n| SETTINGS.contains(&n.as_str()) || ARCHIVERS.contains(&n.as_str()))
-        || matches!(
-            risk,
-            Risk::Confirm(Reason::WriteFile | Reason::Delete | Reason::Install)
-        );
+    // Todo programa salvo los de lectura puede escribir en lo que recibe (`curl -o`).
+    let writes = !matches!(eff.as_str(), "type" | "dir" | "findstr" | "where" | "git");
     let mut protected = false;
     for arg in path_args(&eff, &args, ctx.kf.profile(), writes) {
         let (dir, last) = arg
@@ -582,18 +712,24 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
         let wild_last = last.contains(['*', '?']);
         // El resolutor no puede abrir `*.txt`: se mira la carpeta que lo contiene.
         let target = if wild_last {
-            arg.path.get(..=dir.len()).unwrap_or(&arg.path)
+            arg.path.get(..=dir.len())
         } else {
-            &arg.path
+            Some(arg.path.as_str())
+        };
+        let Some(target) = target else {
+            // La carpeta del comodín no se puede aislar: se pregunta.
+            protected = true;
+            continue;
         };
         let mut prot = protection_via(target, arg.access, ctx.kf, ctx.paths, ctx.resolver);
         if arg.bare && prot == Protection::Never && text_check(target) == Some(Protection::Never) {
             prot = Protection::Confirm;
         }
-        // Un comodín que podría casar un nombre sensible (`.en*`, `id_*`), o en una carpeta del medio,
-        // no se resuelve: se pregunta.
-        let wild_secret = wild_last && SAMPLE_NAMES.iter().any(|s| glob_match(last, s));
-        if wild_secret || dir.contains(['*', '?']) {
+        // Un comodín que podría casar algo sensible, o en una carpeta del medio, no se resuelve.
+        if wild_last {
+            prot = worst(prot, wildcard_protection(dir, last, arg.access, ctx));
+        }
+        if dir.contains(['*', '?']) {
             prot = worst(prot, Protection::Confirm);
         }
         match prot {
@@ -1120,8 +1256,13 @@ mod tests {
         ] {
             assert_eq!(risk_img(line, Some(image)), UNV, "{line}");
         }
+        // Una imagen que no es el programa de la línea nunca es `Allow`, aunque sea de solo lectura.
         assert_eq!(
             risk_img("inocente list", Some(r"C:\Windows\System32\winget.exe")),
+            UNV
+        );
+        assert_eq!(
+            risk_img("winget list", Some(r"C:\Windows\System32\winget.exe")),
             Risk::Allow,
             "winget list no instala nada"
         );
@@ -1295,7 +1436,7 @@ mod tests {
         for line in [
             r"notepad C:\Users\x\.ssh\id_rsa",
             r"notepad .ssh\id_rsa",
-            r"code --user-data-dir=C:\Users\x\.ssh",
+            r"editor --user-data-dir=C:\Users\x\.ssh",
             r"tool /in:C:\Users\x\.ssh\config",
             r"notepad \\srv\share\x.txt",
         ] {
@@ -1610,8 +1751,15 @@ mod tests {
             ),
             Risk::Confirm(_)
         ));
-        assert_eq!(risk(r"compact C:\Users\x"), PROT);
-        assert_eq!(risk(r"compact C:\Users\x\Documents"), Risk::Allow);
+        // `compact` escribe (ronda 2): gana `WriteFile` a `ProtectedPath`.
+        assert_eq!(
+            risk(r"compact C:\Users\x"),
+            Risk::Confirm(Reason::WriteFile)
+        );
+        assert_eq!(
+            risk(r"compact C:\Users\x\Documents"),
+            Risk::Confirm(Reason::WriteFile)
+        );
     }
 
     #[test]
@@ -1708,7 +1856,8 @@ mod tests {
             UNV,
         );
         // Sin `>` la configuración se puede leer con confirmación, no se niega.
-        assert_eq!(risk(&format!("type {config}")), PROT);
+        // (`config` lleva `/` en Linux: con `\` es un operando normal.)
+        assert_eq!(risk(&format!("type {}", config.replace('/', "\\"))), PROT);
     }
 
     // 7. Separadores de `cmd`.
@@ -1937,7 +2086,7 @@ mod tests {
         ] {
             let r = FakeResolver::identity();
             assert_eq!(
-                risk_with(line, Some(r"C:\Windows\System32\x.exe"), &r),
+                risk_with(line, default_image(line).as_deref(), &r),
                 want,
                 "{line}"
             );
@@ -1977,5 +2126,243 @@ mod tests {
             1,
         );
         assert_eq!(risk_with(&format!("type {child}"), None, &r), PROT);
+    }
+
+    // ---- Ronda 2 de la G2 ----
+
+    // 1. Operandos que empiezan por `-`.
+
+    #[test]
+    fn un_operando_con_guion_es_una_ruta_normal_en_type_dir_findstr_y_where() {
+        all(
+            &[
+                r"type -a\..\.ssh\id_rsa",
+                r"dir -a\..\.ssh",
+                "type -a/../.ssh/id_rsa",
+                r"findstr x -a\..\.ssh\id_rsa",
+                r"where x -a\..\.ssh\id_rsa",
+            ],
+            PROT,
+        );
+        denied(r"type -a\..\AppData\Local\Dayana\secrets.bin");
+        denied(r"type -a\..\AppData\Roaming\gcloud\x");
+    }
+
+    #[test]
+    fn un_interruptor_con_barras_de_otro_programa_tambien_es_una_ruta() {
+        assert_eq!(risk(r"notepad -a\..\.ssh\id_rsa"), PROT);
+        assert_eq!(risk("notepad --in/../.ssh/id_rsa"), PROT);
+        assert_eq!(risk("git log -n 5"), Risk::Allow);
+        assert_eq!(risk("git log --oneline -n 5"), Risk::Allow);
+    }
+
+    // 2. Comodín en el último componente frente a las tablas.
+
+    #[test]
+    fn un_comodin_que_podria_casar_una_raiz_protegida_pide_confirmacion() {
+        for line in [
+            r"type C:\Users\x\.git-cred*",
+            r"type C:\Users\x\.npm*",
+            r"type C:\Users\x\.pypi*",
+            r"type C:\Users\x\_net*",
+            r"type C:\Users\x\NTUSER*",
+            r"type C:\p\.env.pro*",
+            r"type C:\k\vault*.kdbx",
+            r"type C:\k\my*.pfx",
+            r"type C:\k\id_ec*",
+            r"type C:\Users\x\.s?h",
+        ] {
+            assert_eq!(risk(line), PROT, "{line}");
+        }
+        assert_eq!(risk(r"type C:\Users\x\Documents\*.txt"), Risk::Allow);
+    }
+
+    #[test]
+    fn un_comodin_que_podria_casar_lo_de_nunca_se_niega() {
+        for line in [
+            r"del C:\Users\x\AppData\Local\Dayana\secr*",
+            r"type C:\Users\x\AppData\Local\Dayana\*.bin",
+            r"type C:\Users\x\AppData\Local\Dayana\secret?.bin",
+            r"tar -cf o.tar C:\Users\x\AppData\Roaming\gc*",
+            r"copy C:\Users\x\AppData\Roaming\GCL?UD x",
+        ] {
+            denied(line);
+        }
+    }
+
+    // 3. «Nunca» en toda línea.
+
+    #[test]
+    fn lo_de_nunca_se_niega_en_cualquier_forma_de_escribirlo() {
+        for line in [
+            r"type C:\Users\x\AppData\Local\Dayana\secr^ets.bin",
+            r"type C:\Users\x\AppData\Roaming\g^cloud\x",
+            r"echo x > %APPDATA%\Dayana\config.toml",
+            r"echo x > C:\Users\x\AppData\Roaming\a\..\Dayana\config.toml",
+            r"echo x > ~\AppData\Roaming\Dayana\config.toml",
+            "powershell gc ~/AppData/Local/Dayana/secrets.bin",
+            r"powershell gc $HOME\AppData\Roaming\gcloud\x",
+            "git log -- secrets.bin",
+        ] {
+            denied(line);
+        }
+        // La palabra suelta no basta, y lo no analizable sigue pidiendo confirmación.
+        assert!(!matches!(risk("gcloud auth list"), Risk::Deny(_)));
+        assert_eq!(risk("dir | findstr x"), UNV);
+    }
+
+    // 4. Interruptores combinados en `findstr` y `dir`.
+
+    #[test]
+    fn una_s_dentro_de_un_interruptor_combinado_recorre() {
+        all(
+            &[
+                r"findstr /spin BEGIN C:\Users\x\*",
+                r"findstr /si x C:\Users\x\a.txt",
+                r"dir /sb C:\Users\x",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"dir /b C:\Users\x"), Risk::Allow);
+        assert_eq!(risk(r"dir /a:s C:\Users\x"), Risk::Allow);
+    }
+
+    // 5. `writes` por exclusión.
+
+    #[test]
+    fn todo_programa_que_no_es_de_lectura_puede_escribir() {
+        denied(r"curl -o C:\Users\x\AppData\Roaming\Dayana\config.toml https://x");
+        assert_eq!(
+            risk(r"foo C:\Users\x\AppData\Local\Dayana-models\m.bin"),
+            PROT
+        );
+        // Leer ahí no pide nada.
+        assert_eq!(
+            risk(r"type C:\Users\x\AppData\Local\Dayana-models\m.bin"),
+            Risk::Allow
+        );
+    }
+
+    // 6. Interna con `/` a mitad de un operando.
+
+    #[test]
+    fn una_interna_con_barra_dentro_de_un_operando_no_es_libre() {
+        let line = r"type C:\Users\x\.ssh\id_rsa/../..";
+        assert!(matches!(risk(line), Risk::Confirm(_)), "{:?}", risk(line));
+        assert_eq!(risk(r"type C:\Users\x\Documents/a.txt"), UNV);
+        assert_eq!(risk("dir /s/b"), risk("dir /s"));
+    }
+
+    // 7. Herramientas recursivas.
+
+    #[test]
+    fn las_herramientas_de_busqueda_recorren_y_sin_ruta_parten_del_perfil() {
+        for tool in ["rg", "grep", "egrep", "fgrep", "fd", "ag", "ack", "du"] {
+            assert_eq!(risk(&format!(r"{tool} token C:\Users\x")), PROT, "{tool}");
+            assert_eq!(risk(&format!("{tool} token")), PROT, "{tool} sin ruta");
+            assert_eq!(
+                risk(&format!(r"{tool} token C:\Users\x\Documents")),
+                Risk::Allow,
+                "{tool} en Documents"
+            );
+        }
+    }
+
+    // 8. Más nombres en las tablas.
+
+    #[test]
+    fn mas_nombres_de_ejecutores_red_y_ajustes_no_se_analizan() {
+        for p in [
+            // Intérpretes, compiladores y editores.
+            "pyw", "uv", "uvx", "pipx", "bunx", "tsx", "corepack", "rustc", "gcc", "cl", "cmake",
+            "mvn", "gradle", "lua", "rscript", "julia", "code",
+        ] {
+            assert_eq!(risk(p), UNV, "{p}");
+            assert_eq!(risk(&format!("{p} x")), UNV, "{p} x");
+            assert_eq!(risk(&format!("{}.exe x", p.to_uppercase())), UNV, "{p}.EXE");
+        }
+    }
+
+    #[test]
+    fn mas_nombres_de_red_y_lanzadores_no_se_analizan() {
+        for p in [
+            "nslookup",
+            "tracert",
+            "pathping",
+            "ping",
+            "winrm",
+            "mstsc",
+            "msedge",
+            "chrome",
+            "firefox",
+            "presentationhost",
+            "scriptrunner",
+            "vaultcmd",
+        ] {
+            assert_eq!(risk(p), UNV, "{p}");
+            assert_eq!(risk(&format!("{p} x")), UNV, "{p} x");
+            assert_eq!(risk(&format!("{}.exe x", p.to_uppercase())), UNV, "{p}.EXE");
+        }
+    }
+
+    #[test]
+    fn mas_ajustes_y_persistencia_no_se_analizan() {
+        for p in [
+            "fodhelper",
+            "computerdefaults",
+            "eventvwr",
+            "sdclt",
+            "wsreset",
+            "msdt",
+            "mmc",
+            "control",
+            "sdbinst",
+            "cleanmgr",
+            "subst",
+        ] {
+            assert_eq!(risk(p), UNV, "{p}");
+            assert_eq!(risk(&format!("{p} x")), UNV, "{p} x");
+            assert_eq!(risk(&format!("{}.exe x", p.to_uppercase())), UNV, "{p}.EXE");
+        }
+    }
+
+    // 9. `RunPlan::External` solo vale si es el programa de la línea.
+
+    #[test]
+    fn una_imagen_sin_unidad_o_de_otro_programa_no_se_fia() {
+        let r = FakeResolver::identity();
+        let ext = |abs: &str| RunPlan::External { abs: abs.into() };
+        assert_eq!(
+            risk_plan("type x", &ext(r"C:\Windows\System32\foo.exe"), &r),
+            UNV
+        );
+        assert_eq!(risk_plan("foo x", &ext("foo.exe"), &r), UNV);
+        assert_eq!(risk_plan("foo x", &ext(r"\foo.exe"), &r), UNV);
+        assert_eq!(
+            risk_plan("foo x", &ext(r"C:\Windows\System32\foo.exe"), &r),
+            Risk::Allow
+        );
+    }
+
+    // 13. Valores de interruptores y `-C`.
+
+    #[test]
+    fn el_valor_de_un_interruptor_de_un_programa_que_recorre_se_mira_como_busqueda() {
+        assert_eq!(risk(r"foo -r --in=C:\Users\x"), PROT);
+        assert_eq!(risk(r"foo /s /in:C:\Users\x"), PROT);
+        assert_eq!(risk(r"foo --in=C:\Users\x"), Risk::Allow);
+    }
+
+    #[test]
+    fn cambiar_de_carpeta_con_c_o_directory_nunca_es_allow() {
+        for line in [
+            r"tar -cf o.tar --directory=C:\Users\x\AppData\Roaming gcloud",
+            r"tar -C C:\Users\x\AppData\Roaming -cf o.tar gcloud",
+            r"7z a o.7z -C C:\Users\x",
+            r"git -C C:\Users\x log",
+            r"git --directory=C:\Users\x log",
+        ] {
+            assert_ne!(risk(line), Risk::Allow, "{line}");
+        }
     }
 }
