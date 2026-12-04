@@ -8,7 +8,7 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T2-T4: en Wine fallaban 15 pruebas (la política no se cargaba en las pruebas); E2 lo arregla |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T2-T4: arreglo hecho (la política en las pruebas); G1 completa con Wine en curso (E2) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (pasos 0-0c hechos, 24/24 en el PC, y main traído; el resto espera a W-07b) |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 E3 (tanda A en RED; aprobar desde la isla con la opción (a); PN-8 pasa a W-10d) |
@@ -16,23 +16,22 @@
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
 | #46 W-11a | Ventana: historial y notas | media | — | ⏸ E1 (M-RAM ✅; espera a W-10a) |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
-| #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
-| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
-| #52 W-13b-1 | install.ps1: preguntas de CC-05, claves, aviso de RAM, AUMID y desinstalación completa | media | — | 🔄 E4 (AUMID hecho; G2 en marcha; después la sonda de PS 5.1 en el PC) |
+| #48 W-12a | Meet con loopback por proceso | media | — | 🔄 E4 (tanda A en RED: loopback de WASAPI, app o todo el sistema, aviso de OneDrive; la tanda B, tras W-09b y W-10a) |
+| #50 W-12c | pdftotext en Windows con barrera | baja | — | 🔄 E1 (análisis hecho y decisiones dadas; RED de lo que no depende de W-07b) |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ E2 |
-| #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⬜ |
+| #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | 🔄 E1 |
 | #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |
 | #80 | W-09a: hallazgos MEDIO y BAJO de la G2 (parte 2a) | media | — | ⬜ |
 | #81 | W-08c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #82 | W-07b: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #83 | W-10b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
-| #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 E1 (los MEDIO que importan a la tanda C) |
+| #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 E1 (22/23 en el PC: Windows da éxito y no 233; choca con main: trae main y re-LISTA) |
 | #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | Decidir cuándo | ⬜ |
 | #86 | W-09a 2b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #87 | W-12b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
 | #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #91 | W-08b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ E1 (después del #84) |
+| #91 | W-08b: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 parte en main (Refs); quedan hallazgos |
 | #93 | W-13b-1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #94 | W-06b tanda C: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #95 | Prueba intermitente en Wine: the_real_ram_has_a_total_and_the_available_fits_in_it | baja | — | ⬜ |
@@ -45,7 +44,6 @@
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
 | #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | Correo corporativo para el código de conducta | ⏸ fusionado (4cac41b); falta el contacto |
 | #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | Aprobar instalar `git-filter-repo`; el correo corporativo; el visto bueno final | 🔄 pasada 1 ✅ · historia limpiada ✅ · pasada 2 ✅ («se puede publicar») · falta el correo corporativo y tu visto bueno |
-| #98 | Documentación de uso y de contribución para el repositorio público (es + en) | alta | — | 🔄 opencode (primera tanda: guía de uso, instalar, privacidad, desarrollo; es + en) |
 | #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | Pasar los enlaces de redes y donaciones | ⬜ opencode |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 | | | |
 | #54 F6-G0 | Aprobar el plan del instalador de Linux y la duda D-F6-1 | media | Aprobar el plan | ⏸ |

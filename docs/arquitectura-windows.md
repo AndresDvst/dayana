@@ -111,7 +111,7 @@
     - **como mucho 5 reintentos en 10 min.** Pasado ese límite, deja de lanzarla, lo registra y avisa en la bandeja: «La isla no arranca; Dayana sigue escuchando». Se vuelve a intentar desde «Abrir isla» en la bandeja o al reiniciar la sesión;
     - cada caída se registra con su código de salida.
   - En reposo muestra «Dayana» y solo anima el parpadeo (ADR-46). El dibujo sale del estado de la tubería.
-  - **Bandeja** (la registra el demonio, con `tray-icon`). Solo tiene acciones **no críticas**: «abrir ventana», «abrir isla» (si se agotaron los reintentos) y «silenciar». **Iniciar Meet sale de la bandeja (M10):** se hace desde la isla o la ventana.
+  - **Bandeja** (la registra el demonio, con `tray-icon`). Solo tiene acciones **no críticas**: «abrir ventana», «abrir isla» (si se agotaron los reintentos) y «silenciar». **Iniciar Meet sale de la bandeja (M10):** se hace solo desde la isla (RF-06.5 y RF-07.13).
   - **Ventana desde Inicio o desde la bandeja (M1):** el acceso directo ejecuta `dayana-win-ui --window`. Ese proceso no habla con el demonio: le pide «abrir ventana» por la tubería (el único método que admite un proceso no lanzado por el demonio) y termina. **La ventana de verdad la lanza el demonio**, con su *nonce*.
   - **Aprobar desde la isla o la ventana (M10):**
     - el botón «Aprobar» se activa 1,5 s después de mostrarse, y el foco empieza en «Cancelar» en todas las aprobaciones críticas;
@@ -413,7 +413,7 @@
   - **Meet:**
     - el micrófono, más `new_application_loopback_client(pid, true)` para la app que elija el usuario (Windows 10 20348 o posterior; LTSC 2024 cumple);
     - si no se puede, *loopback* de todo el sistema, avisando al usuario;
-    - implementa `Sink`.
+    - las dos capturas implementan `Source`; el `Sink` de siempre (el `.md`) ordena los canales «Tú» y «Otros», sin sumar muestras.
   - **Música:** `MediaPauser` con SMTC.
   - **Bloqueo:** `WTSRegisterSessionNotification`. Al bloquear se para el micrófono.
 - **Descartado:**
