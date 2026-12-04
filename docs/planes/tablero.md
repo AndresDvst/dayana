@@ -21,17 +21,16 @@
 | #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 E3 (parte de dayana-voice; entrega tras W-04c) |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ E3 |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
-| #44 W-10b | Música, volumen, energía y apagado | media | — | ⬜ E4 |
+| #44 W-10b | Música, volumen, energía y apagado | media | — | ⬜ E3 (con dobles; entrega tras W-04c) |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ E1 |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
 | #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
-| #49 W-12b | Wi-Fi y Bluetooth | baja | — | ⬜ E4 |
+| #49 W-12b | Wi-Fi y Bluetooth | baja | — | ⬜ E3 (con dobles; entrega tras W-04c) |
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
 | #51 W-13a | Detección común y tope de RAM | media | — | ⬜ E4 |
 | #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 |
-| #66 | Pruebas de dayana-common que no corren en Windows por estar enteras tras cfg(unix) | media | — | 🔄 E3 |
-| #69 | En Windows real, Db::open sobre una carpeta da Io(5) en vez de InsecureFile | baja | — | ⬜ E3 |
+| #71 | accent.rs lee su tabla .tsv por la ruta del repositorio | baja | — | ⬜ E3 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
