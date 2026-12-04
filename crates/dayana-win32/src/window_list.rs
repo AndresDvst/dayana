@@ -2,6 +2,19 @@
 //! de la reunión para el loopback por proceso. Solo lee; no toca ninguna ventana ni proceso.
 
 use std::io;
+use std::os::windows::io::AsRawHandle;
+
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+};
+
+use crate::{last_error, owned_handle, with_api};
 
 /// Una ventana visible con título.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,24 +24,95 @@ pub struct WindowInfo {
     pub title: String,
 }
 
+/// Lo que se sabe de `hwnd` si es visible, tiene título y pertenece a un proceso.
+fn window_info(hwnd: HWND) -> Option<WindowInfo> {
+    // SAFETY: `hwnd` lo entrega `EnumWindows`; la función solo lee y acepta un HWND ya destruido.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return None;
+    }
+    // SAFETY: como arriba; solo lee.
+    let len = usize::try_from(unsafe { GetWindowTextLengthW(hwnd) }).ok()?;
+    if len == 0 {
+        return None;
+    }
+    // Tamaño variable: se pide la longitud antes (lo documentado) y se deja sitio para el NUL.
+    let mut buf = vec![0u16; len + 1];
+    // SAFETY: `buf` tiene `len + 1` elementos y `GetWindowTextW` no escribe más que ese tamaño.
+    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), i32::try_from(buf.len()).ok()?) };
+    let title = String::from_utf16_lossy(&buf[..usize::try_from(copied).ok()?.min(len)]);
+    if title.is_empty() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` es un `u32` válido para escribir durante la llamada.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0).then_some(WindowInfo { pid, title })
+}
+
+/// Callback de `EnumWindows`: `lparam` es el `&mut Vec<WindowInfo>` de `visible_windows`. Sin pánicos:
+/// un pánico no puede cruzar FFI.
+unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: `visible_windows` pasa un `&mut Vec` vivo, y `EnumWindows` llama en su mismo hilo y
+    // mientras dura su llamada.
+    let out = unsafe { &mut *(lparam as *mut Vec<WindowInfo>) };
+    if let Some(info) = window_info(hwnd) {
+        out.push(info);
+    }
+    1
+}
+
 /// Ventanas de primer nivel visibles y con título (`EnumWindows` + `IsWindowVisible` + `GetWindowTextW`
 /// + `GetWindowThreadProcessId`).
 pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
-    unimplemented!("W-12a tanda A: visible_windows")
+    let mut out: Vec<WindowInfo> = Vec::new();
+    // SAFETY: `collect` solo usa `lparam` como el `&mut Vec` que se le pasa, vivo durante la llamada.
+    let ok = unsafe { EnumWindows(Some(collect), std::ptr::from_mut(&mut out) as LPARAM) };
+    if ok == 0 {
+        return Err(last_error("EnumWindows"));
+    }
+    Ok(out)
 }
 
 /// Si el proceso sigue vivo (`OpenProcess` + `WaitForSingleObject(0)`). Un PID que no existe da
 /// `Ok(false)`; acceso denegado da `Ok(true)` (existe).
-pub fn process_alive(_pid: u32) -> io::Result<bool> {
-    unimplemented!("W-12a tanda A: process_alive")
+pub fn process_alive(pid: u32) -> io::Result<bool> {
+    // `SYNCHRONIZE`: sin él, `WaitForSingleObject` falla con acceso denegado.
+    // SAFETY: sin precondiciones de memoria; el handle devuelto se comprueba en `owned_handle`.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    let process = match owned_handle(raw) {
+        Ok(p) => p,
+        Err(e) => {
+            // Se decide con el código ANTES de envolver el error: `with_api` lo pierde.
+            let code = e.raw_os_error().map(i32::cast_unsigned);
+            return code
+                .and_then(alive_from_open_error)
+                .ok_or_else(|| with_api("OpenProcess", e));
+        }
+    };
+    // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`; el tiempo de espera es 0.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+    match waited {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_FAILED => Err(last_error("WaitForSingleObject")),
+        // Señalado: el proceso terminó.
+        _ => Ok(false),
+    }
 }
 
 /// Qué dice el error de `OpenProcess`: `ERROR_INVALID_PARAMETER` → no existe, `ERROR_ACCESS_DENIED` →
 /// existe; cualquier otro código no decide nada. Se decide con el código ANTES de envolver el error.
-// La GREEN la llama desde `process_alive`; mientras tanto solo la usan las pruebas.
-#[allow(dead_code)]
-fn alive_from_open_error(_code: u32) -> Option<bool> {
-    unimplemented!("W-12a tanda A: alive_from_open_error")
+fn alive_from_open_error(code: u32) -> Option<bool> {
+    match code {
+        ERROR_INVALID_PARAMETER => Some(false),
+        ERROR_ACCESS_DENIED => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

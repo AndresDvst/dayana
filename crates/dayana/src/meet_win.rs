@@ -3,7 +3,9 @@
 //! No lleva `cfg`: se prueba también en Linux.
 
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
+
+use dayana_common::fsutil::{FileAccess, write_atomic};
 
 /// Qué se captura para el canal «Otros».
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,32 +31,69 @@ pub const ONEDRIVE_TEXT: &str =
 /// Con un PID válido (> 0) intenta `open_app`; si falla, o no hay PID, `open_system`.
 /// El error de `open_app` no se traga: se registra con `tracing::warn!`, sin el PID ni títulos.
 pub fn open_others<S>(
-    _pid: Option<u32>,
-    _open_app: impl FnOnce(u32) -> io::Result<S>,
-    _open_system: impl FnOnce() -> io::Result<S>,
+    pid: Option<u32>,
+    open_app: impl FnOnce(u32) -> io::Result<S>,
+    open_system: impl FnOnce() -> io::Result<S>,
 ) -> io::Result<OpenedOthers<S>> {
-    unimplemented!("W-12a tanda A: open_others")
+    if let Some(pid) = pid.filter(|p| *p > 0) {
+        match open_app(pid) {
+            Ok(source) => {
+                return Ok(OpenedOthers {
+                    source,
+                    scope: OthersScope::App(pid),
+                });
+            }
+            Err(e) => {
+                tracing::warn!("Meet: no se pudo capturar solo la app, se usa todo el sistema: {e}")
+            }
+        }
+    }
+    Ok(OpenedOthers {
+        source: open_system()?,
+        scope: OthersScope::WholeSystem,
+    })
 }
 
 /// Aviso para la isla y la voz cuando se graba todo el sistema; `None` con una sola app.
 #[must_use]
-pub fn scope_notice(_scope: OthersScope) -> Option<&'static str> {
-    unimplemented!("W-12a tanda A: scope_notice")
+pub fn scope_notice(scope: OthersScope) -> Option<&'static str> {
+    match scope {
+        OthersScope::WholeSystem => Some(WHOLE_SYSTEM_TEXT),
+        OthersScope::App(_) => None,
+    }
 }
 
 /// Verdadero si algún componente de la ruta empieza por «OneDrive», sin distinguir mayúsculas
 /// (`OneDrive`, `OneDrive - Empresa`…).
 // shortcut: heurística por nombre de carpeta; no mira el registro de OneDrive, mejorarlo si da falsos negativos.
 #[must_use]
-pub fn under_onedrive(_dir: &Path) -> bool {
-    unimplemented!("W-12a tanda A: under_onedrive")
+pub fn under_onedrive(dir: &Path) -> bool {
+    const PREFIX: &[u8] = b"onedrive";
+    dir.components().any(|c| match c {
+        Component::Normal(name) => name
+            .to_string_lossy()
+            .as_bytes()
+            .get(..PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX)),
+        _ => false,
+    })
 }
 
 /// `Ok(true)` solo la primera vez que `dir` está bajo OneDrive: entonces crea `marker`
 /// con `write_atomic(…, FileAccess::Private)`. Si no se puede crear, `Err` (quien llama avisa igual y lo
 /// registra; nunca se traga).
-pub fn take_onedrive_notice(_marker: &Path, _dir: &Path) -> io::Result<bool> {
-    unimplemented!("W-12a tanda A: take_onedrive_notice")
+pub fn take_onedrive_notice(marker: &Path, dir: &Path) -> io::Result<bool> {
+    if !under_onedrive(dir) {
+        return Ok(false);
+    }
+    // `symlink_metadata`: un enlace colgante también cuenta como marcador; otro error de E/S sale.
+    match marker.symlink_metadata() {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    write_atomic(marker, b"", FileAccess::Private, |_| Ok(()))?;
+    Ok(true)
 }
 
 #[cfg(test)]

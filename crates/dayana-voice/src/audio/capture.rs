@@ -148,8 +148,21 @@ pub enum CaptureTarget {
 /// Cuánto se espera sin eventos antes de dar el dispositivo por muerto: el micro, 2 s; un loopback,
 /// nunca (en silencio no hay eventos).
 #[must_use]
-pub fn idle_limit(_target: CaptureTarget) -> Option<Duration> {
-    unimplemented!("W-12a tanda A: idle_limit")
+pub fn idle_limit(target: CaptureTarget) -> Option<Duration> {
+    match target {
+        CaptureTarget::Microphone => Some(super::NO_EVENT_LIMIT),
+        CaptureTarget::App(_) | CaptureTarget::WholeSystem => None,
+    }
+}
+
+/// Cómo se llama lo que se captura, para los errores y el nombre del hilo (sin el PID).
+#[cfg(windows)]
+fn target_name(target: CaptureTarget) -> &'static str {
+    match target {
+        CaptureTarget::Microphone => "micrófono",
+        CaptureTarget::App(_) => "audio de una app",
+        CaptureTarget::WholeSystem => "audio del equipo",
+    }
 }
 
 /// Muestras de la cola de la fuente real: ~2 s a 16 kHz (128 KB), para respetar CC-01.
@@ -162,7 +175,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const BUFFER_HNS: i64 = 1_000_000;
 
-/// Fuente WASAPI: abre el micrófono por defecto en un hilo propio (COM en MTA) que alimenta la cola.
+/// Fuente WASAPI: abre el micrófono por defecto (o un loopback) en un hilo propio (COM en MTA) que alimenta la cola.
 /// `Drop` pide parar y espera al hilo (`join`). `impl Source` va en W-09b.
 #[cfg(windows)]
 pub struct WasapiSource {
@@ -176,6 +189,21 @@ impl WasapiSource {
     /// Abre el micrófono por defecto. Error claro (nunca un pánico) si no hay dispositivo o audio.
     /// No devuelve `Ok` hasta que el flujo arrancó.
     pub fn open() -> io::Result<WasapiSource> {
+        Self::open_target(CaptureTarget::Microphone)
+    }
+
+    /// Captura solo el audio del proceso `pid` (y sus hijos), a 16 kHz mono f32. Error claro si el PID
+    /// no existe o Windows es anterior al build 20348.
+    pub fn open_app_loopback(pid: u32) -> io::Result<WasapiSource> {
+        Self::open_target(CaptureTarget::App(pid))
+    }
+
+    /// Captura todo lo que suena por la salida por defecto, a 16 kHz mono f32. No da eventos en silencio.
+    pub fn open_system_loopback() -> io::Result<WasapiSource> {
+        Self::open_target(CaptureTarget::WholeSystem)
+    }
+
+    fn open_target(target: CaptureTarget) -> io::Result<WasapiSource> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, mpsc};
 
@@ -185,8 +213,8 @@ impl WasapiSource {
         let thread = {
             let (buffer, stop) = (Arc::clone(&buffer), Arc::clone(&stop));
             std::thread::Builder::new()
-                .name("dayana-wasapi-capture".into())
-                .spawn(move || capture_thread(&buffer, &stop, &tx))?
+                .name(format!("dayana-wasapi-{}", target_name(target)))
+                .spawn(move || capture_thread(target, &buffer, &stop, &tx))?
         };
         match rx.recv_timeout(OPEN_TIMEOUT) {
             Ok(Ok(())) => Ok(WasapiSource {
@@ -208,21 +236,10 @@ impl WasapiSource {
                 stop.store(true, Ordering::SeqCst);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "el micrófono no respondió al abrirlo",
+                    format!("{}: no respondió al abrirlo", target_name(target)),
                 ))
             }
         }
-    }
-
-    /// Captura solo el audio del proceso `pid` (y sus hijos), a 16 kHz mono f32. Error claro si el PID
-    /// no existe o Windows es anterior al build 20348.
-    pub fn open_app_loopback(_pid: u32) -> io::Result<WasapiSource> {
-        unimplemented!("W-12a tanda A: open_app_loopback")
-    }
-
-    /// Captura todo lo que suena por la salida por defecto, a 16 kHz mono f32. No da eventos en silencio.
-    pub fn open_system_loopback() -> io::Result<WasapiSource> {
-        unimplemented!("W-12a tanda A: open_system_loopback")
     }
 
     /// Igual que `Source::wait_readable`.
@@ -261,6 +278,7 @@ impl Drop for WasapiSource {
 /// Cuerpo del hilo: COM, abrir, avisar a `open` y capturar hasta `stop` o error.
 #[cfg(windows)]
 fn capture_thread(
+    target: CaptureTarget,
     buffer: &CaptureBuffer,
     stop: &std::sync::atomic::AtomicBool,
     started: &std::sync::mpsc::Sender<io::Result<()>>,
@@ -275,7 +293,7 @@ fn capture_thread(
             return;
         }
     };
-    let result = run_capture(buffer, stop, started);
+    let result = run_capture(target, buffer, stop, started);
     match result {
         Ok(()) => buffer.finish(),
         Err(e) => buffer.fail(e),
@@ -284,6 +302,7 @@ fn capture_thread(
 
 #[cfg(windows)]
 fn run_capture(
+    target: CaptureTarget,
     buffer: &CaptureBuffer,
     stop: &std::sync::atomic::AtomicBool,
     started: &std::sync::mpsc::Sender<io::Result<()>>,
@@ -291,17 +310,24 @@ fn run_capture(
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
-    use super::{NO_EVENT_LIMIT, wasapi_err as werr};
+    use super::wasapi_err as werr;
 
     let opened = (|| {
-        let device = DeviceEnumerator::new()
-            .and_then(|e| e.get_default_device(&Direction::Capture))
-            .map_err(|e| werr("micrófono por defecto", e))?;
-        let mut client = device
-            .get_iaudioclient()
-            .map_err(|e| werr("IAudioClient", e))?;
+        let name = target_name(target);
+        let mut client = match target {
+            CaptureTarget::Microphone => DeviceEnumerator::new()
+                .and_then(|e| e.get_default_device(&Direction::Capture))
+                .and_then(|d| d.get_iaudioclient()),
+            // Solo admite `initialize_client`: ni `get_mixformat` ni `get_device_period` sirven aquí.
+            CaptureTarget::App(pid) => AudioClient::new_application_loopback_client(pid, true),
+            // `initialize_client` pone solo el indicador LOOPBACK: dispositivo de salida pedido como captura.
+            CaptureTarget::WholeSystem => DeviceEnumerator::new()
+                .and_then(|e| e.get_default_device(&Direction::Render))
+                .and_then(|d| d.get_iaudioclient()),
+        }
+        .map_err(|e| werr(name, e))?;
         let format = WaveFormat::new(32, 32, &SampleType::Float, CAPTURE_RATE as usize, 1, None);
         let mode = StreamMode::EventsShared {
             autoconvert: true,
@@ -334,14 +360,19 @@ fn run_capture(
     let mut idle = Instant::now();
     let mut raw: Vec<u8> = Vec::new();
     let mut samples: Vec<f32> = Vec::new();
+    let limit = idle_limit(target);
     let result = (|| {
         while !stop.load(Ordering::SeqCst) {
             // `Err` = no hubo evento en 100 ms (u otro retorno): se mira la parada y se sigue.
             if event.wait_for_event(100).is_err() {
-                if idle.elapsed() > NO_EVENT_LIMIT {
+                // Un loopback en silencio no da eventos: sin límite no es un fallo.
+                if limit.is_some_and(|l| idle.elapsed() > l) {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "el dispositivo de audio no responde",
+                        format!(
+                            "{}: el dispositivo de audio no responde",
+                            target_name(target)
+                        ),
                     ));
                 }
                 continue;
