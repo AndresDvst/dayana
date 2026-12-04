@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
@@ -21,14 +22,19 @@ impl TempDir {
         TempDir(dir)
     }
 
-    /// Archivo `name` con `content` y el modo dado (el `umask` no lo recorta: se fija a mano).
+    /// Archivo `name` con `content` y el modo dado (el `umask` no lo recorta: se fija a mano). En
+    /// Windows no hay modo y se ignora.
     pub(super) fn file(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
         let p = self.0.join(name);
         fs::write(&p, content).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        #[cfg(not(unix))]
+        let _ = mode;
         p
     }
 
+    #[cfg(unix)]
     pub(super) fn uid(&self) -> u32 {
         fs::metadata(&self.0).unwrap().uid()
     }

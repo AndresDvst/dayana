@@ -1,0 +1,132 @@
+//! Herramientas del PC en Windows (W-10b, ADR-70). Todo lo que toca Win32 pasa por [`Os`]: el demonio
+//! usa [`RealOs`] y las pruebas, un doble que nunca llama al sistema.
+
+use std::fmt::Debug;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::exec::ToolOutput;
+use crate::tools::validate::clean_field;
+use crate::tools::{CANCELLED, Halted, blocking, done};
+use dayana_common::db::Outcome;
+use dayana_win32::audio::{self, VolumeStep};
+use dayana_win32::media::{self as smtc, MediaOrder, MediaSession};
+use dayana_win32::power::{self, PowerStatus, SessionEnd};
+use tokio_util::sync::CancellationToken;
+
+pub mod media;
+pub mod net;
+pub mod system;
+
+/// El sistema operativo visto por las herramientas: una función por cada llamada de `dayana-win32`.
+/// Es síncrono y bloqueante (cada llamada va en `tools::blocking`). `Debug` porque lo guarda `Executor`.
+// W-12b añadirá aquí los métodos de red (Wi-Fi, radio y Bluetooth).
+pub trait Os: Debug + Send + Sync + 'static {
+    fn power_status(&self) -> io::Result<PowerStatus>;
+    fn lock(&self) -> io::Result<()>;
+    fn suspend(&self) -> io::Result<()>;
+    fn end_session(&self, end: SessionEnd) -> io::Result<()>;
+    fn speaker_volume(&self) -> io::Result<u8>;
+    /// `percent` ya viene validado (0..=100): `system::run` rechaza lo que pase de 100.
+    fn set_speaker_volume(&self, percent: u8) -> io::Result<()>;
+    fn step_speaker_volume(&self, step: VolumeStep) -> io::Result<u8>;
+    /// Devuelve el estado NUEVO: `true` = queda silenciado (como `dayana_win32::audio::toggle_speaker_mute`).
+    fn toggle_speaker_mute(&self) -> io::Result<bool>;
+    fn set_microphone_mute(&self, muted: bool) -> io::Result<()>;
+    fn media_sessions(&self) -> io::Result<Vec<MediaSession>>;
+    /// `Ok(false)` si el reproductor rechazó la orden.
+    fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool>;
+}
+
+/// El sistema de verdad, con `dayana-win32`.
+#[derive(Debug, Clone, Copy)]
+pub struct RealOs;
+
+impl Os for RealOs {
+    fn power_status(&self) -> io::Result<PowerStatus> {
+        power::power_status()
+    }
+    fn lock(&self) -> io::Result<()> {
+        power::lock_workstation()
+    }
+    fn suspend(&self) -> io::Result<()> {
+        power::suspend()
+    }
+    fn end_session(&self, end: SessionEnd) -> io::Result<()> {
+        power::end_session(end)
+    }
+    fn speaker_volume(&self) -> io::Result<u8> {
+        audio::speaker_volume()
+    }
+    fn set_speaker_volume(&self, percent: u8) -> io::Result<()> {
+        audio::set_speaker_volume(percent)
+    }
+    fn step_speaker_volume(&self, step: VolumeStep) -> io::Result<u8> {
+        audio::step_speaker_volume(step)
+    }
+    fn toggle_speaker_mute(&self) -> io::Result<bool> {
+        audio::toggle_speaker_mute()
+    }
+    fn set_microphone_mute(&self, muted: bool) -> io::Result<()> {
+        audio::set_microphone_mute(muted)
+    }
+    fn media_sessions(&self) -> io::Result<Vec<MediaSession>> {
+        smtc::media_sessions()
+    }
+    fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool> {
+        smtc::media_send(app_id, order)
+    }
+}
+
+/// Una orden que pudo salir antes de cancelar: el modelo no debe darla por no hecha y repetirla.
+pub(super) const MAY_LAND: &str = "cancelado; la orden pudo llegar a ejecutarse";
+
+/// «no se pudo <what>»: texto fijo para el modelo; el detalle del sistema solo va a `tracing`.
+pub(super) fn failed(what: &str) -> ToolOutput {
+    done(Outcome::Error, format!("no se pudo {what}"))
+}
+
+/// Una llamada de [`Os`] en `spawn_blocking`. `cancelled` es `None` para una lectura y `Some(texto)` para
+/// una orden, que al cancelar pudo salir ya. Al cancelar se deja de esperar enseguida. El `Err` externo es
+/// la respuesta ya hecha (cancelada o tarea rota); el interno, el error del sistema, para quien necesite
+/// distinguirlo.
+// shortcut: sin plazo de gracia para las órdenes (Linux espera unos segundos a ver si salió), porque con el
+// reloj de tokio pausado un `spawn_blocking` en vuelo lo frena; darla si en el PC una orden cancelada suele salir.
+pub(super) async fn raw<T: Send + 'static>(
+    os: &Arc<dyn Os>,
+    cancel: &CancellationToken,
+    cancelled: Option<&'static str>,
+    what: &str,
+    job: impl FnOnce(&dyn Os) -> io::Result<T> + Send + 'static,
+) -> Result<io::Result<T>, ToolOutput> {
+    let os = Arc::clone(os);
+    match blocking(move || job(&*os), cancel, Duration::ZERO).await {
+        Ok(result) => Ok(result),
+        Err(Halted::Cancelled) => Err(done(Outcome::Cancelled, cancelled.unwrap_or(CANCELLED))),
+        Err(Halted::Failed(e)) => {
+            tracing::error!("windows tools: falló la tarea de «{what}»: {e}");
+            Err(failed(what))
+        }
+    }
+}
+
+/// [`raw`] con todo error del sistema convertido en «no se pudo …».
+pub(super) async fn call<T: Send + 'static>(
+    os: &Arc<dyn Os>,
+    cancel: &CancellationToken,
+    cancelled: Option<&'static str>,
+    what: &str,
+    job: impl FnOnce(&dyn Os) -> io::Result<T> + Send + 'static,
+) -> Result<T, ToolOutput> {
+    match raw(os, cancel, cancelled, what, job).await? {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            tracing::warn!(
+                "windows tools: no se pudo {what}: {}",
+                clean_field(&e.to_string())
+            );
+            Err(failed(what))
+        }
+    }
+}

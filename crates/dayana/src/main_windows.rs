@@ -17,6 +17,7 @@ use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactedStderr;
 use dayana::pipe_server::os::{Shared, WindowLauncher, serve_pipe as serve_connections};
 use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
+use dayana::platform::windows::tools::RealOs;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
 use dayana_common::db::Db;
@@ -152,7 +153,7 @@ async fn serve(
         _ => Approvals::rejecting(),
     };
     let sudo = SudoSlot::new(Arc::clone(&approvals));
-    let executor = Executor::new(RealRunner);
+    let executor = Executor::new(RealRunner).with_os(Arc::new(RealOs));
     let state = watch::Sender::new(TurnState::Idle);
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();

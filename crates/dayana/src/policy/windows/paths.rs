@@ -246,6 +246,20 @@ pub fn protected_roots_windows(paths: &Paths, kf: &KnownFolders) -> Vec<String> 
         .collect()
 }
 
+/// Las raíces de «nunca» como texto con `\`: `WIN_NEVER` y `secrets_file`; al escribir, también la
+/// configuración de Dayana (ADR-43). Para comparar un comodín intermedio, sin tocar el disco.
+pub(super) fn never_roots_windows(paths: &Paths, kf: &KnownFolders, write: bool) -> Vec<String> {
+    let mut roots: Vec<String> = WIN_NEVER
+        .iter()
+        .map(|(base, rel)| format!(r"{}\{rel}", base_dir(*base, kf)))
+        .collect();
+    roots.push(backslashed(&paths.secrets_file));
+    if write {
+        roots.extend([&paths.config_dir, &paths.config_file].map(|p| backslashed(p)));
+    }
+    roots
+}
+
 /// Una raíz o una ruta: sus componentes en minúsculas, con `.` y `..` quitados como texto.
 // shortcut: minúsculas de Unicode; NTFS usa su propia tabla ($UpCase), no la de Unicode. Usar
 // CompareStringOrdinal en el adaptador real si aparece un caso.
