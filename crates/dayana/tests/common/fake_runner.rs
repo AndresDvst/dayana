@@ -9,7 +9,7 @@ use dayana::exec::{CmdOutput, CmdSpec, CommandRunner};
 use tokio_util::sync::CancellationToken;
 
 /// `Clone` comparte la cola y el registro: una copia va al `Executor` y la otra se queda en la prueba.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FakeRunner {
     queue: Arc<Mutex<VecDeque<CmdOutput>>>,
     calls: Arc<Mutex<Vec<CmdSpec>>>,
@@ -20,8 +20,16 @@ pub struct FakeRunner {
     probe: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+impl Default for FakeRunner {
+    fn default() -> Self {
+        FakeRunner::new(Vec::new())
+    }
+}
+
 impl FakeRunner {
     pub fn new(outputs: Vec<CmdOutput>) -> FakeRunner {
+        #[cfg(windows)]
+        super::policy_env::ensure_windows_policy();
         FakeRunner {
             queue: Arc::new(Mutex::new(outputs.into())),
             calls: Arc::default(),

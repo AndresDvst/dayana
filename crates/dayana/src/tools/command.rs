@@ -25,9 +25,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Plazo de lo que se ejecuta directo: es de lectura y debería acabar enseguida.
-const DIRECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DIRECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Plazo de lo aprobado: puede ser una instalación o una compilación larga.
-const APPROVED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub(crate) const APPROVED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// `-f` sin comodines y `+B` sin llaves: bash ejecuta exactamente el texto que se clasificó.
 const BASH: [&str; 4] = ["/usr/bin/bash", "-f", "+B", "-c"];
 /// Los programas de paquetes cuyos argumentos se enseñan en la ventana `sudo`.
@@ -327,6 +327,11 @@ pub(crate) async fn run<R: CommandRunner>(
     a: &Authorized,
     cancel: &CancellationToken,
 ) -> ToolOutput {
+    // Windows no pasa por bash ni por la lista negra de Linux: otra política y el ejecutor con barrera
+    // (W-07b T3). `cfg!` y no `#[cfg]`: el código de Windows se compila y se prueba también en Linux.
+    if cfg!(windows) {
+        return super::command_windows::windows_run(runner, a, cancel).await;
+    }
     let Action::Command(line) = a.action() else {
         tracing::error!(
             action = a.action().kind(),
@@ -362,11 +367,7 @@ pub(crate) async fn run<R: CommandRunner>(
     };
     if risk != a.risk() {
         tracing::warn!(authorized = ?a.risk(), now = ?risk, "run_command: el riesgo cambió antes de ejecutar");
-        return done(
-            Outcome::Error,
-            "el riesgo del comando cambió desde que se autorizó (algo cambió en el disco); no se \
-             ejecutó. Vuelve a pedirlo.",
-        );
+        return done(Outcome::Error, crate::policy::windows::wiring::RISK_CHANGED);
     }
     // CC-09.10: el agente SSH, solo para un `git` aprobado que el clasificador reconoce en todos sus
     // tramos: con `-c`, un alias, `ext::` o `--exec-path` da `UnverifiedCommand` (SEC M1, ronda 2 de

@@ -159,6 +159,10 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Risk::Allow
     };
     match a {
+        // En Windows manda la política de `policy::windows` (W-07b T3); sin instalar, `Deny` (fallo cerrado).
+        #[cfg(windows)]
+        Action::Command(c) => super::windows::wiring::command_risk(&c.command, env.apps_off),
+        #[cfg(not(windows))]
         Action::Command(c) => super::blacklist::classify_command(&c.command, env),
         Action::Fs(f) => match f {
             FsAction::Search { path, .. } => on_path(path, Access::Search, env),
