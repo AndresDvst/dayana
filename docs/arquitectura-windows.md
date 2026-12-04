@@ -407,7 +407,10 @@
     - el demonio abre el adjunto con las reglas de ADR-68 (*handle* único y rutas protegidas) y lo copia a `LocalAppData\Dayana-tmp\<aleatorio>\in.pdf`, con la DACL de solo lectura para el marcador (ADR-67);
     - `pdftotext` escribe el texto en stdout (`-`);
     - la copia se borra al terminar, también si falla o vence el tiempo;
-    - pasar el PDF por stdin evitaría la copia, si el binario elegido (Xpdf o Poppler) lo admite: **a confirmar** en la unidad. Si lo admite, se usa stdin y no hay copia;
+    - **(cerrado en W-12c, 2026-12-04) sin stdin:** se usa la copia. El `pdftotext` de Xpdf (D-81) no lee el PDF por stdin (solo admite `-` para la salida), porque leer un PDF necesita acceso aleatorio al archivo;
+    - **(W-12c, 2026-12-04) escritorio privado:** `pdftotext` usa la barrera de ADR-67 tal cual, también con su escritorio privado, aunque no lo necesite. Es más restrictivo y evita una variante nueva de `barrier_spawn`;
+    - **(W-12c) dónde está:** `pdftotext.exe` va en la carpeta de binarios del demonio y se lanza por ruta absoluta. La ACL de esa carpeta la comprueba el arranque (D-95) y el sha256 lo fija el instalador (W-13b). Si falta, el adjunto se rechaza con un mensaje claro, sin lanzar nada;
+    - **(W-12c) quién borra:** la unidad borra su propia copia siempre (también tras un error o al vencer el plazo). Vaciar `Dayana-tmp` al arrancar es del demonio (ADR-67, W-07b T3);
     - Whisper no necesita copia: recibe el audio por la tubería.
   - **Otros modelos (B3):** los de Whisper y las voces de Piper solo los leen los hijos con barrera, así que comprobar su sha256 es opcional `[planner]`. El del VAD es obligatorio (arriba).
   - **Meet:**
