@@ -258,6 +258,7 @@ git ls-files -o -i --exclude-standard scripts data           # vacío
   - `--check` con 1 → el instalador sale con 1.
 - **G2:** SH, SF, PT, SEC y GS.
 - **Depende de:** U03a y **U02c (por tanto, W-13a #51)**.
+- **Icono de la app (de W-P6, #6, 2026-12-04):** copiar `data/icons/dayana.svg` a `~/.local/share/icons/hicolor/scalable/apps/io.github.andresdvst.Dayana.svg` y lanzar `gtk-update-icon-cache` si hay `index.theme`. GNOME Shell 48 (`ctrlAltTabManager.addGroup`) y el `.desktop` solo admiten un nombre de icono del tema. Sin esto, Ctrl+Alt+Tab y el lanzador se quedan sin icono. `--uninstall` lo quita.
 
 ### F6-U04 · `install.sh --uninstall`
 
