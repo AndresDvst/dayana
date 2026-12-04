@@ -22,18 +22,19 @@
 //!   nombre; si no, es un interruptor. Se miran como lectura y, en los programas que escriben, borran,
 //!   instalan o cambian ajustes, también como escritura. Con un interruptor recursivo (`/s`, `/r`, `/t`,
 //!   `/e`, `-r`, `--recursive`) o en `tar`, `7z`, `xcopy`, `robocopy`, `compact` y `cipher` cuenta la
-//!   regla del antepasado. Un argumento relativo se resuelve contra el perfil. Un comodín se mira por su
-//!   carpeta y por los nombres sensibles a los que podría casar.
+//!   regla del antepasado. Un argumento relativo se resuelve contra el perfil. Un comodín (`*`, `?`) en cualquier
+//!   componente pide confirmación (salvo `dir` sin recorrer); `Deny` si podría casar lo de «nunca».
 //! - Las internas de `cmd` fuera de `INTERNAL` (`del`, `copy`, `mklink`…) se clasifican, pero `run_plan`
 //!   no las conoce: dan `NotFound` y no se ejecutan (W-07b).
 
 use super::paths::{
-    KnownFolders, PathResolver, WIN_NAME_PATTERNS, backslashed, has_drive, is_reserved_name, norm,
+    KnownFolders, PathResolver, backslashed, has_drive, is_reserved_name, norm,
     protected_roots_windows, protection_via, text_check, worst,
 };
 use crate::policy::paths::{Access, Protection};
 use crate::policy::risk::{Reason, Risk};
 use dayana_common::paths::Paths;
+use std::io;
 
 /// Una línea más larga no se analiza (como `MAX_COMMAND` de Linux). Cuenta BYTES (`str::len`), no
 /// caracteres.
@@ -217,7 +218,7 @@ const ARCHIVERS: &[&str] = &["tar", "7z", "7za"];
 /// Programas cuyos operandos se recorren aunque no lleven un interruptor recursivo.
 const RECURSIVE: &[&str] = &[
     "tar", "7z", "7za", "xcopy", "robocopy", "compact", "cipher", "rg", "grep", "egrep", "fgrep",
-    "fd", "ag", "ack", "du",
+    "fd", "ag", "ack", "du", "tree",
 ];
 /// Órdenes internas de `cmd` en las que `=` separa argumentos como un espacio (`type a=.ssh\x`).
 const EQ_SEPARATES: &[&str] = &[
@@ -463,9 +464,23 @@ fn has_combined_s(arg: &str) -> bool {
         })
 }
 
+/// `findstr` acepta `-s` como `/s`: una opción con `-` y solo letras se mira como si empezara por `/`.
+/// Lo que lleva `\`, `/` o `.` (`-a\..\.ssh`) sigue siendo una ruta.
+fn as_slash(eff: &str, arg: &str) -> String {
+    match arg.strip_prefix('-') {
+        Some(r)
+            if eff == "findstr" && !r.is_empty() && r.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            format!("/{r}")
+        }
+        _ => arg.to_string(),
+    }
+}
+
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
 fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathArg> {
     let mut out: Vec<PathArg> = Vec::new();
+    let args: Vec<String> = args.iter().map(|a| as_slash(eff, a)).collect();
     // `echo` imprime: ninguno de sus argumentos es un archivo.
     if eff == "echo" {
         return out;
@@ -501,7 +516,7 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         }
     };
     let (mut root_next, mut files) = (false, 0);
-    for a in args {
+    for a in &args {
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal.
         if is_switch(a) && !(path_prog && a.starts_with('-')) {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
@@ -513,7 +528,7 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             }
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
             // también puede ser una ruta, así que se mira ENTERO además de como interruptor.
-            let head = a.split_once([':', '=']).map_or(*a, |(h, _)| h);
+            let head = a.split_once([':', '=']).map_or(a.as_str(), |(h, _)| h);
             if head
                 .strip_prefix('-')
                 .is_some_and(|r| r.contains(['\\', '/']))
@@ -578,66 +593,70 @@ fn is_unparseable(c: char) -> bool {
         || (c.is_whitespace() && c != ' ' && c != '\t')
 }
 
-/// Nombres sensibles concretos para casarlos con un comodín (`*_rsa` con `id_rsa`, `*.env` con `.env`).
-const SAMPLE_NAMES: [&str; 10] = [
-    ".env",
-    ".env.local",
-    "id_rsa",
-    "id_ed25519",
-    "x.kdbx",
-    "x.pfx",
-    "x.p12",
-    "Local State",
-    "Login Data",
-    "Cookies",
-];
+/// Un comodín en cualquier componente.
+const WILD: [char; 2] = ['*', '?'];
 
-/// ¿El comodín `last` (con `*` o `?`) podría casar un nombre de `WIN_NAME_PATTERNS`? Se sobreaproxima:
-/// el literal anterior al primer comodín (`lp`) y el posterior al último (`ls`) tienen que ser
-/// compatibles con el prefijo y el sufijo de `pre*suf`. Y tiene que haber un extremo que ambos fijen
-/// (`vault*.kdbx` con `*.kdbx`, `.env.pro*` con `.env*`) o ningún extremo fijo en el comodín (`*`): si no,
-/// todo `*.txt` casaría con `.env*` por `.env.txt`. Los cruces con nombres reales (`*_rsa`) los cubre
-/// `SAMPLE_NAMES`.
-fn wild_may_match_name(last: &str) -> bool {
-    let low = last.to_lowercase();
-    let lp = low.split_once(['*', '?']).map_or(low.as_str(), |(p, _)| p);
-    let ls = low.rsplit_once(['*', '?']).map_or("", |(_, s)| s);
-    SAMPLE_NAMES.iter().any(|s| glob_match(last, s))
-        || WIN_NAME_PATTERNS.iter().any(|pat| {
-            let pat = pat.to_lowercase();
-            match pat.split_once('*') {
-                Some((pre, suf)) => {
-                    let compatible = (lp.starts_with(pre) || pre.starts_with(lp))
-                        && (ls.ends_with(suf) || suf.ends_with(ls));
-                    let shared =
-                        (!lp.is_empty() && !pre.is_empty()) || (!ls.is_empty() && !suf.is_empty());
-                    compatible && (shared || (lp.is_empty() && ls.is_empty()))
-                }
-                None => glob_match(last, &pat),
-            }
-        })
-}
-
-/// Protección de un comodín en el último componente (`dir` es su carpeta): casa con los nombres
-/// sensibles de cualquier carpeta (`wild_may_match_name`) y con cada raíz protegida que cuelga de
-/// esa misma carpeta (`gc*` con `…\Roaming\gcloud`); de estas se toma lo que daría la raíz.
-fn wildcard_protection(dir: &str, last: &str, access: Access, ctx: &CommandCtx<'_>) -> Protection {
-    let mut prot = if wild_may_match_name(last) {
-        Protection::Confirm
-    } else {
+/// Protección de un operando con comodín (`dir` es su carpeta, `last` el último componente). Siempre
+/// `Confirm` como mínimo: adivinar qué puede casar un comodín (nombres 8.3, tablas) no tiene fin. Solo
+/// `lists` (`dir` sin recorrer: lista nombres, no lee) lo deja libre. Lo de «nunca» que pueda casar es
+/// `Never`: un componente del medio que casa con `secrets.bin` o `gcloud`, o una raíz protegida que
+/// cuelga de la misma carpeta (por texto o ya resuelta) y que casa con `last`. Con `lists`, `Never` baja
+/// a `Confirm`.
+fn wildcard_protection(
+    dir: &str,
+    last: &str,
+    access: Access,
+    lists: bool,
+    ctx: &CommandCtx<'_>,
+) -> Protection {
+    let middle = dir.contains(WILD);
+    let mut prot = if lists && !middle {
         Protection::Free
+    } else {
+        Protection::Confirm
     };
-    let here = norm(dir);
-    for root in protected_roots_windows(ctx.paths, ctx.kf) {
-        let Some((parent, name)) = root.rsplit_once('\\') else {
-            continue;
+    if middle {
+        let hits_never = dir
+            .split(['\\', '/'])
+            .filter(|c| c.contains(WILD))
+            .any(|c| glob_match(c, "secrets.bin") || glob_match(c, "gcloud"));
+        if hits_never {
+            prot = Protection::Never;
+        }
+    } else if last.contains(WILD) {
+        // Una UNC no se resuelve nunca (fuga de NTLM): `text_check` la deja fuera.
+        let there = if text_check(dir).is_none() {
+            match ctx.resolver.resolve(dir) {
+                Ok(r) => Some(norm(&r.final_path)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    tracing::warn!(path = ?dir, error = %e, "no se pudo resolver la carpeta del comodín");
+                    prot = worst(prot, Protection::Confirm);
+                    None
+                }
+            }
+        } else {
+            None
         };
-        if norm(parent) == here && glob_match(last, name) {
-            let via = protection_via(&root, access, ctx.kf, ctx.paths, ctx.resolver);
-            prot = worst(prot, via);
+        let here = norm(dir);
+        for root in protected_roots_windows(ctx.paths, ctx.kf) {
+            let Some((parent, name)) = root.rsplit_once('\\') else {
+                continue;
+            };
+            let parent = norm(parent);
+            if (parent == here || there.as_ref() == Some(&parent)) && glob_match(last, name) {
+                prot = worst(
+                    prot,
+                    protection_via(&root, access, ctx.kf, ctx.paths, ctx.resolver),
+                );
+            }
         }
     }
-    prot
+    if lists && prot == Protection::Never {
+        Protection::Confirm
+    } else {
+        prot
+    }
 }
 
 /// Riesgo de una línea de órdenes de Windows. `plan` es cómo se ejecuta (el resultado de `run_plan`):
@@ -709,7 +728,7 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
             .path
             .rsplit_once(['\\', '/'])
             .map_or(("", arg.path.as_str()), |(d, l)| (d, l));
-        let wild_last = last.contains(['*', '?']);
+        let wild_last = last.contains(WILD);
         // El resolutor no puede abrir `*.txt`: se mira la carpeta que lo contiene.
         let target = if wild_last {
             arg.path.get(..=dir.len())
@@ -725,12 +744,10 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
         if arg.bare && prot == Protection::Never && text_check(target) == Some(Protection::Never) {
             prot = Protection::Confirm;
         }
-        // Un comodín que podría casar algo sensible, o en una carpeta del medio, no se resuelve.
-        if wild_last {
-            prot = worst(prot, wildcard_protection(dir, last, arg.access, ctx));
-        }
-        if dir.contains(['*', '?']) {
-            prot = worst(prot, Protection::Confirm);
+        // Un comodín no se resuelve: se pregunta, salvo un `dir` que solo lista nombres.
+        if arg.path.contains(WILD) {
+            let lists = eff == "dir" && arg.access == Access::Read;
+            prot = worst(prot, wildcard_protection(dir, last, arg.access, lists, ctx));
         }
         match prot {
             Protection::Never => return DENY,
@@ -1457,8 +1474,9 @@ mod tests {
 
     #[test]
     fn un_comodin_se_mira_por_su_carpeta() {
-        assert_eq!(risk(r"type C:\Users\x\Documents\*.txt"), Risk::Allow);
+        assert_eq!(risk(r"type C:\Users\x\Documents\*.txt"), PROT);
         assert_eq!(risk(r"dir C:\Users\x\.ssh\*.pub"), PROT);
+        assert_eq!(risk(r"dir C:\Users\x\Documents\*.txt"), Risk::Allow);
     }
 
     // ---- run_plan ----
@@ -1783,22 +1801,24 @@ mod tests {
     // 5. Comodines.
 
     #[test]
-    fn un_comodin_que_podria_casar_un_nombre_sensible_pide_confirmacion() {
+    fn un_comodin_en_cualquier_componente_pide_confirmacion() {
         for line in [
             r"type C:\Users\x\proj\.en*",
             "type .e*",
             r"type C:\Users\x\Documents\*.kdbx",
             r"findstr x C:\Users\x\id_*",
-            r"type C:\Users\x\Documents\*.p12",
-            r"type C:\Users\x\Documents\Cook*",
             r"type C:\Users\x\Documents\Login?Data",
             r"type C:\Users\x\Documents\*",
             r"type C:\Users\x\Doc*\a.txt",
+            r"type C:\Users\x\Documents\*.txt",
+            r"type C:\Users\x\Documents\notas?.md",
+            r"notepad C:\Users\x\Documents\*.txt",
+            r"dir C:\Users\x\Doc*\a.txt",
         ] {
             assert_eq!(risk(line), PROT, "{line}");
         }
-        assert_eq!(risk(r"type C:\Users\x\Documents\*.txt"), Risk::Allow);
-        assert_eq!(risk(r"type C:\Users\x\Documents\notas?.md"), Risk::Allow);
+        // `dir` solo lista nombres: sin comodín en una carpeta del medio, no pregunta.
+        assert_eq!(risk(r"dir C:\Users\x\Documents\*.txt"), Risk::Allow);
     }
 
     #[test]
@@ -1819,19 +1839,6 @@ mod tests {
         }
         let hostile = format!("{}b", "*a".repeat(500));
         assert!(!glob_match(&hostile, "aaaaaaaaaaaa"));
-    }
-
-    #[test]
-    fn cada_patron_de_nombre_tiene_un_nombre_de_muestra() {
-        use super::super::paths::{WIN_NAME_PATTERNS, name_matches};
-        for pat in WIN_NAME_PATTERNS {
-            assert!(
-                SAMPLE_NAMES
-                    .iter()
-                    .any(|s| name_matches(&s.to_lowercase(), &[pat])),
-                "sin muestra para {pat}"
-            );
-        }
     }
 
     // 6. Líneas no analizables con lo de «nunca».
@@ -2163,18 +2170,16 @@ mod tests {
         for line in [
             r"type C:\Users\x\.git-cred*",
             r"type C:\Users\x\.npm*",
-            r"type C:\Users\x\.pypi*",
-            r"type C:\Users\x\_net*",
             r"type C:\Users\x\NTUSER*",
             r"type C:\p\.env.pro*",
-            r"type C:\k\vault*.kdbx",
-            r"type C:\k\my*.pfx",
-            r"type C:\k\id_ec*",
             r"type C:\Users\x\.s?h",
+            r"type C:\Users\x\*~1",
+            r"type C:\k\vault.kdb?",
+            r"type C:\p\?env.production",
+            r"type C:\k\*_dsa",
         ] {
             assert_eq!(risk(line), PROT, "{line}");
         }
-        assert_eq!(risk(r"type C:\Users\x\Documents\*.txt"), Risk::Allow);
     }
 
     #[test]
@@ -2185,9 +2190,44 @@ mod tests {
             r"type C:\Users\x\AppData\Local\Dayana\secret?.bin",
             r"tar -cf o.tar C:\Users\x\AppData\Roaming\gc*",
             r"copy C:\Users\x\AppData\Roaming\GCL?UD x",
+            // Un comodín en una carpeta del medio.
+            r"type C:\Users\x\AppData\Roaming\gc*\access_tokens.db",
+            r"type C:\Users\x\AppData\Local\Dayana\secr*\x",
+            r"dir /s C:\Users\x\AppData\Roaming\*",
         ] {
             denied(line);
         }
+    }
+
+    #[test]
+    fn un_comodin_se_mira_tambien_por_su_forma_resuelta() {
+        let r = FakeResolver::identity()
+            .map(r"C:\Users\ANDRES~1", r"C:\Users\x", 1)
+            .map(r"C:\Users\x\APPDAT~1", r"C:\Users\x\AppData", 1)
+            .map(
+                r"C:\Users\x\APPDAT~1\Roaming",
+                r"C:\Users\x\AppData\Roaming",
+                1,
+            )
+            .map(r"C:\Link", r"C:\Users\x\AppData\Roaming", 1);
+        let risk = |line: &str| risk_with(line, default_image(line).as_deref(), &r);
+        assert_eq!(risk(r"type C:\Users\ANDRES~1\.npm?c"), PROT);
+        for line in [r"type C:\Users\x\APPDAT~1\Roaming\gc*", r"type C:\Link\gc*"] {
+            assert!(matches!(risk(line), Risk::Deny(_)), "{line}");
+        }
+        // Lo que no resuelve a nada protegido solo pide confirmación.
+        let fail = FakeResolver::identity().fail(r"C:\Users\x\Documents");
+        assert_eq!(
+            risk_with(r"dir C:\Users\x\Documents\*.txt", None, &fail),
+            PROT
+        );
+    }
+
+    #[test]
+    fn dir_sin_recorrer_solo_lista_nombres_y_se_rebaja_a_confirmar() {
+        assert_eq!(risk(r"dir C:\Users\x\AppData\Roaming\*"), PROT);
+        assert_eq!(risk(r"dir C:\Users\x\AppData\Local\Dayana\secr*"), PROT);
+        assert_eq!(risk(r"dir C:\Users\x\Documents\*.txt"), Risk::Allow);
     }
 
     // 3. «Nunca» en toda línea.
@@ -2225,6 +2265,28 @@ mod tests {
         );
         assert_eq!(risk(r"dir /b C:\Users\x"), Risk::Allow);
         assert_eq!(risk(r"dir /a:s C:\Users\x"), Risk::Allow);
+    }
+
+    #[test]
+    fn findstr_acepta_sus_opciones_con_guion() {
+        for line in [
+            r"findstr -s aws_secret C:\Users\x\credentials",
+            r"findstr -si aws_secret C:\Users\x\credentials",
+            r"findstr -spin BEGIN C:\Users\x\credentials",
+            r"findstr x -a\..\.ssh\id_rsa",
+        ] {
+            assert_eq!(risk(line), PROT, "{line}");
+        }
+        assert_eq!(
+            risk(r"findstr -i x C:\Users\x\Documents\a.txt"),
+            Risk::Allow
+        );
+    }
+
+    #[test]
+    fn tree_recorre() {
+        assert_eq!(risk(r"tree /f C:\Users\x"), PROT);
+        assert_eq!(risk(r"tree C:\Users\x\Documents"), Risk::Allow);
     }
 
     // 5. `writes` por exclusión.
