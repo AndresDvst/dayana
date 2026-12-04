@@ -675,3 +675,13 @@ fn the_pipe_never_classifies_a_client_as_terminal() {
         }
     }
 }
+
+// ---- W-06b (tanda C): el nombre de la tubería, común al demonio y a la ventana ----
+
+#[test]
+fn the_pipe_name_is_the_dayana_prefix_plus_the_user_sid() {
+    assert_eq!(
+        dayana_common::pipe::pipe_name("S-1-5-21-111-222-333-1001"),
+        r"\\.\pipe\dayana-S-1-5-21-111-222-333-1001"
+    );
+}

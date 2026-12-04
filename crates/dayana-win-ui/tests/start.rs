@@ -76,17 +76,18 @@ impl Connector for FakeConnector {
 }
 
 impl Link for FakeLink {
-    fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<(), LinkError> {
+    // El `id` que devuelve cada llamada es el de la petición (W-06b C); aquí no importa cuál.
+    fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<u64, LinkError> {
         push(&self.log, Call::Approve { id, digest });
-        Ok(())
+        Ok(1)
     }
-    fn reject(&mut self, id: u64) -> Result<(), LinkError> {
+    fn reject(&mut self, id: u64) -> Result<u64, LinkError> {
         push(&self.log, Call::Reject { id });
-        Ok(())
+        Ok(1)
     }
-    fn send_text(&mut self, text: &str) -> Result<(), LinkError> {
+    fn send_text(&mut self, text: &str) -> Result<u64, LinkError> {
         push(&self.log, Call::SendText(text.to_owned()));
-        Ok(())
+        Ok(1)
     }
     fn next_event(&mut self) -> Result<Event, LinkError> {
         push(&self.log, Call::NextEvent);
@@ -121,7 +122,7 @@ fn sudo_mode() -> Mode {
         std::ffi::OsString::from("--sudo"),
         std::ffi::OsString::from("5"),
     ]) {
-        Ok(mode) => mode,
+        Ok(args) => args.mode,
         Err(e) => panic!("`--sudo 5` debía analizarse: {e:?}"),
     }
 }
