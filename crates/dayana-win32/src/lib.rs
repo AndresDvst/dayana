@@ -24,12 +24,15 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, DENY_ACCESS,
+    EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
@@ -52,26 +55,32 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
     JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
     SetDllDirectoryW,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Pipes::{CreatePipe, GetNamedPipeClientProcessId};
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-    ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_ALL_ACCESS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
@@ -618,19 +627,10 @@ fn private_file_sddl(user_sid: &str) -> String {
     format!("D:P(D;;FA;;;{MARKER_SID})(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;;;;OW)")
 }
 
-/// Crea `<dir>\<aleatorio>.tmp` con `CREATE_NEW` y la DACL puesta al crear.
-///
-/// `dir` pasa la misma validación de entrada que `final_path` (`check_input_path`: absoluta, sin
-/// `\\?\`, flujos ni nombres reservados; si no, `InvalidInput`), y quien llama debe pasarla ya resuelta con
-/// `final_path` y protegida para el marcador: `FILE_DELETE_CHILD` en la carpeta permite borrar o
-/// renombrar el `.tmp` aunque el archivo lo deniegue (ADR-67: `(D;OICI;…;;;marcador)` en las
-/// carpetas de Dayana). Hay que soltar el `File` antes de renombrar (lo hará `write_atomic`, W-04).
-pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
-    // Se valida antes de gastar aleatoriedad o abrir el token.
-    check_input_path(dir)?;
-    to_wide(dir.as_os_str())?;
-    let mut bytes = [0u8; 16];
-    let len = to_u32(bytes.len())?;
+/// `N` bytes del generador del sistema (`BCryptGenRandom`).
+fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    let len = to_u32(N)?;
     // SAFETY: `bytes` tiene `len` bytes escribibles; con `BCRYPT_USE_SYSTEM_PREFERRED_RNG` el
     // algoritmo debe ser nulo.
     let status = unsafe {
@@ -646,7 +646,26 @@ pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
             "BCryptGenRandom falló (NTSTATUS {status:#010x})"
         )));
     }
-    let mut name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(bytes)
+}
+
+/// Cifras hexadecimales minúsculas, dos por byte.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Crea `<dir>\<aleatorio>.tmp` con `CREATE_NEW` y la DACL puesta al crear.
+///
+/// `dir` pasa la misma validación de entrada que `final_path` (`check_input_path`: absoluta, sin
+/// `\\?\`, flujos ni nombres reservados; si no, `InvalidInput`), y quien llama debe pasarla ya resuelta con
+/// `final_path` y protegida para el marcador: `FILE_DELETE_CHILD` en la carpeta permite borrar o
+/// renombrar el `.tmp` aunque el archivo lo deniegue (ADR-67: `(D;OICI;…;;;marcador)` en las
+/// carpetas de Dayana). Hay que soltar el `File` antes de renombrar (lo hará `write_atomic`, W-04).
+pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
+    // Se valida antes de gastar aleatoriedad o abrir el token.
+    check_input_path(dir)?;
+    to_wide(dir.as_os_str())?;
+    let mut name = hex(&random_bytes::<16>()?);
     name.push_str(".tmp");
     create_private_file_named(dir, &name)
 }
@@ -1266,6 +1285,11 @@ fn last_error(api: &str) -> io::Error {
 /// `%SystemRoot%\System32\cmd.exe` por `GetSystemDirectoryW`: nunca `%COMSPEC%` ni el PATH. Fallo cerrado
 /// si la API falla, el búfer no basta o la ruta no es absoluta.
 pub fn system_cmd_exe() -> io::Result<PathBuf> {
+    Ok(system_dir()?.join("cmd.exe"))
+}
+
+/// `%SystemRoot%\System32` por `GetSystemDirectoryW`, con los mismos fallos cerrados que `system_cmd_exe`.
+fn system_dir() -> io::Result<PathBuf> {
     // `MAX_PATH`: la carpeta del sistema nunca es más larga; si lo fuera, es un error y no se recorta.
     let mut buf = [0u16; 260];
     let cap = to_u32(buf.len())?;
@@ -1286,7 +1310,7 @@ pub fn system_cmd_exe() -> io::Result<PathBuf> {
             dir.display()
         )));
     }
-    Ok(dir.join("cmd.exe"))
+    Ok(dir)
 }
 
 /// RAM física en bytes, `(total, disponible)`, por `GlobalMemoryStatusEx` (W-13a).
@@ -1460,6 +1484,27 @@ fn terminate_process(process: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
+/// Adopta los dos *handles* de un proceso recién creado suspendido, YA, para que no se pierdan. El hilo
+/// va primero porque, sin él, aún se puede terminar el proceso; al revés, no.
+fn adopt_proc(info: &PROCESS_INFORMATION) -> io::Result<RealProc> {
+    let thread = adopt_handle(info.hThread);
+    let process = adopt_handle(info.hProcess);
+    match (process, thread) {
+        (Some(process), Some(thread)) => Ok(RealProc { process, thread }),
+        (Some(process), None) => {
+            // Sin el hilo no se puede reanudar ni vigilar: no se deja un proceso suspendido suelto.
+            let err = io::Error::other("CreateProcessAsUserW no devolvió el handle del hilo");
+            Err(with_terminate(err, terminate_process(&process)))
+        }
+        // shortcut: sin handle de proceso no se puede terminar el suspendido; queda congelado y fuera
+        // de toda ejecución. No debería pasar si `CreateProcessAsUserW` tuvo éxito; mejorar abriéndolo
+        // por PID (`info.dwProcessId`) si alguna vez ocurre.
+        (None, _) => Err(io::Error::other(
+            "CreateProcessAsUserW no devolvió el handle del proceso; el proceso queda suspendido",
+        )),
+    }
+}
+
 /// Implementación real de `BarrierSys` sobre Win32.
 struct RealSys;
 
@@ -1583,24 +1628,7 @@ impl BarrierSys for RealSys {
         if ok == 0 {
             return Err(last_error("CreateProcessAsUserW"));
         }
-        // El proceso ya existe, suspendido: los dos handles se adoptan YA, para que no se pierdan. El
-        // hilo va primero porque, sin él, aún se puede terminar el proceso; al revés, no.
-        let thread = adopt_handle(info.hThread);
-        let process = adopt_handle(info.hProcess);
-        match (process, thread) {
-            (Some(process), Some(thread)) => Ok(RealProc { process, thread }),
-            (Some(process), None) => {
-                // Sin el hilo no se puede reanudar ni vigilar: no se deja un proceso suspendido suelto.
-                let err = io::Error::other("CreateProcessAsUserW no devolvió el handle del hilo");
-                Err(with_terminate(err, terminate_process(&process)))
-            }
-            // shortcut: sin handle de proceso no se puede terminar el suspendido; queda congelado y fuera
-            // de toda ejecución. No debería pasar si `CreateProcessAsUserW` tuvo éxito; mejorar abriéndolo
-            // por PID (`info.dwProcessId`) si alguna vez ocurre.
-            (None, _) => Err(io::Error::other(
-                "CreateProcessAsUserW no devolvió el handle del proceso; el proceso queda suspendido",
-            )),
-        }
+        adopt_proc(&info)
     }
 
     fn assign(&self, job: &OwnedHandle, process: &RealProc) -> io::Result<()> {
@@ -1652,34 +1680,38 @@ impl RestrictedChild {
     /// `KILL_ON_JOB_CLOSE` lo mata a él y a su árbol. Se puede llamar varias veces, también tras
     /// terminar: el código de salida no cambia. Un tiempo mayor que unos 49 días se recorta a eso.
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
-        // `INFINITE` (u32::MAX) no se admite nunca: el límite máximo es el anterior.
-        let millis =
-            u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |m| m.min(INFINITE - 1));
-        // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`.
-        let waited = unsafe { WaitForSingleObject(self.process.as_raw_handle(), millis) };
-        if waited == WAIT_FAILED {
-            // Leído justo después de la llamada.
-            return Err(last_error("WaitForSingleObject"));
-        }
-        if waited == WAIT_TIMEOUT {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("el proceso no terminó en {timeout:?}"),
-            ));
-        }
-        if waited != WAIT_OBJECT_0 {
-            return Err(io::Error::other(format!(
-                "WaitForSingleObject devolvió {waited:#x}"
-            )));
-        }
-        let mut code = 0u32;
-        // SAFETY: `process` es un handle abierto con `PROCESS_QUERY_LIMITED_INFORMATION`; `code` es de salida.
-        let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) };
-        if ok == 0 {
-            return Err(last_error("GetExitCodeProcess"));
-        }
-        Ok(code)
+        wait_process(&self.process, timeout)
     }
+}
+
+/// Espera como mucho `timeout` al proceso y da su código de salida (`TimedOut` si vence).
+fn wait_process(process: &OwnedHandle, timeout: Duration) -> io::Result<u32> {
+    // `INFINITE` (u32::MAX) no se admite nunca: el límite máximo es el anterior.
+    let millis = u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |m| m.min(INFINITE - 1));
+    // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), millis) };
+    if waited == WAIT_FAILED {
+        // Leído justo después de la llamada.
+        return Err(last_error("WaitForSingleObject"));
+    }
+    if waited == WAIT_TIMEOUT {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("el proceso no terminó en {timeout:?}"),
+        ));
+    }
+    if waited != WAIT_OBJECT_0 {
+        return Err(io::Error::other(format!(
+            "WaitForSingleObject devolvió {waited:#x}"
+        )));
+    }
+    let mut code = 0u32;
+    // SAFETY: `process` es un handle abierto con `PROCESS_QUERY_LIMITED_INFORMATION`; `code` es de salida.
+    let ok = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) };
+    if ok == 0 {
+        return Err(last_error("GetExitCodeProcess"));
+    }
+    Ok(code)
 }
 
 /// Lanza `exe` con la barrera de ADR-67 (token restringido de 7 SID dentro de un *job*), con fallo
@@ -1698,8 +1730,7 @@ pub fn restricted_spawn(exe: &Path, args: &[OsString]) -> io::Result<RestrictedC
 }
 
 // --- Barrera completa de `run_command` (W-07b, T1): job con límites, escritorio privado, tuberías,
-// entorno mínimo y DACL de proceso. RED: lo de abajo son stubs que devuelven `Err` o un valor vacío;
-// la lógica llega en GREEN. ---
+// entorno mínimo y DACL de proceso. ---
 
 /// Memoria máxima del *job*: 512 MB (ADR-67).
 pub const JOB_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
@@ -1733,40 +1764,175 @@ pub struct BarrierSpec {
 /// Bloque de entorno de `CreateProcess` (`CREATE_UNICODE_ENVIRONMENT`): `NOMBRE=valor\0` por variable,
 /// ordenadas sin distinguir mayúsculas, y un NUL más al final. `InvalidInput` si un nombre está vacío o
 /// lleva `=` o NUL, si un valor lleva NUL o si un nombre se repite sin distinguir mayúsculas.
-// RED: stub.
-#[allow(dead_code)]
-fn env_block(_vars: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-    Err(io::Error::other("W-07b T1: env_block sin implementar"))
+fn env_block(vars: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
+    let bad = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+    let mut entries = Vec::with_capacity(vars.len());
+    for (name, value) in vars {
+        let (name, value): (Vec<u16>, Vec<u16>) =
+            (name.encode_wide().collect(), value.encode_wide().collect());
+        let shown = String::from_utf16_lossy(&name);
+        let (nul, eq) = (0u16, u16::from(b'='));
+        if name.is_empty() || name.contains(&nul) || name.contains(&eq) {
+            return Err(bad(format!(
+                "nombre de variable de entorno no válido: {shown:?}"
+            )));
+        }
+        if value.contains(&nul) {
+            return Err(bad(format!("la variable {shown} tiene un NUL en el valor")));
+        }
+        // Windows ordena y compara los nombres sin distinguir mayúsculas.
+        entries.push((shown.to_uppercase(), name, value));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(pair) = entries.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(bad(format!("variable repetida: {}", pair[0].0)));
+    }
+    let mut block = Vec::new();
+    for (_, name, value) in entries {
+        block.extend(name);
+        block.push(u16::from(b'='));
+        block.extend(value);
+        block.push(0);
+    }
+    // Un bloque vacío son dos NUL; con variables, el NUL de la última más este.
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
 }
 
 /// El entorno mínimo del hijo: solo el PATH del sistema (nunca el del usuario), `SystemRoot`,
 /// `NoDefaultCurrentDirectoryInExePath=1` (M11) y `TEMP` y `TMP`.
-// RED: stub.
-#[allow(dead_code)]
-fn system_env(_system32: &Path, _system_root: &Path, _temp: &Path) -> Vec<(OsString, OsString)> {
-    Vec::new()
+fn system_env(system32: &Path, system_root: &Path, temp: &Path) -> Vec<(OsString, OsString)> {
+    let path = std::env::join_paths([
+        system32.to_path_buf(),
+        system_root.to_path_buf(),
+        system32.join("Wbem"),
+    ]);
+    // `join_paths` solo falla con un `;` dentro de una ruta, y las del sistema no lo llevan; si pasara,
+    // el PATH queda solo con System32 (nunca con algo del usuario).
+    let path = path.unwrap_or_else(|_| system32.as_os_str().to_owned());
+    [
+        ("PATH", path),
+        ("SystemRoot", system_root.as_os_str().to_owned()),
+        ("NoDefaultCurrentDirectoryInExePath", OsString::from("1")),
+        ("TEMP", temp.as_os_str().to_owned()),
+        ("TMP", temp.as_os_str().to_owned()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (OsString::from(k), v))
+    .collect()
 }
 
 /// Nombre del escritorio privado: `dayana-` y los 8 bytes al azar en 16 cifras hexadecimales minúsculas.
-// RED: stub.
-#[allow(dead_code)]
-fn desktop_name(_random: [u8; 8]) -> String {
-    String::new()
+fn desktop_name(random: [u8; 8]) -> String {
+    format!("dayana-{}", hex(&random))
 }
 
 /// Añade a la DACL del propio proceso `(D;;GA;;;<MARKER_SID>)`, para que un hijo con el marcador no
 /// pueda abrir el proceso de Dayana (ADR-67). La llaman el demonio al arrancar y cada `dayana-win-ui`.
 /// Idempotente: no repite la ACE. Fallo cerrado: si no se puede, `Err` y quien llama no sigue.
-// RED: stub.
 pub fn protect_own_process() -> io::Result<()> {
-    Err(io::Error::other(
-        "W-07b T1: protect_own_process sin implementar",
-    ))
+    // SAFETY: `GetCurrentProcess` no tiene precondiciones; devuelve un pseudo-handle que no se cierra.
+    let process = unsafe { GetCurrentProcess() };
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `process` es el pseudo-handle de este proceso (acceso total); los punteros de salida son
+    // válidos y los no pedidos (dueño, grupo, SACL) son nulos.
+    let rc = unsafe {
+        GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    // `dacl` apunta dentro de `sd`: vive hasta el final de la función.
+    let _guard = LocalMem(sd);
+    if rc != 0 {
+        return Err(with_api(
+            "GetSecurityInfo",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    if !dacl.is_null() {
+        // SAFETY: `dacl` no es nulo y es la ACL de `sd`, que sigue vivo.
+        let count = unsafe { (*dacl).AceCount };
+        for i in 0..u32::from(count) {
+            let ace = read_ace(dacl, i)?;
+            if !ace.allow && !ace.inherit_only && ace.sid == MARKER_SID {
+                return Ok(());
+            }
+        }
+    }
+    let wide = to_wide(OsStr::new(MARKER_SID))?;
+    let mut sid: PSID = ptr::null_mut();
+    // SAFETY: `wide` termina en NUL y vive durante la llamada; `sid` es de salida.
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    if ok == 0 {
+        return Err(last_error("ConvertStringSidToSidW"));
+    }
+    let sid = LocalMem(sid);
+    if sid.0.is_null() {
+        return Err(io::Error::other("ConvertStringSidToSidW dio un SID nulo"));
+    }
+    // Denegar todo al marcador. `SetEntriesInAclW` pone las ACE de denegar antes que las de permitir.
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: PROCESS_ALL_ACCESS,
+        grfAccessMode: DENY_ACCESS,
+        Trustee: TRUSTEE_W {
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid.0.cast::<u16>(),
+            ..TRUSTEE_W::default()
+        },
+        ..EXPLICIT_ACCESS_W::default()
+    };
+    let mut new_acl: *mut ACL = ptr::null_mut();
+    // SAFETY: `entry` es una entrada válida (1) con un SID vivo (`sid`); `dacl` es la ACL actual o nula;
+    // `new_acl` es de salida.
+    let rc = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_acl) };
+    let new_acl_mem = LocalMem(new_acl.cast());
+    if rc != 0 {
+        return Err(with_api(
+            "SetEntriesInAclW",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    if new_acl.is_null() {
+        return Err(io::Error::other("SetEntriesInAclW dio una ACL nula"));
+    }
+    // SAFETY: `process` es el pseudo-handle de este proceso (con `WRITE_DAC`); `new_acl` es una ACL
+    // válida que vive durante la llamada; los demás componentes son nulos.
+    let rc = unsafe {
+        SetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_acl,
+            ptr::null_mut(),
+        )
+    };
+    drop(new_acl_mem);
+    if rc != 0 {
+        return Err(with_api(
+            "SetSecurityInfo",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    Ok(())
 }
 
 /// Los pasos nuevos de la barrera completa sobre los de `BarrierSys` (token, *job*, asignar, reanudar,
 /// terminar). Privado, igual que `BarrierSys`.
-#[allow(dead_code)]
 trait FullSys: BarrierSys {
     type Desktop;
     type Io;
@@ -1797,7 +1963,6 @@ trait FullSys: BarrierSys {
 }
 
 /// Lo que `create_suspended_full` necesita además del token, el escritorio y los *handles*.
-#[allow(dead_code)]
 struct Launch<'a> {
     exe: &'a Path,
     /// Línea de órdenes (`build_command_line`), terminada en NUL.
@@ -1809,7 +1974,6 @@ struct Launch<'a> {
 
 /// Lo que deja `barrier_with`. El orden de los campos es el de cierre: primero el *job* (mata el
 /// árbol) y después el escritorio.
-#[allow(dead_code)]
 struct Launched<S: FullSys> {
     job: S::Job,
     desktop: S::Desktop,
@@ -1821,52 +1985,355 @@ struct Launched<S: FullSys> {
 /// `restrict_job_ui` → escritorio → tuberías → `std_handles` → crear suspendido → `release_child_ends`
 /// → asignar → reanudar. Fallo cerrado: si falla un paso, no se reanuda nada; si el proceso ya existe,
 /// se termina; y todo lo creado se suelta.
-// RED: stub.
-#[allow(dead_code)]
-fn barrier_with<S: FullSys>(_sys: &S, _spec: &BarrierSpec) -> io::Result<Launched<S>> {
-    Err(io::Error::other("W-07b T1: barrier_with sin implementar"))
+fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<S>> {
+    // Todo lo malo de `spec` se rechaza antes de tocar Win32.
+    let mut cmdline = build_command_line(&spec.exe, &spec.args)?;
+    check_input_path(&spec.cwd)?;
+    to_wide(spec.cwd.as_os_str())?;
+    env_block(&spec.env)?;
+    // El entorno de quien llama se añade al mínimo; si pisa una variable del mínimo, `env_block` falla.
+    let mut vars = sys.base_env()?;
+    vars.extend(spec.env.iter().cloned());
+    let env = env_block(&vars)?;
+
+    let token = sys.restricted_token()?;
+    let job = sys.create_job()?;
+    sys.limit_job(&job)?;
+    sys.restrict_job_ui(&job)?;
+    let desktop = sys.create_desktop()?;
+    let mut io = sys.create_io()?;
+    let handles = sys.std_handles(&io)?;
+    let process = sys.create_suspended_full(
+        &token,
+        &desktop,
+        handles,
+        Launch {
+            exe: &spec.exe,
+            cmdline: &mut cmdline,
+            env: &env,
+            cwd: &spec.cwd,
+        },
+    )?;
+    sys.release_child_ends(&mut io);
+    if let Err(err) = sys
+        .assign(&job, &process)
+        .and_then(|()| sys.resume(&process))
+    {
+        // Nunca se reanuda un proceso que no quedó bajo el job.
+        return Err(with_terminate(err, sys.terminate(&process)));
+    }
+    Ok(Launched {
+        job,
+        desktop,
+        process,
+        io,
+    })
 }
 
-/// Un stub de `RealSys`.
-fn t1_todo<T>(what: &str) -> io::Result<T> {
-    Err(io::Error::other(format!(
-        "W-07b T1: {what} sin implementar"
-    )))
+/// Derechos del escritorio privado: leer y escribir objetos, crear ventanas y menús, enumerar,
+/// *hooks* y diarios, más `READ_CONTROL`; sin `DESKTOP_SWITCHDESKTOP`, así que no puede ser el activo.
+const DESKTOP_RIGHTS: u32 = 0x0002_00FF;
+
+/// Escritorio privado (`CreateDesktopW`); `CloseDesktop` al soltarlo. El *handle* se guarda como
+/// `usize` para que `BarrierChild` siga siendo `Send`.
+#[derive(Debug)]
+struct RealDesktop {
+    raw: usize,
+    /// Nombre en UTF-16 terminado en NUL, para `lpDesktop`.
+    name: Vec<u16>,
 }
 
-// RED: todo stub; `Desktop` e `Io` son `Infallible` hasta que GREEN los defina.
+impl Drop for RealDesktop {
+    fn drop(&mut self) {
+        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. El valor se
+        // descarta porque en `Drop` no hay a quién informar.
+        unsafe { CloseDesktop(self.raw as HANDLE) };
+    }
+}
+
+/// Las tuberías del hijo. Los extremos de lectura son del padre; los del hijo (`stdin`, `stdout`,
+/// `stderr`) se cierran en el padre en cuanto el hijo existe.
+struct RealIo {
+    stdout_read: OwnedHandle,
+    stderr_read: OwnedHandle,
+    child_ends: Option<[OwnedHandle; 3]>,
+}
+
+/// Una tubería anónima, `(lectura, escritura)`, sin heredar.
+fn make_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: los dos punteros de salida son válidos; sin atributos de seguridad (nulos: no heredable).
+    let ok = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
+    if ok == 0 {
+        return Err(last_error("CreatePipe"));
+    }
+    // Los dos existen ya: se adoptan antes de mirar nada para que no se pierdan.
+    let (read, write) = (adopt_handle(read), adopt_handle(write));
+    match (read, write) {
+        (Some(read), Some(write)) => Ok((read, write)),
+        _ => Err(io::Error::other("CreatePipe no devolvió los dos handles")),
+    }
+}
+
+/// Marca el *handle* como heredable: es lo único que lo hace candidato a `HANDLE_LIST`.
+fn set_inheritable(handle: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `handle` es un handle abierto; solo se cambia la marca de herencia.
+    let ok = unsafe {
+        SetHandleInformation(
+            handle.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("SetHandleInformation"));
+    }
+    Ok(())
+}
+
+/// `PROC_THREAD_ATTRIBUTE_LIST` con un solo atributo; `DeleteProcThreadAttributeList` al soltarla.
+struct AttrList(Vec<u64>);
+
+impl AttrList {
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
+
+    /// Lista con `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` = exactamente `handles`. `handles` tiene que
+    /// vivir hasta que se cree el proceso.
+    fn handle_list(handles: &mut [HANDLE; 3]) -> io::Result<Self> {
+        let mut size = 0usize;
+        // SAFETY: primera pasada: lista nula y tamaño 0; `size` es de salida.
+        let ok = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+        // SAFETY: `GetLastError` no tiene precondiciones.
+        let last = unsafe { GetLastError() };
+        if ok != 0 || last != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return Err(io::Error::other(format!(
+                "InitializeProcThreadAttributeList no dio el tamaño (código {last})"
+            )));
+        }
+        // `u64` para que quede alineada.
+        let mut buf = vec![0u64; size.div_ceil(std::mem::size_of::<u64>())];
+        // SAFETY: `buf` tiene al menos `size` bytes escribibles y alineados, y vive durante la llamada.
+        let ok =
+            unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut size) };
+        if ok == 0 {
+            return Err(last_error("InitializeProcThreadAttributeList"));
+        }
+        // Desde aquí la lista está inicializada y `Drop` la borra.
+        let mut list = Self(buf);
+        let bytes = std::mem::size_of_val(handles);
+        // SAFETY: `list` está inicializada con capacidad para 1 atributo; `handles` tiene `bytes` bytes
+        // y el contrato de la función obliga a que viva hasta crear el proceso.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast::<c_void>(),
+                bytes,
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("UpdateProcThreadAttribute"));
+        }
+        Ok(list)
+    }
+}
+
+impl Drop for AttrList {
+    fn drop(&mut self) {
+        // SAFETY: la lista se inicializó con éxito (solo se construye así) y no se usa después.
+        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+    }
+}
+
 impl FullSys for RealSys {
-    type Desktop = std::convert::Infallible;
-    type Io = std::convert::Infallible;
+    type Desktop = RealDesktop;
+    type Io = RealIo;
+
     fn base_env(&self) -> io::Result<Vec<(OsString, OsString)>> {
-        t1_todo("base_env")
+        let system32 = system_dir()?;
+        let root = system32
+            .parent()
+            .ok_or_else(|| io::Error::other("la carpeta del sistema no tiene carpeta madre"))?;
+        // El `Temp` del perfil (no el del entorno del padre): el token restringido puede escribir ahí.
+        let temp = known_folder(KnownFolder::LocalAppData)?.join("Temp");
+        Ok(system_env(&system32, root, &temp))
     }
-    fn limit_job(&self, _job: &OwnedHandle) -> io::Result<()> {
-        t1_todo("limit_job")
+
+    fn limit_job(&self, job: &OwnedHandle) -> io::Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = JOB_PROCESS_LIMIT;
+        info.JobMemoryLimit = JOB_MEMORY_LIMIT;
+        let size = to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())?;
+        // SAFETY: `job` es un handle de job abierto; `info` es una estructura inicializada de `size`
+        // bytes que vive durante la llamada.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&info).cast::<c_void>(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("SetInformationJobObject (límites)"));
+        }
+        Ok(())
     }
-    fn restrict_job_ui(&self, _job: &OwnedHandle) -> io::Result<()> {
-        t1_todo("restrict_job_ui")
+
+    fn restrict_job_ui(&self, job: &OwnedHandle) -> io::Result<()> {
+        let info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_UI_RESTRICTIONS,
+        };
+        let size = to_u32(std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>())?;
+        // SAFETY: `job` es un handle de job abierto; `info` es una estructura inicializada de `size`
+        // bytes que vive durante la llamada.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicUIRestrictions,
+                ptr::from_ref(&info).cast::<c_void>(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("SetInformationJobObject (interfaz)"));
+        }
+        Ok(())
     }
-    fn create_desktop(&self) -> io::Result<Self::Desktop> {
-        t1_todo("create_desktop")
+
+    fn create_desktop(&self) -> io::Result<RealDesktop> {
+        let name = desktop_name(random_bytes::<8>()?);
+        let name = to_wide(OsStr::new(&name))?;
+        // Solo el usuario y el SID de inicio de sesión (que van en el token restringido) lo usan: el
+        // acceso del token restringido se comprueba contra sus SID restrictivos, que incluyen a los dos.
+        let token = open_own_token(TOKEN_QUERY)?;
+        let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
+        let sd = sddl_to_descriptor(&format!(
+            "D:(A;;{DESKTOP_RIGHTS:#x};;;{user})(A;;{DESKTOP_RIGHTS:#x};;;{logon})"
+        ))?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `name` termina en NUL; `attrs` y su descriptor viven durante la llamada; sin
+        // dispositivo ni modo gráfico (nulos).
+        let raw = unsafe {
+            CreateDesktopW(
+                name.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                DESKTOP_RIGHTS,
+                &attrs,
+            )
+        };
+        if raw.is_null() {
+            return Err(last_error("CreateDesktopW"));
+        }
+        Ok(RealDesktop {
+            raw: raw as usize,
+            name,
+        })
     }
-    fn create_io(&self) -> io::Result<Self::Io> {
-        t1_todo("create_io")
+
+    fn create_io(&self) -> io::Result<RealIo> {
+        let (stdout_read, stdout_write) = make_pipe()?;
+        let (stderr_read, stderr_write) = make_pipe()?;
+        let nul = to_wide(OsStr::new("NUL"))?;
+        // SAFETY: `nul` termina en NUL y vive durante la llamada; sin atributos de seguridad ni
+        // plantilla (nulos).
+        let raw = unsafe {
+            CreateFileW(
+                nul.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        let stdin = owned_handle(raw).map_err(|e| with_api("CreateFileW(NUL)", e))?;
+        Ok(RealIo {
+            stdout_read,
+            stderr_read,
+            child_ends: Some([stdin, stdout_write, stderr_write]),
+        })
     }
-    fn std_handles(&self, io: &Self::Io) -> io::Result<[usize; 3]> {
-        match *io {}
+
+    fn std_handles(&self, io: &RealIo) -> io::Result<[usize; 3]> {
+        let ends = io
+            .child_ends
+            .as_ref()
+            .ok_or_else(|| io::Error::other("los extremos del hijo ya se cerraron"))?;
+        for end in ends {
+            set_inheritable(end)?;
+        }
+        Ok(ends.each_ref().map(|h| h.as_raw_handle() as usize))
     }
+
     fn create_suspended_full(
         &self,
-        _token: &OwnedHandle,
-        desktop: &Self::Desktop,
-        _handles: [usize; 3],
-        _launch: Launch<'_>,
+        token: &OwnedHandle,
+        desktop: &RealDesktop,
+        handles: [usize; 3],
+        launch: Launch<'_>,
     ) -> io::Result<RealProc> {
-        match *desktop {}
+        let exe_wide = to_wide(launch.exe.as_os_str())?;
+        let cwd_wide = to_wide(launch.cwd.as_os_str())?;
+        let mut desktop_name = desktop.name.clone();
+        let mut list = handles.map(|h| h as HANDLE);
+        let mut attrs = AttrList::handle_list(&mut list)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = to_u32(std::mem::size_of::<STARTUPINFOEXW>())?;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = list[0];
+        startup.StartupInfo.hStdOutput = list[1];
+        startup.StartupInfo.hStdError = list[2];
+        startup.StartupInfo.lpDesktop = desktop_name.as_mut_ptr();
+        startup.lpAttributeList = attrs.as_ptr();
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: `token` es un token primario abierto; `exe_wide`, `cwd_wide`, `desktop_name` y
+        // `cmdline` terminan en NUL y viven durante la llamada (`cmdline` es escribible, como exige la
+        // API); `launch.env` es un bloque Unicode con su NUL doble final; `startup` es un
+        // `STARTUPINFOEXW` con `cb` de ese tamaño y `attrs` y `list` (los 3 handles heredables) siguen
+        // vivos; `bInheritHandles` es TRUE pero `HANDLE_LIST` limita la herencia a esos 3; `info` es de
+        // salida.
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                token.as_raw_handle(),
+                exe_wide.as_ptr(),
+                launch.cmdline.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                CREATE_SUSPENDED
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_NO_WINDOW,
+                launch.env.as_ptr().cast::<c_void>(),
+                cwd_wide.as_ptr(),
+                ptr::from_ref(&startup.StartupInfo),
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("CreateProcessAsUserW"));
+        }
+        adopt_proc(&info)
     }
-    fn release_child_ends(&self, io: &mut Self::Io) {
-        match *io {}
+
+    fn release_child_ends(&self, io: &mut RealIo) {
+        io.child_ends = None;
     }
 }
 
@@ -1875,12 +2342,9 @@ impl FullSys for RealSys {
 #[derive(Debug)]
 #[must_use = "al soltar el BarrierChild se mata el proceso y su árbol (KILL_ON_JOB_CLOSE)"]
 pub struct BarrierChild {
-    // RED: GREEN los usa en `wait` y `kill`.
-    #[allow(dead_code)]
     job: OwnedHandle,
-    #[allow(dead_code)]
-    desktop: OwnedHandle,
-    #[allow(dead_code)]
+    /// Solo se guarda para cerrarlo al soltar el hijo.
+    _desktop: RealDesktop,
     process: OwnedHandle,
     stdout: Option<File>,
     stderr: Option<File>,
@@ -1899,15 +2363,18 @@ impl BarrierChild {
 
     /// Como `RestrictedChild::wait`: espera como mucho `timeout` y da el código de salida; si vence,
     /// `Err(TimedOut)`.
-    // RED: stub.
-    pub fn wait(&self, _timeout: Duration) -> io::Result<u32> {
-        t1_todo("BarrierChild::wait")
+    pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
+        wait_process(&self.process, timeout)
     }
 
     /// Mata el árbol entero con `TerminateJobObject`. Después, `wait` acaba enseguida.
-    // RED: stub.
     pub fn kill(&self) -> io::Result<()> {
-        t1_todo("BarrierChild::kill")
+        // SAFETY: `job` es un handle de job abierto con `JOB_OBJECT_TERMINATE`.
+        let ok = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        if ok == 0 {
+            return Err(last_error("TerminateJobObject"));
+        }
+        Ok(())
     }
 }
 
@@ -1915,9 +2382,25 @@ impl BarrierChild {
 /// memoria, procesos e interfaz, escritorio privado, stdin cerrado, stdout y stderr por tuberías, solo
 /// esos 3 *handles* heredados, entorno mínimo y carpeta de trabajo propia. Fallo cerrado: ante cualquier
 /// error no se ejecuta nada y se devuelve `Err`.
-// RED: stub.
-pub fn barrier_spawn(_spec: &BarrierSpec) -> io::Result<BarrierChild> {
-    t1_todo("barrier_spawn")
+// shortcut: entre `create_io` y `release_child_ends`, otro hilo del proceso que lance un hijo con
+// `bInheritHandles` y sin `HANDLE_LIST` heredaría los extremos del hijo y la lectura no acabaría;
+// mejorar serializando los lanzamientos si alguna vez ocurre.
+pub fn barrier_spawn(spec: &BarrierSpec) -> io::Result<BarrierChild> {
+    let launched = barrier_with(&RealSys, spec)?;
+    // El *handle* del hilo principal ya no hace falta: el proceso se vigila por el suyo y por el job.
+    let Launched {
+        job,
+        desktop,
+        process,
+        io,
+    } = launched;
+    Ok(BarrierChild {
+        job,
+        _desktop: desktop,
+        process: process.process,
+        stdout: Some(File::from(io.stdout_read)),
+        stderr: Some(File::from(io.stderr_read)),
+    })
 }
 
 #[cfg(test)]
