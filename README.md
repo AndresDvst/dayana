@@ -1,8 +1,10 @@
 # Proyecto Dayana
 
-Dayana es un agente de IA personal que se controla por voz en el PC Linux del usuario (Debian 13, GNOME 48, Wayland). La activación y la voz de respuesta se procesan en el propio equipo; el reconocimiento de voz puede ser local o remoto, según la configuración.
+English: [README.en.md](README.en.md)
 
-**Estado:** fase 0 cerrada; fase 1 cerrada. Hechos: configuración y claves, base de datos SQLite, conversación que solo se añade, clasificación de errores, verificación de quién llama, adaptadores compatibles con OpenAI (con Vertex por clave API) y de Anthropic (este último, solo con pruebas), demonio con D-Bus y modo terminal (`dayana-ui --send`), con la primera conversación real hecha, y la especificación de las 7 herramientas (aún sin usar). Faltan las herramientas del PC (fase 2), la voz, la isla y la ventana.
+Dayana es un agente de IA personal que se controla por voz en el PC del usuario: Windows primero; Linux con GNOME en Wayland, ya construido; macOS después. La activación y la voz de respuesta se procesan en el propio equipo; el reconocimiento de voz puede ser local o remoto, según la configuración.
+
+**Estado:** Dayana es multi-SO: Windows primero, después Linux (con GNOME) y luego macOS. El progreso está en [`PROGRESO-GENERAL.md`](PROGRESO-GENERAL.md), [`PROGRESO-WINDOWS.md`](PROGRESO-WINDOWS.md), [`PROGRESO-LINUX.md`](PROGRESO-LINUX.md) y [`PROGRESO-MACOS.md`](PROGRESO-MACOS.md).
 
 ## Estructura
 
@@ -85,3 +87,11 @@ Para quitarlos: borra el enlace de `~/.local/share/gnome-shell/extensions/` y el
 - [`docs/planes/`](docs/planes/): plan general por fases y tablero de unidades.
 - [`docs/construccion/`](docs/construccion/): bitácora de construcción, una por unidad. Su índice está en su [README](docs/construccion/README.md).
 - [`docs/mockup/`](docs/mockup/): referencia visual de la interfaz.
+
+## Contribuir
+
+Lee [`CONTRIBUTING.md`](CONTRIBUTING.md), el [código de conducta](CODE_OF_CONDUCT.md) y [`SECURITY.md`](SECURITY.md) (los fallos de seguridad se avisan en privado).
+
+## Licencia
+
+GPL-3.0-or-later, con la atribución del [`NOTICE`](NOTICE): «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/Dayana-Agent)». Texto completo en [`LICENSE`](LICENSE).

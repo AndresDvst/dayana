@@ -21,7 +21,7 @@ allow = [
     "Unlicense",                      # dominio público (memchr, walkdir, same-file)
 ]
 confidence-threshold = 0.8
-# Las crates propias no llevan licencia: son privadas (`publish = false` en el Cargo.toml raíz, CC-04).
+# Las crates propias son GPL-3.0-or-later pero no se publican (`publish = false`, CC-04): `deny` no las comprueba.
 private = { ignore = true }
 
 [bans]

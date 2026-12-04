@@ -5,7 +5,8 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# Repositorio privado (CC-04): ninguna crate se publica en crates.io; `cargo deny` no les pide licencia.
+# Ninguna crate se publica en crates.io (CC-04); `cargo deny` no les pide licencia (`private.ignore`).
+license = "GPL-3.0-or-later"
 publish = false
 
 # ADR-22 (CC-10.6): sin `unsafe` propio. `deny` y no `forbid`, para admitir los `#[allow]` locales
