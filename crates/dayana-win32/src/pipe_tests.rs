@@ -11,9 +11,9 @@
 //!   pub fn pipe_dacl_sddl(server: &NamedPipeServer) -> io::Result<String> // `GetSecurityInfo` (DACL)
 //!   pub fn process_creation_time(process: impl AsHandle) -> io::Result<u64>   // `GetProcessTimes`
 //!   pub fn same_image(a: &Path, b: &Path) -> bool   // `CompareStringOrdinal(…, TRUE)`; NUL o vacío -> false
-//!   pub fn nonce_pipe(nonce: &[u8; 32]) -> io::Result<OwnedHandle>
-//!       // tubería anónima con los 32 bytes ya escritos y el extremo de escritura cerrado; devuelve el
-//!       // extremo de lectura, heredable solo si va en la lista de `spawn_child`
+//!   pub fn nonce_pipe() -> io::Result<(OwnedHandle, File)>
+//!       // tubería anónima: (lectura, heredable solo si va en la lista de `spawn_child`; escritura, no
+//!       // heredable). El nonce se escribe DESPUÉS de lanzar el hijo, cuando ya se sabe su PID
 //!   pub struct Child { pub handle: OwnedHandle, pub pid: u32, pub creation_time: u64 }
 //!   impl Child { pub fn wait(&self, timeout: Duration) -> io::Result<u32> }   // como `RestrictedChild::wait`
 //!   pub fn spawn_child(exe: &Path, args: &[OsString], inherit: &[BorrowedHandle<'_>]) -> io::Result<Child>
@@ -23,7 +23,7 @@
 
 use std::ffi::{OsString, c_void};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::time::Duration;
@@ -218,7 +218,9 @@ fn child_probe_inherited_nonce() {
 
 #[test]
 fn nonce_pipe_holds_exactly_the_nonce_and_then_ends() {
-    let read = nonce_pipe(&CHILD_NONCE).expect("nonce_pipe");
+    let (read, mut write) = nonce_pipe().expect("nonce_pipe");
+    write.write_all(&CHILD_NONCE).expect("escribir el nonce");
+    drop(write);
     let mut file = File::from(read);
     let mut got = [0u8; 32];
     file.read_exact(&mut got).expect("32 bytes");
@@ -231,8 +233,10 @@ fn nonce_pipe_holds_exactly_the_nonce_and_then_ends() {
 #[test]
 fn spawn_child_hands_the_nonce_only_through_the_listed_handle() {
     let exe = std::env::current_exe().expect("current_exe");
-    let listed = nonce_pipe(&CHILD_NONCE).expect("nonce_pipe");
-    let unlisted = nonce_pipe(&[0x77; 32]).expect("otro nonce_pipe");
+    let (listed, mut listed_write) = nonce_pipe().expect("nonce_pipe");
+    // Heredable y con sus 32 bytes, pero fuera de la lista: el hijo no puede recibirlo (M11).
+    let (unlisted, mut unlisted_write) = nonce_pipe().expect("otro nonce_pipe");
+    unlisted_write.write_all(&[0x77; 32]).expect("nonce ajeno");
     let args: Vec<OsString> = [
         CHILD_TEST,
         "--exact",
@@ -246,6 +250,12 @@ fn spawn_child_hands_the_nonce_only_through_the_listed_handle() {
     .map(OsString::from)
     .collect();
     let child = spawn_child(&exe, &args, &[listed.as_handle()]).expect("spawn_child");
+    // El flujo real: el padre suelta su lectura y escribe el nonce ya con el hijo lanzado.
+    drop(listed);
+    listed_write
+        .write_all(&CHILD_NONCE)
+        .expect("escribir el nonce");
+    drop(listed_write);
     let code = child
         .wait(Duration::from_secs(60))
         .expect("el hijo termina");
@@ -253,6 +263,7 @@ fn spawn_child_hands_the_nonce_only_through_the_listed_handle() {
         code, 0,
         "el hijo no leyó el nonce por el handle (código {code})"
     );
+    drop((unlisted, unlisted_write));
 }
 
 #[test]

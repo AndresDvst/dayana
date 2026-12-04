@@ -249,6 +249,22 @@ impl Approvals {
         Self::starting_after(ms)
     }
 
+    /// En Windows, los milisegundos de `SystemTime` desde 1970 (W-05, D5): el reloj de pared puede
+    /// saltar atrás con la hora, pero reiniciar el demonio lleva más que cualquier salto normal, y
+    /// la ventana vieja no sobrevive a él (ADR-65: su tubería y su *nonce* mueren con el demonio).
+    #[cfg(windows)]
+    pub fn from_clock() -> Arc<Self> {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok())
+            // Un reloj antes de 1970 o fuera de rango: desde 0 las ids siguen sin repetirse en esta
+            // ejecución (mismo criterio que `boot_ms`).
+            .unwrap_or(0);
+        debug_assert!(ms < 1 << 53, "ms desde 1970 {ms} >= 2^53");
+        Self::starting_after(ms)
+    }
+
     fn starting_after(last: u64) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {

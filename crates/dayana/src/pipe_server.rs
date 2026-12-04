@@ -1,5 +1,423 @@
-//! W-05 (#32): el servidor de la tubería de Windows (ADR-65). Aquí solo está el esqueleto de la fase
-//! RED: `gan-generator` escribe el módulo encima, sobre las pruebas de `pipe_server/tests.rs`.
+//! W-05 (#32, RNF-04, RF-05, ADR-65): el servidor de la tubería de Windows. Lo que hay aquí es el
+//! bucle de UNA conexión sobre un [`Transport`] abstracto, para probarlo en Linux con dobles; la
+//! tubería real y el lanzador de la ventana viven en `platform/windows`. Todo lo que llega por la
+//! tubería es hostil: nada se concede por el contenido de un mensaje sino por la tabla de nonces
+//! (atados al PID y a la hora de creación del hijo) y por la tabla común `callers::allowed`.
+
+use std::future::Future;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
+use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::pipe::{
+    Access, CallKind, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client, encode_line,
+    parse_call, parse_opening,
+};
+use dayana_common::ui_text::{approval_card, shown_digest};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{TurnChannel, TurnError};
+use crate::daemon::{self, Reply, Request, TurnSlot, lock_recovering};
+use crate::policy::approval::{ApprovalView, Approvals, ApprovedBy};
+use crate::policy::caller::{Method, allowed, approver};
+
+/// Conexiones abiertas a la vez como máximo; la 9.ª se rechaza.
+pub const MAX_CONNECTIONS: usize = 8;
+
+/// Sin mensajes durante este tiempo, la conexión se cierra (salvo la ventana y la isla).
+pub const IDLE_LIMIT: Duration = Duration::from_secs(300);
+
+/// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientInfo {
+    /// El ejecutable del cliente es el de Dayana (`pipe_client_exe` + `same_image`).
+    pub exe_ok: bool,
+    /// PID del cliente (`GetNamedPipeClientProcessId`).
+    pub pid: u32,
+    /// Hora de creación de ese proceso (`GetProcessTimes`): un PID reutilizado tiene otra.
+    pub creation_time: u64,
+}
+
+/// La tubería vista como líneas. `read_line` tiene que ser cancelable (lo usa un `select!`): si se
+/// suelta a medias, no puede perder bytes.
+pub trait Transport {
+    /// Una línea SIN el `\n`; `None` si el otro lado cerró; `InvalidData` si pasa de 1 MiB.
+    fn read_line(&mut self) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send;
+    /// Escribe la línea tal cual, con su `\n` (la de `encode_line`).
+    fn write_line(&mut self, line: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// Comparación sin salida temprana, para el *nonce* y el *digest*.
+fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Los *nonce* emitidos y aún sin canjear. Cada uno se ata al rol, al PID y a la hora de creación del
+/// hijo al que se dio.
+pub struct NonceTable {
+    rng: Box<dyn FnMut() -> io::Result<[u8; 32]> + Send>,
+    // shortcut: un nonce sin canjear se queda en la tabla hasta que se canjea; está atado al PID y la hora
+    // de un hijo, así que nadie más puede usarlo; crece como mucho uno por ventana lanzada, revisar si se
+    // lanzan hijos en bucle
+    live: Vec<([u8; 32], NonceRole, u32, u64)>,
+}
+
+impl NonceTable {
+    /// `rng` da 32 bytes aleatorios del sistema (en Windows, `dayana_win32::random_bytes`).
+    pub fn new(rng: impl FnMut() -> io::Result<[u8; 32]> + Send + 'static) -> Self {
+        Self {
+            rng: Box::new(rng),
+            live: Vec::new(),
+        }
+    }
+
+    /// Emite un *nonce* para el hijo `pid` nacido en `creation_time`. Si el generador falla, no emite nada.
+    pub fn issue(&mut self, role: NonceRole, pid: u32, creation_time: u64) -> io::Result<[u8; 32]> {
+        let nonce = (self.rng)()?;
+        self.live.push((nonce, role, pid, creation_time));
+        Ok(nonce)
+    }
+
+    /// De un solo uso. Si el PID o la hora no son los de `issue`, `None` y el *nonce* se quema igual:
+    /// quien lo presentó no era el hijo (falla cerrado).
+    pub fn redeem(&mut self, nonce: &[u8; 32], pid: u32, creation_time: u64) -> Option<NonceRole> {
+        let index = self.live.iter().position(|entry| ct_eq(&entry.0, nonce))?;
+        let (_, role, own_pid, born) = self.live.swap_remove(index);
+        (own_pid == pid && born == creation_time).then_some(role)
+    }
+}
+
+/// D1: ¿el *digest* es el de lo que la ventana MUESTRA de esta aprobación? Sin tarjeta, `false`.
+#[must_use]
+pub fn digest_matches(view: &ApprovalView, digest: &[u8; 32]) -> bool {
+    let Some(card) = approval_card(&ApprovalWire::from(view)) else {
+        return false;
+    };
+    ct_eq(&shown_digest(&card), digest)
+}
+
+/// Cuenta las conexiones abiertas.
+#[derive(Debug)]
+pub struct ConnLimit {
+    max: usize,
+    open: Arc<AtomicUsize>,
+}
+
+/// Una plaza ocupada; soltarla la libera.
+#[derive(Debug)]
+#[must_use]
+pub struct ConnPermit(Arc<AtomicUsize>);
+
+impl ConnLimit {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            open: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<ConnPermit> {
+        let taken = self
+            .open
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.max).then_some(n + 1)
+            });
+        taken.is_ok().then(|| ConnPermit(Arc::clone(&self.open)))
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Lo que comparte el demonio con cada conexión.
+pub struct Ctx<'a> {
+    pub nonces: &'a Mutex<NonceTable>,
+    pub approvals: &'a Approvals,
+    pub requests: &'a mpsc::Sender<Request>,
+    pub shutdown: &'a CancellationToken,
+    pub slot: &'a TurnSlot,
+    /// Lanza la ventana (`OpenWindow`).
+    pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
+}
+
+/// Por qué se cerró la conexión.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// Se atendió `OpenWindow`.
+    Done,
+    /// El otro lado cerró o falló la E/S.
+    Eof,
+    /// La política dijo que no: exe, *nonce*, PID u hora.
+    Rejected,
+    /// Pasó `IDLE_LIMIT` sin mensajes.
+    Idle,
+    /// Una línea que no se entiende o que no toca, o demasiado larga.
+    Protocol,
+}
+
+async fn send<T: Transport, M: serde::Serialize>(conn: &mut T, msg: &M) -> io::Result<()> {
+    let line = encode_line(msg).map_err(io::Error::other)?;
+    conn.write_line(&line).await
+}
+
+enum Next {
+    Line(Vec<u8>),
+    Eof,
+    Idle,
+    Bad,
+}
+
+async fn next_line<T: Transport>(conn: &mut T, deadline: Option<Instant>) -> Next {
+    let read = match deadline {
+        Some(at) => match tokio::time::timeout_at(at, conn.read_line()).await {
+            Ok(read) => read,
+            Err(_elapsed) => return Next::Idle,
+        },
+        None => conn.read_line().await,
+    };
+    match read {
+        Ok(Some(line)) => Next::Line(line),
+        Ok(None) => Next::Eof,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Next::Bad,
+        Err(e) => {
+            tracing::debug!(error = %e, "tubería: fallo de lectura");
+            Next::Eof
+        }
+    }
+}
+
+/// Lo que ve esta clase de la aprobación pendiente: la ventana `sudo` solo la suya (RF-05).
+fn visible(class: CallerClass, view: Option<ApprovalView>) -> Option<ApprovalWire> {
+    let view = view?;
+    match class {
+        CallerClass::SudoWindow(_) if !may_read_sudo_request(class, view.id) => None,
+        _ => Some(ApprovalWire::from(&view)),
+    }
+}
+
+/// Atiende una conexión hasta que se cierra.
+pub async fn handle_connection<T: Transport>(
+    conn: &mut T,
+    client: ClientInfo,
+    ctx: &Ctx<'_>,
+) -> Closed {
+    if !client.exe_ok {
+        return Closed::Rejected;
+    }
+    // La cuenta empieza al aceptar: ocho conexiones mudas no pueden agotar las plazas.
+    let mut deadline = Some(Instant::now() + IDLE_LIMIT);
+    let first = match next_line(conn, deadline).await {
+        Next::Line(line) => line,
+        Next::Eof => return Closed::Eof,
+        Next::Idle => return Closed::Idle,
+        Next::Bad => return Closed::Protocol,
+    };
+    let nonce = match parse_opening(&first) {
+        Err(_) => return Closed::Protocol,
+        Ok(Opening::OpenWindow) => {
+            if classify_pipe_client(true, None) != Access::OpenWindowOnly {
+                return Closed::Rejected;
+            }
+            if let Err(e) = (ctx.open_window)() {
+                tracing::warn!(error = %e, "no se pudo abrir la ventana");
+            }
+            return Closed::Done;
+        }
+        Ok(Opening::Hello { nonce }) => nonce,
+    };
+    let role = lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem(
+        &nonce,
+        client.pid,
+        client.creation_time,
+    );
+    let Access::Class(class) = classify_pipe_client(true, role) else {
+        return Closed::Rejected;
+    };
+    let keeps_open = matches!(class, CallerClass::Window | CallerClass::Island);
+    let idle_from_now = || (!keeps_open).then(|| Instant::now() + IDLE_LIMIT);
+    deadline = idle_from_now();
+
+    let mut watch = ctx.approvals.watch();
+    let mut shown = visible(class, watch.borrow_and_update().clone());
+    if send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone())))
+        .await
+        .is_err()
+    {
+        return Closed::Eof;
+    }
+    let mut turns: JoinSet<Result<Reply, oneshot::error::RecvError>> = JoinSet::new();
+    loop {
+        enum Event {
+            Line(Next),
+            Approval,
+            Turn(Reply),
+        }
+        let event = tokio::select! {
+            next = next_line(conn, deadline) => Event::Line(next),
+            changed = watch.changed() => {
+                if changed.is_err() {
+                    return Closed::Eof;
+                }
+                Event::Approval
+            }
+            Some(done) = turns.join_next(), if !turns.is_empty() => match done {
+                Ok(Ok(reply)) => Event::Turn(reply),
+                // El trabajador soltó el turno (cierre) o la tarea se abortó: no hay respuesta.
+                Ok(Err(_)) | Err(_) => continue,
+            },
+        };
+        match event {
+            Event::Approval => {
+                let now = visible(class, watch.borrow_and_update().clone());
+                if now != shown {
+                    shown = now;
+                    if send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone())))
+                        .await
+                        .is_err()
+                    {
+                        return Closed::Eof;
+                    }
+                }
+            }
+            Event::Turn(reply) => {
+                let msg = match reply {
+                    Ok((_, text)) => ServerMsg::Message {
+                        role: "assistant".to_owned(),
+                        text,
+                    },
+                    // Lo pidió el usuario: no se le muestra como error.
+                    Err(TurnError::Cancelled) => continue,
+                    Err(e) => ServerMsg::Message {
+                        role: "error".to_owned(),
+                        text: e.to_string(),
+                    },
+                };
+                if send(conn, &msg).await.is_err() {
+                    return Closed::Eof;
+                }
+            }
+            Event::Line(Next::Eof) => return Closed::Eof,
+            Event::Line(Next::Idle) => return Closed::Idle,
+            Event::Line(Next::Bad) => return Closed::Protocol,
+            Event::Line(Next::Line(line)) => {
+                deadline = idle_from_now();
+                let Ok(call) = parse_call(&line) else {
+                    return Closed::Protocol;
+                };
+                let outcome = run_call(&call.call, class, ctx);
+                let reply = match &outcome {
+                    Ok(_) => ServerMsg::Reply {
+                        id: call.id,
+                        ok: true,
+                        error: None,
+                    },
+                    Err(why) => ServerMsg::Reply {
+                        id: call.id,
+                        ok: false,
+                        error: Some((*why).to_owned()),
+                    },
+                };
+                if let Ok(Some(rx)) = outcome {
+                    turns.spawn(rx);
+                }
+                if send(conn, &reply).await.is_err() {
+                    return Closed::Eof;
+                }
+            }
+        }
+    }
+}
+
+/// Ejecuta una llamada. `Ok(Some(rx))`: un texto en cola, cuya respuesta llegará por `rx`. El `Err` es
+/// el texto para el cliente: nunca repite lo recibido.
+fn run_call(
+    call: &CallKind,
+    class: CallerClass,
+    ctx: &Ctx<'_>,
+) -> Result<Option<oneshot::Receiver<Reply>>, &'static str> {
+    // Sin `_ =>`: una llamada nueva tiene que decidir qué método de la tabla común le toca.
+    let method = match call {
+        CallKind::SendText { .. } => Method::SendText,
+        CallKind::Approve { .. } => Method::Approve,
+        CallKind::Reject { .. } => Method::Reject,
+        CallKind::Cancel => Method::Cancel,
+    };
+    if !allowed(method, class) {
+        return Err("no permitido");
+    }
+    match call {
+        CallKind::SendText { text } => {
+            daemon::enqueue(ctx.requests, ctx.shutdown, text, false, TurnChannel::Text)
+                .map(|(rx, _turn)| Some(rx))
+                .map_err(|e| match e {
+                    daemon::EnqueueError::Empty => "el mensaje está vacío",
+                    daemon::EnqueueError::TooLong => "el mensaje es demasiado largo",
+                    daemon::EnqueueError::Busy => "Dayana está ocupada",
+                    daemon::EnqueueError::Closed => "Dayana se está cerrando",
+                })
+        }
+        CallKind::Cancel => {
+            ctx.slot.cancel();
+            Ok(None)
+        }
+        CallKind::Approve { approval, digest } => {
+            let (id, by, view) = pending_for(*approval, class, ctx)?;
+            if !digest_matches(&view, digest) {
+                // Sin el texto, el título ni el nonce: solo que pasó y de qué aprobación.
+                tracing::warn!(
+                    id = id.get(),
+                    "aprobación rechazada: el digest no es el de lo que se muestra"
+                );
+                return Err("lo mostrado no coincide");
+            }
+            answer(ctx, id, by, true)
+        }
+        CallKind::Reject { approval } => {
+            let (id, by, _view) = pending_for(*approval, class, ctx)?;
+            answer(ctx, id, by, false)
+        }
+    }
+}
+
+fn answer(
+    ctx: &Ctx<'_>,
+    id: ApprovalId,
+    by: ApprovedBy,
+    approve: bool,
+) -> Result<Option<oneshot::Receiver<Reply>>, &'static str> {
+    if ctx.approvals.answer(id, by, approve) {
+        Ok(None)
+    } else {
+        Err("no se pudo contestar")
+    }
+}
+
+/// La aprobación `approval` si esta clase puede contestarla y es la pendiente.
+fn pending_for(
+    approval: u64,
+    class: CallerClass,
+    ctx: &Ctx<'_>,
+) -> Result<(ApprovalId, ApprovedBy, ApprovalView), &'static str> {
+    let id = ApprovalId::new(approval).ok_or("id no válido")?;
+    let by = approver(class, id).ok_or("no permitido")?;
+    let view = ctx
+        .approvals
+        .watch()
+        .borrow()
+        .clone()
+        .filter(|view| view.id == id)
+        .ok_or("no está pendiente")?;
+    Ok((id, by, view))
+}
 
 #[cfg(test)]
 mod tests;

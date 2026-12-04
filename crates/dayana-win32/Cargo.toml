@@ -31,8 +31,10 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_LibraryLoader",
     # CreateJobObjectW, SetInformationJobObject y AssignProcessToJobObject (barrera, W-07s).
     "Win32_System_JobObjects",
-    # GetNamedPipeClientProcessId.
+    # GetNamedPipeClientProcessId y CreatePipe (tubería anónima del nonce, W-05).
     "Win32_System_Pipes",
+    # CompareStringOrdinal (`same_image`, comparar rutas sin distinguir mayúsculas, W-05).
+    "Win32_Globalization",
     # GetModuleHandleW (módulo de los *hooks* de `input_guard`).
     "Win32_System_LibraryLoader",
     # DwmSetWindowAttribute (barra oscura y Mica) y DwmGetWindowAttribute (DWMWA_CLOAKED), `window_style`.

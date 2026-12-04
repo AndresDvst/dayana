@@ -10,6 +10,7 @@ pub mod fsutil;
 pub mod island;
 pub mod localtime;
 pub mod paths;
+pub mod pipe;
 #[cfg(unix)]
 pub mod proc;
 pub mod ram;

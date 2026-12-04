@@ -1,0 +1,272 @@
+//! W-05 (#32, RNF-04, ADR-65 y ADR-64 M1/M11): la tubería con nombre del demonio y el hijo que la usa.
+//! Todo el `unsafe` vive aquí y en `lib.rs` (ADR-72); solo se exponen funciones seguras.
+
+use std::ffi::{OsString, c_void};
+use std::fs::File;
+use std::io;
+use std::mem::size_of;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
+use std::path::Path;
+use std::ptr;
+use std::time::Duration;
+
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
+    UpdateProcThreadAttribute,
+};
+
+use crate::{
+    MARKER_SID, adopt_handle, build_command_line, current_user_sid, dacl_sddl, last_error,
+    sddl_to_descriptor, terminate_process, to_u32, to_wide, wait_process, with_terminate,
+};
+
+/// SDDL de la tubería del demonio (ADR-65, A1): deniega al marcador y concede solo al usuario
+/// `0x00120083` = `SYNCHRONIZE | READ_CONTROL | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES |
+/// FILE_WRITE_DATA | FILE_READ_DATA`. No incluye `FILE_CREATE_PIPE_INSTANCE`: nadie más crea instancias.
+/// `(A;;;;;OW)` quita los derechos implícitos del dueño. Sin SYSTEM, administradores ni «todos».
+pub fn pipe_server_sddl(user_sid: &str) -> String {
+    format!("D:P(D;;GA;;;{MARKER_SID})(A;;0x00120083;;;{user_sid})(A;;;;;OW)")
+}
+
+/// Crea una instancia del servidor de la tubería `name` con la DACL de `pipe_server_sddl` del usuario
+/// actual, sin clientes remotos. Con `first`, falla si ya existe una instancia con ese nombre
+/// (`FILE_FLAG_FIRST_PIPE_INSTANCE`): así nadie se adelanta ocupando el nombre. Hay que llamarla dentro
+/// de un *runtime* de tokio.
+pub fn create_pipe_server(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+    let sd = sddl_to_descriptor(&pipe_server_sddl(&current_user_sid()?))?;
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: to_u32(size_of::<SECURITY_ATTRIBUTES>())?,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options
+        .first_pipe_instance(first)
+        .reject_remote_clients(true);
+    // SAFETY: `attrs` y el descriptor al que apunta (`sd`) viven durante la llamada; la DACL se aplica
+    // al crear, sin ventana en la que la tubería tenga otra.
+    unsafe { options.create_with_security_attributes_raw(name, (&raw mut attrs).cast::<c_void>()) }
+}
+
+/// DACL de la tubería en SDDL, para comprobar en el PC que quedó como se pidió. Tokio abre el servidor
+/// con `READ_CONTROL` (derecho de `GENERIC_READ`).
+pub fn pipe_dacl_sddl(server: &NamedPipeServer) -> io::Result<String> {
+    dacl_sddl(server.as_raw_handle(), SE_KERNEL_OBJECT)
+}
+
+/// Hora de creación del proceso (`FILETIME` de 100 ns desde 1601), junto con el PID identifica a un
+/// proceso aunque el PID se reutilice. El *handle* necesita `PROCESS_QUERY_LIMITED_INFORMATION`.
+pub fn process_creation_time(process: impl AsHandle) -> io::Result<u64> {
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: el *handle* lo presta `process` y es de un proceso; las cuatro salidas son válidas.
+    let ok = unsafe {
+        GetProcessTimes(
+            process.as_handle().as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetProcessTimes"));
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// ¿Son la misma ruta, sin distinguir mayúsculas (`CompareStringOrdinal(…, TRUE)`, ADR-68)? Falla
+/// cerrado: una ruta vacía, con NUL o que no cabe en `i32` nunca es «la misma imagen».
+pub fn same_image(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (to_wide(a.as_os_str()), to_wide(b.as_os_str())) else {
+        return false;
+    };
+    // `to_wide` añade el NUL final: sin él, una ruta vacía mide 0.
+    let (Ok(len_a), Ok(len_b)) = (i32::try_from(a.len() - 1), i32::try_from(b.len() - 1)) else {
+        return false;
+    };
+    if len_a == 0 || len_b == 0 {
+        return false;
+    }
+    // SAFETY: dos búferes UTF-16 vivos, con su longitud en caracteres (sin el NUL).
+    unsafe { CompareStringOrdinal(a.as_ptr(), len_a, b.as_ptr(), len_b, 1) == CSTR_EQUAL }
+}
+
+/// Tubería anónima del *nonce* (M11): `(lectura, escritura)`. Solo la lectura es heredable, para ir en
+/// la lista de `spawn_child`; la escritura se queda en el padre, que escribe el *nonce* cuando ya sabe
+/// el PID y la hora de creación del hijo y la suelta para que el hijo vea el final.
+pub fn nonce_pipe() -> io::Result<(OwnedHandle, File)> {
+    let (mut read, mut write): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: las dos salidas son válidas; sin atributos, los dos extremos nacen no heredables; tamaño
+    // del búfer por defecto.
+    let ok = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
+    if ok == 0 {
+        return Err(last_error("CreatePipe"));
+    }
+    // Los dos se adoptan ya, para que un error posterior no pierda ninguno.
+    let (Some(read), Some(write)) = (adopt_handle(read), adopt_handle(write)) else {
+        return Err(io::Error::other("CreatePipe no devolvió los dos handles"));
+    };
+    // SAFETY: `read` es un handle propio y vivo.
+    let ok = unsafe {
+        SetHandleInformation(
+            read.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("SetHandleInformation"));
+    }
+    Ok((read, File::from(write)))
+}
+
+/// Proceso hijo lanzado por `spawn_child`. Soltarlo cierra el *handle* pero no mata al hijo.
+#[derive(Debug)]
+pub struct Child {
+    pub handle: OwnedHandle,
+    pub pid: u32,
+    /// `process_creation_time` leída al lanzarlo: con el PID ata el *nonce* a este proceso.
+    pub creation_time: u64,
+}
+
+impl Child {
+    /// Espera como mucho `timeout` y da el código de salida; `Err(TimedOut)` si no termina.
+    pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
+        wait_process(&self.handle, timeout)
+    }
+}
+
+/// Lista de atributos de `CreateProcessW` con su `DeleteProcThreadAttributeList` al soltarla.
+struct AttributeList {
+    /// `u64` para que quede alineada como un puntero.
+    buf: Vec<u64>,
+}
+
+impl AttributeList {
+    fn with_handle_list(handles: &mut [HANDLE]) -> io::Result<Self> {
+        let mut size = 0usize;
+        // SAFETY: consulta de tamaño documentada: con lista nula devuelve FALSE y rellena `size`.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(last_error("InitializeProcThreadAttributeList (tamaño)"));
+        }
+        let mut list = Self {
+            buf: vec![0u64; size.div_ceil(size_of::<u64>())],
+        };
+        // SAFETY: `buf` tiene al menos `size` bytes y alineación de `u64`.
+        let ok = unsafe { InitializeProcThreadAttributeList(list.as_ptr(), 1, 0, &mut size) };
+        if ok == 0 {
+            // Sin inicializar no se puede borrar: se vacía antes de que `Drop` la mire.
+            list.buf.clear();
+            return Err(last_error("InitializeProcThreadAttributeList"));
+        }
+        // SAFETY: la lista está inicializada; `handles` vive hasta `CreateProcessW` (lo exige quien
+        // llama) y el atributo se copia por referencia, no por valor.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_mut_ptr().cast::<c_void>(),
+                size_of_val(handles),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("UpdateProcThreadAttribute"));
+        }
+        Ok(list)
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buf.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            // SAFETY: la lista se inicializó con éxito en `with_handle_list` y se borra una sola vez.
+            unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+        }
+    }
+}
+
+/// Lanza `exe` (ruta absoluta; `InvalidInput` si no) con `args` y sin token restringido. El hijo hereda
+/// SOLO los *handles* de `inherit` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, M11): cada uno tiene que ser
+/// heredable. Con `inherit` vacío no hereda ninguno. Los argumentos se citan para que el hijo reciba
+/// cada uno entero (reglas de MSVCRT) y no se lanzan `.bat` ni `.cmd`.
+pub fn spawn_child(
+    exe: &Path,
+    args: &[OsString],
+    inherit: &[BorrowedHandle<'_>],
+) -> io::Result<Child> {
+    let mut command_line = build_command_line(exe, args)?;
+    let exe_wide = to_wide(exe.as_os_str())?;
+    let mut handles: Vec<HANDLE> = inherit.iter().map(AsRawHandle::as_raw_handle).collect();
+    // Tiene que vivir hasta después de `CreateProcessW`.
+    let mut list = if handles.is_empty() {
+        None
+    } else {
+        Some(AttributeList::with_handle_list(&mut handles)?)
+    };
+    // SAFETY: `STARTUPINFOEXW` es una estructura plana de enteros y punteros; todo a cero es válido.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = to_u32(size_of::<STARTUPINFOEXW>())?;
+    let mut flags = 0;
+    if let Some(list) = list.as_mut() {
+        startup.lpAttributeList = list.as_ptr();
+        flags = EXTENDED_STARTUPINFO_PRESENT;
+    }
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: `exe_wide` y `command_line` terminan en NUL y viven durante la llamada (`command_line` es
+    // escribible, como exige la API); sin atributos de seguridad, entorno ni carpeta (nulos, hereda);
+    // con lista, `bInheritHandles` es TRUE pero solo se heredan los de la lista; `startup` (con `cb` del
+    // tamaño de `STARTUPINFOEXW`) e `info` son válidos.
+    let ok = unsafe {
+        CreateProcessW(
+            exe_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            i32::from(list.is_some()),
+            flags,
+            ptr::null(),
+            ptr::null(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("CreateProcessW"));
+    }
+    // El proceso ya corre: los dos handles se adoptan YA para no perderlos.
+    let (process, _thread) = (adopt_handle(info.hProcess), adopt_handle(info.hThread));
+    let Some(process) = process else {
+        return Err(io::Error::other(
+            "CreateProcessW no devolvió el handle del proceso",
+        ));
+    };
+    // Sin la hora de creación el hijo no se puede atar a un *nonce*: no se deja corriendo.
+    match process_creation_time(&process) {
+        Ok(creation_time) => Ok(Child {
+            handle: process,
+            pid: info.dwProcessId,
+            creation_time,
+        }),
+        Err(err) => Err(with_terminate(err, terminate_process(&process))),
+    }
+}
