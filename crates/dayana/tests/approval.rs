@@ -4,9 +4,11 @@
 
 mod common;
 use common::policy_env::env_at;
+#[cfg(target_os = "linux")]
+use dayana::policy::approval::boot_ms;
 use dayana::policy::approval::{
     ApprovalId, ApprovalKind, ApprovalText, ApprovalView, Approvals, ApprovedBy, Decision,
-    DescribeError, boot_ms, describe,
+    DescribeError, describe,
 };
 use dayana::policy::risk::{Reason, Risk};
 use dayana::tools::{Action, CommandLine, DesktopAction, FsAction, NoteAction, SystemAction};
@@ -453,6 +455,7 @@ fn describe_open_path_shows_the_path_and_warns_only_when_it_runs_or_installs() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn describe_open_path_of_a_link_shows_its_real_destination_in_the_daemon_part() {
     let tmp = tempfile::TempDir::new().expect("TempDir");
@@ -491,11 +494,13 @@ fn the_runs_warning_is_not_added_to_other_actions_with_execute_or_install() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Una escritura ya preparada sobre un archivo real de un `TempDir`.
 fn prepared_write(original: Option<&str>, new: &str) -> (tempfile::TempDir, PathBuf, Action) {
     prepared_write_with(original, new, |_| {})
 }
 
+#[cfg(target_os = "linux")]
 /// Como [`prepared_write`], con `setup` sobre el original antes de preparar.
 fn prepared_write_with(
     original: Option<&str>,
@@ -514,6 +519,7 @@ fn prepared_write_with(
     (dir, path, action)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn describe_fs_write_shows_path_changes_and_the_diff_line_by_line() {
     let (_dir, path, write) = prepared_write(Some("a\nb\nc\n"), "a\nB\nc\n");
@@ -527,6 +533,7 @@ fn describe_fs_write_shows_path_changes_and_the_diff_line_by_line() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn describe_fs_write_of_a_new_file_is_all_additions() {
     let (_dir, _path, write) = prepared_write(None, "x\ny\n");
@@ -542,6 +549,7 @@ fn describe_fs_write_without_a_plan_fails_closed() {
     assert!(describe(&write, &Risk::Confirm(Reason::WriteFile), "x").is_err());
 }
 
+#[cfg(target_os = "linux")]
 // TD M1 y SEC M1: el diff de una escritura no se enseña como el de otra.
 #[test]
 fn describe_fs_write_with_the_plan_of_another_write_fails_closed() {
@@ -566,6 +574,7 @@ fn describe_fs_write_with_the_plan_of_another_write_fails_closed() {
     );
 }
 
+#[cfg(target_os = "linux")]
 // SEC B1, R B3 y SF B7: lo que el usuario debe saber antes de sustituir el original.
 #[test]
 fn describe_fs_write_warns_of_a_read_only_original_and_of_hard_links() {
@@ -600,6 +609,7 @@ fn describe_fs_write_warns_of_a_read_only_original_and_of_hard_links() {
     assert!(!lines.iter().any(|l| l == read_only), "{lines:?}");
 }
 
+#[cfg(target_os = "linux")]
 // M7d-2b P3: el archivo nuevo no hereda ACL ni xattr; la ventana lo avisa.
 #[test]
 fn describe_fs_write_warns_of_acl_or_xattr_in_the_original() {
@@ -639,6 +649,7 @@ fn describe_fs_write_warns_of_acl_or_xattr_in_the_original() {
     assert!(lines.iter().any(|l| l == warn), "{lines:?}");
 }
 
+#[cfg(target_os = "linux")]
 // PT M: cada línea del diff pasa por `shown`: el bidi, el control y el `\r` quedan a la vista.
 #[test]
 fn describe_fs_write_neutralizes_bidi_controls_and_cr_in_the_diff() {
@@ -663,6 +674,7 @@ fn describe_fs_write_neutralizes_bidi_controls_and_cr_in_the_diff() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn describe_fs_write_with_a_diff_that_does_not_fit_is_too_long() {
     let big: String = (0..2000).map(|n| format!("línea {n}\n")).collect();
@@ -827,6 +839,7 @@ fn describe_takes_the_kind_from_the_risk_and_refuses_allow_and_deny() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn path_with_odd_spaces_parses_and_is_shown_escaped() {
     let env = env_at("/home/prueba", 4242);
@@ -985,12 +998,15 @@ fn an_about_user_note_warns_that_it_is_read_in_every_future_session() {
 // `CLOCK_BOOTTIME` y no la hora Unix: no salta hacia atrás con NTP (M3 de SF). Tras un re-exec el
 // contador de `new()` volvería a 1 y una ventana vieja podría contestar una aprobación nueva.
 
+#[cfg(target_os = "linux")]
 const MAX_SAFE: u64 = 1 << 53;
 
+#[cfg(target_os = "linux")]
 fn boot_now() -> u64 {
     boot_ms(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn boot_ms_converts_seconds_and_nanoseconds_to_milliseconds() {
     let ts = |tv_sec, tv_nsec| rustix::time::Timespec { tv_sec, tv_nsec };
@@ -1003,6 +1019,7 @@ fn boot_ms_converts_seconds_and_nanoseconds_to_milliseconds() {
     assert_eq!(boot_ms(ts(-5, 0)), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn from_clock_starts_at_the_boot_milliseconds_and_stays_below_2_pow_53() {
     let before = boot_now();
@@ -1017,6 +1034,7 @@ async fn from_clock_starts_at_the_boot_milliseconds_and_stays_below_2_pow_53() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn ids_from_the_clock_always_grow() {
     let approvals = Approvals::from_clock();
@@ -1032,6 +1050,7 @@ async fn ids_from_the_clock_always_grow() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn an_id_from_a_previous_run_cannot_answer_a_new_approval() {
     // La ventana de antes del re-exec recuerda la id 1; la nueva ya parte del reloj de arranque.

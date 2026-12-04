@@ -16,7 +16,9 @@ use crate::exec::{CommandRunner, Executor};
 use crate::policy::Denied;
 use crate::policy::approval::{ApprovalId, Approvals, Decision};
 use crate::policy::caller::SudoSlot;
-use crate::policy::risk::{Reason, Recent, Risk};
+#[cfg(target_os = "linux")]
+use crate::policy::risk::Recent;
+use crate::policy::risk::{Reason, Risk};
 use crate::providers::Router;
 use crate::tools::{self, UNKNOWN_TOOL};
 
@@ -285,9 +287,11 @@ fn the_log_summary_of_a_mail_names_recipients_and_subject_but_never_the_body() {
 
 // ---------- F6-SECa (CC-12.4): el turno copia lo reciente del ejecutor ----------
 
+#[cfg(target_os = "linux")]
 /// Todo sale con código 0: un `lock` «funciona» sin lanzar nada.
 struct OkRunner;
 
+#[cfg(target_os = "linux")]
 impl CommandRunner for OkRunner {
     async fn run(&self, _spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
         CmdOutput {
@@ -304,6 +308,7 @@ impl CommandRunner for OkRunner {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn policy_env_copies_what_the_executor_ran_recently() {
     use std::os::unix::fs::PermissionsExt;
@@ -469,6 +474,7 @@ mod mood_table {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// MC-03 (RF-08.3): la fila del registro de `drive` lleva la ruta, el id o la consulta, y nunca el
 /// contenido del archivo ni lo que `fs::prepare` calculó (el plan es privado).
 #[test]
@@ -1621,4 +1627,29 @@ mod apps_off_prompt {
             );
         }
     }
+}
+
+/// RF-05 en Windows: Claude Code todavía no existe y la puerta lo para antes de clasificar, preguntar
+/// o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara a ejecutarse).
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
+    let (gated, view) = gate_tool(
+        Executor::new(NoRunner),
+        "claude_code",
+        json!({ "action": "list_sessions", "folder": "~/proyecto" }),
+        false,
+        None,
+        false,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(view.is_none(), "no debía preguntar al usuario");
+    let Gate::Stop(out, entry) = gated else {
+        panic!("la puerta debía parar la acción");
+    };
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(out.is_error());
+    assert!(out.content.contains("no se ejecutó"), "{}", out.content);
+    assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
 }

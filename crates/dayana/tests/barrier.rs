@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! MB-02b (ADR-43b, R-96): la barrera Landlock con `RealRunner` de verdad, sobre un `home`
 //! temporal. Es la barrera sola, sin la política de texto: el `CmdSpec` es el de `run_command`

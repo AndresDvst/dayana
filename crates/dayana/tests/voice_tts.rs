@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F3-U05: `sentences`, `pw_play` y `PiperSpeaker` con un piper y un `pw-play` falsos en `sh`

@@ -2,7 +2,7 @@
 //! (archivo normal, tamaño y `(dev, ino)`, MC-03) antes de pedir aprobación.
 
 use super::guard::*;
-use super::{Ctx, MAX_UPLOAD, NOT_TEXT, REOPEN, Seal, WRITE_CAP};
+use super::{Ctx, MAX_UPLOAD, NOT_TEXT, PrepareError, REOPEN, Seal, WRITE_CAP};
 use crate::exec::ToolOutput;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
@@ -20,20 +20,6 @@ use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
-
-/// Por qué no se pudo preparar una acción; `gate` lo lleva a la fila de `actions`.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PrepareError {
-    /// Ruta prohibida, o la real no es la pedida: fila de denegación.
-    #[error("no permitido: {0}")]
-    Forbidden(&'static str),
-    /// Así no se escribe (un enlace, un binario, sin cambios…): `no_ejecutada`.
-    #[error("{0}")]
-    Refused(String),
-    /// Falló el disco al abrir, leer o comprobar: `error`.
-    #[error("{0}")]
-    Failed(String),
-}
 
 /// Prepara una acción antes de pedir aprobación: en `Write`, lee el original y calcula el diff
 /// (F2-U10); en la subida de `drive`, sella el archivo (MC-03). Las demás pasan tal cual. Todo

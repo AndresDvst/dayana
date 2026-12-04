@@ -10,11 +10,36 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::approval::{ApprovalId, Approvals, ApprovedBy};
+#[cfg(target_os = "linux")]
 use crate::reaper::{Own, spawn_own};
+#[cfg(windows)]
+use no_window::{Own, spawn_own};
 
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::policy_caller::{classify_pid, is_gnome_shell};
 
+/// En Windows todavía no hay ventana `sudo`: lanzar siempre falla, sin crear ningún proceso, así que
+/// no hay aprobación posible y se deniega (RF-05). `Own` no tiene valores: ninguna ventana existe.
+#[cfg(windows)]
+mod no_window {
+    use std::io;
+
+    #[derive(Debug)]
+    pub(crate) enum Own {}
+
+    pub(crate) fn spawn_own<C>(
+        _spawn: impl FnOnce() -> io::Result<C>,
+        _pid: impl FnOnce(&C) -> Option<u32>,
+    ) -> io::Result<(C, Own)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "la ventana de aprobación aún no está disponible en Windows",
+        ))
+    }
+}
+
+// shortcut: sin llamador en Windows hasta que el servidor de la tubería clasifique a sus clientes; quitar el `allow` entonces.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) const GNOME_SHELL: &str = "/usr/bin/gnome-shell";
 
 /// Lo único que hereda la ventana `sudo` del entorno del demonio (ADR-17): lo justo para abrir una
@@ -32,6 +57,8 @@ const UI_ENV: [&str; 6] = [
 const WATCH_TICK: Duration = Duration::from_millis(100);
 
 /// Ejecutable del emisor según `readlink /proc/<pid>/exe`.
+// shortcut: sin llamador en Windows hasta que el servidor de la tubería clasifique a sus clientes; quitar el `allow` entonces.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallerExe {
     Path(PathBuf),
@@ -40,6 +67,8 @@ pub(crate) enum CallerExe {
 }
 
 /// Lo que se sabe del emisor, ya leído de `/proc`.
+// shortcut: sin llamador en Windows hasta que el servidor de la tubería clasifique a sus clientes; quitar el `allow` entonces.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallerInfo {
     pub(crate) pid: u32,
@@ -432,12 +461,16 @@ pub enum Method {
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
+// shortcut: sin llamador en Windows hasta que el servidor de la tubería clasifique a sus clientes; quitar el `allow` entonces.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn ui_path(ctx: &DaemonContext) -> Option<PathBuf> {
     ctx.exe.parent().map(|dir| dir.join("dayana-ui"))
 }
 
 /// Clasifica al emisor. Pura: sin E/S. `shell_pid` es el dueño verificado de `org.gnome.Shell`
 /// (`dbus::shell_owner`); sin él nadie es `Island` ni `Window`.
+// shortcut: sin llamador en Windows hasta que el servidor de la tubería clasifique a sus clientes; quitar el `allow` entonces.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn classify(
     caller: &CallerInfo,
     ctx: &DaemonContext,
@@ -600,8 +633,11 @@ pub(crate) mod tests {
     // hijo a nadie.
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::policy::approval::Decision;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
+    #[cfg(target_os = "linux")]
     use tokio_util::sync::CancellationToken;
 
     pub(crate) const DAEMON_PID: u32 = 1000;
@@ -622,16 +658,19 @@ pub(crate) mod tests {
         SudoRequest::for_tests(&["/usr/bin/apt-get", "update"], "actualizar", &[])
     }
 
+    #[cfg(target_os = "linux")]
     /// Un hijo real e inocuo que vive un par de segundos.
     fn sleeper() -> io::Result<Child> {
         Command::new("sleep").arg("2").spawn()
     }
 
+    #[cfg(target_os = "linux")]
     /// Un hijo real e inocuo que termina enseguida.
     fn quick() -> io::Result<Child> {
         Command::new("true").spawn()
     }
 
+    #[cfg(target_os = "linux")]
     /// Lanza la ventana de `id` con un hijo que vive y devuelve su PID real y su guard.
     pub(crate) fn launched(slot: &SudoSlot, id: ApprovalId) -> (u32, SudoWindowGuard) {
         let guard = match slot.launch(id, request(), sleeper) {
@@ -644,11 +683,13 @@ pub(crate) mod tests {
         (pid, guard)
     }
 
+    #[cfg(target_os = "linux")]
     /// ¿Sigue existiendo el proceso, aunque sea como zombi?
     fn exists(pid: u32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
+    #[cfg(target_os = "linux")]
     /// Espera (con plazo) a que se cumpla `cond`.
     async fn eventually(cond: impl Fn() -> bool) -> bool {
         for _ in 0..60 {
@@ -742,6 +783,7 @@ pub(crate) mod tests {
         assert_eq!(classify(&c, &ctx(), SHELL), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn la_ventana_sudo_registrada_no_es_window_ni_terminal() {
         let ctx = ctx();
@@ -765,6 +807,7 @@ pub(crate) mod tests {
         assert_eq!(classify(&c, &ctx(), SHELL), None);
     }
 
+    #[cfg(target_os = "linux")]
     /// Un `dayana-ui` hijo del demonio sin id registrado no se reconoce: `SetMuted` le da
     /// `AccessDenied`. Control: el mismo binario como hermano sí puede.
     #[test]
@@ -788,6 +831,7 @@ pub(crate) mod tests {
         assert_eq!(classify(&c, &ctx(), SHELL), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sudo_window_solo_con_el_pid_exacto_registrado() {
         let ctx = ctx();
@@ -801,6 +845,7 @@ pub(crate) mod tests {
         assert_eq!(classify(&otro, &ctx, SHELL), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn ejecutable_borrado_se_deniega_incluso_con_pid_registrado() {
         // Con el demonio entre los antecesores: sin la rama de Deleted daría SudoWindow(7).
@@ -811,6 +856,7 @@ pub(crate) mod tests {
         assert_eq!(classify(&c, &ctx, SHELL), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn pid_registrado_que_no_desciende_del_demonio_se_deniega() {
         let ctx = ctx();
@@ -821,6 +867,7 @@ pub(crate) mod tests {
 
     // ---- F2-U11: SudoSlot (ADR-17) ----
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn la_ranura_registra_el_pid_el_id_y_lo_que_muestra() {
         let slot = SudoSlot::new(Approvals::new());
@@ -833,6 +880,7 @@ pub(crate) mod tests {
         assert_eq!(slot.pid_of(id(8)), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn el_candado_esta_tomado_durante_el_spawn() {
         let slot = SudoSlot::new(Approvals::new());
@@ -849,6 +897,7 @@ pub(crate) mod tests {
         assert!(held.get(), "el candado debía estar tomado durante el spawn");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn un_spawn_fallido_deja_la_ranura_vacia() {
         let slot = SudoSlot::new(Approvals::new());
@@ -860,6 +909,7 @@ pub(crate) mod tests {
         assert_eq!(slot.pid_of(id(7)), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn con_la_ranura_ocupada_no_se_lanza_otra_ventana() {
         let slot = SudoSlot::new(Approvals::new());
@@ -874,6 +924,7 @@ pub(crate) mod tests {
         assert_eq!(slot.request(id(7)), Some(request()), "la primera sigue");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn un_candado_envenenado_deniega_y_no_lanza_nada() {
         let slot = SudoSlot::new(Approvals::new());
@@ -902,6 +953,7 @@ pub(crate) mod tests {
         assert_eq!(classify(&gnome, &ctx, SHELL), Some(CallerClass::Island));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn si_el_hijo_muere_antes_de_contestar_es_rejected_y_la_ranura_queda_vacia() {
         let approvals = Approvals::new();
@@ -927,6 +979,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn la_ranura_se_vacia_cuando_el_hijo_termina_aunque_ya_se_aprobara() {
         let approvals = Approvals::new();
@@ -960,6 +1013,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn soltar_el_guard_mata_y_recoge_la_ventana_y_vacia_la_ranura() {
         // PT B9: ni proceso vivo ni zombi, y su PID deja de estar registrado.
@@ -974,6 +1028,7 @@ pub(crate) mod tests {
         let _next = launched(&slot, id(8));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn soltar_un_guard_viejo_no_cierra_la_ventana_de_otro_id() {
         let slot = SudoSlot::new(Approvals::new());
@@ -988,6 +1043,7 @@ pub(crate) mod tests {
         assert_eq!(slot.request(id(8)), Some(request()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn soltar_una_ventana_viva_la_mata_y_la_recoge() {
         let (child, own) = spawn_own(sleeper, |c: &Child| Some(c.id())).expect("sleep se lanza");
@@ -1003,6 +1059,7 @@ pub(crate) mod tests {
         assert!(!crate::reaper::is_own(pid), "y su pid sale del registro");
     }
 
+    #[cfg(target_os = "linux")]
     /// El texto de una aprobación `Sudo`, sacado de `describe`.
     fn sudo_text() -> super::super::approval::ApprovalText {
         use crate::policy::approval::describe;
@@ -1062,6 +1119,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn la_ventana_se_lanza_con_su_hermano_dayana_ui_y_el_id() {
         let l = sudo_window_launch(Path::new("/opt/dayana/bin/dayana"), id(5), lookup)
@@ -1070,6 +1128,7 @@ pub(crate) mod tests {
         assert_eq!(l.args, ["--sudo", "5"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn la_ventana_solo_hereda_las_seis_variables_permitidas() {
         let l = sudo_window_launch(Path::new("/opt/dayana/bin/dayana"), id(5), lookup)
@@ -1092,6 +1151,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn las_variables_que_faltan_se_omiten_sin_inventar_valores() {
         let only_home = |n: &str| (n == "HOME").then(|| OsString::from("/home/x"));
@@ -1106,6 +1166,7 @@ pub(crate) mod tests {
         assert_eq!(sudo_window_launch(Path::new(""), id(5), lookup), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn el_command_de_la_ventana_no_hereda_el_entorno_del_demonio() {
         // `/usr/bin/env` imprime lo que recibe: con `env_clear()` solo sale lo del `UiLaunch`.
@@ -1121,6 +1182,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn el_command_de_la_ventana_lleva_el_programa_y_los_argumentos() {
         let l = sudo_window_launch(Path::new("/opt/dayana/bin/dayana"), id(5), lookup)
@@ -1139,6 +1201,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn error_leyendo_proc_se_deniega() {
         // Un PID inexistente hace fallar la lectura de /proc.
@@ -1370,5 +1433,29 @@ pub(crate) mod tests {
         for class in all_classes() {
             assert_ne!(approver(class, id(7)), Some(ApprovedBy::Voice), "{class:?}");
         }
+    }
+
+    /// RF-05 en Windows: sin ventana de aprobación no hay aprobación posible; lanzar falla antes de
+    /// ejecutar el `spawn` y no deja nada en la ranura.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_does_not_launch_the_sudo_window_and_leaves_the_slot_empty() {
+        let slot = SudoSlot::new(Approvals::new());
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let result = slot.launch(id(1), request(), || {
+            spawned.store(true, Ordering::SeqCst);
+            Command::new("cmd").spawn()
+        });
+        assert!(
+            matches!(&result, Err(SudoLaunchError::Spawn(e)) if e.kind() == io::ErrorKind::Unsupported),
+            "{:?}",
+            result.as_ref().err()
+        );
+        assert!(
+            !spawned.load(Ordering::SeqCst),
+            "no debía lanzarse ningún proceso"
+        );
+        assert_eq!(slot.pid_of(id(1)), None);
+        assert!(slot.request(id(1)).is_none());
     }
 }

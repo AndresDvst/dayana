@@ -600,6 +600,7 @@ async fn api_reason(resp: &mut reqwest::Response) -> (Option<String>, bool) {
 pub(crate) struct TokenReply {
     pub(crate) access_token: Option<String>,
     pub(crate) expires_in: Option<u64>,
+    #[cfg(target_os = "linux")]
     pub(crate) refresh_token: Option<String>,
     /// Los permisos concedidos, separados por espacio.
     pub(crate) scope: Option<String>,

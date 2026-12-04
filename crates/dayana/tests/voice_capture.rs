@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F3-U02: hilo de audio con detector y modos, y `pw-record` (un hijo inocuo hace de él). Sin

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! Pruebas de seguridad de RF-05 (CC-03.3) con `Action` reales. Sin red. La tabla usa rutas que no
