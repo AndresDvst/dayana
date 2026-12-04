@@ -45,6 +45,9 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_SystemInformation",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
+    # CreateToolhelp32Snapshot, Thread32First y Thread32Next: los hilos del propio proceso
+    # (`protect_own_process`, W-07b).
+    "Win32_System_Diagnostics_ToolHelp",
     # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
     "Win32_UI_Input_KeyboardAndMouse",
     # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
