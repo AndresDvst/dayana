@@ -2,7 +2,7 @@
 
 English: [CLA.en.md](CLA.en.md)
 
-> **Aviso: se recomienda consulta legal antes de publicar.** Este texto es una adaptación y no ha sido revisado por un abogado.
+> **Aviso: se recomienda consulta legal antes de aceptar contribuciones externas.** Este texto es una adaptación y no ha sido revisado por un abogado.
 
 Plantilla de origen: [Apache Individual Contributor License Agreement (ICLA) v2.2](https://www.apache.org/licenses/icla.pdf), adaptada a Dayana. Este acuerdo no es de la Apache Software Foundation ni está avalado por ella.
 

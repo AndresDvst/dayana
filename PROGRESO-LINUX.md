@@ -4,7 +4,7 @@ Actualizado: 2026-12-04
 
 Orden de los sistemas: **Windows → Linux → macOS**. Enlaces: [General](PROGRESO-GENERAL.md) · [Windows](PROGRESO-WINDOWS.md) · [Linux](PROGRESO-LINUX.md) · [macOS](PROGRESO-MACOS.md) · [README](README.md)
 
-Linux (GNOME) está construido de la fase 0 a la 5 y a medias en la 6. Las pruebas reales en el PC (G3) están **en pausa** (#15) hasta que haya un equipo con Linux.
+Linux está construido en parte: GNOME en Wayland; otros escritorios, más adelante. En GNOME están hechas las fases 0 a 5; la 6 (instalador) está pendiente. Las pruebas reales en el PC (G3) están **en pausa** (#15) hasta que haya un equipo con Linux.
 
 ## Fases
 
@@ -43,7 +43,7 @@ KDE Plasma, Hyprland, XFCE y Cinnamon, **en paralelo**. Hoy todo es de GNOME. Or
 
 | Escritorio | Estado |
 |---|---|
-| GNOME | ✅ |
+| GNOME (Wayland) | 🔄 construido en parte: ver las fases |
 | KDE Plasma | ⬜ |
 | Hyprland | ⬜ |
 | XFCE | ⬜ |

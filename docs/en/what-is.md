@@ -15,7 +15,7 @@
 
 | Operating System | Status | Details |
 |------------------|--------|---------|
-| **Linux (GNOME 48, Wayland)** | **Working and installable from source** | Daemon, island (GJS extension), window, voice, providers, approvals, Meet, Calendar, alerts. |
+| **Linux (GNOME 48, Wayland)** | **Built in part: GNOME on Wayland; other desktops later** (KDE Plasma, Hyprland, XFCE and Cinnamon). Compiled from source | Daemon, island (GJS extension), window, voice, providers, approvals, Meet, Calendar, alerts. |
 | **Windows 11** | **In development (phase W)** | Shared core; Slint window, island, `run_command` with barrier, UAC, system tray and basic `install.ps1`, under construction. No public installer yet. |
 | **macOS** | **Planned** | After Windows and Linux. |
 
@@ -23,9 +23,9 @@
 
 ## Features and Status by OS
 
-The table covers Linux. Windows is under construction: the status of each unit is in [PROGRESO-WINDOWS.md](../../PROGRESO-WINDOWS.md) and the [work board](../planes/tablero.md) (both in Spanish).
+The table covers Linux, built in part: GNOME on Wayland; other desktops later. Windows is under construction: the status of each unit is in [PROGRESO-WINDOWS.md](../../PROGRESO-WINDOWS.md) and the [work board](../planes/tablero.md) (both in Spanish).
 
-| Feature (RF) | Linux | Notes |
+| Feature (RF) | Linux (GNOME) | Notes |
 |---|---|---|
 | **Voice** | | |
 | "Dayana" / "Dayana, are you there?" wake-word | ✅ | Custom detector (MFCC+DTW) |
@@ -69,7 +69,7 @@ The table covers Linux. Windows is under construction: the status of each unit i
 | Open existing sessions | ✅ | Lists the 10 most recent, with first message and age |
 | Resume previous session | ✅ | In a visible terminal |
 
-**Legend:** ✅ = implemented on Linux; testing on real hardware is only partly done (see [PROGRESO-LINUX.md](../../PROGRESO-LINUX.md), in Spanish).
+**Legend:** ✅ = implemented on Linux with GNOME on Wayland; testing on real hardware is only partly done (see [PROGRESO-LINUX.md](../../PROGRESO-LINUX.md), in Spanish).
 
 ---
 

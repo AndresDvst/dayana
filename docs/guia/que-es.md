@@ -15,7 +15,7 @@
 
 | Sistema operativo | Estado | Detalle |
 |------------------|--------|---------|
-| **Linux (GNOME 48, Wayland)** | **Funciona y se instala desde el código** | Demonio, isla (extensión GJS), ventana, voz, proveedores, aprobaciones, Meet, Calendar, avisos. |
+| **Linux (GNOME 48, Wayland)** | **Construido en parte: GNOME en Wayland; otros escritorios, más adelante** (KDE Plasma, Hyprland, XFCE y Cinnamon). Se compila desde el código | Demonio, isla (extensión GJS), ventana, voz, proveedores, aprobaciones, Meet, Calendar, avisos. |
 | **Windows 11** | **En desarrollo (fase W)** | Núcleo compartido; ventana con Slint, isla, `run_command` con barrera, UAC, bandeja e `install.ps1` básico, en construcción. Sin instalador público aún. |
 | **macOS** | **Planeado** | Después de Windows y Linux. |
 
@@ -23,9 +23,9 @@
 
 ## Funciones y estado por SO
 
-La tabla recoge Linux. Windows está en construcción: el estado de cada unidad está en [PROGRESO-WINDOWS.md](../../PROGRESO-WINDOWS.md) y en el [tablero](../planes/tablero.md).
+La tabla recoge Linux, construido en parte: GNOME en Wayland; otros escritorios, más adelante. Windows está en construcción: el estado de cada unidad está en [PROGRESO-WINDOWS.md](../../PROGRESO-WINDOWS.md) y en el [tablero](../planes/tablero.md).
 
-| Función (RF) | Linux | Notas |
+| Función (RF) | Linux (GNOME) | Notas |
 |---|---|---|
 | **Voz** | | |
 | Activación "Dayana" / "Dayana, ¿estás ahí?" | ✅ | Detector propio (MFCC+DTW) |
@@ -69,7 +69,7 @@ La tabla recoge Linux. Windows está en construcción: el estado de cada unidad 
 | Abrir sesiones existentes | ✅ | Lista las 10 más recientes, con su primer mensaje y su antigüedad |
 | Reanudar sesión anterior | ✅ | En terminal visible |
 
-**Leyenda:** ✅ = implementado en Linux; las pruebas en el equipo real están hechas solo en parte (ver [PROGRESO-LINUX.md](../../PROGRESO-LINUX.md)).
+**Leyenda:** ✅ = implementado en Linux con GNOME en Wayland; las pruebas en el equipo real están hechas solo en parte (ver [PROGRESO-LINUX.md](../../PROGRESO-LINUX.md)).
 
 ---
 

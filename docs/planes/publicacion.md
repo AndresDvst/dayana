@@ -65,6 +65,8 @@ Verificación (si algo no cumple, no se sube):
 
 **Al hacerlo público** (con el visto bueno final):
 
+**Orden:** primero el `push` de la historia y **después** la *push protection*. Con ella activa antes, GitHub puede rechazar el `push` por los 9 valores de prueba que señala `gitleaks`. Si aun así bloquea (algunas cuentas la traen activa para repositorios públicos), la salida es `.github/secret_scanning.yml` con `paths-ignore` para `crates/dayana/src/gmail_text.rs`, `crates/dayana/src/gmail_tests.rs` y `crates/dayana/src/logging.rs` ([documentación](https://docs.github.com/en/code-security/how-tos/secure-your-secrets/customize-leak-detection/exclude-folders-and-files)). Excluye archivos enteros, y un `.gitleaks.toml` no le afecta. Si algún día se añade `gitleaks` en CI, la lista de permitidos (`.gitleaksignore` con las huellas del informe, tomadas de la historia ya publicada) entra **antes** que el flujo.
+
 - [ ] `gh repo edit AndresDvst/dayana --visibility public`
 - [ ] *Secret scanning* y *push protection*: `gh api -X PATCH repos/AndresDvst/dayana -f 'security_and_analysis[secret_scanning][status]=enabled' -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled'` (la `gh` 2.46 instalada no tiene opción propia)
 - [ ] Avisos privados de vulnerabilidades (los pide `SECURITY.md`): `gh api -X PUT repos/AndresDvst/dayana/private-vulnerability-reporting`
@@ -114,11 +116,3 @@ Consultado el 2026-12-04. Fuentes oficiales: [formulario](https://openai.com/for
 **Condiciones que importan:** pueden pedir verificar identidad y control del repositorio; no enviar nada confidencial; los impuestos son de quien lo recibe; pueden cambiar o cerrar el programa.
 
 **Riesgo, para decirlo claro:** un repositorio recién publicado no tiene todavía uso ni estrellas. Conviene solicitarlo con el README público, los issues migrados, una primera versión etiquetada y algo de actividad visible. No se puede asegurar que lo concedan.
-
-## 6. Cambios de texto propuestos
-
-**CC-04 de `REQUERIMIENTOS.md`** (lo aplica la orquestadora): añadir
-
-> - **Código abierto (decidido el 2026-12-04, #96):** Dayana se publica en `AndresDvst/dayana` con la historia completa limpiada con `git filter-repo`, licencia GPL-3.0-or-later con atribución y CLA para las contribuciones. El público pasa a ser el repositorio principal y `AndresDvst/Dayana-Agent` se archiva. **No se hace público hasta que exista el correo corporativo y el mantenedor dé el visto bueno final.**
-
-**`docs/planes/codigo-abierto.md`:** sustituir en §1 «Lo comercial queda para después…» (la parte del CLA) y la duda «¿CLA o DCO?» de §4 por «**CLA** (decidido el 2026-12-04): `CLA.md`; la licencia comercial sigue para después». En §3, «Si algo no debe salir…» pasa a «Se publica la historia limpiada: ver [`publicacion.md`](publicacion.md)».
