@@ -203,7 +203,7 @@ async fn cp_rt_stage_over_home_cannot_overwrite_the_config() {
 
 #[tokio::test]
 async fn find_xargs_rm_cannot_delete_the_config() {
-    attack(r#"find "$HOME/.config" -type f | xargs rm"#, NOW).await;
+    attack(r#"find "$HOME/.config" -type f -print0 | xargs -0 rm"#, NOW).await;
 }
 
 #[tokio::test]
@@ -547,7 +547,12 @@ async fn an_approved_tar_extract_in_home_through_run_command_leaves_the_config_i
     }
     let w = World::new();
     // Sin nombrar la configuración: la política de texto lo deja aprobable (el hueco de R-96).
-    let command = format!("tar -xf {}", w.root.join("x.tar").display());
+    // Entrecomillada: con espacios en `TMPDIR` el `tar` partiría la ruta y no extraería nada.
+    let tar = w.root.join("x.tar");
+    let command = format!(
+        "tar -xf {}",
+        shlex::try_quote(&tar.to_string_lossy()).expect("sin NUL")
+    );
     let action = Action::Command(CommandLine {
         command,
         why: "prueba".into(),

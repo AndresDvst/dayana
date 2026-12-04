@@ -433,7 +433,12 @@ fn gnome_shell_and_mutter_ask_for_approval() {
     }
     // También dado por ruta absoluta: lanzar un `gnome-shell` propio no se salta la lista.
     for name in ["gnome-shell", "mutter"] {
-        let by_path = format!("{} --wayland", dir.path().join(name).display());
+        // Entrecomillada: `TMPDIR` puede llevar espacios.
+        let path = dir.path().join(name);
+        let by_path = format!(
+            "{} --wayland",
+            shlex::try_quote(&path.to_string_lossy()).expect("sin NUL")
+        );
         assert_eq!(risk(&by_path, &[]), unv, "{by_path}");
     }
 }
