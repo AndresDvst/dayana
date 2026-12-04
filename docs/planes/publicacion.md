@@ -12,6 +12,7 @@ Lista de comprobación. Se marca al ejecutar. **Nada de esto se hace sin el vist
 - [x] Atribución de `NOTICE`, `README*.md` y `codigo-abierto.md`: `AndresDvst/dayana` (decidido por Andrés).
 - [ ] El día de publicar, cambiar las demás URL `AndresDvst/Dayana-Agent` en `.github/ISSUE_TEMPLATE/config.yml`, `docs/en/install.md`, `docs/guia/instalar.md` y `docs/guia/problemas.md` (incluida la carpeta `cd Dayana-Agent`). Comprobación: `git grep -n "Dayana-Agent" -- NOTICE README*.md .github docs/guia docs/en` sale vacío.
 - [x] Los `#n` de la historia se quedan, con nota en `CONTRIBUTING*.md` (decidido por Andrés).
+- [ ] Limpiar los documentos internos que se publican (`docs/planes/tablero.md` y otros `docs/planes/*`): sin nombres de sesiones (E1-E5, orquestadora), VPS, PC ni rutas internas. Lo hace la orquestadora.
 
 ## 1. Repetir la limpieza de la historia
 
