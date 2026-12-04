@@ -15,7 +15,7 @@ El repositorio **sigue privado** (CC-04). Hacerlo público es otra decisión de 
   - Andrés quiere que se **reconozca** que el producto nace de Dayana. Eso es obligatorio por la atribución.
   - Se invita a hacer una **donación voluntaria**.
 - **Lo comercial queda para después** (Andrés, 2026-12-03): la licencia comercial aparte y si se pide CLA o DCO se deciden más adelante, **siempre antes de aceptar la primera contribución de fuera**. Sin CLA, el código de otros no se puede volver a licenciar.
-- **CLAUDE.md se divide en dos:**
+- **CLAUDE.md se divide en dos** (hecho en el #20, 2026-12-04):
   - **Uno público**, con las reglas para cualquier colaborador: normas de código, puertas, seguridad y commits.
   - **Uno privado fuera del repositorio**, que Claude también carga, con lo de Andrés: el rol de orquestador, la VPS, opencode, las sesiones y el `push` directo.
 - **Idioma: bilingüe en la entrada.**
@@ -54,7 +54,9 @@ El CLA o DCO se añade cuando se decida lo comercial.
   - la IP de Tailscale en 2 archivos;
   - `/home/<usuario>` en 8;
   - direcciones `@gmail.com` en 7, por revisar si son de Andrés o de pruebas;
-  - sesiones de opencode en 72.
+  - ids de sesiones de opencode en las bitácoras y los planes (el «72» de antes contaba palabras como `uses_`).
+
+  Todo esto está en el #21.
   
   Además hay que buscar secretos con una herramienta como `gitleaks`, cuya instalación necesita aprobación.
 - **Si algo no debe salir**, se publica desde un historial limpio. Lo decide Andrés.
