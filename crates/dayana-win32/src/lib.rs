@@ -15,34 +15,46 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::Duration;
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_TIMEOUT,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
     CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    ACL, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TOKEN_USER, TokenLogonSid, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, GetFileType, GetFinalPathNameByHandleW,
-    OPEN_EXISTING, VOLUME_NAME_DOS,
+    OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-    WaitForSingleObject,
+    ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
@@ -107,6 +119,17 @@ fn owned_handle(raw: HANDLE) -> io::Result<OwnedHandle> {
     // SAFETY: `raw` es un handle válido recién abierto (no es nulo ni `INVALID_HANDLE_VALUE`) y nadie
     // más es su dueño: `OwnedHandle` lo cierra una sola vez.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Igual que `owned_handle` pero sin error: un handle nulo o inválido es `None`. Para handles que ya
+/// devolvió una llamada con éxito, donde `GetLastError` no dice nada.
+fn adopt_handle(raw: HANDLE) -> Option<OwnedHandle> {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `raw` no es nulo ni `INVALID_HANDLE_VALUE`, lo devolvió una API de creación con éxito y
+    // nadie más es su dueño: `OwnedHandle` lo cierra una sola vez.
+    Some(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 /// Descripción de un búfer de entrada para DPAPI. DPAPI no escribe en él.
@@ -391,28 +414,32 @@ fn is_drive_root(s: &[u16]) -> bool {
             && *slash == u16::from(b'\\'))
 }
 
-/// SID del usuario del proceso, sacado de su token (`TokenUser`), nunca del entorno.
-pub fn current_user_sid() -> io::Result<String> {
+/// Abre el token del propio proceso con los accesos pedidos.
+fn open_own_token(access: u32) -> io::Result<OwnedHandle> {
     // SAFETY: `GetCurrentProcess` no tiene precondiciones; devuelve un pseudo-handle que no se cierra.
     let process = unsafe { GetCurrentProcess() };
     let mut raw: HANDLE = ptr::null_mut();
     // SAFETY: `process` es el pseudo-handle de este proceso y `raw` un puntero de salida válido.
-    let ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) };
+    let ok = unsafe { OpenProcessToken(process, access, &mut raw) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     if raw.is_null() {
         return Err(io::Error::other("OpenProcessToken dio un handle nulo"));
     }
-    let token = owned_handle(raw)?;
+    owned_handle(raw)
+}
 
+/// Lee una clase de `GetTokenInformation` en dos pasadas. El búfer es de `u64` para que quede alineado
+/// para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
+fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     // Primera pasada: sin búfer; debe fallar con ERROR_INSUFFICIENT_BUFFER y dar el tamaño.
     let mut needed = 0u32;
     // SAFETY: `token` es un handle abierto con TOKEN_QUERY; búfer nulo con tamaño 0 y `needed` válido.
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TokenUser,
+            class,
             ptr::null_mut(),
             0,
             &mut needed,
@@ -422,20 +449,17 @@ pub fn current_user_sid() -> io::Result<String> {
     let last = unsafe { GetLastError() };
     if ok != 0 || last != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
         return Err(io::Error::other(format!(
-            "GetTokenInformation(TokenUser) no dio el tamaño (código {last})"
+            "GetTokenInformation(clase {class}) no dio el tamaño (código {last})"
         )));
     }
-
-    // Búfer alineado para `TOKEN_USER`: se reserva en `u64`, que tiene su alineación o más.
-    const _: () = assert!(std::mem::align_of::<TOKEN_USER>() <= std::mem::align_of::<u64>());
     let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
     let mut buf = vec![0u64; words];
     let buf_len = to_u32(words * std::mem::size_of::<u64>())?;
-    // SAFETY: `buf` tiene `buf_len` bytes escribibles, alineados para `TOKEN_USER`, y vive durante la llamada.
+    // SAFETY: `buf` tiene `buf_len` bytes escribibles y alineados a 8, y vive durante la llamada.
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TokenUser,
+            class,
             buf.as_mut_ptr().cast(),
             buf_len,
             &mut needed,
@@ -444,13 +468,13 @@ pub fn current_user_sid() -> io::Result<String> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let user = buf.as_ptr().cast::<TOKEN_USER>();
-    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_USER` inicializado y alineado;
-    // `Sid` apunta dentro de `buf`, que sigue vivo hasta el final de la función.
-    let sid = unsafe { (*user).User.Sid };
+    Ok(buf)
+}
 
+/// SID en texto (`S-1-…`). `sid` debe ser un SID válido que viva durante la llamada.
+fn sid_to_string(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = ptr::null_mut();
-    // SAFETY: `sid` es un SID válido dentro de `buf`; `text` es un puntero de salida válido.
+    // SAFETY: `sid` es un SID válido (lo exige el contrato de esta función); `text` es de salida.
     let ok = unsafe { ConvertSidToStringSidW(sid, &mut text) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -466,6 +490,37 @@ pub fn current_user_sid() -> io::Result<String> {
     let wide = unsafe { read_wide_nul(text, MAX_SID_TEXT) }?;
     drop(mem);
     String::from_utf16(&wide).map_err(|_| io::Error::other("el SID en texto no es UTF-16 válido"))
+}
+
+/// SID del usuario del proceso, sacado de su token (`TokenUser`), nunca del entorno.
+pub fn current_user_sid() -> io::Result<String> {
+    let token = open_own_token(TOKEN_QUERY)?;
+    // `TOKEN_USER` pide como mucho la alineación de un `u64`, que es la del búfer.
+    const _: () = assert!(std::mem::align_of::<TOKEN_USER>() <= std::mem::align_of::<u64>());
+    let buf = token_info(&token, TokenUser)?;
+    let user = buf.as_ptr().cast::<TOKEN_USER>();
+    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_USER` inicializado y alineado;
+    // `Sid` apunta dentro de `buf`, que sigue vivo hasta el final de la función.
+    let sid = unsafe { (*user).User.Sid };
+    sid_to_string(sid)
+}
+
+/// SID de inicio de sesión del token (`TokenLogonSid`): sin él, el token restringido no vería su propia
+/// ventana de estación. Un token sin ninguno es un error (fallo cerrado).
+fn logon_sid(token: &OwnedHandle) -> io::Result<String> {
+    const _: () = assert!(std::mem::align_of::<TOKEN_GROUPS>() <= std::mem::align_of::<u64>());
+    let buf = token_info(token, TokenLogonSid)?;
+    let groups = buf.as_ptr().cast::<TOKEN_GROUPS>();
+    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_GROUPS` inicializado y alineado.
+    let count = unsafe { (*groups).GroupCount };
+    if count == 0 {
+        return Err(io::Error::other(
+            "el token no tiene SID de inicio de sesión",
+        ));
+    }
+    // SAFETY: `GroupCount >= 1`, así que el primer elemento existe dentro de `buf`, que sigue vivo.
+    let sid = unsafe { (*groups).Groups[0].Sid };
+    sid_to_string(sid)
 }
 
 /// Lee una cadena UTF-16 terminada en NUL, de `max` caracteres como mucho (si no, `Err`).
@@ -580,6 +635,98 @@ fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, PathBu
     Ok((File::from(handle), path))
 }
 
+/// Tope del SDDL de una DACL en UTF-16: una DACL normal cabe de sobra; si no cabe, `Err`.
+const MAX_SDDL_TEXT: usize = 32_768;
+
+/// DACL de un archivo o carpeta en SDDL (`D:P(D;;FA;;;…)…`), leída con `READ_CONTROL`. Sirve para
+/// comprobar en el PC que la DACL de `create_private_file` quedó como se pidió (W-03, W-07s).
+///
+/// Valida la ruta como `final_path` (`InvalidInput` si no es absoluta, lleva prefijo `\\?\`, flujos
+/// o nombres reservados) y falla si no se puede abrir o leer; nunca devuelve un texto vacío.
+/// Si el archivo se creó con `create_private_file`, hay que soltar antes su `File` (se abrió sin
+/// compartir).
+///
+/// Sigue enlaces simbólicos y uniones (abre sin `FILE_FLAG_OPEN_REPARSE_POINT`): solo sirve para
+/// leer o comprobar una DACL, nunca como control de acceso.
+pub fn file_dacl_sddl(path: &Path) -> io::Result<String> {
+    check_input_path(path)?;
+    let wide = to_wide(path.as_os_str())?;
+    // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni plantilla.
+    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas; el acceso es solo `READ_CONTROL`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    let file = owned_handle(raw)?;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
+    // no pedidos (dueño, grupo, SACL) son nulos.
+    let rc = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    // `sd` es nulo si falló, y `LocalMem` lo acepta.
+    let sd = LocalMem(sd);
+    if rc != 0 {
+        // `GetSecurityInfo` devuelve el código de error; no usa `GetLastError`.
+        return Err(with_api(
+            "GetSecurityInfo",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    if sd.0.is_null() {
+        return Err(io::Error::other(
+            "GetSecurityInfo no devolvió un descriptor de seguridad",
+        ));
+    }
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: `sd` es el descriptor que acaba de dar `GetSecurityInfo`; `text` es de salida y el
+    // tamaño de salida es opcional (nulo).
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd.0,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(with_api(
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+            io::Error::last_os_error(),
+        ));
+    }
+    let text_mem = LocalMem(text.cast());
+    if text.is_null() {
+        return Err(io::Error::other(
+            "la conversión de la DACL a SDDL dio un puntero nulo",
+        ));
+    }
+    // SAFETY: `text` no es nulo y es una cadena terminada en NUL recién devuelta por Win32; `text_mem`
+    // la libera después, al final de la función.
+    let wide = unsafe { read_wide_nul(text, MAX_SDDL_TEXT) }?;
+    drop(text_mem);
+    drop(sd);
+    String::from_utf16(&wide).map_err(|_| io::Error::other("el SDDL no es UTF-16 válido"))
+}
+
 /// PID del cliente de la tubería (error si no hay cliente).
 fn pipe_client_pid(server: &NamedPipeServer) -> io::Result<u32> {
     let mut pid = 0u32;
@@ -654,17 +801,452 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
     Ok((process, PathBuf::from(OsString::from_wide(&buf))))
 }
 
+// --- Barrera de `run_command` (W-07s, ADR-67): token restringido + job, con fallo cerrado ---
+
+/// Mismo tipo de error con el nombre de la API por delante, para diagnosticar en el PC. Conserva el
+/// `ErrorKind`; el código del SO queda en el texto (`(os error N)`), no en `raw_os_error`.
+// shortcut: el código del SO queda en el texto y en el ErrorKind, pero raw_os_error() da None; si W-07b necesita el código numérico, envolver el original como source
+fn with_api(api: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{api}: {err}"))
+}
+
+/// El último error de Win32 con el nombre de la API. Hay que llamarla justo después de la llamada.
+fn last_error(api: &str) -> io::Error {
+    with_api(api, io::Error::last_os_error())
+}
+
+/// `%SystemRoot%\System32\cmd.exe` por `GetSystemDirectoryW`: nunca `%COMSPEC%` ni el PATH. Fallo cerrado
+/// si la API falla, el búfer no basta o la ruta no es absoluta.
+pub fn system_cmd_exe() -> io::Result<PathBuf> {
+    // `MAX_PATH`: la carpeta del sistema nunca es más larga; si lo fuera, es un error y no se recorta.
+    let mut buf = [0u16; 260];
+    let cap = to_u32(buf.len())?;
+    // SAFETY: `buf` tiene `cap` elementos `u16` escribibles y vive durante la llamada.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), cap) };
+    if n == 0 {
+        return Err(last_error("GetSystemDirectoryW"));
+    }
+    if n >= cap {
+        return Err(io::Error::other(format!(
+            "GetSystemDirectoryW: la carpeta del sistema no cabe en {cap} caracteres (hacen falta {n})"
+        )));
+    }
+    let dir = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
+    if !dir.is_absolute() {
+        return Err(io::Error::other(format!(
+            "GetSystemDirectoryW devolvió una ruta no absoluta: {}",
+            dir.display()
+        )));
+    }
+    Ok(dir.join("cmd.exe"))
+}
+
+/// Everyone, BUILTIN\Users, Authenticated Users y RESTRICTED (ADR-67): con ellos pasan las ACL normales.
+const WELL_KNOWN_RESTRICTING_SIDS: [&str; 4] = ["S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-12"];
+
+/// Los 7 SID restrictivos del token: el usuario, el SID de inicio de sesión, los cuatro conocidos y el
+/// marcador, en ese orden. Una función pura para poder comprobar la lista sin Windows.
+fn restricting_sids(user: &str, logon: &str) -> [String; 7] {
+    let [a, b, c, d] = WELL_KNOWN_RESTRICTING_SIDS;
+    [user, logon, a, b, c, d, MARKER_SID].map(String::from)
+}
+
+/// Un argumento con las reglas de `CommandLineToArgvW` (UTF-16, sin NUL final): entre comillas si está
+/// vacío o lleva espacio o tabulador; cada `"` va con `\`, y las barras previas a una comilla (o al final
+/// de un argumento entrecomillado) se duplican. Frontera de seguridad: un argumento nunca puede
+/// convertirse en dos. Un NUL interior es `InvalidInput`.
+// shortcut: no aplica las reglas de `cmd.exe /c` (`%`, `^`, `&`, `|`); quien lance `cmd` las tiene que
+// tratar (W-07b).
+fn quote_arg(arg: &OsStr) -> io::Result<Vec<u16>> {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el argumento tiene un carácter NUL interior",
+        ));
+    }
+    let (quote, backslash) = (u16::from(b'"'), u16::from(b'\\'));
+    let needs_quotes = units.is_empty() || units.iter().any(|c| *c == u16::from(b' ') || *c == 9);
+    let mut out = Vec::with_capacity(units.len() + 2);
+    if needs_quotes {
+        out.push(quote);
+    }
+    let mut slashes = 0usize;
+    for c in units {
+        if c == backslash {
+            slashes += 1;
+            continue;
+        }
+        if c == quote {
+            // Las barras previas se duplican y la comilla se escapa.
+            out.extend(std::iter::repeat_n(backslash, slashes * 2 + 1));
+        } else {
+            out.extend(std::iter::repeat_n(backslash, slashes));
+        }
+        slashes = 0;
+        out.push(c);
+    }
+    if needs_quotes {
+        // Antes de la comilla de cierre las barras se duplican para no escaparla.
+        out.extend(std::iter::repeat_n(backslash, slashes * 2));
+        out.push(quote);
+    } else {
+        out.extend(std::iter::repeat_n(backslash, slashes));
+    }
+    Ok(out)
+}
+
+/// `"<exe>" arg1 arg2…` terminado en NUL, listo para `CreateProcessAsUserW`. El `exe` va entre comillas
+/// tal cual (no se escapa), así que uno con `"` o NUL es `InvalidInput`. Frontera de seguridad: `exe`
+/// tiene que ser absoluto y pasar `check_input_path`, y no puede ser `.bat` ni `.cmd` (sin distinguir
+/// mayúsculas): `cmd` reinterpreta los argumentos de un script («BatBadBut») y las reglas de
+/// `quote_arg` no bastan. Todo ello `InvalidInput`.
+// shortcut: no aplica las reglas de `cmd.exe /c` (`%`, `^`, `&`, `|`); quien lance `cmd` las tiene que
+// tratar (W-07b).
+fn build_command_line(exe: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
+    check_input_path(exe)?;
+    if exe
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "los scripts .bat y .cmd no se lanzan con la barrera",
+        ));
+    }
+    let quote = u16::from(b'"');
+    let exe_units: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    if exe_units.iter().any(|c| *c == 0 || *c == quote) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la ruta del ejecutable tiene un NUL o una comilla",
+        ));
+    }
+    let mut line = vec![quote];
+    line.extend(exe_units);
+    line.push(quote);
+    for arg in args {
+        line.push(u16::from(b' '));
+        line.extend(quote_arg(arg)?);
+    }
+    line.push(0);
+    Ok(line)
+}
+
+/// Cada paso de Win32 que toca `spawn_with`. La versión real llama a Win32; la de las pruebas es un doble
+/// que registra las llamadas y falla donde se le diga. Privado: las firmas públicas no lo exponen.
+trait BarrierSys {
+    type Token;
+    type Job;
+    type Proc;
+    /// `CreateRestrictedToken` con `DISABLE_MAX_PRIVILEGE` y `restricting_sids`.
+    fn restricted_token(&self) -> io::Result<Self::Token>;
+    /// Job con `KILL_ON_JOB_CLOSE` y sin `BREAKAWAY_OK`.
+    fn create_job(&self) -> io::Result<Self::Job>;
+    /// `CreateProcessAsUserW` con `CREATE_SUSPENDED`.
+    fn create_suspended(
+        &self,
+        token: &Self::Token,
+        exe: &Path,
+        cmdline: &mut [u16],
+    ) -> io::Result<Self::Proc>;
+    fn assign(&self, job: &Self::Job, process: &Self::Proc) -> io::Result<()>;
+    fn resume(&self, process: &Self::Proc) -> io::Result<()>;
+    /// `TerminateProcess` de un proceso suspendido que no se pudo dejar bajo el job.
+    fn terminate(&self, process: &Self::Proc) -> io::Result<()>;
+}
+
+/// Orden fijo: línea de órdenes → token → job → crear suspendido → asignar → reanudar. Si algo falla,
+/// no se ejecuta nada: el proceso suspendido se termina y no se reanuda nunca, y se devuelve `Err`.
+fn spawn_with<S: BarrierSys>(
+    sys: &S,
+    exe: &Path,
+    args: &[OsString],
+) -> io::Result<(S::Job, S::Proc)> {
+    // Los argumentos malos se rechazan antes de tocar nada.
+    let mut cmdline = build_command_line(exe, args)?;
+    let token = sys.restricted_token()?;
+    let job = sys.create_job()?;
+    let process = sys.create_suspended(&token, exe, &mut cmdline)?;
+    if let Err(err) = sys
+        .assign(&job, &process)
+        .and_then(|()| sys.resume(&process))
+    {
+        // Nunca se reanuda un proceso que no quedó bajo el job.
+        return Err(with_terminate(err, sys.terminate(&process)));
+    }
+    Ok((job, process))
+}
+
+/// `err` tal cual si el proceso suspendido se terminó; si no, el mismo `ErrorKind` con las dos causas.
+fn with_terminate(err: io::Error, terminated: io::Result<()>) -> io::Error {
+    match terminated {
+        Ok(()) => err,
+        Err(term) => io::Error::new(
+            err.kind(),
+            format!("{err}; además no se pudo terminar el proceso suspendido (terminate): {term}"),
+        ),
+    }
+}
+
+/// `TerminateProcess(process, 1)`.
+fn terminate_process(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `process` es un handle abierto con derechos de proceso completos (viene de `CreateProcess`).
+    let ok = unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+    if ok == 0 {
+        return Err(last_error("TerminateProcess"));
+    }
+    Ok(())
+}
+
+/// Implementación real de `BarrierSys` sobre Win32.
+struct RealSys;
+
+/// Proceso recién creado: su *handle* y el de su hilo principal (suspendido).
+struct RealProc {
+    process: OwnedHandle,
+    thread: OwnedHandle,
+}
+
+impl BarrierSys for RealSys {
+    type Token = OwnedHandle;
+    type Job = OwnedHandle;
+    type Proc = RealProc;
+
+    fn restricted_token(&self) -> io::Result<OwnedHandle> {
+        // Lo mínimo que pide `CreateRestrictedToken` sobre el token de origen.
+        let token = open_own_token(TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY)
+            .map_err(|e| with_api("OpenProcessToken", e))?;
+        let user = current_user_sid().map_err(|e| with_api("SID del usuario", e))?;
+        let logon = logon_sid(&token).map_err(|e| with_api("SID de inicio de sesión", e))?;
+        let texts = restricting_sids(&user, &logon);
+        // Los `LocalMem` y los `SID_AND_ATTRIBUTES` viven hasta después de `CreateRestrictedToken`.
+        let mut guards = Vec::with_capacity(texts.len());
+        let mut entries = Vec::with_capacity(texts.len());
+        for text in &texts {
+            let wide = to_wide(OsStr::new(text))?;
+            let mut sid: PSID = ptr::null_mut();
+            // SAFETY: `wide` termina en NUL y vive durante la llamada; `sid` es de salida.
+            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+            if ok == 0 {
+                return Err(last_error("ConvertStringSidToSidW"));
+            }
+            guards.push(LocalMem(sid));
+            if sid.is_null() {
+                return Err(io::Error::other("ConvertStringSidToSidW dio un SID nulo"));
+            }
+            entries.push(SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: 0,
+            });
+        }
+        let count = to_u32(entries.len())?;
+        let mut restricted: HANDLE = ptr::null_mut();
+        // SAFETY: `token` es un handle con DUPLICATE, QUERY y ASSIGN_PRIMARY; `entries` tiene `count`
+        // elementos con SID vivos (por `guards`) durante la llamada; el resto de listas son nulas con
+        // cuenta 0; `restricted` es de salida.
+        let ok = unsafe {
+            CreateRestrictedToken(
+                token.as_raw_handle(),
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                count,
+                entries.as_ptr(),
+                &mut restricted,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("CreateRestrictedToken"));
+        }
+        owned_handle(restricted).map_err(|e| with_api("CreateRestrictedToken", e))
+    }
+
+    fn create_job(&self) -> io::Result<OwnedHandle> {
+        // SAFETY: sin atributos de seguridad ni nombre (nulos, permitido); se comprueba el handle.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        let job = owned_handle(raw).map_err(|e| with_api("CreateJobObjectW", e))?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // Solo matar al cerrar: sin `BREAKAWAY_OK` ni `SILENT_BREAKAWAY_OK`, nada se escapa del job.
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())?;
+        // SAFETY: `job` es un handle de job abierto; `info` es una estructura inicializada de `size`
+        // bytes que vive durante la llamada.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&info).cast::<c_void>(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("SetInformationJobObject"));
+        }
+        Ok(job)
+    }
+
+    fn create_suspended(
+        &self,
+        token: &OwnedHandle,
+        exe: &Path,
+        cmdline: &mut [u16],
+    ) -> io::Result<RealProc> {
+        let exe_wide = to_wide(exe.as_os_str())?;
+        let startup = STARTUPINFOW {
+            cb: to_u32(std::mem::size_of::<STARTUPINFOW>())?,
+            ..STARTUPINFOW::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: `token` es un token primario abierto; `exe_wide` y `cmdline` terminan en NUL y viven
+        // durante la llamada (`cmdline` es escribible, como exige la API); sin atributos, entorno ni
+        // carpeta (nulos, hereda); `bInheritHandles` es FALSE: el hijo no hereda ningún handle;
+        // `startup` e `info` son válidos.
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                token.as_raw_handle(),
+                exe_wide.as_ptr(),
+                cmdline.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_SUSPENDED,
+                ptr::null(),
+                ptr::null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("CreateProcessAsUserW"));
+        }
+        // El proceso ya existe, suspendido: los dos handles se adoptan YA, para que no se pierdan. El
+        // hilo va primero porque, sin él, aún se puede terminar el proceso; al revés, no.
+        let thread = adopt_handle(info.hThread);
+        let process = adopt_handle(info.hProcess);
+        match (process, thread) {
+            (Some(process), Some(thread)) => Ok(RealProc { process, thread }),
+            (Some(process), None) => {
+                // Sin el hilo no se puede reanudar ni vigilar: no se deja un proceso suspendido suelto.
+                let err = io::Error::other("CreateProcessAsUserW no devolvió el handle del hilo");
+                Err(with_terminate(err, terminate_process(&process)))
+            }
+            // shortcut: sin handle de proceso no se puede terminar el suspendido; queda congelado y fuera
+            // de toda ejecución. No debería pasar si `CreateProcessAsUserW` tuvo éxito; mejorar abriéndolo
+            // por PID (`info.dwProcessId`) si alguna vez ocurre.
+            (None, _) => Err(io::Error::other(
+                "CreateProcessAsUserW no devolvió el handle del proceso; el proceso queda suspendido",
+            )),
+        }
+    }
+
+    fn assign(&self, job: &OwnedHandle, process: &RealProc) -> io::Result<()> {
+        // SAFETY: ambos son handles abiertos; el del proceso tiene `PROCESS_SET_QUOTA` y `TERMINATE`.
+        let ok = unsafe {
+            AssignProcessToJobObject(job.as_raw_handle(), process.process.as_raw_handle())
+        };
+        if ok == 0 {
+            return Err(last_error("AssignProcessToJobObject"));
+        }
+        Ok(())
+    }
+
+    fn resume(&self, process: &RealProc) -> io::Result<()> {
+        // SAFETY: `thread` es un handle de hilo abierto con `THREAD_SUSPEND_RESUME`.
+        let previous = unsafe { ResumeThread(process.thread.as_raw_handle()) };
+        if previous == u32::MAX {
+            return Err(last_error("ResumeThread"));
+        }
+        if previous != 1 {
+            // Un hilo recién creado suspendido tiene cuenta 1; otra cosa no es lo que esperábamos.
+            return Err(io::Error::other(format!(
+                "ResumeThread devolvió la cuenta de suspensión {previous}, no 1"
+            )));
+        }
+        Ok(())
+    }
+
+    fn terminate(&self, process: &RealProc) -> io::Result<()> {
+        terminate_process(&process.process)
+    }
+}
+
+/// Proceso hijo lanzado con la barrera. Es dueño de su *handle* y del *job*: al soltarlo se cierra el
+/// *job* y `KILL_ON_JOB_CLOSE` mata lo que siga vivo del árbol.
+#[derive(Debug)]
+#[must_use = "al soltar el RestrictedChild se mata el proceso y su árbol (KILL_ON_JOB_CLOSE)"]
+pub struct RestrictedChild {
+    // Los campos se sueltan en este orden: primero el proceso y después el job que lo mata.
+    process: OwnedHandle,
+    /// Solo se guarda para cerrarlo al soltar el hijo.
+    _job: OwnedHandle,
+}
+
+impl RestrictedChild {
+    /// Espera como mucho `timeout` a que el proceso termine y devuelve su código de salida.
+    ///
+    /// Bloquea el hilo que llama. Si pasa el tiempo, `Err(TimedOut)`: quien llama suelta el hijo y
+    /// `KILL_ON_JOB_CLOSE` lo mata a él y a su árbol. Se puede llamar varias veces, también tras
+    /// terminar: el código de salida no cambia. Un tiempo mayor que unos 49 días se recorta a eso.
+    pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
+        // `INFINITE` (u32::MAX) no se admite nunca: el límite máximo es el anterior.
+        let millis =
+            u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |m| m.min(INFINITE - 1));
+        // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`.
+        let waited = unsafe { WaitForSingleObject(self.process.as_raw_handle(), millis) };
+        if waited == WAIT_FAILED {
+            // Leído justo después de la llamada.
+            return Err(last_error("WaitForSingleObject"));
+        }
+        if waited == WAIT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("el proceso no terminó en {timeout:?}"),
+            ));
+        }
+        if waited != WAIT_OBJECT_0 {
+            return Err(io::Error::other(format!(
+                "WaitForSingleObject devolvió {waited:#x}"
+            )));
+        }
+        let mut code = 0u32;
+        // SAFETY: `process` es un handle abierto con `PROCESS_QUERY_LIMITED_INFORMATION`; `code` es de salida.
+        let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) };
+        if ok == 0 {
+            return Err(last_error("GetExitCodeProcess"));
+        }
+        Ok(code)
+    }
+}
+
+/// Lanza `exe` con la barrera de ADR-67 (token restringido de 7 SID dentro de un *job*), con fallo
+/// cerrado: ante cualquier error no se ejecuta nada y se devuelve `Err`. `exe` tiene que ser una ruta
+/// absoluta y no `.bat` ni `.cmd` (`InvalidInput`).
+// shortcut: de W-07b faltan el entorno mínimo (hoy el hijo hereda el del padre), la carpeta actual
+// (hereda la del padre), `HANDLE_LIST` (la consola y stdin del padre se heredan), el escritorio privado,
+// stdin cerrado y las reglas de `cmd` para `%`, `^`, `&` y `|`. Nada de esto sirve para `run_command`
+// sin W-07b; hoy solo lo usa la sonda `barrier_probe`.
+pub fn restricted_spawn(exe: &Path, args: &[OsString]) -> io::Result<RestrictedChild> {
+    let (job, proc) = spawn_with(&RealSys, exe, args)?;
+    Ok(RestrictedChild {
+        process: proc.process,
+        _job: job,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::ptr;
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW,
-        GetSecurityInfo, SE_FILE_OBJECT,
+    use windows_sys::Win32::Security::TokenRestrictedSids;
+    use windows_sys::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        QueryInformationJobObject,
     };
-    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
 
     /// Comprueba con Windows que el texto es un SID (única prueba con `unsafe`).
     fn is_valid_sid(sid: &str) -> bool {
@@ -678,50 +1260,6 @@ mod tests {
         // SAFETY: `out` lo reservó `ConvertStringSidToSidW` y hay que liberarlo con `LocalFree`.
         unsafe { LocalFree(out) };
         true
-    }
-
-    /// Lee la DACL de un archivo y la devuelve en SDDL (`LocalMem` libera el descriptor y el texto).
-    fn dacl_sddl(file: &File) -> io::Result<String> {
-        let mut dacl: *mut ACL = ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `file` es un handle abierto con READ_CONTROL; los punteros de salida son válidos y
-        // los no pedidos (dueño, grupo, SACL) son nulos.
-        let rc = unsafe {
-            GetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut dacl,
-                ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        let _sd_guard = LocalMem(sd);
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let mut text: *mut u16 = ptr::null_mut();
-        // SAFETY: `sd` es el descriptor que acaba de dar `GetSecurityInfo`; `text` es de salida y el
-        // tamaño de salida es opcional (nulo).
-        let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _text_guard = LocalMem(text.cast());
-        assert!(!text.is_null());
-        // SAFETY: `text` no es nulo y es una cadena terminada en NUL recién devuelta por Win32.
-        let wide = unsafe { read_wide_nul(text, 4096) }?;
-        String::from_utf16(&wide).map_err(io::Error::other)
     }
 
     // --- frontera: NUL interior y longitudes ---
@@ -975,8 +1513,9 @@ mod tests {
     #[ignore = "Wine 10 no guarda la DACL del archivo: al leerla devuelve una sintetizada, `D:(A;;FA;;;SY)(A;;FA;;;S-1-5-21-0-0-0-1000)`, sin `P` ni la denegación; se comprueba en el PC (W-07s)"]
     fn created_file_dacl_is_protected_and_denies_marker_with_fa() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (file, _path) = create_private_file(dir.path()).expect("create");
-        let sddl = dacl_sddl(&file).expect("leer la DACL");
+        let (file, path) = create_private_file(dir.path()).expect("create");
+        drop(file); // se abrió sin compartir: hay que soltarlo antes de leer la DACL por ruta
+        let sddl = file_dacl_sddl(&path).expect("leer la DACL");
         assert!(sddl.starts_with("D:P"), "DACL no protegida: {sddl}");
         // `FA` es 0x1F01FF; `GA` (0x10000000) no debe aparecer en ninguna ACE.
         let first = format!("(D;;FA;;;{MARKER_SID})");
@@ -1030,6 +1569,533 @@ mod tests {
             exe.to_string_lossy()
                 .eq_ignore_ascii_case(&me.to_string_lossy()),
             "{exe:?} != {me:?}"
+        );
+    }
+
+    // --- barrera (W-07s) ---
+
+    use std::cell::RefCell;
+
+    const USER_SID: &str = "S-1-5-21-1-2-3-1001";
+    const LOGON_SID: &str = "S-1-5-5-0-123456";
+
+    #[test]
+    fn restricting_sids_are_exactly_the_seven() {
+        let sids = restricting_sids(USER_SID, LOGON_SID);
+        assert_eq!(
+            sids,
+            [
+                USER_SID,
+                LOGON_SID,
+                "S-1-1-0",
+                "S-1-5-32-545",
+                "S-1-5-11",
+                "S-1-5-12",
+                MARKER_SID,
+            ]
+        );
+        let unique: std::collections::HashSet<&String> = sids.iter().collect();
+        assert_eq!(unique.len(), 7, "hay SID repetidos: {sids:?}");
+        assert!(sids.iter().any(|s| s == MARKER_SID));
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn quoted(s: &str) -> String {
+        let out = quote_arg(OsStr::new(s)).expect("quote_arg");
+        String::from_utf16(&out).expect("utf16")
+    }
+
+    #[test]
+    fn quote_arg_known_cases() {
+        assert_eq!(quoted(""), r#""""#);
+        assert_eq!(quoted("abc"), "abc");
+        assert_eq!(quoted("a b"), r#""a b""#);
+        assert_eq!(quoted("a\tb"), "\"a\tb\"");
+        assert_eq!(quoted(r#"a"b"#), r#"a\"b"#);
+        // Barras que no preceden a una comilla ni al final entrecomillado se dejan.
+        assert_eq!(quoted(r"C:\dir\file"), r"C:\dir\file");
+        assert_eq!(quoted(r"C:\dir\"), r"C:\dir\");
+        // Con espacio, la barra final se duplica para no escapar la comilla de cierre.
+        assert_eq!(quoted(r"C:\my dir\"), r#""C:\my dir\\""#);
+        // `\\"` son dos barras y una comilla: 2*2 barras + una más para escapar la comilla.
+        assert_eq!(quoted(r#"a\\"b"#), r#"a\\\\\"b"#);
+    }
+
+    #[test]
+    fn quote_arg_rejects_interior_nul() {
+        let err = quote_arg(OsStr::new("a\0b")).expect_err("NUL interior");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Lo que Windows entiende de una línea de órdenes, con `CommandLineToArgvW`.
+    fn parse_command_line(line: &[u16]) -> Vec<String> {
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let mut nul_terminated = line.to_vec();
+        nul_terminated.push(0);
+        let mut argc = 0i32;
+        // SAFETY: `nul_terminated` termina en NUL y vive durante la llamada; `argc` es de salida.
+        let argv = unsafe { CommandLineToArgvW(nul_terminated.as_ptr(), &mut argc) };
+        assert!(!argv.is_null(), "CommandLineToArgvW falló");
+        let guard = LocalMem(argv.cast());
+        let mut out = Vec::new();
+        for i in 0..usize::try_from(argc).expect("argc") {
+            let slot = argv.wrapping_add(i);
+            // SAFETY: `argv` tiene `argc` punteros válidos (`i < argc`) y `guard` los mantiene vivos.
+            let p = unsafe { *slot };
+            // SAFETY: cada elemento es una cadena terminada en NUL que reservó Windows.
+            let w = unsafe { read_wide_nul(p, 4096) }.expect("argumento");
+            out.push(String::from_utf16(&w).expect("utf16"));
+        }
+        drop(guard);
+        out
+    }
+
+    #[test]
+    fn built_command_line_round_trips_through_commandlinetoargv() {
+        let hard = [
+            "",
+            "a b",
+            "a\tb",
+            r#"a"b"#,
+            r"C:\dir\",
+            r"C:\my dir\",
+            r#"a\\"b"#,
+            r#"\"#,
+            r#"x\"y z"#,
+            r#""""#,
+            "ñandú 😀",
+            "a&b|c>d",
+        ];
+        let args: Vec<OsString> = hard.iter().map(OsString::from).collect();
+        let line =
+            build_command_line(Path::new(r"C:\Program Files\app.exe"), &args).expect("línea");
+        assert_eq!(line.last(), Some(&0), "debe terminar en NUL");
+        assert_eq!(line.iter().filter(|c| **c == 0).count(), 1, "un solo NUL");
+        let parsed = parse_command_line(&line[..line.len() - 1]);
+        let mut expected = vec![r"C:\Program Files\app.exe".to_string()];
+        expected.extend(hard.iter().map(|s| s.to_string()));
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn build_command_line_quotes_exe_and_joins_args() {
+        let line = build_command_line(
+            Path::new(r"C:\Program Files\x.exe"),
+            &[OsString::from("a b"), OsString::from("")],
+        )
+        .expect("línea");
+        let mut expected = wide(r#""C:\Program Files\x.exe" "a b" """#);
+        expected.push(0);
+        assert_eq!(line, expected);
+    }
+
+    #[test]
+    fn build_command_line_rejects_nul_and_quote_in_exe_and_nul_in_args() {
+        for (exe, arg) in [
+            (r#"C:\a"b.exe"#, "x"),
+            ("C:\\a\0b.exe", "x"),
+            (r"C:\a.exe", "x\0y"),
+        ] {
+            let err = build_command_line(Path::new(exe), &[OsString::from(arg)])
+                .expect_err("debe rechazarse");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{exe:?} {arg:?}");
+        }
+    }
+
+    #[test]
+    fn build_command_line_rejects_relative_exe_and_batch_scripts() {
+        for exe in [
+            "cmd.exe",
+            r"sub\app.exe",
+            r"\app.exe",
+            r"C:app.exe",
+            r"C:\x\run.bat",
+            r"C:\x\run.cmd",
+            r"C:\x\RUN.BAT",
+            r"C:\x\Run.CmD",
+            // Win32 quita los puntos y espacios finales: seguiría siendo un script.
+            r"C:\x\run.bat.",
+            r"C:\x\run.cmd ",
+        ] {
+            let err = build_command_line(Path::new(exe), &[]).expect_err(exe);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{exe}");
+        }
+        // Un `.bat` en una carpeta o dentro del nombre no es un script.
+        for exe in [r"C:\x.bat\app.exe", r"C:\x\app.bat.exe", r"C:\x\cmd.exe"] {
+            build_command_line(Path::new(exe), &[]).expect(exe);
+        }
+    }
+
+    /// Todas las cadenas del alfabeto `{a, espacio, \, "}` de longitud 0 a 5, como un argumento
+    /// seguido de otro (`x`): Windows tiene que entender exactamente los mismos argumentos.
+    #[test]
+    fn quoting_round_trips_every_short_string_over_the_hard_alphabet() {
+        const ALPHABET: [char; 4] = ['a', ' ', '\\', '"'];
+        let exe = r"C:\Program Files\app.exe";
+        let mut count = 0usize;
+        for len in 0..=5u32 {
+            for n in 0..4usize.pow(len) {
+                let arg: String = (0..len)
+                    .map(|k| ALPHABET[(n / 4usize.pow(k)) % 4])
+                    .collect();
+                let line = build_command_line(
+                    Path::new(exe),
+                    &[OsString::from(&arg), OsString::from("x")],
+                )
+                .expect("línea");
+                let parsed = parse_command_line(&line[..line.len() - 1]);
+                assert_eq!(parsed, [exe, arg.as_str(), "x"], "argumento {arg:?}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1 + 4 + 16 + 64 + 256 + 1024);
+    }
+
+    // Identificadores de los objetos del doble: así se ve QUÉ objeto recibe cada paso.
+    const TOKEN_ID: u32 = 11;
+    const JOB_ID: u32 = 22;
+    const PROC_ID: u32 = 33;
+
+    // Doble de prueba: registra las llamadas y falla en el paso que se le diga.
+    #[derive(Default)]
+    struct FakeSys {
+        fail_at: Option<&'static str>,
+        terminate_fails: bool,
+        log: RefCell<Vec<&'static str>>,
+        /// Qué objeto recibió cada paso (`create:token=11`…).
+        seen: RefCell<Vec<String>>,
+        cmdline: RefCell<Option<String>>,
+    }
+
+    impl FakeSys {
+        fn failing_at(step: &'static str) -> Self {
+            Self {
+                fail_at: Some(step),
+                ..Self::default()
+            }
+        }
+        fn step(&self, name: &'static str) -> io::Result<()> {
+            self.log.borrow_mut().push(name);
+            if self.fail_at == Some(name) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, name));
+            }
+            Ok(())
+        }
+        fn calls(&self) -> Vec<&'static str> {
+            self.log.borrow().clone()
+        }
+        fn saw(&self) -> Vec<String> {
+            self.seen.borrow().clone()
+        }
+    }
+
+    impl BarrierSys for FakeSys {
+        type Token = u32;
+        type Job = u32;
+        type Proc = u32;
+        fn restricted_token(&self) -> io::Result<u32> {
+            self.step("token")?;
+            Ok(TOKEN_ID)
+        }
+        fn create_job(&self) -> io::Result<u32> {
+            self.step("job")?;
+            Ok(JOB_ID)
+        }
+        fn create_suspended(
+            &self,
+            token: &u32,
+            _exe: &Path,
+            cmdline: &mut [u16],
+        ) -> io::Result<u32> {
+            *self.cmdline.borrow_mut() = Some(String::from_utf16_lossy(cmdline));
+            self.seen.borrow_mut().push(format!("create:token={token}"));
+            self.step("create")?;
+            Ok(PROC_ID)
+        }
+        fn assign(&self, job: &u32, process: &u32) -> io::Result<()> {
+            self.seen
+                .borrow_mut()
+                .push(format!("assign:job={job},proc={process}"));
+            self.step("assign")
+        }
+        fn resume(&self, process: &u32) -> io::Result<()> {
+            self.seen
+                .borrow_mut()
+                .push(format!("resume:proc={process}"));
+            self.step("resume")
+        }
+        fn terminate(&self, process: &u32) -> io::Result<()> {
+            self.log.borrow_mut().push("terminate");
+            self.seen
+                .borrow_mut()
+                .push(format!("terminate:proc={process}"));
+            if self.terminate_fails {
+                return Err(io::Error::other("terminate-boom"));
+            }
+            Ok(())
+        }
+    }
+
+    fn run(sys: &FakeSys) -> io::Result<(u32, u32)> {
+        spawn_with(sys, Path::new(r"C:\x\app.exe"), &[OsString::from("a b")])
+    }
+
+    #[test]
+    fn spawn_with_happy_path_runs_steps_in_order_with_the_built_command_line() {
+        let sys = FakeSys::default();
+        let (job, process) = run(&sys).expect("debe lanzar");
+        assert_eq!(sys.calls(), ["token", "job", "create", "assign", "resume"]);
+        let line = sys.cmdline.borrow().clone().expect("línea");
+        assert_eq!(line, "\"C:\\x\\app.exe\" \"a b\"\0");
+        // Cada paso recibe EL objeto creado, y `spawn_with` devuelve esos mismos.
+        assert_eq!(
+            sys.saw(),
+            ["create:token=11", "assign:job=22,proc=33", "resume:proc=33"]
+        );
+        assert_eq!((job, process), (JOB_ID, PROC_ID));
+    }
+
+    #[test]
+    fn spawn_with_token_failure_creates_nothing() {
+        let sys = FakeSys::failing_at("token");
+        let err = run(&sys).expect_err("debe fallar");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(sys.calls(), ["token"]);
+    }
+
+    #[test]
+    fn spawn_with_job_failure_creates_no_process() {
+        let sys = FakeSys::failing_at("job");
+        let err = run(&sys).expect_err("debe fallar");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(sys.calls(), ["token", "job"]);
+    }
+
+    #[test]
+    fn spawn_with_create_failure_never_resumes_or_terminates() {
+        let sys = FakeSys::failing_at("create");
+        let err = run(&sys).expect_err("debe fallar");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        // No hay proceso que terminar: no se creó.
+        assert_eq!(sys.calls(), ["token", "job", "create"]);
+    }
+
+    #[test]
+    fn spawn_with_assign_failure_terminates_and_never_resumes() {
+        let sys = FakeSys::failing_at("assign");
+        let err = run(&sys).expect_err("debe fallar");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            sys.calls(),
+            ["token", "job", "create", "assign", "terminate"]
+        );
+        // Se termina EL proceso creado.
+        assert_eq!(
+            sys.saw().last().map(String::as_str),
+            Some("terminate:proc=33")
+        );
+    }
+
+    #[test]
+    fn spawn_with_resume_failure_terminates_the_process() {
+        let sys = FakeSys::failing_at("resume");
+        let err = run(&sys).expect_err("debe fallar");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            sys.calls(),
+            ["token", "job", "create", "assign", "resume", "terminate"]
+        );
+    }
+
+    #[test]
+    fn spawn_with_terminate_failure_is_still_err_and_mentions_it() {
+        for (step, calls) in [
+            (
+                "assign",
+                vec!["token", "job", "create", "assign", "terminate"],
+            ),
+            (
+                "resume",
+                vec!["token", "job", "create", "assign", "resume", "terminate"],
+            ),
+        ] {
+            let sys = FakeSys {
+                terminate_fails: true,
+                ..FakeSys::failing_at(step)
+            };
+            let err = run(&sys).expect_err("debe fallar");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{step}");
+            let text = err.to_string();
+            assert!(text.contains("terminate-boom"), "{step}: {text}");
+            assert!(text.contains(step), "{step}: {text}");
+            assert_eq!(sys.calls(), calls, "{step}");
+        }
+    }
+
+    #[test]
+    fn spawn_with_rejects_bad_arguments_before_touching_anything() {
+        let sys = FakeSys::default();
+        let err = spawn_with(&sys, Path::new(r"C:\x\app.exe"), &[OsString::from("a\0b")])
+            .expect_err("NUL en un argumento");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            sys.calls().is_empty(),
+            "no debe tocar Win32: {:?}",
+            sys.calls()
+        );
+    }
+
+    #[test]
+    fn spawn_with_rejects_bad_exe_before_touching_anything() {
+        for exe in [
+            r#"C:\x\a"b.exe"#,
+            "C:\\x\\a\0b.exe",
+            "app.exe",
+            r"C:\x\run.bat",
+            r"C:\x\run.CMD",
+        ] {
+            let sys = FakeSys::default();
+            let err = spawn_with(&sys, Path::new(exe), &[]).expect_err(exe);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{exe:?}");
+            assert!(sys.calls().is_empty(), "{exe:?}: {:?}", sys.calls());
+        }
+    }
+
+    // --- lo real, leído de vuelta ---
+
+    /// Los SID de una clase de `TOKEN_GROUPS` (p. ej. `TokenRestrictedSids`), en texto.
+    fn token_group_sids(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Vec<String> {
+        let buf = token_info(token, class).expect("GetTokenInformation");
+        let groups = buf.as_ptr().cast::<TOKEN_GROUPS>();
+        // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_GROUPS` inicializado.
+        let count = unsafe { (*groups).GroupCount } as usize;
+        // SAFETY: solo se calcula la dirección del primer elemento de `Groups`, dentro de `buf`.
+        let first = unsafe { ptr::addr_of!((*groups).Groups) }.cast::<SID_AND_ATTRIBUTES>();
+        (0..count)
+            .map(|i| {
+                let slot = first.wrapping_add(i);
+                // SAFETY: Windows escribió `GroupCount` elementos seguidos dentro de `buf`, y `i < count`.
+                let entry = unsafe { ptr::read(slot) };
+                sid_to_string(entry.Sid).expect("SID en texto")
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "en Wine 10, `GetTokenInformation(TokenRestrictedSids)` falla con el código 1 (ERROR_INVALID_FUNCTION: clase no implementada); se comprueba en el PC (W-07s)"]
+    fn real_restricted_token_has_exactly_the_seven_restricting_sids() {
+        let token = RealSys.restricted_token().expect("token restringido");
+        let mut found = token_group_sids(&token, TokenRestrictedSids);
+        assert_eq!(found.len(), 7, "{found:?}");
+        assert!(found.iter().any(|s| s == MARKER_SID), "{found:?}");
+        let own = open_own_token(TOKEN_QUERY).expect("token propio");
+        let mut expected = restricting_sids(
+            &current_user_sid().expect("usuario"),
+            &logon_sid(&own).expect("inicio de sesión"),
+        )
+        .to_vec();
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    #[ignore = "en Wine 10, `QueryInformationJobObject` devuelve `LimitFlags` = 0 (Basic y Extended) aunque KILL_ON_JOB_CLOSE sí funciona (lo prueba `dropping_the_child_kills_the_child`); se comprueba en el PC (W-07s)"]
+    fn real_job_has_kill_on_close_and_no_breakaway() {
+        let job = RealSys.create_job().expect("job");
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let size =
+            to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).expect("u32");
+        // SAFETY: `job` es un handle de job con `JOB_OBJECT_QUERY`; `info` mide `size` bytes y vive
+        // durante la llamada; la longitud devuelta es opcional (nula).
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_mut(&mut info).cast::<c_void>(),
+                size,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "QueryInformationJobObject: {}",
+            io::Error::last_os_error()
+        );
+        let flags = info.BasicLimitInformation.LimitFlags;
+        assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0, "{flags:#x}");
+        let breakaway = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        assert_eq!(flags & breakaway, 0, "{flags:#x}");
+    }
+
+    /// `%SystemRoot%\System32\cmd.exe`.
+    fn cmd_exe() -> PathBuf {
+        system_cmd_exe().expect("system_cmd_exe")
+    }
+
+    #[test]
+    fn system_cmd_exe_is_absolute_and_exists() {
+        let cmd = cmd_exe();
+        assert!(cmd.is_absolute(), "{cmd:?}");
+        assert!(
+            cmd.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"))
+        );
+        assert!(cmd.is_file(), "{cmd:?}");
+    }
+
+    #[test]
+    fn restricted_spawn_runs_cmd_and_returns_its_exit_code() {
+        let args = ["/d", "/c", "exit 7"].map(OsString::from);
+        let child = restricted_spawn(&cmd_exe(), &args).expect("restricted_spawn");
+        let timeout = Duration::from_secs(30);
+        assert_eq!(child.wait(timeout).expect("wait"), 7);
+        // Llamarlo otra vez es seguro y da lo mismo.
+        assert_eq!(child.wait(timeout).expect("wait 2"), 7);
+    }
+
+    #[test]
+    fn restricted_spawn_rejects_relative_exe_and_batch_scripts() {
+        for exe in ["cmd.exe", r"C:\x\run.bat", r"C:\x\run.CMD"] {
+            let err = restricted_spawn(Path::new(exe), &[]).expect_err(exe);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{exe}");
+        }
+    }
+
+    #[test]
+    fn file_dacl_sddl_rejects_bad_paths_and_missing_files() {
+        let err = file_dacl_sddl(Path::new("relativa.txt")).expect_err("relativa");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(file_dacl_sddl(&dir.path().join("no-existe")).is_err());
+        // De una carpeta existente da una DACL no vacía.
+        assert!(
+            file_dacl_sddl(dir.path())
+                .expect("carpeta")
+                .starts_with("D:")
+        );
+    }
+
+    #[test]
+    fn dropping_the_child_kills_the_child() {
+        // `ping -n 30` dura unos 30 s: tiene que morir mucho antes por soltar el `RestrictedChild`.
+        let args = ["/d", "/c", "ping", "-n", "30", "127.0.0.1"].map(OsString::from);
+        let child = restricted_spawn(&cmd_exe(), &args).expect("restricted_spawn");
+        let err = child
+            .wait(Duration::from_millis(300))
+            .expect_err("sigue vivo tras 300 ms");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        let watcher = child.process.try_clone().expect("duplicar el handle");
+        drop(child);
+        // SAFETY: `watcher` es un handle abierto con `SYNCHRONIZE` (copia del del proceso).
+        let waited = unsafe { WaitForSingleObject(watcher.as_raw_handle(), 15_000) };
+        assert_eq!(
+            waited, WAIT_OBJECT_0,
+            "el proceso sigue vivo tras soltar el hijo"
         );
     }
 }
