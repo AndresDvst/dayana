@@ -247,6 +247,7 @@
 | AR-05 · AR-23 | 2026-11-26 | `run_command` ya no dice que no crea ni borra en `~` (remite a `fs write` y `fs trash`) y el rechazo del usuario dice que lo rechazó el usuario; implementada por opencode (`ses_de8388d2…`, DeepSeek; turno cortado dos veces, wip en `57ae14e`) y arreglada en la ronda 1 por `gan-generator`; G2 APTO tras una ronda; 4 669 ×3; en `main` (`4d9a8f8`); G3 en el PC pendiente [RF-05] | [AR-05.md](AR-05.md) |
 | AR-07 | 2026-11-26 | Una configuración ilegible guardada deja las apps apagadas salvo las encendidas a mano: **no se reproduce** (3 pruebas con el camino real de Guardar, sin tocar producción; el PC corría un binario anterior a R-65); `tdd-guide` en 2 rondas; G2 APTO; 4 670 ×3; en `main` (`acfcc66`); G3 en el PC pendiente [RF-05] | [AR-07.md](AR-07.md) |
 | AR-08 | 2026-11-26 | Avatar a 32 px y personaje a 56 px con `gtk::Image` y `pixel_size`; implementada por `gan-generator`; G2 APTO con reserva (hay que medir en el PC; plan B `gtk::Picture`); 4 667 ×3; en `main` (`3c0c02d`); G3 en el PC obligatoria [RF-06.1] | [AR-08.md](AR-08.md) |
+| W-00 | 2026-12-04 | Cadena de compilación de Windows en la VPS: `.cargo/config.toml` (mingw, `+crt-static`), `deny.toml` con objetivos Linux y Windows, `yanked` y `wildcards` en `deny`, y `pin-project-lite` 0.2.19; sin `.rs`; 4 781 pruebas, 0 fallos; G2 (RR y SEC) aprobada [CC-03.4] (#24) | [W-00.md](W-00.md) |
 
 ## Resumen de la fase 5
 
