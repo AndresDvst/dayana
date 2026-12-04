@@ -13,7 +13,7 @@ mod watchdog;
 
 pub use frames::{FrameReader, Next};
 pub use record::{
-    DumpError, RecordCommand, Recorder, Source, has_node, pw_record, pw_record_source,
+    DumpError, RecordCommand, Recorder, Source, has_node, poll_fd, pw_record, pw_record_source,
     pw_record_system, run_dump, spawn_recorder,
 };
 pub(crate) use record::{before_dash, find_program, parse_dump};

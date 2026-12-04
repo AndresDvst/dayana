@@ -1565,3 +1565,118 @@ fn real_5_s_de_pw_record_dan_156_tramas_mas_menos_2() {
     run.thread.stop().expect("sin pánico");
     assert!((154..=158).contains(&n), "{n} tramas en 5 s");
 }
+
+// ====================================================================================
+// W-02b: `Source` sin `AsFd`; la espera de datos es cosa de cada fuente (ADR-62, CC-01)
+// ====================================================================================
+
+use common::fake_voice::{chan_source, flaky_wait, idle_source, max_turns};
+
+/// Para el hilo con un límite de tiempo: si `stop` se colgara, la prueba falla en vez de quedarse.
+fn stop_within_limit(thread: AudioThread) -> Pieces {
+    let (done, finished) = channel();
+    std::thread::spawn(move || {
+        // Si la prueba ya se rindió, nadie recibe: no importa.
+        done.send(thread.stop()).ok();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stop no debe colgarse")
+        .expect("el hilo no debe entrar en pánico")
+}
+
+#[test]
+fn una_fuente_sin_descriptor_pasa_por_el_bucle_del_detector_y_stop_no_se_cuelga() {
+    // La misma activación que da `Sock` con estas tramas (prueba de «tras un wake…»): trama 5.
+    let (src, feed) = chan_source();
+    let (l, calls) = launcher_of(vec![Ok(Box::new(src))]);
+    let mut run = start(l, &[5], REFRACTORY_SAMPLES, 64, quiet());
+    for i in 0..6 {
+        feed.send(frame_bytes(i)).expect("hilo vivo");
+    }
+    assert_eq!(collect(&mut run.events, 1), vec![wake_at(6)]);
+    assert!(wait(|| run.probe.fed() == 6), "el detector ve las 6 tramas");
+    // El emisor sigue abierto: la fuente está viva y muda, y `stop` tiene que sacar al hilo de la espera.
+    let t0 = Instant::now();
+    stop_within_limit(run.thread);
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "una sola fuente");
+    assert_eq!(drain(&mut run.events), vec![], "ni un evento más");
+}
+
+#[test]
+fn una_fuente_sin_descriptor_que_da_eof_hace_que_el_hilo_relance_la_fuente() {
+    let (src, feed) = chan_source();
+    let (l, calls) = launcher_of(vec![Ok(Box::new(src))]);
+    let run = start(l, &[], REFRACTORY_SAMPLES, 64, fast());
+    drop(feed); // EOF: `wait_readable` dice «hay» y `read` da 0.
+    assert!(
+        wait(|| calls.load(Ordering::SeqCst) >= 2),
+        "tras el EOF el hilo pide otra fuente"
+    );
+    stop_within_limit(run.thread);
+}
+
+#[test]
+fn sin_datos_el_bucle_espera_en_wait_readable_y_no_gira() {
+    // Con `poll` de 50 ms, 500 ms dan unas 10 vueltas; girando sin esperar serían miles.
+    let poll = ms(50);
+    let window = ms(500);
+    let (src, stats) = idle_source();
+    let (l, calls) = launcher_of(vec![Ok(Box::new(src))]);
+    let cfg = AudioConfig { poll, ..quiet() };
+    let run = start(l, &[], REFRACTORY_SAMPLES, 64, cfg);
+    std::thread::sleep(window);
+    let (waits, reads) = (stats.waits(), stats.reads());
+    stop_within_limit(run.thread);
+    let max = max_turns(window, poll);
+    // Se esperan ~10 vueltas; 3 aguantan una VPS lenta y no pasan si el bucle muriera tras la primera.
+    assert!(
+        waits >= 3,
+        "solo {waits} esperas: el bucle no sigue esperando"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "la fuente no murió ni se relanzó"
+    );
+    assert!(
+        waits <= max,
+        "{waits} esperas en {window:?} (máximo {max}): el bucle gira"
+    );
+    assert!(
+        reads <= max,
+        "{reads} lecturas en {window:?} (máximo {max}): el bucle gira"
+    );
+    let timeouts = stats.timeouts();
+    assert!(
+        timeouts.iter().all(|t| *t == poll),
+        "cada espera recibe el poll configurado: {timeouts:?}"
+    );
+}
+
+#[test]
+fn si_wait_readable_falla_con_otro_error_la_fuente_muere_y_se_relanza() {
+    let (src, _feed) = flaky_wait(&[io::ErrorKind::Other]);
+    let (l, calls) = launcher_of(vec![Ok(Box::new(src))]);
+    let run = start(l, &[], REFRACTORY_SAMPLES, 64, fast());
+    assert!(
+        wait(|| calls.load(Ordering::SeqCst) >= 2),
+        "tras el error el hilo pide otra fuente"
+    );
+    stop_within_limit(run.thread);
+}
+
+#[test]
+fn si_wait_readable_da_interrupted_el_bucle_sigue_sin_matar_la_fuente() {
+    // Misma activación que la prueba de `chan_source`: trama 5.
+    let (src, feed) = flaky_wait(&[io::ErrorKind::Interrupted]);
+    let (l, calls) = launcher_of(vec![Ok(Box::new(src))]);
+    let mut run = start(l, &[5], REFRACTORY_SAMPLES, 64, quiet());
+    for i in 0..6 {
+        feed.send(frame_bytes(i)).expect("hilo vivo");
+    }
+    assert_eq!(collect(&mut run.events, 1), vec![wake_at(6)]);
+    stop_within_limit(run.thread);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "una sola fuente: no murió");
+}

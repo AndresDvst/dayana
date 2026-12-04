@@ -9,10 +9,6 @@ use std::time::{Duration, Instant};
 use dayana_voice::segment::{Ring, SILENCE_FRAMES, SegEvent, Segmenter};
 use dayana_voice::vad::{SpeechDetector, VadError};
 use dayana_voice::wake::{FRAME_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector};
-#[cfg(target_os = "linux")]
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-#[cfg(target_os = "linux")]
-use rustix::io::Errno;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -161,8 +157,6 @@ pub fn spawn(
     config: AudioConfig,
 ) -> io::Result<AudioThread> {
     validate(&config)?;
-    let timeout = Timespec::try_from(config.poll)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("poll: {e}")))?;
     let (mode, modes) = std::sync::mpsc::channel();
     let worker = Worker {
         launcher,
@@ -182,7 +176,7 @@ pub fn spawn(
     };
     let handle = std::thread::Builder::new()
         .name("dayana-audio".into())
-        .spawn(move || worker.run(&modes, &timeout, config))?;
+        .spawn(move || worker.run(&modes, config.poll, config))?;
     Ok(AudioThread { handle, mode })
 }
 
@@ -263,7 +257,7 @@ enum Step {
 }
 
 impl Worker {
-    fn run(mut self, modes: &Receiver<Mode>, timeout: &Timespec, config: AudioConfig) -> Pieces {
+    fn run(mut self, modes: &Receiver<Mode>, timeout: Duration, config: AudioConfig) -> Pieces {
         let mut watchdog = Watchdog::new(config.watchdog, Instant::now());
         let mut reader = self.open();
         // Sin `AudioThread` (soltado o `stop`) nadie manda: el micrófono no se queda sin dueño.
@@ -355,16 +349,13 @@ impl Worker {
     fn step(
         &mut self,
         reader: &mut FrameReader<Box<dyn Source>>,
-        timeout: &Timespec,
+        timeout: Duration,
         watchdog: &mut Watchdog,
     ) -> Step {
-        // Windows espera su propia fuente sin `poll` (W-02b).
-        #[cfg(target_os = "linux")]
-        let mut fds = [PollFd::new(&reader.inner, PollFlags::IN)];
-        #[cfg(target_os = "linux")]
-        match poll(&mut fds, Some(timeout)) {
-            Ok(0) | Err(Errno::INTR) => return Step::Going,
-            Ok(_) => {}
+        match reader.inner.wait_readable(timeout) {
+            Ok(false) => return Step::Going,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Step::Going,
+            Ok(true) => {}
             Err(e) => return self.died(reader, format!("poll de la captura falló: {e}")),
         }
         match reader.next_frame() {

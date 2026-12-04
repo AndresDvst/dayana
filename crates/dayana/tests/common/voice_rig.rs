@@ -23,7 +23,7 @@ use dayana::policy::caller::SudoSlot;
 use dayana::policy::risk::{Reason, Risk};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::{Action, CommandLine};
-use dayana::voice::capture::{AudioConfig, Launcher, Pieces, Source};
+use dayana::voice::capture::{AudioConfig, Launcher, Pieces, Source, poll_fd};
 use dayana::voice::stt::Transcriber;
 use dayana::voice::stt::fallback::Fallback;
 use dayana::voice::tts::SpeakEvent;
@@ -119,7 +119,11 @@ impl AsFd for DropPanics {
     }
 }
 
-impl Source for DropPanics {}
+impl Source for DropPanics {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.0, timeout)
+    }
+}
 
 impl Drop for DropPanics {
     fn drop(&mut self) {
