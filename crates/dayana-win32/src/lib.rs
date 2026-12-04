@@ -290,6 +290,19 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
     Ok(stable_form(&buf))
 }
 
+/// Abre `path` UNA vez y devuelve el *handle* abierto para leer, la ruta final y el número de enlaces
+/// (ADR-68 M2, W-07a): `check_input_path`, `CreateFileW` con `GENERIC_READ`, `FILE_FLAG_BACKUP_SEMANTICS` y
+/// todo compartido, `GetFinalPathNameByHandleW` SOBRE ESE *handle* (con `stable_form`) y
+/// `nNumberOfLinks` de `GetFileInformationByHandle`. Quien llama lee con el `File` devuelto y no vuelve a
+/// abrir por la ruta (TOCTOU). Un archivo normal da 1; una carpeta, 1. Falla cerrado: `InvalidInput` con
+/// `\\?\`, `\\.\`, `\??\`, rutas no absolutas, flujos, punto o espacio final y nombres reservados.
+///
+/// ATENCIÓN: como `final_path`, abre la ruta por su nombre; una UNC se confirma ANTES de llamarla.
+pub fn open_final(_path: &Path) -> io::Result<(File, PathBuf, u32)> {
+    // RED (W-07a): sin implementar.
+    Err(io::Error::other("W-07a: open_final sin implementar"))
+}
+
 /// Quita el prefijo `\\?\` según las reglas de `final_path`.
 fn stable_form(wide: &[u16]) -> PathBuf {
     let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
@@ -891,6 +904,82 @@ mod tests {
         let direct = final_path(&target.join("f.txt")).expect("final_path");
         assert_eq!(via_link, direct);
         assert!(!via_link.to_string_lossy().contains("enlace"));
+    }
+
+    // --- open_final ---
+
+    #[test]
+    fn open_final_plain_file_gives_handle_final_path_and_one_link() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hola").expect("write");
+        let (mut handle, resolved, links) = open_final(&file).expect("open_final");
+        assert_eq!(links, 1);
+        assert!(resolved.ends_with("a.txt"));
+        assert!(resolved.is_absolute());
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "{resolved:?}"
+        );
+        assert_eq!(resolved, final_path(&file).expect("final_path"));
+        let mut text = String::new();
+        handle
+            .read_to_string(&mut text)
+            .expect("leer con el handle");
+        assert_eq!(text, "hola");
+    }
+
+    #[test]
+    fn open_final_counts_hard_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"x").expect("write");
+        std::fs::hard_link(&a, &b).expect("hard_link");
+        assert_eq!(open_final(&a).expect("a").2, 2);
+        let (_, resolved, links) = open_final(&b).expect("b");
+        assert_eq!(links, 2);
+        assert!(
+            resolved.ends_with("b.txt"),
+            "la ruta final es la del nombre abierto"
+        );
+    }
+
+    #[test]
+    fn open_final_opens_directories_and_shares_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, resolved, links) = open_final(dir.path()).expect("carpeta");
+        assert_eq!(resolved, final_path(dir.path()).expect("final_path"));
+        assert_eq!(links, 1);
+        // Con un escritor abierto y abierto otra vez: se comparte todo.
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("escritor");
+        open_final(&file).expect("primera");
+        open_final(&file).expect("segunda");
+    }
+
+    #[test]
+    fn open_final_missing_or_tricky_input_is_err() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(open_final(&dir.path().join("no-existe")).is_err());
+        let t = dir.path().display().to_string();
+        for p in [
+            r"\\?\C:\x".to_string(),
+            r"\\.\pipe\x".to_string(),
+            r"\??\C:\x".to_string(),
+            "C:foo".to_string(),
+            format!(r"{t}\a.txt:s"),
+            format!(r"{t}\a."),
+            format!(r"{t}\con.txt"),
+        ] {
+            let err = open_final(Path::new(&p)).expect_err(&p);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{p}");
+        }
     }
 
     #[test]
