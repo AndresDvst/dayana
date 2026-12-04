@@ -1089,9 +1089,9 @@ pub fn fixed_file_version(signature: u32, ms: u32, ls: u32) -> Option<[u16; 4]> 
     if signature != FIXED_FILE_INFO_SIGNATURE {
         return None;
     }
-    // Las palabras altas y bajas caben en `u16` por construcción.
-    let word = |v: u32, shift: u32| u16::try_from((v >> shift) & 0xFFFF).ok();
-    Some([word(ms, 16)?, word(ms, 0)?, word(ls, 16)?, word(ls, 0)?])
+    // `& 0xFFFF` deja 16 bits: el `as u16` no puede truncar.
+    let word = |v: u32, shift: u32| ((v >> shift) & 0xFFFF) as u16;
+    Some([word(ms, 16), word(ms, 0), word(ls, 16), word(ls, 0)])
 }
 
 /// La versión del recurso de versión de un ejecutable o DLL (`VS_FIXEDFILEINFO`), sin cargarlo. `Err` si

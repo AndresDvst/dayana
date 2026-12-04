@@ -74,34 +74,54 @@ pub(crate) fn check_library(path: &Path, owner: Owner) -> Result<(), VadError> {
 /// Windows: lo que se comprueba ANTES de `ort::init_from`, en este orden: ruta absoluta y de un disco
 /// local; existe y es un archivo regular sin punto de reanálisis; D-95 sobre la DLL y sobre su carpeta
 /// (si otro usuario puede escribir la carpeta, puede plantar la DLL); y la versión del recurso (R-27).
-/// El dueño no se compara con un SID: lo que se exige es D-95, así que `_owner` no se usa.
+/// El dueño no se compara con un SID: lo que se exige es D-95, así que `_owner` no se usa. Los mensajes
+/// llevan el nombre del archivo, no la ruta (puede llevar el nombre del usuario).
+// shortcut: se comprueba por ruta y `ort::init_from` vuelve a abrir por ruta (TOCTOU); solo se mira la
+// carpeta inmediata; la protege %ProgramFiles% (ADR-68); ancestros y unidades de red en #79.
+// D-95 deja que el dueño de la DLL sea el usuario: es el mismo criterio que con la carpeta del exe en
+// W-04c, y quien ya es ese usuario podría cambiar el exe.
 #[cfg(windows)]
 pub(crate) fn check_library(path: &Path, _owner: Owner) -> Result<(), VadError> {
     use std::os::windows::fs::MetadataExt;
 
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-    let shown = path.display();
+    let name = file_name(path);
     let lib = |what: String| VadError::Library(what);
     if !path.is_absolute() {
-        return Err(lib(format!("la ruta «{shown}» no es absoluta")));
+        return Err(lib(format!("la ruta de «{name}» no es absoluta")));
     }
     check_path(path).map_err(lib)?;
     // `symlink_metadata` no sigue el enlace: un punto de reanálisis se ve y se rechaza.
     let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| lib(format!("no se pudo leer «{shown}»: {e}")))?;
-    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
-        return Err(lib(format!("«{shown}» no es un archivo regular")));
-    }
-    dayana_win32::check_not_writable_by_others(path).map_err(|e| lib(format!("«{shown}»: {e}")))?;
+        .map_err(|e| lib(format!("no se pudo leer «{name}»: {e}")))?;
+    check_opened(meta.file_attributes(), meta.is_file(), 0, u64::MAX, &name).map_err(lib)?;
+    dayana_win32::check_not_writable_by_others(path)
+        .map_err(|e| lib(format!("«{name}»: {}", d95_reason(&e))))?;
     let parent = path
         .parent()
-        .ok_or_else(|| lib(format!("«{shown}» no tiene carpeta")))?;
+        .ok_or_else(|| lib(format!("«{name}» no tiene carpeta")))?;
     dayana_win32::check_not_writable_by_others(parent)
-        .map_err(|e| lib(format!("la carpeta de «{shown}»: {e}")))?;
+        .map_err(|e| lib(format!("la carpeta de «{name}» {}", d95_reason(&e))))?;
     let version = dayana_win32::file_version(path)
-        .map_err(|e| VadError::Version(format!("no se pudo leer la versión de «{shown}»: {e}")))?;
+        .map_err(|e| lib(format!("no se pudo leer la versión de «{name}»: {e}")))?;
     super::library::check_file_version(version)
+}
+
+/// Windows: el nombre del archivo para los mensajes, nunca la ruta.
+#[cfg(windows)]
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Windows: el motivo de un fallo de D-95. `PermissionDenied` es el veredicto (sin el SID ni la máscara
+/// que lleva el error); cualquier otro es que no se pudo comprobar.
+#[cfg(windows)]
+fn d95_reason(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        "admite escritura de otros usuarios".into()
+    } else {
+        format!("no se pudo comprobar sus permisos: {e}")
+    }
 }
 
 /// Abre `path` con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` y hace `fstat` sobre el descriptor
@@ -233,11 +253,7 @@ fn open_checked(path: &Path, owner: Owner, max_bytes: u64) -> Result<File, Strin
     if actual != owner {
         return Err(fail("es de otro usuario".into()));
     }
-    dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| {
-        fail(format!(
-            "admite escritura de otros usuarios o no se pudo comprobar: {e}"
-        ))
-    })?;
+    dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| fail(d95_reason(&e)))?;
     Ok(file)
 }
 
@@ -594,6 +610,14 @@ mod windows_tests {
     /// Un SID de otro usuario (con forma válida) que nunca es el del que corre la prueba.
     const OTHER_SID: &str = "S-1-5-21-111-222-333-1999";
 
+    /// Elevado, el dueño de un temporal es Administradores y `owner()` no coincide: se explica el fallo.
+    fn not_elevated() {
+        assert!(
+            !dayana_win32::is_elevated().unwrap(),
+            "pásala sin elevar (tarea con /RL LIMITED): elevado, el dueño de un temporal es Administradores"
+        );
+    }
+
     /// Los mensajes llevan el nombre del archivo, nunca la ruta de la carpeta.
     fn assert_error_without_path(msg: &str, d: &TempDir) {
         assert!(!msg.is_empty());
@@ -605,6 +629,7 @@ mod windows_tests {
 
     #[test]
     fn read_owned_lee_un_archivo_correcto() {
+        not_elevated();
         let d = TempDir::new("w-own-ok");
         let f = d.file("a.wav", b"abc", 0);
         assert_eq!(read_owned(&f, owner(), 1000).unwrap(), b"abc");
@@ -715,6 +740,7 @@ mod windows_tests {
 
     #[test]
     fn read_owned_rechaza_lo_que_pasa_del_tope_y_acepta_el_tamano_justo() {
+        not_elevated();
         let d = TempDir::new("w-own-tope");
         let f = d.file("a.wav", b"abc", 0);
         let msg = read_owned(&f, owner(), 2).unwrap_err();
@@ -726,6 +752,7 @@ mod windows_tests {
 
     #[test]
     fn read_owned_acepta_un_archivo_vacio_con_tope_cero() {
+        not_elevated();
         let d = TempDir::new("w-own-vacio");
         let f = d.file("vacio.wav", b"", 0);
         assert!(read_owned(&f, owner(), 0).unwrap().is_empty());
@@ -754,6 +781,7 @@ mod windows_tests {
 
     #[test]
     fn read_model_con_otro_sha256_da_error_explicito() {
+        not_elevated();
         let d = TempDir::new("w-mod-sha");
         let m = d.file("m.onnx", b"abd", 0);
         let Err(VadError::Model(msg)) = read_model(&m, owner(), ABC_SHA, 1000) else {
@@ -766,6 +794,7 @@ mod windows_tests {
 
     #[test]
     fn read_model_correcto_da_sus_bytes_y_los_demas_fallos_son_de_modelo() {
+        not_elevated();
         let d = TempDir::new("w-mod-ok");
         let m = d.file("m.onnx", b"abc", 0);
         assert_eq!(read_model(&m, owner(), ABC_SHA, 1000).unwrap(), b"abc");
@@ -845,6 +874,7 @@ mod windows_tests {
         let real_owner = dayana_win32::file_owner_sid(&file).unwrap();
         let msg = read_owned(&f, real_owner, 1000).unwrap_err();
         assert!(msg.contains("admite escritura de otros usuarios"), "{msg}");
+        assert!(!msg.contains("S-1-"), "el SID no va en el mensaje: {msg}");
         assert_error_without_path(&msg, &d);
     }
 
@@ -878,7 +908,11 @@ mod windows_tests {
     fn check_library_rechaza_una_dll_que_no_existe() {
         let d = TempDir::new("w-lib-falta");
         let msg = lib_msg(check_library(&d.0.join("no-existe.dll"), LIBRARY_OWNER));
-        assert!(!msg.contains("W-04c"), "sigue el fallo cerrado fijo: {msg}");
+        assert!(
+            msg.contains("no se pudo leer") && msg.contains("no-existe.dll"),
+            "{msg}"
+        );
+        assert!(!msg.contains(d.0.to_str().unwrap()), "{msg}");
     }
 
     #[test]
@@ -892,15 +926,12 @@ mod windows_tests {
 
     #[test]
     fn check_library_rechaza_una_ruta_unc_o_con_flujo_alternativo() {
-        for p in [
-            r"\\servidor\r\onnxruntime.dll",
-            r"C:\d\onnxruntime.dll:flujo",
+        for (p, cause) in [
+            (r"\\servidor\r\onnxruntime.dll", "disco local"),
+            (r"C:\d\onnxruntime.dll:flujo", "flujo alternativo"),
         ] {
             let msg = lib_msg(check_library(Path::new(p), LIBRARY_OWNER));
-            assert!(
-                !msg.contains("W-04c"),
-                "{p}: sigue el fallo cerrado fijo: {msg}"
-            );
+            assert!(msg.contains(cause), "{p}: {msg}");
         }
     }
 
@@ -910,8 +941,7 @@ mod windows_tests {
         let d = TempDir::new("w-lib-sin-version");
         let dll = d.file("onnxruntime.dll", b"x", 0);
         let msg = lib_msg(check_library(&dll, LIBRARY_OWNER));
-        assert!(msg.to_lowercase().contains("versi"), "{msg}");
-        assert!(!msg.contains("W-04c"), "{msg}");
+        assert!(msg.contains("no se pudo leer la versión"), "{msg}");
     }
 
     #[test]
@@ -922,7 +952,7 @@ mod windows_tests {
         let a = lib_msg(check_library(&dll, LIBRARY_OWNER));
         let b = lib_msg(check_library(&dll, OTHER_SID.to_owned()));
         assert_eq!(a, b);
-        assert!(!a.contains("W-04c"), "{a}");
+        assert!(a.contains("versión"), "{a}");
     }
 
     #[test]
@@ -942,7 +972,8 @@ mod windows_tests {
         let dll = d.file("onnxruntime.dll", b"x", 0);
         grant_users(&dll, "F");
         let msg = lib_msg(check_library(&dll, LIBRARY_OWNER));
-        assert!(msg.contains("escritura"), "{msg}");
+        assert!(msg.contains("admite escritura de otros usuarios"), "{msg}");
+        assert!(!msg.contains("S-1-"), "el SID no va en el mensaje: {msg}");
     }
 
     #[test]
@@ -954,8 +985,9 @@ mod windows_tests {
         grant_users(&d.0, "(CI)F");
         let msg = lib_msg(check_library(&dll, LIBRARY_OWNER));
         assert!(
-            msg.contains("carpeta") && msg.contains("escritura"),
+            msg.contains("carpeta") && msg.contains("admite escritura de otros usuarios"),
             "{msg}"
         );
+        assert!(!msg.contains("S-1-"), "el SID no va en el mensaje: {msg}");
     }
 }
