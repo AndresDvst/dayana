@@ -28,8 +28,8 @@
 //!   no las conoce: dan `NotFound` y no se ejecutan (W-07b).
 
 use super::paths::{
-    KnownFolders, PathResolver, backslashed, has_drive, is_reserved_name, norm,
-    protected_roots_windows, protection_via, text_check, worst,
+    KnownFolders, PathResolver, backslashed, has_drive, is_reserved_name, never_roots_windows,
+    norm, protected_roots_windows, protection_via, text_check, worst,
 };
 use crate::policy::paths::{Access, Protection};
 use crate::policy::risk::{Reason, Risk};
@@ -464,12 +464,16 @@ fn has_combined_s(arg: &str) -> bool {
         })
 }
 
-/// `findstr` acepta `-s` como `/s`: una opción con `-` y solo letras se mira como si empezara por `/`.
-/// Lo que lleva `\`, `/` o `.` (`-a\..\.ssh`) sigue siendo una ruta.
+/// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
+/// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva).
+/// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
 fn as_slash(eff: &str, arg: &str) -> String {
     match arg.strip_prefix('-') {
         Some(r)
-            if eff == "findstr" && !r.is_empty() && r.chars().all(|c| c.is_ascii_alphabetic()) =>
+            if matches!(eff, "findstr" | "where")
+                && r.split([':', '=']).next().is_some_and(|h| {
+                    !h.is_empty() && h.chars().all(|c| c.is_ascii_alphabetic())
+                }) =>
         {
             format!("/{r}")
         }
@@ -596,12 +600,28 @@ fn is_unparseable(c: char) -> bool {
 /// Un comodín en cualquier componente.
 const WILD: [char; 2] = ['*', '?'];
 
+/// El patrón completo (`dir` + `last`) podría casar una raíz de «nunca»: tiene al menos tantos
+/// componentes como la raíz y los primeros casan uno a uno. Un patrón más corto es un antepasado y
+/// solo pide confirmación.
+fn middle_hits_never(dir: &str, last: &str, access: Access, ctx: &CommandCtx<'_>) -> bool {
+    let pat = norm(&format!(r"{dir}\{last}"));
+    never_roots_windows(ctx.paths, ctx.kf, access == Access::Write)
+        .iter()
+        .map(|r| norm(r))
+        .any(|root| {
+            !root.is_empty()
+                && pat.len() >= root.len()
+                && pat.iter().zip(&root).all(|(p, r)| glob_match(p, r))
+        })
+}
+
 /// Protección de un operando con comodín (`dir` es su carpeta, `last` el último componente). Siempre
 /// `Confirm` como mínimo: adivinar qué puede casar un comodín (nombres 8.3, tablas) no tiene fin. Solo
 /// `lists` (`dir` sin recorrer: lista nombres, no lee) lo deja libre. Lo de «nunca» que pueda casar es
 /// `Never`: un componente del medio que casa con `secrets.bin` o `gcloud`, o una raíz protegida que
-/// cuelga de la misma carpeta (por texto o ya resuelta) y que casa con `last`. Con `lists`, `Never` baja
-/// a `Confirm`.
+/// cuelga de la misma carpeta (por texto o ya resuelta) y que casa con `last`; con un comodín en el
+/// medio, también el patrón entero frente a las raíces de «nunca». Con `lists` (sin comodín en el medio),
+/// `Never` baja a `Confirm`.
 fn wildcard_protection(
     dir: &str,
     last: &str,
@@ -620,7 +640,7 @@ fn wildcard_protection(
             .split(['\\', '/'])
             .filter(|c| c.contains(WILD))
             .any(|c| glob_match(c, "secrets.bin") || glob_match(c, "gcloud"));
-        if hits_never {
+        if hits_never || middle_hits_never(dir, last, access, ctx) {
             prot = Protection::Never;
         }
     } else if last.contains(WILD) {
@@ -652,7 +672,8 @@ fn wildcard_protection(
             }
         }
     }
-    if lists && prot == Protection::Never {
+    // El caso intermedio no se rebaja: `dir` lista, pero el comodín del medio puede ser cualquier cosa.
+    if lists && !middle && prot == Protection::Never {
         Protection::Confirm
     } else {
         prot
