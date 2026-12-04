@@ -8,7 +8,6 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #26 W-01b | Mover lo de Linux a platform/linux (voz, ui, stt) | alta | — | ⬜ E1 |
 | #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | ⬜ E1 |
 | #28 W-02b | Source sin AsFd | media | — | ⬜ E3 |
 | #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | ⬜ E2 |

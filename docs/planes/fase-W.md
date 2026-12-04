@@ -148,7 +148,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:** las existentes, más el banco.
 - **Aceptación:**
   - G1-M;
-  - el mismo número de pruebas, incluidas las 204 del banco;
+  - el mismo número de pruebas, incluidas las 227 del banco (cifra de `main` el 2026-12-04);
   - `gjs` en verde.
 - **G1:** G1-L + banco + gjs + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-01a. **G3:** —. **Va sola.**
 - **Ajuste (E1, 2026-12-04):** `dayana-stt` no se toca: todo es de Linux, y su lado de Windows lo hace W-09b. En `dayana-ui` se pone el `cfg` sin mover archivos, porque la isla lee sus rutas.
@@ -176,7 +176,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Requisitos:** ADR-62 · CC-01. **Riesgo:** bajo.
 - **Entra:** se quita `AsFd` del límite del trait `Source`. La implementación de Linux lo sigue exigiendo por dentro.
 - **Pruebas:** un doble de `Source` sin descriptor de archivo que pasa por el bucle del detector.
-- **Aceptación:** banco con 204 pruebas o más; RSS en reposo sin cambios.
+- **Aceptación:** banco con 227 pruebas o más (cifra de `main` el 2026-12-04); RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
 - **También el `poll` de `meet/capture.rs`** (líneas 270-278 en `main` el 2026-12-04): espera sobre el fd de un `Source`, como `voice/capture/thread.rs`. Sale con el mismo cambio (E3, 2026-12-04).
 
