@@ -1,4 +1,5 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![cfg(unix)] // usan modos y enlaces de Unix; en Windows, `fsutil::windows_tests` y `db/tests_windows`
 
 //! F5-U04 (D-9, D-25, D-27): la sección `[alerts] watch_repos` de `config.toml`.
 //!

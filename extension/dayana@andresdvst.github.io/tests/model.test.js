@@ -253,10 +253,11 @@ for (const [s, exp] of [
 
 // 15. transcriptText.
 // Contrato: transcriptText(t) -> string saneado para la etiqueta.
-//   No string -> ''. Cada carácter de control se sustituye por un espacio, para no pegar palabras.
+//   No string -> ''. Los saltos y espacios raros pasan a un espacio, para no pegar palabras; el resto de lo inseguro
+//   (control, formato, rellenos invisibles) se quita, como strip_unsafe de Rust.
 //   Longitud <= 500 se deja igual; si no, los primeros 499 caracteres + '…' (total 500).
 assertEq(transcriptText('hola mundo'), 'hola mundo', 'transcriptText normal');
-assertEq(transcriptText('a\nb\u0007c\td'), 'a b c d', 'transcriptText sin control');
+assertEq(transcriptText('a\nb\u0007c\td'), 'a bc d', 'transcriptText: el salto y el tab a espacio, U+0007 se quita');
 assertEq(transcriptText('hola\nmundo'), 'hola mundo', 'transcriptText no pega palabras');
 assertEq(transcriptText('con espacio y ñ 😀'), 'con espacio y ñ 😀', 'transcriptText conserva espacios y Unicode');
 for (const t of [undefined, null, 42, {}, ['a']])
@@ -266,23 +267,37 @@ const long = transcriptText('y'.repeat(600));
 assertEq(long.length, 500, 'transcriptText de 600: longitud 500');
 assertEq(long, 'y'.repeat(499) + '…', 'transcriptText de 600: termina en …');
 
-// 16. transcriptText: formato y separadores también van a espacio; el corte no parte un emoji.
-assertEq(transcriptText('a\u202Eb'), 'a b', 'transcriptText sin U+202E');
-assertEq(transcriptText('a\u200Bb'), 'a b', 'transcriptText sin U+200B');
+// 16. transcriptText: el formato invisible se quita, los separadores van a espacio; el corte no parte un emoji.
+assertEq(transcriptText('a\u202Eb'), 'ab', 'transcriptText sin U+202E');
+assertEq(transcriptText('a\u200Bb'), 'ab', 'transcriptText sin U+200B');
 assertEq(transcriptText('a\u2028b\u2029c'), 'a b c', 'transcriptText sin U+2028/U+2029');
 const emoji = transcriptText('😀'.repeat(600));
 assertEq([...emoji].length, 500, 'emoji largo: 500 puntos de código');
 assertEq(emoji, '😀'.repeat(499) + '…', 'emoji largo: corta sin partir el par');
 assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji), 'emoji largo: sin sustituto suelto');
-// B1 de SEC: lo mismo que `is_unsafe_char` de Rust; los espacios raros pasan a espacio normal.
+// B1 de SEC (#65): lo mismo que `strip_unsafe` de Rust; los espacios raros pasan a espacio normal y los rellenos
+// invisibles se quitan.
 for (const c of ['\u3164', '\u115F', '\u1160', '\u2800', '\u034F', '\uFE00', '\uFE0F', '\u{E0100}', '\u{E01EF}',
-    '\u17B4', '\uFFA0', '\u{E0041}', '\u00A0', '\u202F', '\u2000', '\u2005', '\u200A', '\u205F', '\u3000', '\u1680'])
+    '\u17B4', '\uFFA0', '\u{E0041}', '\u00AD', '\uFEFF'])
+    assertEq(transcriptText(`a${c}b`), 'ab', `transcriptText: U+${c.codePointAt(0).toString(16).toUpperCase()} se quita`);
+for (const c of ['\u00A0', '\u202F', '\u2000', '\u2005', '\u200A', '\u205F', '\u3000', '\u1680'])
     assertEq(transcriptText(`a${c}b`), 'a b', `transcriptText: U+${c.codePointAt(0).toString(16).toUpperCase()} a espacio`);
-assertEq(transcriptText('a\u{E0100}'.repeat(300)).length, 500, 'transcriptText: un selector astral cuenta como 1 al recortar');
+assertEq(transcriptText('a\u{E0100}'.repeat(300)), 'a'.repeat(300), 'transcriptText: un selector astral se quita');
 assertEq(transcriptText('niño ñandú ü'), 'niño ñandú ü', 'transcriptText: las letras normales no cambian');
 const huge = transcriptText('z'.repeat(5_000_000));
 assertEq(huge, 'z'.repeat(499) + '…', 'texto de MB: recortado');
 assertEq(transcriptText('😀'.repeat(500)), '😀'.repeat(500), '500 emoji: intacto');
+// #65: «quitar» no deja un texto largo sin su elipsis; el tope previo se mira sobre el original, no sobre lo que queda.
+assertEq(transcriptText('\u200B'.repeat(1000) + 'texto'), '…', '1000 invisibles y texto detrás: termina en …');
+assertEq(transcriptText('a' + '\u200B'.repeat(1000) + 'texto'), 'a…', 'invisibles en medio y texto detrás: con …');
+assertEq(transcriptText('\u200B'.repeat(999) + 'a'), 'a', 'justo en el tope previo y cabe entero: sin …');
+// #65 G: los bordes del tope previo (2 * 500): 1000 invisibles exactos caben (vacío); con uno más queda texto detrás.
+assertEq(transcriptText('\u200B'.repeat(1000)), '', '1000 invisibles exactos: vacío, sin …');
+assertEq(transcriptText('\u200B'.repeat(1000) + 'a'), '…', '1000 invisibles y una «a» detrás: …');
+// #65 A: el tope previo no deja un sustituto alto suelto antes de la elipsis.
+const loneHigh = transcriptText('\u200B'.repeat(995) + 'aaaa' + '😀' + 'b'.repeat(100));
+assertEq(loneHigh, 'aaaa…', 'transcriptText: el corte en mitad de un emoji no deja un sustituto suelto');
+assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(loneHigh), 'sin suelto');
 
 // 17. providersMalformed: aviso de la isla.
 for (const [name, rows, exp] of [
@@ -417,8 +432,12 @@ const l10 = tryView(ap({3: nLines(10)}), T0, T0, '10 líneas');
 assertEq(l10?.detailText, nLines(10), '10 líneas: detailText entero (cabe en 16 KiB, sin elipsis)');
 assertEq(tryView(ap({3: ''}), T0, T0, 'detail vacío')?.detailText, '', 'detalle vacío: detailText ""');
 assertEq(tryView(ap({3: 'a\r\nb'}), T0, T0, 'CRLF')?.detailText, 'a\nb', 'CRLF parte líneas');
-assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.detailText, 'a b c', 'detalle: control/Cf -> espacio');
-assertEq(tryView(ap({2: 't‮x\ny'}), T0, T0, 'título')?.title, 't x y', 'título: control/Cf/salto -> espacio');
+// Manda `strip_unsafe` de Rust (approval_card, diff_lines): control y formato invisibles se quitan.
+assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.detailText, 'abc', 'detalle: control/Cf se quitan');
+assertEq(tryView(ap({3: 'a\u00A0b\u2000c\u3000d'}), T0, T0, 'espacios')?.detailText, 'a b c d',
+    'detalle: un espacio raro pasa a espacio, no pega palabras');
+// Manda `one_line(strip_unsafe(..))` de Rust: lo invisible se quita y el salto pasa a espacio.
+assertEq(tryView(ap({2: 't‮x\ny'}), T0, T0, 'título')?.title, 'tx y', 'título: Cf se quita, el salto va a espacio');
 const longT = tryView(ap({2: 'T'.repeat(200)}), T0, T0, 'título largo');
 assertEq([...longT.title].length, 80, 'título largo: 80 caracteres');
 assert(longT.title.endsWith('…'), 'título largo: termina en «…»');
@@ -426,6 +445,26 @@ const longL = tryView(ap({3: 'L'.repeat(500)}), T0, T0, 'línea larga');
 assertEq(longL?.detailText, 'L'.repeat(500), 'línea larga: 500 caracteres sin elipsis (cabe en 16 KiB)');
 const hugeD = tryView(ap({3: 'z'.repeat(5_000_000)}), T0, T0, 'detalle de MB');
 assertEq([...hugeD?.detailText].length, DETAIL_MAX, 'detalle de MB: recortado a DETAIL_MAX con elipsis');
+// #65 F: la elipsis sale siempre que el original no cabe entero, aunque lo que queda sin invisibles sí quepa.
+const invTooLong = tryView(ap({3: 'a' + '\u200B'.repeat(DETAIL_MAX)}), T0, T0, 'invisibles largos');
+assertEq(invTooLong?.detailText, 'a…', 'detalle de más de 16 KiB que sin invisibles cabe: con …');
+assertEq(invTooLong?.tooLong, true, 'detalle de más de 16 KiB que sin invisibles cabe: tooLong');
+// #65 G: solo invisibles no es nada que revisar, ni en el detalle ni en el título.
+const onlyInv = tryView(ap({2: '\u200B\u2060', 3: '\u200B\u202E\u2060'}), T0, T0, 'solo invisibles');
+assertEq(onlyInv?.detailText, '', 'detalle de solo invisibles: vacío');
+assertEq(onlyInv?.approvable, false, 'detalle de solo invisibles: no se aprueba');
+assertEq(onlyInv?.notice, 'Sin detalle que revisar: ábrela en la ventana', 'detalle de solo invisibles: aviso fijo');
+assertEq(onlyInv?.title, '', 'título de solo invisibles: vacío');
+// #65 G: un aviso del demonio con un invisible dentro del prefijo se sigue reconociendo (Rust: strip_unsafe antes).
+const N10 = UNTYPED_RECIPIENT_NOTICE;
+const noticeInv = `${N10.slice(0, 10)}\u200B${N10.slice(10)} x@y.z\nresto`;
+assertEq(tryView(ap({3: noticeInv}), T0, T0, 'aviso')?.notices.length, 1, 'aviso con invisible: se reconoce');
+// #65 E: diferencias conocidas con Rust, anteriores a #65 y que no se cambian. Rust (`diff_lines`, `.lines()`) conserva
+// `\t` y no parte por U+2028; la isla pasa `\t` a espacio y parte por U+2028.
+assertEq(tryView(ap({3: 'a\tb'}), T0, T0, 'tab')?.detailText, 'a b',
+    'detalle: \t a espacio (difiere de Rust, conocido)');
+assertEq(tryView(ap({3: 'a\u2028b'}), T0, T0, 'U+2028')?.detailText, 'a\nb',
+    'detalle: U+2028 es línea nueva (difiere de Rust, conocido)');
 
 // 23. Fracción: [0,1], recortada.
 const SEC = T0 / 1000 + 60;
@@ -1444,6 +1483,38 @@ for (const [name, raw, exp] of [
     const desktop = readText(GLib.build_filenamev([...root, 'data', 'io.github.andresdvst.Dayana.Window.desktop']));
     assertEq(desktop.match(/^StartupWMClass=(.*)$/m)?.[1], appId, '.desktop: StartupWMClass es APP_ID');
     assert(/^StartupNotify=true$/m.test(desktop), '.desktop: StartupNotify=true');
+}
+
+// W-P6 (PN-6, RF-06.10, ADR-74): el icono de la app es la carita, no un micrófono. Un solo origen,
+// data/icons/dayana.svg; la isla (ctrlAltTab) y el .desktop lo piden por nombre del tema, no por ruta.
+{
+    const root = [GLib.path_get_dirname(extDir), '..'];
+    const ICON = 'io.github.andresdvst.Dayana';
+    const svgPath = GLib.build_filenamev([...root, 'data', 'icons', 'dayana.svg']);
+    const svgExists = GLib.file_test(svgPath, GLib.FileTest.IS_REGULAR);
+    assert(svgExists, 'existe data/icons/dayana.svg');
+    if (svgExists) {
+        const svg = readText(svgPath);
+        assert(svg.includes('viewBox="10 12 80 80"'), 'dayana.svg: viewBox recentrado en el círculo (10 12 80 80)');
+        for (const n of [16, 32, 256]) {
+            try {
+                assertEq(GdkPixbuf.Pixbuf.new_from_file_at_size(svgPath, n, n).get_width(), n, `dayana.svg: carga a ${n} px`);
+            } catch (e) {
+                assert(false, `dayana.svg: no carga a ${n} px (${e.message})`);
+            }
+        }
+        // Mismos <path> que la carita de la isla, en el mismo orden: así las dos copias no se separan.
+        const paths = s => [...s.matchAll(/<path\b[^>]*>/g)].map(m => m[0]);
+        const avatar = readText(GLib.build_filenamev([extDir, 'character', 'avatar.svg']));
+        assert(paths(avatar).length === 3, 'character/avatar.svg: cuerpo y dos ojos');
+        assertEq(JSON.stringify(paths(svg)), JSON.stringify(paths(avatar)), 'dayana.svg: mismos <path> que character/avatar.svg');
+    }
+    const appIcon = srcOf['island.js'].match(/^const APP_ICON = '([^']+)';$/m)?.[1];
+    assertEq(appIcon, ICON, 'island.js: APP_ICON es el nombre del icono del tema');
+    assert(/addGroup\(this\._actor, 'Dayana', APP_ICON\)/.test(srcOf['island.js']), 'island.js: addGroup usa APP_ICON');
+    assert(!/addGroup\([^)]*audio-input-microphone-symbolic/.test(srcOf['island.js']), 'island.js: addGroup ya no usa el micrófono');
+    const desktop = readText(GLib.build_filenamev([...root, 'data', 'io.github.andresdvst.Dayana.Window.desktop']));
+    assertEq(desktop.match(/^Icon=(.*)$/m)?.[1], appIcon, '.desktop: Icon= es APP_ICON');
 }
 
 // MB-13 (RF-06.8, CC-11.2, ADR-46). Contrato de model.js (puro: sin import, azar ni reloj):

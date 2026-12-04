@@ -1,5 +1,6 @@
 //! Pruebas de `db` (en su propio archivo, `db/tests.rs`).
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use rusqlite::params;

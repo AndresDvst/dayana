@@ -1,60 +1,74 @@
-# Saneado de texto, compartido por dayana_common::is_unsafe_char (crates/dayana-ui/tests/shared_cases.rs) y UNSAFE/clean
-# de model.js (tests/shared.test.js). Dos clases de líneas:
-#  - «U+XXXX-U+YYYY<TAB>unsafe» (uno suelto es U+XXXX-U+XXXX): los rangos inseguros. TODO code point fuera de ellos (menos los sustitutos) es seguro;
-#    ambos lados recorren los 0x10FFFF y han de coincidir con esta lista.
-#  - «U+XXXX<TAB>safe|unsafe»: casos sueltos legibles.
-U+0000-U+001F	unsafe
-U+007F-U+009F	unsafe
-U+00A0-U+00A0	unsafe
-U+00AD-U+00AD	unsafe
-U+034F-U+034F	unsafe
-U+0600-U+0605	unsafe
-U+061C-U+061C	unsafe
-U+06DD-U+06DD	unsafe
-U+070F-U+070F	unsafe
-U+0890-U+0891	unsafe
-U+08E2-U+08E2	unsafe
-U+115F-U+1160	unsafe
-U+1680-U+1680	unsafe
-U+17B4-U+17B5	unsafe
-U+180B-U+180F	unsafe
-U+2000-U+200F	unsafe
-U+2028-U+202F	unsafe
-U+205F-U+2064	unsafe
-U+2066-U+2069	unsafe
-U+206A-U+206F	unsafe
-U+2800-U+2800	unsafe
-U+3000-U+3000	unsafe
-U+3164-U+3164	unsafe
-U+FE00-U+FE0F	unsafe
-U+FEFF-U+FEFF	unsafe
-U+FFA0-U+FFA0	unsafe
-U+FFF9-U+FFFB	unsafe
-U+110BD-U+110BD	unsafe
-U+110CD-U+110CD	unsafe
-U+13430-U+1343F	unsafe
-U+1BCA0-U+1BCA3	unsafe
-U+1D173-U+1D17A	unsafe
-U+E0000-U+E007F	unsafe
-U+E0100-U+E01EF	unsafe
-U+0000	unsafe
-U+0009	unsafe
-U+000A	unsafe
-U+001B	unsafe
-U+200B	unsafe
-U+202E	unsafe
-U+2066	unsafe
-U+0600	unsafe
-U+206F	unsafe
-U+1D17A	unsafe
-U+180B	unsafe
-U+180F	unsafe
+# Saneado de texto, compartido por strip_unsafe e is_unsafe_char (dayana-common/tests/ui_text_island.rs y
+# dayana-ui/tests/shared_cases.rs) y por UNSAFE/clean de model.js (tests/shared.test.js). Dos clases de líneas:
+#  - «U+XXXX-U+YYYY<TAB>space|drop» (uno suelto es U+XXXX-U+XXXX): los rangos inseguros. TODO code point fuera
+#    de ellos (menos los sustitutos) es seguro. Ambos lados recorren los 0x10FFFF y han de coincidir con la lista.
+#  - «U+XXXX<TAB>safe|space|drop»: casos sueltos legibles.
+# space: lo inseguro que es espacio en blanco (White_Space de Unicode) pasa a un espacio, para no pegar palabras.
+# drop: el resto se quita («a<U+00AD>b» es «ab»). Rust conserva \n y \t a propósito; la isla, de una línea, los
+# pasa a espacio.
+# Vale para strip_unsafe y para la isla donde Rust lo usa: transcriptText y el título y el detalle de la aprobación.
+# Proveedores y avisos tienen sus tablas, y allí todo lo inseguro pasa a espacio; el comando de sudo y el error de
+# Meet (sin equivalente en Rust) también.
+U+0000-U+0008	drop
+U+0009-U+000D	space
+U+000E-U+001F	drop
+U+007F-U+0084	drop
+U+0085-U+0085	space
+U+0086-U+009F	drop
+U+00A0-U+00A0	space
+U+00AD-U+00AD	drop
+U+034F-U+034F	drop
+U+0600-U+0605	drop
+U+061C-U+061C	drop
+U+06DD-U+06DD	drop
+U+070F-U+070F	drop
+U+0890-U+0891	drop
+U+08E2-U+08E2	drop
+U+115F-U+1160	drop
+U+1680-U+1680	space
+U+17B4-U+17B5	drop
+U+180B-U+180F	drop
+U+2000-U+200A	space
+U+200B-U+200F	drop
+U+2028-U+2029	space
+U+202A-U+202E	drop
+U+202F-U+202F	space
+U+205F-U+205F	space
+U+2060-U+2064	drop
+U+2066-U+2069	drop
+U+206A-U+206F	drop
+U+2800-U+2800	drop
+U+3000-U+3000	space
+U+3164-U+3164	drop
+U+FE00-U+FE0F	drop
+U+FEFF-U+FEFF	drop
+U+FFA0-U+FFA0	drop
+U+FFF9-U+FFFB	drop
+U+110BD-U+110BD	drop
+U+110CD-U+110CD	drop
+U+13430-U+1343F	drop
+U+1BCA0-U+1BCA3	drop
+U+1D173-U+1D17A	drop
+U+E0000-U+E007F	drop
+U+E0100-U+E01EF	drop
+U+0000	drop
+U+0009	space
+U+000A	space
+U+001B	drop
+U+200B	drop
+U+202E	drop
+U+2066	drop
+U+0600	drop
+U+206F	drop
+U+1D17A	drop
+U+180B	drop
+U+180F	drop
 U+180A	safe
 U+0020	safe
 U+0041	safe
 U+00F1	safe
 U+0627	safe
 U+4E2D	safe
-U+200D	unsafe
+U+200D	drop
 U+1F600	safe
 U+2065	safe

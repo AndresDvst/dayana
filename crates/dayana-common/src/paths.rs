@@ -101,6 +101,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // rutas `/x/cfg` de Linux: en Windows no son absolutas
     fn con_variables_xdg_las_usa_en_lugar_de_home() {
         let p = Paths::resolve(
             &home(),
@@ -116,6 +117,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // rutas `/x/cfg` de Linux: en Windows no son absolutas
     fn solo_una_variable_definida_no_afecta_a_la_otra() {
         let p = Paths::resolve(&home(), Some(OsStr::new("/x/cfg")), None);
         assert_eq!(p.config_dir, Path::new("/x/cfg/dayana"));

@@ -1,4 +1,5 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![cfg(unix)] // usan modos y enlaces de Unix; en Windows, `fsutil::windows_tests` y `db/tests_windows`
 
 //! F4-U08a: escritura segura de `config.toml` y `secrets.toml` (ADR-30, CC-03.5, D-19).
 //! Solo API pública; todo en un `TempDir`, ninguna clave real.

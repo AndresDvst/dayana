@@ -1,9 +1,8 @@
 //! Escritura atómica de archivos pequeños (F4-U08a, ADR-30): `config.toml` y `secrets.toml`. Solo
 //! con la biblioteca estándar.
 
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Lo que hizo [`write_atomic`] cuando el archivo nuevo ya quedó en su sitio.
@@ -59,12 +58,7 @@ pub fn write_atomic(
     access: FileAccess,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Written> {
-    replace(
-        path,
-        access.mode(),
-        |file| file.write_all(bytes),
-        before_rename,
-    )
+    replace(path, access, |file| file.write_all(bytes), before_rename)
 }
 
 /// Copia `from` en `path` como [`write_atomic`], sin leerlo entero en memoria (un `config.toml`
@@ -80,7 +74,7 @@ pub fn copy_atomic(from: &Path, path: &Path, access: FileAccess) -> io::Result<W
     }
     replace(
         path,
-        access.mode(),
+        access,
         |file| io::copy(&mut source, file).map(|_| ()),
         |_| Ok(()),
     )
@@ -89,7 +83,7 @@ pub fn copy_atomic(from: &Path, path: &Path, access: FileAccess) -> io::Result<W
 /// Lo común de [`write_atomic`] y [`copy_atomic`]: `fill` escribe el temporal.
 fn replace(
     path: &Path,
-    mode: u32,
+    access: FileAccess,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Written> {
@@ -112,14 +106,8 @@ fn replace(
             format!("la carpeta {} no existe", dir.display()),
         ));
     }
-    // `create_new`: un temporal que ya existe (un archivo o un enlace plantado) da error y no se
-    // toca: se sale aquí, antes de la rama que borra el temporal propio.
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)?;
-    let written = finish(file, &tmp, path, fill, mode, before_rename);
+    let (file, tmp) = create_temp(&tmp, &dir, access)?;
+    let written = finish(file, &tmp, path, fill, access, before_rename);
     if let Err(e) = written {
         // El original no se tocó: solo queda quitar el temporal.
         return match fs::remove_file(&tmp) {
@@ -135,7 +123,12 @@ fn replace(
     }
     // Sin esto, el `rename` podría no sobrevivir a un corte de luz. El archivo ya está en su
     // sitio: si falla, no es un error de escritura, se devuelve para que quien guarda lo avise.
+    // En Windows, `replace_file` ya esperó al disco (WRITE_THROUGH) y no se abre la carpeta: es lo
+    // que documenta Windows, pero no está probado contra cortes de luz (G3-E1).
+    #[cfg(unix)]
     let dir_synced = File::open(&dir).and_then(|d| d.sync_all()).is_ok();
+    #[cfg(windows)]
+    let dir_synced = true;
     Ok(Written {
         dir_synced,
         unreadable: false,
@@ -162,19 +155,250 @@ fn temp_path(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     Ok((dir, tmp))
 }
 
-/// Escribe, fija `mode` (la `umask` pudo recortarlo), sincroniza, revisa y reemplaza.
+/// Crea el temporal. `create_new`: uno que ya existe (un archivo o un enlace plantado) da error y
+/// no se toca: se sale antes de la rama que borra el temporal propio.
+#[cfg(unix)]
+fn create_temp(tmp: &Path, _dir: &Path, access: FileAccess) -> io::Result<(File, PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(access.mode())
+        .open(tmp)?;
+    Ok((file, tmp.to_path_buf()))
+}
+
+/// En Windows, `Private` nace con la DACL privada y un nombre aleatorio (`create_private_file`);
+/// `Normal`, con `create_new` y la DACL heredada de la carpeta.
+#[cfg(windows)]
+fn create_temp(tmp: &Path, dir: &Path, access: FileAccess) -> io::Result<(File, PathBuf)> {
+    match access {
+        FileAccess::Private => dayana_win32::create_private_file(dir),
+        FileAccess::Normal => {
+            let file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+            Ok((file, tmp.to_path_buf()))
+        }
+    }
+}
+
+/// Escribe, fija el modo (la `umask` pudo recortarlo), sincroniza, revisa y reemplaza. El `File` se
+/// suelta antes del gancho y del reemplazo: en Windows un temporal abierto no se puede mover.
 fn finish(
     mut file: File,
     tmp: &Path,
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    mode: u32,
+    access: FileAccess,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     fill(&mut file)?;
-    file.set_permissions(Permissions::from_mode(mode))?;
+    fix_mode(&file, access)?;
     file.sync_all()?;
     drop(file);
     before_rename(tmp)?;
+    move_into_place(tmp, path)
+}
+
+#[cfg(unix)]
+fn fix_mode(file: &File, access: FileAccess) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(access.mode()))
+}
+
+/// En Windows la DACL se puso al crear el temporal.
+#[cfg(windows)]
+fn fix_mode(_file: &File, _access: FileAccess) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn move_into_place(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)
+}
+
+#[cfg(windows)]
+fn move_into_place(tmp: &Path, path: &Path) -> io::Result<()> {
+    dayana_win32::replace_file(tmp, path)
+}
+
+/// W-04a: `write_atomic` y `copy_atomic` en Windows (`create_private_file` + `sync_all` +
+/// `MoveFileExW`). Corren en Wine (`--lib`); la DACL del temporal no se puede comprobar allí (G3-E1).
+#[cfg(all(test, windows))]
+// clippy solo reconoce `cfg(test)` a secas para `allow-expect-in-tests`.
+#[allow(clippy::expect_used)]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("leer la carpeta")
+            .map(|e| {
+                e.expect("entrada")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Abre `path` sin compartirlo: mientras viva, nadie más puede abrirlo ni reemplazarlo.
+    fn hold(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .expect("abrir sin compartir")
+    }
+
+    #[test]
+    fn write_atomic_creates_a_new_file_and_confirms_the_directory() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("secrets.bin");
+        for access in [FileAccess::Private, FileAccess::Normal] {
+            if path.exists() {
+                fs::remove_file(&path).expect("quitar el de antes");
+            }
+            let written = write_atomic(&path, b"hola", access, |_| Ok(())).expect("escribir");
+            assert!(
+                written.dir_synced,
+                "{access:?}: en Windows WRITE_THROUGH ya confirma"
+            );
+            assert!(!written.unreadable);
+            assert_eq!(fs::read(&path).expect("leer"), b"hola");
+            assert_eq!(
+                names(dir.path()),
+                ["secrets.bin"],
+                "{access:?}: no debe quedar ningún temporal"
+            );
+        }
+    }
+
+    #[test]
+    fn write_atomic_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"viejo").expect("preparar");
+        let written =
+            write_atomic(&path, b"nuevo", FileAccess::Private, |_| Ok(())).expect("escribir");
+        assert!(written.dir_synced);
+        assert_eq!(fs::read(&path).expect("leer"), b"nuevo");
+        assert_eq!(names(dir.path()), ["config.toml"]);
+    }
+
+    #[test]
+    fn write_atomic_hook_sees_the_temp_and_a_failure_keeps_the_old_file() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"viejo").expect("preparar");
+        let r = write_atomic(&path, b"nuevo", FileAccess::Private, |tmp| {
+            assert_eq!(fs::read(tmp).expect("el gancho lee el temporal"), b"nuevo");
+            Err(io::Error::other("no vale"))
+        });
+        assert!(r.is_err());
+        assert_eq!(fs::read(&path).expect("leer"), b"viejo");
+        assert_eq!(
+            names(dir.path()),
+            ["config.toml"],
+            "no debe quedar ningún temporal"
+        );
+    }
+
+    #[test]
+    fn write_atomic_failed_replace_keeps_the_old_file_and_removes_the_temp() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"viejo").expect("preparar");
+        // Un destino abierto sin compartir: `MoveFileExW` da ERROR_SHARING_VIOLATION.
+        let held = hold(&path);
+        let r = write_atomic(&path, b"nuevo", FileAccess::Private, |_| Ok(()));
+        drop(held);
+        let e = r.expect_err("el reemplazo no podía salir bien");
+        assert!(e.to_string().contains("MoveFileExW"), "{e}");
+        assert_eq!(fs::read(&path).expect("leer"), b"viejo");
+        assert_eq!(
+            names(dir.path()),
+            ["config.toml"],
+            "no debe quedar ningún temporal"
+        );
+    }
+
+    #[test]
+    fn write_atomic_read_only_destination_fails_and_keeps_the_old_file() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"viejo").expect("preparar");
+        let mut perms = fs::metadata(&path).expect("metadata").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).expect("solo lectura");
+        // `MOVEFILE_REPLACE_EXISTING` no reemplaza un destino de solo lectura (ACCESS_DENIED).
+        let r = write_atomic(&path, b"nuevo", FileAccess::Private, |_| Ok(()));
+        let mut perms = fs::metadata(&path).expect("metadata").permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        // solo Windows, para poder borrar la carpeta temporal
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).expect("quitar solo lectura");
+        let e = r.expect_err("el reemplazo no podía salir bien");
+        assert!(e.to_string().contains("MoveFileExW"), "{e}");
+        assert_eq!(fs::read(&path).expect("leer"), b"viejo");
+        assert_eq!(
+            names(dir.path()),
+            ["config.toml"],
+            "no debe quedar ningún temporal"
+        );
+    }
+
+    #[test]
+    fn copy_atomic_copies_into_a_new_and_an_existing_destination() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let from = dir.path().join("origen.toml");
+        let to = dir.path().join("copia.toml");
+        fs::write(&from, b"contenido").expect("preparar");
+        let written = copy_atomic(&from, &to, FileAccess::Private).expect("copiar");
+        assert!(written.dir_synced);
+        assert_eq!(fs::read(&to).expect("leer"), b"contenido");
+        fs::write(&from, b"otro").expect("preparar");
+        copy_atomic(&from, &to, FileAccess::Normal).expect("copiar encima");
+        assert_eq!(fs::read(&to).expect("leer"), b"otro");
+        assert_eq!(names(dir.path()), ["copia.toml", "origen.toml"]);
+    }
+
+    #[test]
+    fn copy_atomic_failed_replace_keeps_the_old_file_and_removes_the_temp() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let from = dir.path().join("origen.toml");
+        let to = dir.path().join("copia.toml");
+        fs::write(&from, b"nuevo").expect("preparar");
+        fs::write(&to, b"viejo").expect("preparar");
+        let held = hold(&to);
+        let r = copy_atomic(&from, &to, FileAccess::Private);
+        drop(held);
+        let e = r.expect_err("el reemplazo no podía salir bien");
+        assert!(e.to_string().contains("MoveFileExW"), "{e}");
+        assert_eq!(fs::read(&to).expect("leer"), b"viejo");
+        assert_eq!(
+            names(dir.path()),
+            ["copia.toml", "origen.toml"],
+            "no debe quedar ningún temporal"
+        );
+    }
+
+    #[test]
+    fn copy_atomic_private_replaces_an_existing_destination_without_a_temp() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let from = dir.path().join("origen.toml");
+        let to = dir.path().join("copia.toml");
+        fs::write(&from, b"nuevo").expect("preparar");
+        fs::write(&to, b"viejo").expect("preparar");
+        copy_atomic(&from, &to, FileAccess::Private).expect("copiar encima");
+        assert_eq!(fs::read(&to).expect("leer"), b"nuevo");
+        assert_eq!(
+            names(dir.path()),
+            ["copia.toml", "origen.toml"],
+            "no debe quedar ningún temporal"
+        );
+    }
 }

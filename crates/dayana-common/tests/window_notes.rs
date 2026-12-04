@@ -1,4 +1,5 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![cfg(unix)] // usan modos y enlaces de Unix; la `Db` de Windows se prueba en `db/tests_windows.rs`
 
 //! F4-U07: notas de la ventana. `Db::open_notes_writer`, `window_notes`, `update_note`
 //! y `delete_note`. Solo API pública; BD temporal, sin tocar la real.

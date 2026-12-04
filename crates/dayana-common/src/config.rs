@@ -1412,7 +1412,11 @@ mod tests {
     #[test]
     fn load_rechaza_una_carpeta_o_un_dispositivo() {
         let dir = tempfile::tempdir().expect("tmp");
-        for ruta in [dir.path(), Path::new("/dev/null")] {
+        #[cfg(unix)]
+        let rutas = [dir.path(), Path::new("/dev/null")];
+        #[cfg(not(unix))]
+        let rutas = [dir.path()];
+        for ruta in rutas {
             let r = Config::load(ruta);
             assert!(
                 matches!(&r, Err(ConfigError::NotAFile { .. })),
