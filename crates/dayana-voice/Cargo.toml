@@ -34,6 +34,8 @@ rustix = { version = "1", default-features = false, features = ["fs", "process",
 # Dueño (SID), ACL y versión de `onnxruntime.dll` y de los archivos de la voz (W-09a); del workspace.
 [target.'cfg(windows)'.dependencies]
 dayana-win32 = { path = "../dayana-win32" }
+# Captura y reproducción WASAPI en modo compartido con eventos (W-09a 2b, R-137: un solo mantenedor).
+wasapi = "0.26"
 
 [features]
 bench = []

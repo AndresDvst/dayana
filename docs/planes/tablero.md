@@ -12,7 +12,6 @@
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
 | #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T1 en main (241/241 en el PC); T2 aprobada, trae main; T3 en GREEN (E2) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 partes 1 y 2a en main; 2b probada en el PC (34/34 y 8/8); E3 trae main tras el push y re-LISTA |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (pasos 0-0c hechos y 24/24 en el PC; el resto espera a W-07b) |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
