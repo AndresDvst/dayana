@@ -13,15 +13,20 @@ use std::sync::{Arc, Mutex};
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::AlertStore;
 use dayana::daemon::{
-    self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState,
+    self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, State, TurnSlot,
+    TurnState, VoiceState, combined,
 };
 use dayana::exec::{Executor, RealRunner};
+use dayana::island::{self, IslandCommand};
 use dayana::logging::RedactedStderr;
-use dayana::pipe_server::os::{Shared, WindowLauncher, serve_pipe as serve_connections};
+use dayana::pipe_server::os::{
+    IslandSpawner, Shared, WindowLauncher, serve_pipe as serve_connections,
+};
 use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
 use dayana::platform::windows::tools::RealOs;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
+use dayana_common::accent::Accent;
 use dayana_common::db::Db;
 use dayana_common::paths::Paths;
 use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
@@ -158,7 +163,7 @@ async fn serve(
         _ => Approvals::rejecting(),
     };
     let sudo = SudoSlot::new(Arc::clone(&approvals));
-    // shortcut: nada produce avisos todavía en Windows; W-09 y W-10 usarán este almacén.
+    // shortcut: solo el supervisor de la isla produce avisos en Windows; W-09 y W-10 usarán este almacén.
     let alerts = AlertStore::new();
     let muted: tray_ui::Muted = Arc::new(watch::Sender::new(false));
     let executor = Executor::new(RealRunner).with_os(Arc::new(RealOs));
@@ -199,7 +204,16 @@ async fn serve(
     ));
     let serving = async {
         if let Some(setup) = pipe {
-            return serve_pipe(setup, &approvals, tx, &slot, &shutdown, &muted).await;
+            let parts = PipeParts {
+                approvals: &approvals,
+                slot: &slot,
+                shutdown: &shutdown,
+                muted: &muted,
+                alerts: &alerts,
+                turn: state.subscribe(),
+                accent: loaded.accent(),
+            };
+            return serve_pipe(setup, tx, parts).await;
         }
         // `StdinLock` no es `Send`: el hilo de lectura necesita un lector que sí lo sea.
         let input = std::io::BufReader::new(std::io::stdin());
@@ -244,26 +258,91 @@ fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
     Ok(PipeSetup { pool, ui_exe })
 }
 
+/// Lo que el modo `--pipe` toma del demonio, además de las peticiones.
+struct PipeParts<'a> {
+    approvals: &'a Arc<Approvals>,
+    slot: &'a Arc<TurnSlot>,
+    shutdown: &'a CancellationToken,
+    muted: &'a tray_ui::Muted,
+    alerts: &'a Arc<AlertStore>,
+    turn: watch::Receiver<TurnState>,
+    /// `[ui] accent`; sin él, el de la plataforma (en Windows, `system`, ADR-74).
+    accent: Accent,
+}
+
+/// Cuántas órdenes de «Abrir isla» caben sin atender.
+const ISLAND_COMMANDS: usize = 4;
+
+/// Publica `combined(turno, voz)` cada vez que cambia el turno o el silencio.
+// shortcut: sin voz en Windows hasta W-09b, la voz es Idle o Muted; W-09b enlaza VoiceLink
+async fn publish_state(
+    mut turn: watch::Receiver<TurnState>,
+    mut muted: watch::Receiver<bool>,
+    out: watch::Sender<State>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let voice = if *muted.borrow_and_update() {
+            VoiceState::Muted
+        } else {
+            VoiceState::Idle
+        };
+        out.send_replace(combined(*turn.borrow_and_update(), voice));
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            changed = turn.changed() => if changed.is_err() { return },
+            changed = muted.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
 /// El modo `--pipe`: acepta conexiones hasta que falla algo que lo impide. Entonces cierra el
 /// trabajador y devuelve el error.
 async fn serve_pipe(
     setup: PipeSetup,
-    approvals: &Arc<Approvals>,
     requests: mpsc::Sender<Request>,
-    slot: &Arc<TurnSlot>,
-    shutdown: &CancellationToken,
-    muted: &tray_ui::Muted,
+    parts: PipeParts<'_>,
 ) -> Result<(), StartError> {
+    let PipeParts {
+        approvals,
+        slot,
+        shutdown,
+        muted,
+        alerts,
+        turn,
+        accent,
+    } = parts;
+    let (state_tx, state) = watch::channel(combined(*turn.borrow(), VoiceState::Idle));
+    tokio::spawn(publish_state(
+        turn,
+        muted.subscribe(),
+        state_tx,
+        shutdown.clone(),
+    ));
+    let nonces = Arc::new(Mutex::new(NonceTable::new(
+        dayana_win32::random_bytes::<32>,
+    )));
+    // La isla solo se lanza en este modo: `--text` no tiene ventana ni isla.
+    let (island_tx, island_rx) = mpsc::channel::<IslandCommand>(ISLAND_COMMANDS);
+    tokio::spawn(island::supervise(
+        IslandSpawner::new(setup.ui_exe.clone()),
+        Arc::clone(&nonces),
+        Arc::clone(alerts),
+        island_rx,
+        shutdown.clone(),
+    ));
     let shared = Arc::new(Shared {
-        nonces: Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>)),
+        nonces,
         approvals: Arc::clone(approvals),
         requests,
         shutdown: shutdown.clone(),
         slot: Arc::clone(slot),
         launcher: WindowLauncher::new(setup.ui_exe),
+        state,
+        accent,
     });
     // Se para al soltarla, también si el demonio sale por Ctrl+C.
-    let _tray = tray_ui::start(Arc::clone(&shared), Arc::clone(muted));
+    let _tray = tray_ui::start(Arc::clone(&shared), Arc::clone(muted), island_tx);
     let accepted = serve_connections(setup.pool, shared).await;
     // Sin aceptar no hay demonio: que el trabajador termine y `serve` salga con el error.
     shutdown.cancel();

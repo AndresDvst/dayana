@@ -160,6 +160,11 @@ pub enum ServerMsg {
 pub enum Prop {
     /// La aprobación pendiente; `None` si no hay.
     Approval(Option<ApprovalWire>),
+    /// El estado de Dayana, con el texto de `WireState` (el mismo que la propiedad `State` de D-Bus).
+    /// Solo lo reciben la ventana y la isla. Un valor que no es de esta versión llega igual, como texto.
+    State(String),
+    /// `[ui] accent` (`system` o `#RRGGBB`), con el texto de `Accent::as_config_str`. Solo la ventana y la isla.
+    Accent(String),
 }
 
 fn parse<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T, PipeError> {

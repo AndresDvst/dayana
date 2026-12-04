@@ -212,6 +212,12 @@ pub const VOICE_HINT: &str = "Si Dayana te lo pregunta en voz alta, también val
 /// El aviso bajo el detalle mientras Aprobar espera a que se vea entero.
 pub const SCROLL_HINT: &str = "Hay más abajo: baja hasta el final para poder aprobar";
 
+/// El texto de la bandeja de Windows que relanza la isla (W-10a, ADR-64).
+pub const TRAY_OPEN_ISLAND: &str = "Abrir isla";
+
+/// El aviso cuando la isla cae en bucle y el demonio deja de relanzarla (W-10a, ADR-64).
+pub const ISLAND_FAILED: &str = "La isla no arranca; Dayana sigue escuchando";
+
 /// De qué tipo es la aprobación de una tarjeta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {

@@ -57,6 +57,11 @@
 //!      - `Cancel`: `ctx.slot.cancel()` y `ok: true`;
 //!   5. un `Call` con un *digest* o un id mal formados nunca llega a `answer`;
 //!   6. una línea que no se entiende cierra con `Protocol`; el cierre del otro lado, con `Eof`;
+//!      W-10a: tras la `Approval`, a `Window` e `Island` (no a `SudoWindow`) el servidor les manda
+//!      `Prop::State(<texto de WireState de ctx.state>)` y `Prop::Accent(<ctx.accent.as_config_str()>)`, y
+//!      después un `Prop::State` cada vez que `ctx.state` cambia de valor (no si se repite).
+//!      `Ctx` gana `state: &watch::Receiver<State>` y `accent: Accent`. `Peer::recv` salta esos dos
+//!      `Prop` (las pruebas viejas no los miran); `Peer::recv_raw` los entrega.
 //!   7. pasados `IDLE_LIMIT` sin mensajes cierra con `Idle`, salvo `Window` e `Island` (no cierran
 //!      nunca por inactividad). La cuenta empieza al aceptar (también antes del primer mensaje) y se
 //!      reinicia con cada línea recibida.
@@ -66,13 +71,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dayana_common::accent::{Accent, VIOLET};
 use dayana_common::callers::{ApprovalId, CallerClass};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::pipe::{
     Call, CallKind, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
 };
 use dayana_common::ui_text::{approval_card, shown_digest};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -81,7 +87,7 @@ use super::{
     handle_connection,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
-use crate::daemon::{Request, TurnSlot};
+use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceState, combined};
 use crate::policy::approval::{
     ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
 };
@@ -90,6 +96,9 @@ use crate::tools::{Action, CommandLine};
 
 const PID: u32 = 4242;
 const BORN: u64 = 133_000_000_000_000_000;
+/// El acento de las pruebas y su texto en el cable.
+const ACCENT: Accent = Accent::Color(VIOLET);
+const ACCENT_TEXT: &str = "#A78BFA";
 
 fn id(n: u64) -> ApprovalId {
     ApprovalId::new(n).expect("el id de prueba no es 0")
@@ -276,7 +285,19 @@ impl Peer {
         self.tx = None;
     }
 
+    /// El siguiente mensaje que no es `Prop::State` ni `Prop::Accent` (W-10a): esos dos no cambian lo que
+    /// miran las pruebas de aprobaciones y de llamadas.
     async fn recv(&mut self) -> ServerMsg {
+        loop {
+            match self.recv_raw().await {
+                ServerMsg::Prop(Prop::State(_) | Prop::Accent(_)) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// El siguiente mensaje, sea cual sea.
+    async fn recv_raw(&mut self) -> ServerMsg {
         let bytes = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
             .await
             .expect("el servidor tenía que contestar")
@@ -305,12 +326,15 @@ struct Env {
     rx: Mutex<mpsc::Receiver<Request>>,
     shutdown: CancellationToken,
     slot: TurnSlot,
+    state: watch::Sender<State>,
+    state_rx: watch::Receiver<State>,
     opened: AtomicUsize,
 }
 
 impl Env {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(4);
+        let (state_tx, state_rx) = watch::channel(State::Idle);
         Self {
             nonces: Mutex::new(counter_rng()),
             approvals: Approvals::new(),
@@ -318,8 +342,15 @@ impl Env {
             rx: Mutex::new(rx),
             shutdown: CancellationToken::new(),
             slot: TurnSlot::default(),
+            state: state_tx,
+            state_rx,
             opened: AtomicUsize::new(0),
         }
+    }
+
+    /// Publica el estado como lo hace el demonio: el de `combined` del turno y de la voz.
+    fn set_state(&self, turn: TurnState, voice: VoiceState) {
+        self.state.send_replace(combined(turn, voice));
     }
 
     fn issue(&self, role: NonceRole) -> [u8; 32] {
@@ -408,6 +439,8 @@ impl Env {
             requests: &self.tx,
             shutdown: &self.shutdown,
             slot: &self.slot,
+            state: &self.state_rx,
+            accent: ACCENT,
             open_window: &open,
         };
         // Con el reloj pausado, una conexión que no cierra cuando debía se quedaría esperando para
@@ -450,6 +483,14 @@ fn approval_prop(view: &ApprovalView) -> ServerMsg {
 
 fn no_approval() -> ServerMsg {
     ServerMsg::Prop(Prop::Approval(None))
+}
+
+fn state_prop(text: &str) -> ServerMsg {
+    ServerMsg::Prop(Prop::State(text.to_owned()))
+}
+
+fn accent_prop() -> ServerMsg {
+    ServerMsg::Prop(Prop::Accent(ACCENT_TEXT.to_owned()))
 }
 
 fn ok_reply(id: u64) -> ServerMsg {
@@ -655,6 +696,8 @@ async fn an_oversize_line_from_the_transport_closes_with_protocol() {
         requests: &env.tx,
         shutdown: &env.shutdown,
         slot: &env.slot,
+        state: &env.state_rx,
+        accent: ACCENT,
         open_window: &open,
     };
     let closed = handle_connection(&mut TooLong, client(), &ctx).await;
@@ -997,6 +1040,114 @@ async fn cancel_cancels_the_running_turn() {
         peer.send(&call(3, CallKind::Cancel));
         assert_eq!(peer.recv().await, ok_reply(3));
         assert!(token.is_cancelled());
+        peer.close();
+    })
+    .await;
+}
+
+// -- el estado y el acento (W-10a, ADR-64) --
+
+/// Lo que cambia con un mismo estado repetido no es un cambio: tras publicar, se deja pasar el tiempo (el
+/// reloj está pausado, así que el servidor atiende todo lo pendiente) antes de seguir.
+async fn settle() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// La ventana y la isla reciben, tras la `Approval`, el estado y el acento; después, un `State` por cada
+/// cambio y ninguno si el estado se repite.
+#[tokio::test(start_paused = true)]
+async fn window_and_island_get_state_and_accent_first_and_then_only_the_changes() {
+    for role in [NonceRole::Window, NonceRole::Island] {
+        let env = Env::new();
+        let nonce = env.issue(role);
+        let closed = env
+            .run(async |peer| {
+                peer.send(&hello(nonce));
+                assert_eq!(peer.recv_raw().await, no_approval(), "{role:?}");
+                assert_eq!(peer.recv_raw().await, state_prop("idle"), "{role:?}");
+                assert_eq!(peer.recv_raw().await, accent_prop(), "{role:?}");
+                env.set_state(TurnState::Thinking, VoiceState::Idle);
+                assert_eq!(peer.recv_raw().await, state_prop("thinking"), "{role:?}");
+                // El mismo estado otra vez no se manda; el siguiente distinto, sí, y es el que sigue.
+                env.set_state(TurnState::Thinking, VoiceState::Idle);
+                settle().await;
+                env.set_state(TurnState::Idle, VoiceState::Idle);
+                assert_eq!(peer.recv_raw().await, state_prop("idle"), "{role:?}");
+                peer.close();
+            })
+            .await;
+        assert_eq!(closed, Closed::Eof, "{role:?}");
+    }
+}
+
+/// Si ya hay un estado distinto de `idle` al conectar, es el primero que se manda.
+#[tokio::test(start_paused = true)]
+async fn the_state_at_connect_time_is_the_one_sent_first() {
+    let env = Env::new();
+    env.set_state(TurnState::Thinking, VoiceState::Idle);
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv_raw().await, no_approval());
+        assert_eq!(peer.recv_raw().await, state_prop("thinking"));
+        assert_eq!(peer.recv_raw().await, accent_prop());
+        peer.close();
+    })
+    .await;
+}
+
+/// El texto es el de `combined(turno, voz)` pasado a `WireState`: la tabla entera, en el orden de prioridad.
+#[tokio::test(start_paused = true)]
+async fn the_state_sent_is_the_combined_one_as_wire_text() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Island);
+    // Cada fila cambia el estado respecto de la anterior (si no, no se manda nada).
+    let table = [
+        (TurnState::Approval, VoiceState::Idle, "approval"),
+        (TurnState::Thinking, VoiceState::Idle, "thinking"),
+        (TurnState::Idle, VoiceState::Speaking, "speaking"),
+        (TurnState::Idle, VoiceState::Listening, "listening"),
+        (TurnState::Idle, VoiceState::Muted, "muted"),
+        (TurnState::Idle, VoiceState::PausedLocked, "paused_locked"),
+        (TurnState::Idle, VoiceState::Deaf, "deaf"),
+        (TurnState::Idle, VoiceState::Off, "voice_off"),
+        // Una aprobación pendiente gana a todo lo demás.
+        (TurnState::Approval, VoiceState::Speaking, "approval"),
+        (TurnState::Idle, VoiceState::Idle, "idle"),
+    ];
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv_raw().await, no_approval());
+        assert_eq!(peer.recv_raw().await, state_prop("idle"));
+        assert_eq!(peer.recv_raw().await, accent_prop());
+        for (turn, voice, want) in table {
+            env.set_state(turn, voice);
+            assert_eq!(
+                peer.recv_raw().await,
+                state_prop(want),
+                "{turn:?} + {voice:?}"
+            );
+        }
+        peer.close();
+    })
+    .await;
+}
+
+/// RF-05: la tubería manda a cada clase lo que le toca. La ventana de `sudo` no recibe ni el estado ni el
+/// acento: lo siguiente que le llega, tras la `Approval`, es la respuesta a su llamada.
+#[tokio::test(start_paused = true)]
+async fn a_sudo_window_gets_neither_the_state_nor_the_accent() {
+    let env = Env::new();
+    env.set_state(TurnState::Thinking, VoiceState::Idle);
+    let nonce = env.issue(NonceRole::SudoWindow(id(2)));
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv_raw().await, no_approval());
+        env.set_state(TurnState::Idle, VoiceState::Speaking);
+        settle().await;
+        // `cancel` no es suyo: solo contesta con el rechazo, sin `State` ni `Accent` por delante.
+        peer.send(&call(1, CallKind::Cancel));
+        assert_refused(&peer.recv_raw().await, 1);
         peer.close();
     })
     .await;

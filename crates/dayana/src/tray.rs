@@ -2,12 +2,16 @@
 //! La bandeja (`tray-icon`) y el *toast* los cablea `main_windows.rs`; aquí solo se decide qué menú se
 //! pinta, qué XML se manda y qué avisos tocan. RF-05: la bandeja no hace nada crítico.
 
+use dayana_common::ui_text::TRAY_OPEN_ISLAND;
+
 use crate::alerts::Alert;
 
 /// Lo único que la bandeja puede pedir. Sin Meet, sin aprobar y sin nada crítico (RF-05, M10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenWindow,
+    /// Relanza la isla si se agotaron los reintentos (ADR-64).
+    OpenIsland,
     ToggleMute,
 }
 
@@ -16,15 +20,17 @@ pub enum TrayAction {
 pub const AUMID: &str = "io.github.andresdvst.Dayana";
 
 const OPEN_ID: &str = "open_window";
+const OPEN_ISLAND_ID: &str = "open_island";
 const MUTE_ID: &str = "toggle_mute";
 /// Lo que se dice con la sesión bloqueada: nada del aviso.
 const LOCKED_TEXT: &str = "Dayana tiene un aviso";
 
 /// El menú de la bandeja, en orden. El segundo texto depende de si los avisos están en silencio.
 #[must_use]
-pub fn menu(muted: bool) -> [(TrayAction, &'static str); 2] {
+pub fn menu(muted: bool) -> [(TrayAction, &'static str); 3] {
     [
         (TrayAction::OpenWindow, "Abrir ventana"),
+        (TrayAction::OpenIsland, TRAY_OPEN_ISLAND),
         (
             TrayAction::ToggleMute,
             if muted {
@@ -41,6 +47,7 @@ pub fn menu(muted: bool) -> [(TrayAction, &'static str); 2] {
 pub fn action_id(action: TrayAction) -> &'static str {
     match action {
         TrayAction::OpenWindow => OPEN_ID,
+        TrayAction::OpenIsland => OPEN_ISLAND_ID,
         TrayAction::ToggleMute => MUTE_ID,
     }
 }
@@ -50,6 +57,7 @@ pub fn action_id(action: TrayAction) -> &'static str {
 pub fn action_from_id(id: &str) -> Option<TrayAction> {
     match id {
         OPEN_ID => Some(TrayAction::OpenWindow),
+        OPEN_ISLAND_ID => Some(TrayAction::OpenIsland),
         MUTE_ID => Some(TrayAction::ToggleMute),
         _ => None,
     }
@@ -105,10 +113,17 @@ mod tests {
     const OPEN: &str = "Abrir ventana";
 
     #[test]
-    fn menu_has_exactly_open_and_mute() {
+    fn menu_has_exactly_open_window_open_island_and_mute() {
         for muted in [false, true] {
             let actions: Vec<_> = menu(muted).iter().map(|(a, _)| *a).collect();
-            assert_eq!(actions, [TrayAction::OpenWindow, TrayAction::ToggleMute]);
+            assert_eq!(
+                actions,
+                [
+                    TrayAction::OpenWindow,
+                    TrayAction::OpenIsland,
+                    TrayAction::ToggleMute
+                ]
+            );
         }
     }
 
@@ -116,8 +131,10 @@ mod tests {
     fn menu_texts_follow_the_mute_state() {
         assert_eq!(menu(false)[0].1, OPEN);
         assert_eq!(menu(true)[0].1, OPEN);
-        assert_eq!(menu(false)[1].1, "Silenciar avisos");
-        assert_eq!(menu(true)[1].1, "Activar avisos");
+        assert_eq!(menu(false)[1].1, "Abrir isla");
+        assert_eq!(menu(true)[1].1, "Abrir isla");
+        assert_eq!(menu(false)[2].1, "Silenciar avisos");
+        assert_eq!(menu(true)[2].1, "Activar avisos");
     }
 
     /// RF-05: si alguien añade una acción (Meet, aprobar…), este `match` deja de compilar y obliga a
@@ -125,7 +142,7 @@ mod tests {
     #[test]
     fn menu_offers_nothing_critical() {
         let harmless = |a: TrayAction| match a {
-            TrayAction::OpenWindow | TrayAction::ToggleMute => true,
+            TrayAction::OpenWindow | TrayAction::OpenIsland | TrayAction::ToggleMute => true,
         };
         for muted in [false, true] {
             for (action, label) in menu(muted) {
@@ -145,6 +162,18 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         assert_eq!(action_from_id(ids[0]), Some(TrayAction::OpenWindow));
         assert_eq!(action_from_id(ids[1]), Some(TrayAction::ToggleMute));
+    }
+
+    /// W-10a: «Abrir isla» tiene su id, distinto de los otros y que vuelve a su acción, y su texto sale
+    /// de `ui_text`. No es crítico (RF-05): solo relanza la isla.
+    #[test]
+    fn open_island_has_its_own_id_and_its_text_from_ui_text() {
+        let id = action_id(TrayAction::OpenIsland);
+        assert_ne!(id, action_id(TrayAction::OpenWindow));
+        assert_ne!(id, action_id(TrayAction::ToggleMute));
+        assert_eq!(action_from_id(id), Some(TrayAction::OpenIsland));
+        assert_eq!(action_from_id("open_island"), Some(TrayAction::OpenIsland));
+        assert_eq!(dayana_common::ui_text::TRAY_OPEN_ISLAND, "Abrir isla");
     }
 
     #[test]

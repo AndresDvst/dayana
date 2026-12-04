@@ -14,7 +14,7 @@ use std::time::Duration;
 use dayana_common::accent::Accent;
 use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
-use dayana_common::dbus_api::WireMood;
+use dayana_common::dbus_api::{WireMood, WireState};
 use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
@@ -136,6 +136,23 @@ pub fn combined(turn: TurnState, voice: VoiceState) -> State {
         (TurnState::Idle, VoiceState::Off) => State::VoiceOff,
         (TurnState::Idle, VoiceState::Idle) => State::Idle,
     }
+}
+
+/// El valor de la propiedad `State` para `state`: el texto de [`WireState`], el mismo tipo que
+/// leen la ventana y la isla (por D-Bus en Linux y por la tubería en Windows).
+pub fn state_str(state: State) -> &'static str {
+    let wire = match state {
+        State::Idle => WireState::Idle,
+        State::Thinking => WireState::Thinking,
+        State::Approval => WireState::Approval,
+        State::Listening => WireState::Listening,
+        State::Speaking => WireState::Speaking,
+        State::Muted => WireState::Muted,
+        State::PausedLocked => WireState::PausedLocked,
+        State::Deaf => WireState::Deaf,
+        State::VoiceOff => WireState::VoiceOff,
+    };
+    wire.as_str()
 }
 
 /// ¿Se puede reiniciar el demonio con `ReloadConfig` (F4-U10)? Solo sin turno, sin aprobación y
