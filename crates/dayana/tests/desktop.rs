@@ -814,10 +814,12 @@ async fn wallpaper_sets_both_keys_with_an_escaped_file_uri() {
     let out = w.run(wallpaper(image), &fake).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(out.content, "fondo de pantalla cambiado");
-    let uri = format!(
-        "file://{}/fondo%20raro%20%231%20100%25.png",
-        w.home.path().display()
-    );
+    // La carpeta personal puede llevar espacios (`TMPDIR`): se escapa igual que lo hace el producto.
+    let uri = reqwest::Url::from_file_path(w.home.path().join("fondo raro #1 100%.png"))
+        .expect("ruta absoluta")
+        .to_string();
+    // Lo literal: el nombre del archivo sale escapado, para no comparar el producto consigo mismo.
+    assert!(uri.ends_with("/fondo%20raro%20%231%20100%25.png"), "{uri}");
     let gsettings = w.bin("gsettings");
     let call = |key: &str| {
         std::iter::once(gsettings.clone())
