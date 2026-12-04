@@ -29,7 +29,6 @@
 | #51 W-13a | Detección común y tope de RAM | media | — | ⬜ E4 (desbloqueada: W-04b en main) |
 | #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ E2 |
-| #75 | 5 pruebas de security.rs dependen de `ls` en el PATH y fallan en Windows real | media | — | ⬜ E3 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #74 | Un comodín en la carpeta da Allow sobre secrets.toml en la política de Linux (hoy sin explotar: bash -f y Landlock) | media | — | ⬜ E2 (tras W-07a) |
