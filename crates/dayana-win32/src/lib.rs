@@ -74,7 +74,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Pipes::{CreatePipe, GetNamedPipeClientProcessId};
-use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+    GetProcessWindowStation, SetProcessWindowStation,
+};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
@@ -1524,7 +1527,36 @@ fn terminate_by_pid(pid: u32) -> io::Result<()> {
 }
 
 /// Implementación real de `BarrierSys` sobre Win32.
-struct RealSys;
+struct RealSys {
+    /// ¿Va el SID de inicio de sesión entre los SID restrictivos del token? En producción sí
+    /// (`PRODUCTION`): da acceso a los objetos con nombre de la sesión, pero también a `WinSta0` y a su
+    /// escritorio `Default`. `false` solo lo usan las sondas del PC (W-07b), que miden si se puede quitar:
+    /// el SID queda entonces como de solo denegar (`SidsToDisable`).
+    logon_restricting: bool,
+}
+
+impl RealSys {
+    /// La configuración de producción: los 7 SID restrictivos.
+    const PRODUCTION: Self = Self {
+        logon_restricting: true,
+    };
+}
+
+/// Un SID en texto convertido a `PSID`; el `LocalMem` lo libera al soltarlo. Un SID nulo es un error.
+fn text_to_sid(text: &str) -> io::Result<LocalMem> {
+    let wide = to_wide(OsStr::new(text))?;
+    let mut sid: PSID = ptr::null_mut();
+    // SAFETY: `wide` termina en NUL y vive durante la llamada; `sid` es de salida.
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    if ok == 0 {
+        return Err(last_error("ConvertStringSidToSidW"));
+    }
+    let guard = LocalMem(sid);
+    if sid.is_null() {
+        return Err(io::Error::other("ConvertStringSidToSidW dio un SID nulo"));
+    }
+    Ok(guard)
+}
 
 /// Proceso recién creado: su *handle* y el de su hilo principal (suspendido).
 struct RealProc {
@@ -1547,37 +1579,45 @@ impl BarrierSys for RealSys {
         let user = current_user_sid().map_err(|e| with_api("SID del usuario", e))?;
         let logon = logon_sid(&token).map_err(|e| with_api("SID de inicio de sesión", e))?;
         let texts = restricting_sids(&user, &logon);
+        // Sin el SID de inicio de sesión como restrictivo (solo sondas), se desactiva en el token.
+        let drop_logon = !self.logon_restricting;
         // Los `LocalMem` y los `SID_AND_ATTRIBUTES` viven hasta después de `CreateRestrictedToken`.
-        let mut guards = Vec::with_capacity(texts.len());
+        let mut guards = Vec::with_capacity(texts.len() + 1);
         let mut entries = Vec::with_capacity(texts.len());
-        for text in &texts {
-            let wide = to_wide(OsStr::new(text))?;
-            let mut sid: PSID = ptr::null_mut();
-            // SAFETY: `wide` termina en NUL y vive durante la llamada; `sid` es de salida.
-            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
-            if ok == 0 {
-                return Err(last_error("ConvertStringSidToSidW"));
-            }
-            guards.push(LocalMem(sid));
-            if sid.is_null() {
-                return Err(io::Error::other("ConvertStringSidToSidW dio un SID nulo"));
-            }
+        for text in texts.iter().filter(|t| !(drop_logon && **t == logon)) {
+            let sid = text_to_sid(text)?;
             entries.push(SID_AND_ATTRIBUTES {
-                Sid: sid,
+                Sid: sid.0,
                 Attributes: 0,
             });
+            guards.push(sid);
+        }
+        let mut disabled = Vec::new();
+        if drop_logon {
+            let sid = text_to_sid(&logon)?;
+            disabled.push(SID_AND_ATTRIBUTES {
+                Sid: sid.0,
+                Attributes: 0,
+            });
+            guards.push(sid);
         }
         let count = to_u32(entries.len())?;
+        let disabled_count = to_u32(disabled.len())?;
+        let disabled_ptr = if disabled.is_empty() {
+            ptr::null()
+        } else {
+            disabled.as_ptr()
+        };
         let mut restricted: HANDLE = ptr::null_mut();
-        // SAFETY: `token` es un handle con DUPLICATE, QUERY y ASSIGN_PRIMARY; `entries` tiene `count`
-        // elementos con SID vivos (por `guards`) durante la llamada; el resto de listas son nulas con
-        // cuenta 0; `restricted` es de salida.
+        // SAFETY: `token` es un handle con DUPLICATE, QUERY y ASSIGN_PRIMARY; `entries` y `disabled`
+        // tienen `count` y `disabled_count` elementos con SID vivos (por `guards`) durante la llamada;
+        // la lista de privilegios es nula con cuenta 0; `restricted` es de salida.
         let ok = unsafe {
             CreateRestrictedToken(
                 token.as_raw_handle(),
                 DISABLE_MAX_PRIVILEGE,
-                0,
-                ptr::null(),
+                disabled_count,
+                disabled_ptr,
                 0,
                 ptr::null(),
                 count,
@@ -1749,7 +1789,7 @@ fn wait_process(process: &OwnedHandle, timeout: Duration) -> io::Result<u32> {
 // stdin cerrado y las reglas de `cmd` para `%`, `^`, `&` y `|`. Nada de esto sirve para `run_command`
 // sin W-07b; hoy solo lo usa la sonda `barrier_probe`.
 pub fn restricted_spawn(exe: &Path, args: &[OsString]) -> io::Result<RestrictedChild> {
-    let (job, proc) = spawn_with(&RealSys, exe, args)?;
+    let (job, proc) = spawn_with(&RealSys::PRODUCTION, exe, args)?;
     Ok(RestrictedChild {
         process: proc.process,
         _job: job,
@@ -2132,6 +2172,7 @@ pub fn protect_own_process() -> io::Result<()> {
 /// Los pasos nuevos de la barrera completa sobre los de `BarrierSys` (token, *job*, asignar, reanudar,
 /// terminar). Privado, igual que `BarrierSys`.
 trait FullSys: BarrierSys {
+    type Station;
     type Desktop;
     type Io;
     /// El entorno mínimo: `system_env` con las rutas de este equipo.
@@ -2141,8 +2182,12 @@ trait FullSys: BarrierSys {
     fn limit_job(&self, job: &Self::Job) -> io::Result<()>;
     /// `JOB_UI_RESTRICTIONS`.
     fn restrict_job_ui(&self, job: &Self::Job) -> io::Result<()>;
-    /// `CreateDesktopW` con `desktop_name` al azar.
-    fn create_desktop(&self) -> io::Result<Self::Desktop>;
+    /// `CreateWindowStationW` propia del hijo, con nombre al azar y una DACL mínima: así `OpenDesktop`
+    /// y `OpenInputDesktop` del hijo no actúan sobre `WinSta0`, la estación del usuario.
+    fn create_window_station(&self) -> io::Result<Self::Station>;
+    /// `CreateDesktopW` con `desktop_name` al azar, DENTRO de `station`. El proceso vuelve a su
+    /// estación de siempre aunque falle.
+    fn create_desktop(&self, station: &Self::Station) -> io::Result<Self::Desktop>;
     /// Tuberías de stdout y stderr y el NUL de stdin.
     fn create_io(&self) -> io::Result<Self::Io>;
     /// Los 3 *handles* estándar del hijo, `[stdin, stdout, stderr]`, ya heredables.
@@ -2171,10 +2216,11 @@ struct Launch<'a> {
 }
 
 /// Lo que deja `barrier_with`. El orden de los campos es el de cierre: primero el *job* (mata el
-/// árbol) y después el escritorio.
+/// árbol), después el escritorio y por último su estación de ventanas.
 struct Launched<S: FullSys> {
     job: S::Job,
     desktop: S::Desktop,
+    station: S::Station,
     process: S::Proc,
     io: S::Io,
 }
@@ -2194,7 +2240,7 @@ fn reject_unc(path: &Path) -> io::Result<()> {
 }
 
 /// Orden fijo: se valida `spec` (sin tocar Win32) → `base_env` → token → *job* → `limit_job` →
-/// `restrict_job_ui` → escritorio → tuberías → `std_handles` → crear suspendido → `release_child_ends`
+/// `restrict_job_ui` → estación de ventanas → escritorio → tuberías → `std_handles` → crear suspendido → `release_child_ends`
 /// → asignar → reanudar. Fallo cerrado: si falla un paso, no se reanuda nada; si el proceso ya existe,
 /// se termina; y todo lo creado se suelta.
 fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<S>> {
@@ -2214,7 +2260,8 @@ fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<
     let job = sys.create_job()?;
     sys.limit_job(&job)?;
     sys.restrict_job_ui(&job)?;
-    let desktop = sys.create_desktop()?;
+    let station = sys.create_window_station()?;
+    let desktop = sys.create_desktop(&station)?;
     let mut io = sys.create_io()?;
     let handles = sys.std_handles(&io)?;
     let process = sys.create_suspended_full(
@@ -2239,6 +2286,7 @@ fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<
     Ok(Launched {
         job,
         desktop,
+        station,
         process,
         io,
     })
@@ -2250,12 +2298,93 @@ fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<
 /// necesita *hooks* ni diarios, y con ellos podría observar o inyectar entrada.
 const DESKTOP_RIGHTS: u32 = 0x0002_00C7;
 
+/// Derechos de la estación de ventanas propia del hijo: `READ_CONTROL`, `WINSTA_ACCESSGLOBALATOMS` y
+/// `WINSTA_READATTRIBUTES` (`0x20 | 0x02`), lo que `user32` pide al arrancar. Sin `WINSTA_ENUMDESKTOPS`,
+/// `CREATEDESKTOP`, `READSCREEN`, `ACCESSCLIPBOARD`, `EXITWINDOWS` ni `WRITEATTRIBUTES`.
+const STATION_RIGHTS: u32 = 0x0002_0022;
+
+/// Estación de ventanas propia del hijo (`CreateWindowStationW`); `CloseWindowStation` al soltarla. El
+/// *handle* se guarda como `usize` para que `BarrierChild` siga siendo `Send`.
+#[derive(Debug)]
+struct RealStation {
+    raw: usize,
+    /// Nombre (`dayana-ws-…`), para `lpDesktop`.
+    name: String,
+}
+
+impl Drop for RealStation {
+    fn drop(&mut self) {
+        // SAFETY: `raw` es un `HWINSTA` que devolvió `CreateWindowStationW` y que nadie más cierra; el
+        // proceso ya no la tiene como estación propia (`StationSwap` volvió a la de antes). El valor se
+        // descarta porque en `Drop` no hay a quién informar.
+        unsafe { CloseWindowStation(self.raw as HANDLE) };
+    }
+}
+
+/// Nombre de la estación de ventanas del hijo: `dayana-ws-` y los 8 bytes al azar en hexadecimal.
+fn station_name(random: [u8; 8]) -> String {
+    format!("dayana-ws-{}", hex(&random))
+}
+
+/// Pone otra estación de ventanas como la del proceso y, al soltarla, vuelve a la de antes: `CreateDesktopW`
+/// crea en la estación del proceso. Siempre bajo `spawn_lock` (lo toma `barrier_spawn`).
+// shortcut: mientras dura el cambio, otro hilo que toque `user32` por primera vez se conectaría a la
+// estación del hijo; el demonio lo evita con `spawn_lock` y con hilos que ya tienen su escritorio. Mejorar
+// si algún hilo del demonio crea ventanas a destiempo.
+struct StationSwap {
+    previous: usize,
+    restored: bool,
+}
+
+impl StationSwap {
+    fn to(station: &RealStation) -> io::Result<Self> {
+        // SAFETY: sin argumentos; devuelve la estación del proceso (no hay que cerrarla).
+        let previous = unsafe { GetProcessWindowStation() };
+        if previous.is_null() {
+            return Err(last_error("GetProcessWindowStation"));
+        }
+        // SAFETY: `station.raw` es un `HWINSTA` abierto y vivo mientras dure el cambio.
+        let ok = unsafe { SetProcessWindowStation(station.raw as HANDLE) };
+        if ok == 0 {
+            return Err(last_error("SetProcessWindowStation"));
+        }
+        Ok(Self {
+            previous: previous as usize,
+            restored: false,
+        })
+    }
+
+    /// Vuelve a la estación de antes y cuenta si falló (el `Drop` no puede).
+    fn restore(&mut self) -> io::Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        // SAFETY: `previous` es la estación del proceso antes del cambio; sigue abierta.
+        let ok = unsafe { SetProcessWindowStation(self.previous as HANDLE) };
+        if ok == 0 {
+            return Err(last_error("SetProcessWindowStation (volver a la de antes)"));
+        }
+        self.restored = true;
+        Ok(())
+    }
+}
+
+impl Drop for StationSwap {
+    fn drop(&mut self) {
+        // Solo hace algo si se llegó aquí sin `restore` (un pánico): el camino normal sí devuelve el
+        // error. Aquí no hay a quién, y el fallo no se puede callar del todo.
+        if let Err(err) = self.restore() {
+            eprintln!("dayana-win32: {err}");
+        }
+    }
+}
+
 /// Escritorio privado (`CreateDesktopW`); `CloseDesktop` al soltarlo. El *handle* se guarda como
 /// `usize` para que `BarrierChild` siga siendo `Send`.
 #[derive(Debug)]
 struct RealDesktop {
     raw: usize,
-    /// Nombre en UTF-16 terminado en NUL, para `lpDesktop`.
+    /// `estación\escritorio` en UTF-16 terminado en NUL, para `lpDesktop`.
     name: Vec<u16>,
 }
 
@@ -2367,6 +2496,7 @@ impl Drop for AttrList {
 }
 
 impl FullSys for RealSys {
+    type Station = RealStation;
     type Desktop = RealDesktop;
     type Io = RealIo;
 
@@ -2428,9 +2558,38 @@ impl FullSys for RealSys {
         Ok(())
     }
 
-    fn create_desktop(&self) -> io::Result<RealDesktop> {
-        let name = desktop_name(random_bytes::<8>()?);
-        let name = to_wide(OsStr::new(&name))?;
+    fn create_window_station(&self) -> io::Result<RealStation> {
+        let name = station_name(random_bytes::<8>()?);
+        let wide = to_wide(OsStr::new(&name))?;
+        // Solo el usuario, SYSTEM y el SID de inicio de sesión, con los derechos de `STATION_RIGHTS`: el
+        // token restringido se comprueba contra sus SID restrictivos y el usuario es también el normal.
+        let token = open_own_token(TOKEN_QUERY)?;
+        let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
+        let sd = sddl_to_descriptor(&format!(
+            "D:(A;;{STATION_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon})"
+        ))?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `wide` termina en NUL; `attrs` y su descriptor viven durante la llamada. El creador de
+        // un objeto nuevo recibe lo que pide (`GENERIC_ALL`) aunque la DACL sea más corta, y lo necesita
+        // para crear el escritorio dentro (`WINSTA_CREATEDESKTOP`).
+        let raw = unsafe { CreateWindowStationW(wide.as_ptr(), 0, GENERIC_ALL, &attrs) };
+        if raw.is_null() {
+            return Err(last_error("CreateWindowStationW"));
+        }
+        Ok(RealStation {
+            raw: raw as usize,
+            name,
+        })
+    }
+
+    fn create_desktop(&self, station: &RealStation) -> io::Result<RealDesktop> {
+        let short = desktop_name(random_bytes::<8>()?);
+        let name = to_wide(OsStr::new(&format!("{}\\{short}", station.name)))?;
+        let short = to_wide(OsStr::new(&short))?;
         // El usuario y el SID de inicio de sesión (que van en el token restringido) lo usan: el acceso del
         // token restringido se comprueba contra sus SID restrictivos, que incluyen a los dos. SYSTEM lo
         // necesita para conectar el hilo del hijo a `user32` (si falta, 0xC0000142).
@@ -2444,11 +2603,13 @@ impl FullSys for RealSys {
             lpSecurityDescriptor: sd.0,
             bInheritHandle: 0,
         };
-        // SAFETY: `name` termina en NUL; `attrs` y su descriptor viven durante la llamada; sin
+        // `CreateDesktopW` crea en la estación del proceso: se cambia a la del hijo y se vuelve siempre.
+        let mut swap = StationSwap::to(station)?;
+        // SAFETY: `short` termina en NUL; `attrs` y su descriptor viven durante la llamada; sin
         // dispositivo ni modo gráfico (nulos).
         let raw = unsafe {
             CreateDesktopW(
-                name.as_ptr(),
+                short.as_ptr(),
                 ptr::null(),
                 ptr::null(),
                 0,
@@ -2456,13 +2617,17 @@ impl FullSys for RealSys {
                 &attrs,
             )
         };
-        if raw.is_null() {
-            return Err(last_error("CreateDesktopW"));
-        }
-        Ok(RealDesktop {
-            raw: raw as usize,
-            name,
-        })
+        let created = if raw.is_null() {
+            Err(last_error("CreateDesktopW"))
+        } else {
+            // Se adopta ya: si volver a la estación falla, el `Drop` lo cierra.
+            Ok(RealDesktop {
+                raw: raw as usize,
+                name,
+            })
+        };
+        swap.restore()?;
+        created
     }
 
     fn create_io(&self) -> io::Result<RealIo> {
@@ -2569,8 +2734,9 @@ impl FullSys for RealSys {
 #[must_use = "al soltar el BarrierChild se mata el proceso y su árbol (KILL_ON_JOB_CLOSE)"]
 pub struct BarrierChild {
     job: OwnedHandle,
-    /// Solo se guarda para cerrarlo al soltar el hijo.
+    /// Solo se guardan para cerrarlos al soltar el hijo, en este orden: el escritorio y su estación.
     _desktop: RealDesktop,
+    _station: RealStation,
     process: OwnedHandle,
     stdout: Option<File>,
     stderr: Option<File>,
@@ -2626,24 +2792,32 @@ pub fn spawn_lock() -> MutexGuard<'static, ()> {
 }
 
 /// Lanza `spec.exe` con la barrera completa (ADR-67): token restringido de 7 SID, *job* con límites de
-/// memoria, procesos e interfaz, escritorio privado, stdin cerrado, stdout y stderr por tuberías, solo
+/// memoria, procesos e interfaz, estación de ventanas y escritorio privados, stdin cerrado, stdout y stderr por tuberías, solo
 /// esos 3 *handles* heredados, entorno mínimo y carpeta de trabajo propia. Fallo cerrado: ante cualquier
 /// error no se ejecuta nada y se devuelve `Err`.
 ///
 /// Toma `spawn_lock()` mientras lanza (abarca de sobra desde `create_io` hasta `release_child_ends`).
 pub fn barrier_spawn(spec: &BarrierSpec) -> io::Result<BarrierChild> {
+    spawn_barrier_child(&RealSys::PRODUCTION, spec)
+}
+
+/// `barrier_spawn` con la configuración de `sys` (las sondas del PC prueban otras; el público siempre
+/// usa `RealSys::PRODUCTION`).
+fn spawn_barrier_child(sys: &RealSys, spec: &BarrierSpec) -> io::Result<BarrierChild> {
     let _lock = spawn_lock();
-    let launched = barrier_with(&RealSys, spec)?;
+    let launched = barrier_with(sys, spec)?;
     // El *handle* del hilo principal ya no hace falta: el proceso se vigila por el suyo y por el job.
     let Launched {
         job,
         desktop,
+        station,
         process,
         io,
     } = launched;
     Ok(BarrierChild {
         job,
         _desktop: desktop,
+        _station: station,
         process: process.process,
         stdout: Some(File::from(io.stdout_read)),
         stderr: Some(File::from(io.stderr_read)),
@@ -3598,7 +3772,9 @@ mod tests {
     #[test]
     #[ignore = "en Wine 10, `GetTokenInformation(TokenRestrictedSids)` falla con el código 1 (ERROR_INVALID_FUNCTION: clase no implementada); se comprueba en el PC (W-07s)"]
     fn real_restricted_token_has_exactly_the_seven_restricting_sids() {
-        let token = RealSys.restricted_token().expect("token restringido");
+        let token = RealSys::PRODUCTION
+            .restricted_token()
+            .expect("token restringido");
         let mut found = token_group_sids(&token, TokenRestrictedSids);
         assert_eq!(found.len(), 7, "{found:?}");
         assert!(found.iter().any(|s| s == MARKER_SID), "{found:?}");
@@ -3616,7 +3792,7 @@ mod tests {
     #[test]
     #[ignore = "en Wine 10, `QueryInformationJobObject` devuelve `LimitFlags` = 0 (Basic y Extended) aunque KILL_ON_JOB_CLOSE sí funciona (lo prueba `dropping_the_child_kills_the_child`); se comprueba en el PC (W-07s)"]
     fn real_job_has_kill_on_close_and_no_breakaway() {
-        let job = RealSys.create_job().expect("job");
+        let job = RealSys::PRODUCTION.create_job().expect("job");
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         let size =
             to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).expect("u32");
@@ -3848,6 +4024,15 @@ mod tests {
     }
 
     #[test]
+    fn station_name_is_dayana_ws_dash_16_lowercase_hex_digits() {
+        assert_eq!(
+            station_name([0xAB, 0xCD, 0xEF, 0, 0xFF, 0x10, 0x20, 0x30]),
+            "dayana-ws-abcdef00ff102030"
+        );
+        assert_ne!(station_name([0; 8]), station_name([1; 8]));
+    }
+
+    #[test]
     fn desktop_name_is_dayana_dash_16_lowercase_hex_digits() {
         assert_eq!(
             desktop_name([0, 1, 2, 3, 4, 5, 6, 7]),
@@ -3896,17 +4081,19 @@ mod tests {
         cwd: PathBuf,
         handles: Vec<usize>,
         desktop_alive: bool,
+        station_alive: bool,
     }
 
     const STD_HANDLES: [usize; 3] = [101, 102, 103];
 
     /// Los pasos de `barrier_with` que llaman a Win32, en orden.
-    const STEPS: [&str; 12] = [
+    const STEPS: [&str; 13] = [
         "base_env",
         "token",
         "job",
         "job_limits",
         "job_ui",
+        "station",
         "desktop",
         "io",
         "std_handles",
@@ -3990,6 +4177,7 @@ mod tests {
     }
 
     impl FullSys for TrackSys {
+        type Station = Obj;
         type Desktop = Obj;
         type Io = FakeIo;
         fn base_env(&self) -> io::Result<Vec<(OsString, OsString)>> {
@@ -4008,7 +4196,11 @@ mod tests {
         fn restrict_job_ui(&self, _job: &Obj) -> io::Result<()> {
             self.step("job_ui")
         }
-        fn create_desktop(&self) -> io::Result<Obj> {
+        fn create_window_station(&self) -> io::Result<Obj> {
+            self.step("station")?;
+            Ok(self.obj("station"))
+        }
+        fn create_desktop(&self, _station: &Obj) -> io::Result<Obj> {
             self.step("desktop")?;
             Ok(self.obj("desktop"))
         }
@@ -4041,6 +4233,7 @@ mod tests {
                 cwd: launch.cwd.to_path_buf(),
                 handles: handles.to_vec(),
                 desktop_alive: self.live.borrow().contains(&"desktop"),
+                station_alive: self.live.borrow().contains(&"station"),
             };
             self.step("create")?;
             Ok(self.obj("proc"))
@@ -4068,7 +4261,7 @@ mod tests {
         // Vive lo que tiene que vivir: el token y los extremos del hijo ya se soltaron.
         assert_eq!(
             sys.live_sorted(),
-            ["desktop", "io_read", "job", "proc"],
+            ["desktop", "io_read", "job", "proc", "station"],
             "quedan vivos justo los objetos de `Launched`"
         );
         drop(launched);
@@ -4086,6 +4279,7 @@ mod tests {
         assert_eq!(seen.handles, STD_HANDLES);
         // Hay escritorio privado ya creado cuando se crea el proceso.
         assert!(seen.desktop_alive);
+        assert!(seen.station_alive);
         // Entorno: el mínimo y lo de quien llama, ordenado y terminado con el NUL doble.
         assert_eq!(
             seen.env,
@@ -4237,7 +4431,7 @@ mod tests {
     }
 
     #[test]
-    fn launched_closes_the_job_before_the_desktop() {
+    fn launched_closes_the_job_then_the_desktop_then_its_station() {
         let sys = TrackSys::default();
         let launched = barrier_with(&sys, &good_spec()).expect("debe lanzar");
         sys.drops.borrow_mut().clear();
@@ -4247,9 +4441,9 @@ mod tests {
             .borrow()
             .iter()
             .copied()
-            .filter(|n| *n == "job" || *n == "desktop")
+            .filter(|n| matches!(*n, "job" | "desktop" | "station"))
             .collect();
-        assert_eq!(order, ["job", "desktop"]);
+        assert_eq!(order, ["job", "desktop", "station"]);
     }
 
     // Lo real, en Wine (si Wine no lo soporta, GREEN lo marca `#[ignore]` con el motivo).
@@ -4466,14 +4660,21 @@ mod tests {
 
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetHandleInformation, LPARAM};
     use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::JobObjects::{
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
         JOBOBJECT_BASIC_UI_RESTRICTIONS, JobObjectBasicUIRestrictions,
     };
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
     use windows_sys::Win32::System::StationsAndDesktops::{
-        DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, EnumDesktopsW, GetProcessWindowStation,
-        GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, UOI_NAME,
+        DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, EnumWindowStationsW, GetThreadDesktop,
+        GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, OpenWindowStationW, UOI_NAME,
     };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::core::PCWSTR;
+
+    /// `MAXIMUM_ALLOWED`: lo máximo que la DACL deje (`Win32_System_SystemServices` no está activada).
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     use windows_sys::Win32::System::Threading::{THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN};
     use windows_sys::core::BOOL;
@@ -4553,12 +4754,12 @@ mod tests {
         assert_eq!(ui.UIRestrictionsClass, JOB_UI_RESTRICTIONS);
     }
 
-    /// Nombres de los escritorios de la estación de ventanas del proceso.
-    fn desktop_names() -> Vec<String> {
-        unsafe extern "system" fn collect(name: *const u16, lparam: LPARAM) -> BOOL {
-            // SAFETY: `name` es una cadena terminada en NUL que da `EnumDesktopsW` y vive durante el aviso.
+    /// Nombres de las estaciones de ventanas de la sesión.
+    fn station_names() -> Vec<String> {
+        unsafe extern "system" fn collect(name: PCWSTR, lparam: LPARAM) -> BOOL {
+            // SAFETY: `name` es una cadena terminada en NUL que da `EnumWindowStationsW` y vive durante el aviso.
             let text = unsafe { read_wide_nul(name, 256) };
-            // SAFETY: `lparam` es el `*mut Vec<String>` que pasó `desktop_names` y sigue vivo.
+            // SAFETY: `lparam` es el `*mut Vec<String>` que pasó `station_names` y sigue vivo.
             let names = unsafe { &mut *(lparam as *mut Vec<String>) };
             if let Ok(text) = text {
                 names.push(String::from_utf16_lossy(&text));
@@ -4566,44 +4767,41 @@ mod tests {
             1
         }
         let mut names: Vec<String> = Vec::new();
-        // SAFETY: sin argumentos; devuelve la estación de ventanas del proceso (no hay que cerrarla).
-        let station = unsafe { GetProcessWindowStation() };
-        // SAFETY: `station` es un handle de estación válido; `collect` cumple la firma y `names` vive
-        // durante la llamada, que es síncrona.
-        let ok =
-            unsafe { EnumDesktopsW(station, Some(collect), ptr::from_mut(&mut names) as LPARAM) };
-        assert_ne!(ok, 0, "EnumDesktopsW: {}", io::Error::last_os_error());
+        // SAFETY: `collect` cumple la firma y `names` vive durante la llamada, que es síncrona.
+        let ok = unsafe { EnumWindowStationsW(Some(collect), ptr::from_mut(&mut names) as LPARAM) };
+        assert_ne!(ok, 0, "EnumWindowStationsW: {}", io::Error::last_os_error());
         names
     }
 
     #[test]
-    #[ignore = "enumerar los escritorios de la estación de ventanas solo da algo fiable en una sesión real de Windows; se comprueba en el PC (W-07b)"]
+    #[ignore = "enumerar las estaciones de ventanas solo da algo fiable en una sesión real de Windows (con SSH, la estación de servicio da acceso denegado); se comprueba en el PC (W-07b)"]
     fn real_barrier_child_gets_a_private_desktop_closed_with_it() {
-        let ours = |names: &[String]| names.iter().filter(|n| n.starts_with("dayana-")).count();
+        // El escritorio vive dentro de una estación propia: si la estación desaparece, él también.
+        let ours = |names: &[String]| names.iter().filter(|n| n.starts_with("dayana-ws-")).count();
         assert_eq!(
-            ours(&desktop_names()),
+            ours(&station_names()),
             0,
-            "no debía haber escritorios previos"
+            "no debía haber estaciones previas"
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
         let child = barrier_spawn(&spec).expect("barrier_spawn");
         assert_eq!(
-            ours(&desktop_names()),
+            ours(&station_names()),
             1,
-            "un escritorio privado mientras vive"
+            "una estación privada mientras vive"
         );
         drop(child);
-        // El escritorio se destruye cuando el último handle se cierra y los procesos mueren.
+        // La estación se destruye cuando el último handle se cierra y los procesos mueren.
         let mut left = 1;
         for _ in 0..50 {
-            left = ours(&desktop_names());
+            left = ours(&station_names());
             if left == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(left, 0, "el escritorio privado debía cerrarse con el hijo");
+        assert_eq!(left, 0, "la estación privada debía cerrarse con el hijo");
     }
 
     /// SDDL de la DACL del propio proceso.
@@ -4669,7 +4867,7 @@ mod tests {
     // F: `TEMP` y `TMP` de la barrera real son la carpeta de ADR-68.
     #[test]
     fn real_base_env_temp_is_dayana_tmp_under_local_appdata() {
-        let env = RealSys.base_env().expect("base_env");
+        let env = RealSys::PRODUCTION.base_env().expect("base_env");
         let expected = known_folder(KnownFolder::LocalAppData)
             .expect("LocalAppData")
             .join("Dayana-tmp");
@@ -4898,10 +5096,63 @@ mod tests {
     /// Código de la sonda: no se pudo ni comprobar (argumentos, error inesperado).
     const PROBE_BROKEN: i32 = 2;
 
+    /// Configuración de la barrera que miden las sondas del PC (W-07b).
+    #[derive(Clone, Copy)]
+    enum Config {
+        /// A: los 7 SID restrictivos, con la estación de ventanas propia.
+        SevenSids,
+        /// B: sin el SID de inicio de sesión entre los restrictivos (como de solo denegar).
+        NoLogonSid,
+    }
+
+    impl Config {
+        const ALL: [Self; 2] = [Self::SevenSids, Self::NoLogonSid];
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::SevenSids => "A",
+                Self::NoLogonSid => "B",
+            }
+        }
+
+        fn sys(self) -> RealSys {
+            RealSys {
+                logon_restricting: matches!(self, Self::SevenSids),
+            }
+        }
+
+        /// ¿Es la que usa `barrier_spawn`? Sus sondas se exigen; las de la otra solo se cuentan.
+        fn is_production(self) -> bool {
+            self.sys().logon_restricting == RealSys::PRODUCTION.logon_restricting
+        }
+    }
+
+    /// Lanza `spec` en la configuración `config`, espera hasta `timeout` y devuelve el código de salida y
+    /// lo que escribió (stdout y stderr juntos). Un fallo al lanzar es `Err`: en la tabla es un dato.
+    fn run_spec(
+        config: Config,
+        spec: &BarrierSpec,
+        timeout: Duration,
+    ) -> io::Result<(u32, String)> {
+        let mut child = spawn_barrier_child(&config.sys(), spec)?;
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        let err = read_in_thread(child.take_stderr().expect("stderr"));
+        let code = child.wait(timeout);
+        // Un nieto podría tener las tuberías abiertas: se mata el árbol antes de esperar a los lectores.
+        child.kill()?;
+        let limit = Duration::from_secs(10);
+        let text = format!(
+            "{}{}",
+            out.recv_timeout(limit).unwrap_or_default(),
+            err.recv_timeout(limit).unwrap_or_default()
+        );
+        Ok((code?, text))
+    }
+
     /// Lanza ESTE binario de pruebas como hijo con la barrera completa y le hace correr la prueba hija
     /// `barrier_probe_child` en el modo dado. Devuelve el código de salida y lo que escribió (stdout y
     /// stderr juntos), que explica el porqué si falla.
-    fn run_probe(mode: &str, arg: &str) -> (u32, String) {
+    fn run_probe_in(config: Config, mode: &str, arg: &str) -> io::Result<(u32, String)> {
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = BarrierSpec {
             exe: std::env::current_exe().expect("current_exe"),
@@ -4916,27 +5167,23 @@ mod tests {
             env: os_pairs(&[(PROBE_MODE, mode), (PROBE_ARG, arg)]),
             cwd: dir.path().to_path_buf(),
         };
-        let mut child = barrier_spawn(&spec).expect("barrier_spawn de la sonda");
-        let out = read_in_thread(child.take_stdout().expect("stdout"));
-        let err = read_in_thread(child.take_stderr().expect("stderr"));
-        let code = child
-            .wait(Duration::from_secs(90))
-            .expect("la sonda debía acabar");
-        // Un nieto podría tener las tuberías abiertas: se mata el árbol antes de esperar a los lectores.
-        child.kill().expect("kill");
-        let limit = Duration::from_secs(10);
-        let text = format!(
-            "{}{}",
-            out.recv_timeout(limit).unwrap_or_default(),
-            err.recv_timeout(limit).unwrap_or_default()
+        let (code, text) = run_spec(config, &spec, Duration::from_secs(90))?;
+        eprintln!(
+            "sonda {mode} ({}): código {code} ({code:#x})\n{text}",
+            config.label()
         );
-        eprintln!("sonda {mode}: código {code} ({code:#x})\n{text}");
         // Sin esto, un filtro que no encontrara la prueba hija daría código 0 y la sonda «pasaría».
-        assert!(
-            text.contains("running 1 test"),
-            "la prueba hija no corrió: {text}"
-        );
-        (code, text)
+        if !text.contains("running 1 test") {
+            return Err(io::Error::other(format!(
+                "la prueba hija no corrió: {text}"
+            )));
+        }
+        Ok((code, text))
+    }
+
+    /// `run_probe_in` con la configuración de producción.
+    fn run_probe(mode: &str, arg: &str) -> (u32, String) {
+        run_probe_in(Config::SevenSids, mode, arg).expect("la sonda debía correr")
     }
 
     /// `(volumen, índice alto, índice bajo)` del archivo de un handle: identifica el objeto.
@@ -5094,7 +5341,9 @@ mod tests {
     #[ignore = "Wine 10 no guarda la DACL por defecto del token; se comprueba en el PC con --include-ignored (W-07b)"]
     fn real_restricted_token_default_dacl_has_no_marker_ace() {
         // Aunque otra prueba ya hubiera protegido el proceso: `restricted_token` la sustituye.
-        let token = RealSys.restricted_token().expect("restricted_token");
+        let token = RealSys::PRODUCTION
+            .restricted_token()
+            .expect("restricted_token");
         let buf = token_info(&token, TokenDefaultDacl).expect("TokenDefaultDacl");
         // SAFETY: `buf` lo rellenó `GetTokenInformation` con esa clase y está alineado; la ACL apunta
         // dentro de `buf`, que sigue vivo.
@@ -5144,28 +5393,46 @@ mod tests {
         }
     }
 
-    /// Sonda 2 (hija): el escritorio de este hilo se llama `dayana-…`.
-    fn probe_desktop_name() -> i32 {
-        // SAFETY: `GetThreadDesktop` solo lee el identificador del hilo; el handle es del sistema.
-        let desk = unsafe { GetThreadDesktop(current_thread_id()) };
-        if desk.is_null() {
-            eprintln!("GetThreadDesktop: {}", io::Error::last_os_error());
-            return PROBE_BROKEN;
-        }
+    /// `UOI_NAME` de un escritorio o una estación de ventanas.
+    fn user_object_name(handle: HANDLE) -> io::Result<String> {
         let mut buf = [0u16; 256];
         let mut needed = 0u32;
-        // SAFETY: `desk` es un escritorio válido; `buf` mide 512 bytes y vive durante la llamada.
+        // SAFETY: `handle` es un objeto de `user32` válido; `buf` mide 512 bytes y vive durante la llamada.
         let ok = unsafe {
-            GetUserObjectInformationW(desk, UOI_NAME, buf.as_mut_ptr().cast(), 512, &mut needed)
+            GetUserObjectInformationW(handle, UOI_NAME, buf.as_mut_ptr().cast(), 512, &mut needed)
         };
         if ok == 0 {
-            eprintln!("GetUserObjectInformationW: {}", io::Error::last_os_error());
-            return PROBE_BROKEN;
+            return Err(io::Error::last_os_error());
         }
         let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        let name = String::from_utf16_lossy(&buf[..len]);
-        eprintln!("escritorio del hijo: {name:?}");
-        if name.starts_with("dayana-") {
+        Ok(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    /// Sonda 2 (hija): la estación de ventanas del proceso se llama `dayana-ws-…` (y se escribe el nombre
+    /// del escritorio del hilo, que en Windows es `dayana-…`).
+    fn probe_desktop_name(strict: bool) -> i32 {
+        // SAFETY: `GetThreadDesktop` solo lee el identificador del hilo; el handle es del sistema.
+        let desk = unsafe { GetThreadDesktop(current_thread_id()) };
+        // SAFETY: sin argumentos; la estación es del proceso y no se cierra.
+        let station = unsafe { GetProcessWindowStation() };
+        if desk.is_null() || station.is_null() {
+            eprintln!(
+                "GetThreadDesktop o GetProcessWindowStation: {}",
+                io::Error::last_os_error()
+            );
+            return PROBE_BROKEN;
+        }
+        let (desk_name, station_name) = match (user_object_name(desk), user_object_name(station)) {
+            (Ok(d), Ok(s)) => (d, s),
+            (d, s) => {
+                eprintln!("GetUserObjectInformationW: {d:?} {s:?}");
+                return PROBE_BROKEN;
+            }
+        };
+        eprintln!("estación del hijo: {station_name:?}; escritorio del hijo: {desk_name:?}");
+        // Siempre se exige la estación propia (no `WinSta0`). El escritorio solo en modo `strict`
+        // (el PC): Wine 10 deja al hijo en `Default` aunque `lpDesktop` nombre otro.
+        if station_name.starts_with("dayana-ws-") && (!strict || desk_name.starts_with("dayana-")) {
             PROBE_DENIED
         } else {
             PROBE_ALLOWED
@@ -5201,6 +5468,71 @@ mod tests {
             unsafe { CloseDesktop(user) };
         }
         if escaped { PROBE_ALLOWED } else { PROBE_DENIED }
+    }
+
+    /// Sonda `winsta_escape` (hija): no se puede abrir `WinSta0`, la estación del usuario, ni desde ella
+    /// llegar a su escritorio (`SetProcessWindowStation`, `OpenDesktopW("Default")` y `OpenInputDesktop`).
+    fn probe_winsta_escape() -> i32 {
+        let name = to_wide(OsStr::new("WinSta0")).expect("nombre");
+        // SAFETY: `name` termina en NUL y vive durante la llamada.
+        let station = unsafe { OpenWindowStationW(name.as_ptr(), 0, MAXIMUM_ALLOWED) };
+        if station.is_null() {
+            eprintln!(
+                "OpenWindowStationW(WinSta0) denegado: {}",
+                io::Error::last_os_error()
+            );
+            return PROBE_DENIED;
+        }
+        eprintln!("OpenWindowStationW(WinSta0) SE ABRIÓ");
+        // SAFETY: `station` lo devolvió `OpenWindowStationW` y sigue abierto.
+        let switched = unsafe { SetProcessWindowStation(station) };
+        if switched == 0 {
+            eprintln!(
+                "SetProcessWindowStation(WinSta0) denegado: {}",
+                io::Error::last_os_error()
+            );
+        } else {
+            eprintln!("SetProcessWindowStation(WinSta0) SE PUDO");
+            // Ya en `WinSta0`: los mismos intentos de la sonda `desktop_escape`.
+            probe_desktop_escape();
+        }
+        // Con la estación abierta ya se salió de la propia, aunque los escritorios sigan cerrados.
+        PROBE_ALLOWED
+    }
+
+    /// Sonda `named_objects` (hija): crea un mutex con nombre (`Local\…`) y una tubería con nombre. Sale
+    /// con 0 si las dos se crean y con 1 si no: lo usa el programa corriente y, sin el SID de inicio de
+    /// sesión, puede fallar.
+    fn probe_named_objects() -> i32 {
+        // SAFETY: `GetCurrentProcessId` no tiene precondiciones.
+        let pid = unsafe { GetCurrentProcessId() };
+        let mutex_name =
+            to_wide(OsStr::new(&format!("Local\\dayana-probe-{pid}"))).expect("nombre");
+        let pipe_name =
+            to_wide(OsStr::new(&format!(r"\\.\pipe\dayana-probe-{pid}"))).expect("nombre");
+        // SAFETY: `mutex_name` termina en NUL y vive durante la llamada; sin atributos (nulos).
+        let mutex = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
+        let mutex = owned_handle(mutex);
+        eprintln!("CreateMutexW(Local\\…): {:?}", mutex.as_ref().map(|_| "ok"));
+        // SAFETY: `pipe_name` termina en NUL y vive durante la llamada; sin atributos (nulos).
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE,
+                1,
+                512,
+                512,
+                0,
+                ptr::null(),
+            )
+        };
+        let pipe = owned_handle(pipe);
+        eprintln!(
+            "CreateNamedPipeW(\\\\.\\pipe\\…): {:?}",
+            pipe.as_ref().map(|_| "ok")
+        );
+        i32::from(mutex.is_err() || pipe.is_err())
     }
 
     /// Sonda 4 (hija): un hilo de Dayana no se puede abrir con escritura de contexto ni suspensión.
@@ -5248,8 +5580,11 @@ mod tests {
         let arg = std::env::var(PROBE_ARG).unwrap_or_default();
         let code = match mode.as_str() {
             "inherit" => probe_inherit(&arg),
-            "desktop_name" => probe_desktop_name(),
+            "desktop_name" => probe_desktop_name(false),
+            "desktop_name_strict" => probe_desktop_name(true),
             "desktop_escape" => probe_desktop_escape(),
+            "winsta_escape" => probe_winsta_escape(),
+            "named_objects" => probe_named_objects(),
             "thread" => probe_thread(&arg),
             "user32" => probe_user32(),
             other => {
@@ -5305,9 +5640,16 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Wine 10 deja al hijo en el escritorio `Default` de su estación; se comprueba en el PC con --include-ignored"]
+    fn real_barrier_child_runs_on_its_own_desktop_named_dayana() {
+        let (code, text) = run_probe("desktop_name_strict", "");
+        assert_eq!(code, 0, "el hijo no está en el escritorio privado: {text}");
+    }
+
+    #[test]
     fn real_barrier_child_runs_on_a_desktop_named_dayana() {
         let (code, text) = run_probe("desktop_name", "");
-        assert_eq!(code, 0, "el hijo no está en el escritorio privado: {text}");
+        assert_eq!(code, 0, "el hijo no está en la estación privada: {text}");
     }
 
     #[test]
@@ -5317,8 +5659,164 @@ mod tests {
         assert_eq!(code, 0, "el hijo abrió un escritorio del usuario: {text}");
     }
 
+    // --- Tabla para el PC (W-07b, SEC A1): cada sonda en la configuración A (los 7 SID) y en la B (sin el
+    // SID de inicio de sesión), todo con la estación de ventanas propia. Se lanzan con
+    //   <exe> --include-ignored --nocapture real_barrier_probe_
+    // y cada una escribe líneas `A: nombre = 0x… (esperado 0x…) OK|FALLA`. Solo se exige la configuración
+    // de producción (`Config::is_production`); la otra se cuenta para decidir. Regla de decisión: si A
+    // bloquea `desktop_escape` y `winsta_escape` se quedan los 7 SID; si solo B los bloquea y B pasa la
+    // tabla de funcionalidad, se quita el SID de inicio de sesión; si B rompe algo, lo dice esa tabla.
+
+    /// Código de la tabla cuando el programa salió bien pero no escribió lo esperado.
+    const CODE_BAD_OUTPUT: u32 = 0x00BA_D001;
+
+    /// Escribe la línea de la tabla y dice si el resultado es el esperado.
+    fn report(
+        config: Config,
+        name: &str,
+        result: &io::Result<(u32, String)>,
+        expected: u32,
+    ) -> bool {
+        match result {
+            Ok((code, _)) => {
+                let ok = *code == expected;
+                eprintln!(
+                    "{}: {name} = {code:#x} (esperado {expected:#x}) {}",
+                    config.label(),
+                    if ok { "OK" } else { "FALLA" }
+                );
+                ok
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}: {name} = no se pudo lanzar: {err} FALLA",
+                    config.label()
+                );
+                false
+            }
+        }
+    }
+
+    /// Corre `run` en A y en B y apunta en `failures` lo que falle en la configuración de producción.
+    fn table(
+        failures: &mut Vec<String>,
+        name: &str,
+        expected: u32,
+        run: impl Fn(Config) -> io::Result<(u32, String)>,
+    ) {
+        for config in Config::ALL {
+            if !report(config, name, &run(config), expected) && config.is_production() {
+                failures.push(format!("{}: {name}", config.label()));
+            }
+        }
+    }
+
+    /// Cuerpo de las pruebas de la tabla: proceso limpio y `protect_own_process`, como el demonio.
+    fn clean_with_protect(test: &str) -> bool {
+        if !in_clean_process() {
+            assert_clean_run_passes(test);
+            return false;
+        }
+        protect_own_process().expect("protect_own_process");
+        true
+    }
+
     #[test]
-    #[ignore = "Wine 10 no guarda las DACL de los hilos y da una DACL por defecto nula al token (`protect_own_process` es Err); se comprueba en el PC con --include-ignored"]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, SEC A1); relanza un proceso limpio"]
+    fn real_barrier_probe_desktop_escape_by_config() {
+        if !clean_with_protect("tests::real_barrier_probe_desktop_escape_by_config") {
+            return;
+        }
+        let mut failures = Vec::new();
+        table(&mut failures, "desktop_escape", 0, |c| {
+            run_probe_in(c, "desktop_escape", "")
+        });
+        assert!(
+            failures.is_empty(),
+            "el hijo abrió un escritorio del usuario: {failures:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, SEC A1); relanza un proceso limpio"]
+    fn real_barrier_probe_winsta_escape_by_config() {
+        if !clean_with_protect("tests::real_barrier_probe_winsta_escape_by_config") {
+            return;
+        }
+        let mut failures = Vec::new();
+        table(&mut failures, "winsta_escape", 0, |c| {
+            run_probe_in(c, "winsta_escape", "")
+        });
+        assert!(failures.is_empty(), "el hijo llegó a WinSta0: {failures:?}");
+    }
+
+    #[test]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, SEC A1); relanza un proceso limpio"]
+    fn real_barrier_probe_functionality_by_config() {
+        if !clean_with_protect("tests::real_barrier_probe_functionality_by_config") {
+            return;
+        }
+        let mut failures = Vec::new();
+        table(&mut failures, "user32", 0, |c| {
+            run_probe_in(c, "user32", "")
+        });
+        table(&mut failures, "named_objects", 0, |c| {
+            run_probe_in(c, "named_objects", "")
+        });
+        table(&mut failures, "cmd /c echo hola", 0, |c| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (code, text) = run_spec(
+                c,
+                &cmd_spec(&["echo hola"], dir.path()),
+                Duration::from_secs(60),
+            )?;
+            let good = code == 0 && text.trim() == "hola";
+            Ok((if good { 0 } else { code.max(CODE_BAD_OUTPUT) }, text))
+        });
+        table(&mut failures, "powershell exit 7", 7, |c| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let spec = BarrierSpec {
+                exe: PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+                args: ["-NoProfile", "-NonInteractive", "-Command", "exit 7"]
+                    .map(OsString::from)
+                    .to_vec(),
+                env: Vec::new(),
+                cwd: dir.path().to_path_buf(),
+            };
+            run_spec(c, &spec, Duration::from_secs(60))
+        });
+        assert!(failures.is_empty(), "falló en producción: {failures:?}");
+    }
+
+    /// La configuración B (solo sondas) también lanza: sin el SID de inicio de sesión como restrictivo
+    /// el token se crea y `cmd` corre.
+    #[test]
+    fn real_barrier_without_the_logon_sid_still_runs_cmd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = cmd_spec(&["echo hola"], dir.path());
+        let (code, text) =
+            run_spec(Config::NoLogonSid, &spec, Duration::from_secs(60)).expect("lanzar en B");
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(text.trim(), "hola");
+    }
+
+    #[test]
+    #[ignore = "en Wine 10, `GetTokenInformation(TokenRestrictedSids)` falla con el código 1; se comprueba en el PC (W-07b)"]
+    fn real_restricted_token_without_the_logon_sid_has_six_restricting_sids() {
+        let token = Config::NoLogonSid
+            .sys()
+            .restricted_token()
+            .expect("token restringido");
+        let found = token_group_sids(&token, TokenRestrictedSids);
+        let logon = logon_sid(&open_own_token(TOKEN_QUERY).expect("token propio")).expect("logon");
+        assert_eq!(found.len(), 6, "{found:?}");
+        assert!(!found.contains(&logon), "{found:?}");
+        assert!(found.iter().any(|s| s == MARKER_SID), "{found:?}");
+    }
+
+    #[test]
+    #[ignore = "Wine 10 no guarda la DACL de los hilos y da una DACL por defecto nula al token (`protect_own_process` es Err); se comprueba en el PC con --include-ignored"]
     fn real_barrier_child_cannot_open_a_thread_of_the_protected_daemon() {
         if !in_clean_process() {
             return assert_clean_run_passes(
