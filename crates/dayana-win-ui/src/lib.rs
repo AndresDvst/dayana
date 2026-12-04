@@ -7,9 +7,7 @@ use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
-use dayana_common::ui_text::{
-    Card, CardKind, RUN_DELAY, approval_card, approve_enabled, shown_digest,
-};
+use dayana_common::ui_text::{Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest};
 
 /// Qué papel tiene este proceso (M1, D-92). Lo elige quien lo lanza, con un argumento.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,11 +80,20 @@ pub enum Focus {
 /// Una aprobación normal en pantalla: ignora Aprobar hasta [`RUN_DELAY`] y da el id junto con el
 /// *digest* de lo mostrado (M10). Solo existe para tarjetas con botones: `sudo` y los tipos
 /// desconocidos no tienen vista.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApprovalView {
     id: u64,
     card: Card,
     shown_at: Instant,
+}
+
+// A mano y opaco, como `Nonce`: el texto de la tarjeta no debe salir en un registro ni en un pánico.
+impl fmt::Debug for ApprovalView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalView")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApprovalView {
@@ -109,24 +116,27 @@ impl ApprovalView {
     }
 
     /// El id y el *digest* de lo mostrado, si ya pasó [`RUN_DELAY`].
-    pub fn approve(&self, now: Instant) -> Option<(u64, [u8; 32])> {
+    fn approve(&self, now: Instant) -> Option<(u64, [u8; 32])> {
         // Un reloj anterior a `shown_at` no es «ya pasó el retraso» (y no hace pánico).
         let elapsed = now.checked_duration_since(self.shown_at)?;
         (elapsed >= RUN_DELAY).then(|| (self.id, shown_digest(&self.card)))
     }
 
     /// Como [`Self::approve`], pero solo con entrada real (O-1, ADR-64): la ventana activa desde
-    /// hace [`RUN_DELAY`] (`active_since`), el final del texto visto y un clic dentro del botón o
-    /// una tecla con «Aprobar» enfocado. Un `active_since` posterior a `now` no aprueba.
+    /// hace [`RUN_DELAY`] (`active_since`) y quieta, el final del texto visto y un clic con el
+    /// pulsado Y el soltado dentro del botón, o una tecla con «Aprobar» enfocado. Un `active_since`
+    /// posterior a `now` no aprueba.
     pub fn approve_with(&self, now: Instant, input: &ApproveInput) -> Option<(u64, [u8; 32])> {
         let digest = self.approve(now)?;
         let since_activated = now.checked_duration_since(input.active_since?)?;
-        let since_shown = now.checked_duration_since(self.shown_at)?;
-        if !approve_enabled(true, since_shown, since_activated) || !input.seen_all {
+        if !run_enabled(since_activated) || !input.seen_all || !input.window_unmoved {
             return None;
         }
         let real = match input.activation? {
-            Activation::Click { x, y } => input.approve_rect.contains(x, y),
+            Activation::Click { down, up } => {
+                input.approve_rect.contains(down.0, down.1)
+                    && input.approve_rect.contains(up.0, up.1)
+            }
             Activation::Key => input.approve_focused,
         };
         real.then_some(digest)
@@ -143,10 +153,20 @@ impl ApprovalView {
 /// ([`REAL_INPUT_MAX_AGE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
-    /// Clic del ratón en esta posición, en píxeles físicos de pantalla.
-    Click { x: i32, y: i32 },
+    /// Clic del ratón: dónde se pulsó y dónde se soltó, en píxeles físicos de pantalla.
+    Click { down: (i32, i32), up: (i32, i32) },
     /// Tecla (Intro o espacio).
     Key,
+}
+
+impl Activation {
+    /// Desde `RealInput::click`: `Some((down, up))` es un clic y `None`, una tecla.
+    pub fn from_click(click: Option<((i32, i32), (i32, i32))>) -> Self {
+        match click {
+            Some((down, up)) => Self::Click { down, up },
+            None => Self::Key,
+        }
+    }
 }
 
 /// Rectángulo del botón en píxeles físicos de pantalla: `[left, right) × [top, bottom)`.
@@ -159,6 +179,44 @@ pub struct ScreenRect {
 }
 
 impl ScreenRect {
+    /// Pasa la geometría del botón de Slint (píxeles lógicos del área cliente) a píxeles físicos de
+    /// pantalla, desde el `origin` del área cliente en pantalla. Conservador: solo cuentan los
+    /// píxeles que caen del todo dentro (`ceil` a izquierda y arriba, `floor` a derecha y abajo).
+    /// `None` si algo no es finito, `scale <= 0`, queda vacío o desborda `i32`.
+    pub fn from_logical(
+        origin: (i32, i32),
+        pos: (f32, f32),
+        size: (f32, f32),
+        scale: f32,
+    ) -> Option<Self> {
+        // Un eje: `[inicio, fin)` físico, ya sumado al origen.
+        let axis = |origin: i32, pos: f32, len: f32| -> Option<(i32, i32)> {
+            let start = (pos * scale).ceil();
+            let end = ((pos + len) * scale).floor();
+            // `i32::MAX as f32` redondea hacia arriba; por eso `<` frente a 2^31.
+            let fits = |v: f32| (-2_147_483_648.0..2_147_483_648.0).contains(&v);
+            if !(fits(start) && fits(end)) {
+                return None;
+            }
+            let (start, end) = (
+                origin.checked_add(start as i32)?,
+                origin.checked_add(end as i32)?,
+            );
+            (start < end).then_some((start, end))
+        };
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let (left, right) = axis(origin.0, pos.0, size.0)?;
+        let (top, bottom) = axis(origin.1, pos.1, size.1)?;
+        Some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
     fn contains(&self, x: i32, y: i32) -> bool {
         (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
     }
@@ -177,6 +235,43 @@ pub struct ApproveInput {
     pub seen_all: bool,
     /// Desde cuándo está activa la ventana; `None` si no lo está.
     pub active_since: Option<Instant>,
+    /// `true` si la ventana no se movió ni cambió de tamaño entre la marca y la decisión, ni desde
+    /// que empezó a contar `active_since`.
+    pub window_unmoved: bool,
+}
+
+/// Mantiene un instante «desde cuándo»: con `on` conserva el que ya había (o fija `now`); sin `on`
+/// lo borra.
+pub fn track(since: &mut Option<Instant>, on: bool, now: Instant) {
+    if on {
+        since.get_or_insert(now);
+    } else {
+        *since = None;
+    }
+}
+
+/// ¿Está quieta la ventana? Su rectángulo se conoce (`rect`) y es el mismo que el del tick anterior.
+/// Dos desconocidos no cuentan como quieta (falla cerrado).
+pub fn still(rect: Option<(i32, i32, i32, i32)>, last: Option<(i32, i32, i32, i32)>) -> bool {
+    rect.is_some() && rect == last
+}
+
+/// ¿No se movió la ventana desde la marca de entrada hasta ahora? El rectángulo de la marca (`marked`)
+/// y el del último tick estable (`last_tick`) tienen que ser el de ahora (`now`).
+pub fn window_unmoved(
+    marked: Option<(i32, i32, i32, i32)>,
+    now: (i32, i32, i32, i32),
+    last_tick: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    marked == Some(now) && last_tick == Some(now)
+}
+
+/// ¿Es de confianza el foco de «Aprobar»? Solo si lo ganó (`gained`) tras un Tab real. Consume SIEMPRE
+/// la marca de navegación (`take_navigation`), también al perder el foco, para que no quede una marca
+/// vieja que valga más tarde.
+pub fn focus_trusted(gained: bool, take_navigation: impl FnOnce() -> bool) -> bool {
+    let tab = take_navigation();
+    gained && tab
 }
 
 /// Antigüedad máxima de la entrada real que se acepta para aprobar (se pasa a `take_real_input`).

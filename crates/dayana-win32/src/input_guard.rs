@@ -1,25 +1,37 @@
 //! Marca de la última entrada REAL sobre la ventana de Dayana, para aprobar acciones (M10, ADR-64).
 //!
 //! Un *hook* global de bajo nivel (ratón y teclado) NO descarta nada: solo observa y apunta la última
-//! entrada no inyectada dirigida a la ventana propia (botón izquierdo sobre ella, o Espacio/Intro con
-//! ella en primer plano). «Aprobar» solo se acepta si consume una marca reciente (`take_real_input`).
+//! entrada no inyectada dirigida a la ventana propia: un CLIC (pulsar y soltar el botón izquierdo,
+//! los dos reales y sobre ella, con la ventana en el mismo sitio) o Espacio/Intro con ella en primer
+//! plano. Cada marca lleva dónde se pulsó y se soltó y el rectángulo de la ventana en ese momento.
+//! «Aprobar» solo se acepta si consume una marca reciente (`take_real_input`). Aparte, un Tab real
+//! con la ventana en primer plano apunta una marca de NAVEGACIÓN (`take_real_navigation`): sirve para
+//! saber que el foco llegó a «Aprobar» por el teclado y no por UIA `SetFocus` ni un Tab inyectado.
 //! Así, `SetCursorPos` + `PostMessage`, `BM_CLICK` o UIA `Invoke`, que no pasan por el *hook*, no
 //! aprueban nada porque no hay entrada real detrás; y si Windows quita el *hook* (lo hace en silencio
-//! si es lento), no hay marcas y no se aprueba (falla cerrado). Las ayudas técnicas que usan
-//! `SendInput` (teclado en pantalla, Voice Access) siguen funcionando en la ventana, pero no aprueban;
-//! un lector de pantalla con Intro físico + `Invoke` sí.
+//! si es lento), no hay marcas y no se aprueba (falla cerrado). Un pulsado o soltado inyectado o
+//! ajeno borra el pulsado pendiente. Las ayudas técnicas que usan `SendInput` (teclado en pantalla,
+//! Voice Access) siguen funcionando en la ventana, pero no aprueban; un lector de pantalla con Intro
+//! físico + `Invoke` sí.
 //!
 //! Debe instalarse en el hilo de la interfaz (el de su bucle de mensajes, que los `WH_*_LL` necesitan),
 //! y las *hook procs* y `take_real_input` corren en ese MISMO hilo: los atómicos con `Relaxed` bastan.
 //!
 //! LÍMITES (van a la bitácora y a la G3):
-//! - Carrera tras una entrada real: un proceso que envíe un clic falso con `PostMessage` dentro de los
-//!   500 ms de un clic real del usuario sobre la ventana podría usar su marca. Lo estrecha la ventana
-//!   (tanda B2): descarta la marca al mostrar cada tarjeta y comprueba que el punto guardado cae sobre
-//!   «Aprobar». El teclado, igual, con Espacio/Intro reales.
+//! - Carrera tras una entrada real: un proceso que envíe un clic falso con `PostMessage` dentro de
+//!   `max_age` de un clic real del usuario sobre la ventana podría usar su marca. Lo estrecha la
+//!   ventana (tanda B2): descarta la marca al mostrar cada tarjeta, comprueba que pulsado y soltado
+//!   caen sobre «Aprobar» y que la ventana no se movió. El teclado, igual, con Espacio/Intro reales.
+//! - Carrera residual de Tab + `SetFocus`: un Tab real dentro de `max_age` seguido de un `SetFocus`
+//!   hecho por otro proceso a «Aprobar» da un foco «de confianza» que no es el del usuario.
 //! - *Cursor-jacking*: un proceso mueve el cursor con `SetCursorPos` sobre «Aprobar» y espera un clic
 //!   real del usuario; el punto cae sobre el botón y la marca vale. No se puede distinguir de un clic
 //!   legítimo desde aquí.
+//! - Superposición transparente a clics: otra ventana (`WS_EX_TRANSPARENT`, `WS_EX_LAYERED`) encima de
+//!   la de Dayana puede engañar al usuario sobre lo que pulsa mientras el clic llega de verdad a
+//!   «Aprobar». Desde la app no hay arreglo completo.
+//! - El desplazamiento del texto por UIA `ScrollPattern` no pasa por el *hook*: `seen_all` es una
+//!   barrera de uso (que se vea el final), no de seguridad.
 //! - El hardware emulado, RDP y las herramientas de control remoto que no marcan «inyectado» cuentan
 //!   como reales; las que usan `SendInput` (TeamViewer, ayudas técnicas) no pueden aprobar.
 //! - El toque y el lápiz sintéticos (`InjectTouchInput`) están por verificar en el PC (G3).
@@ -43,7 +55,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect,
     GetWindowThreadProcessId, HC_ACTION, HHOOK, HOOKPROC, IsWindow, KBDLLHOOKSTRUCT,
@@ -61,14 +73,64 @@ static OWN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LAST_REAL_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_HAS_POINT: AtomicBool = AtomicBool::new(false);
+// Dónde se pulsó (`DX`, `DY`) y dónde se soltó (`X`, `Y`) el último clic marcado.
+static LAST_DX: AtomicI32 = AtomicI32::new(0);
+static LAST_DY: AtomicI32 = AtomicI32::new(0);
 static LAST_X: AtomicI32 = AtomicI32::new(0);
 static LAST_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_RECT: [AtomicI32; 4] = rect_cells();
+// Un pulsado real sobre la ventana, a la espera de su soltado (0 = ninguno).
+static PEND_MS: AtomicU64 = AtomicU64::new(0);
+static PEND_X: AtomicI32 = AtomicI32::new(0);
+static PEND_Y: AtomicI32 = AtomicI32::new(0);
+static PEND_RECT: [AtomicI32; 4] = rect_cells();
+// Último Tab real con la ventana propia en primer plano (0 = ninguno).
+static NAV_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Entrada real consumida: `Some(punto)` en pantalla para un clic, `None` para una tecla.
+const fn rect_cells() -> [AtomicI32; 4] {
+    [
+        AtomicI32::new(0),
+        AtomicI32::new(0),
+        AtomicI32::new(0),
+        AtomicI32::new(0),
+    ]
+}
+
+type Rect = (i32, i32, i32, i32);
+
+fn store_rect(cells: &[AtomicI32; 4], r: Rect) {
+    cells[0].store(r.0, Ordering::Relaxed);
+    cells[1].store(r.1, Ordering::Relaxed);
+    cells[2].store(r.2, Ordering::Relaxed);
+    cells[3].store(r.3, Ordering::Relaxed);
+}
+
+fn load_rect(cells: &[AtomicI32; 4]) -> Rect {
+    (
+        cells[0].load(Ordering::Relaxed),
+        cells[1].load(Ordering::Relaxed),
+        cells[2].load(Ordering::Relaxed),
+        cells[3].load(Ordering::Relaxed),
+    )
+}
+
+/// Un clic real: dónde se pulsó y dónde se soltó, en píxeles físicos de pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealClick {
+    pub down: (i32, i32),
+    pub up: (i32, i32),
+}
+
+/// Entrada real consumida. `click: None` es una tecla de activación (Espacio o Intro). `window_rect`
+/// es `(left, top, right, bottom)` de la ventana propia en el momento de la marca.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RealInput {
-    pub point: Option<(i32, i32)>,
+    pub click: Option<RealClick>,
+    pub window_rect: (i32, i32, i32, i32),
 }
+
+/// Rectángulo `(left, top, right, bottom)` de la ventana propia; `None` si no se puede consultar.
+type OwnRect = fn() -> Option<Rect>;
 
 /// ¿Es un botón izquierdo real (no inyectado) sobre la ventana propia? La consulta de ventana solo se
 /// hace si lo demás se cumple, para que el *hook* sea barato. El toque y el lápiz llegan promovidos a
@@ -95,8 +157,30 @@ fn real_key_mark(
     own: isize,
     foreground_root: impl FnOnce() -> Option<NonZeroIsize>,
 ) -> bool {
+    (vk == u32::from(VK_SPACE) || vk == u32::from(VK_RETURN))
+        && real_key_down(msg, flags, own, foreground_root)
+}
+
+/// ¿Es un Tab real al pulsar, con la ventana propia en primer plano? Marca la navegación (el foco
+/// llegó a «Aprobar» por una tecla de verdad), nunca una activación.
+fn real_tab_mark(
+    msg: u32,
+    vk: u32,
+    flags: u32,
+    own: isize,
+    foreground_root: impl FnOnce() -> Option<NonZeroIsize>,
+) -> bool {
+    vk == u32::from(VK_TAB) && real_key_down(msg, flags, own, foreground_root)
+}
+
+/// Pulsación (no suelta) real, no inyectada, con la ventana propia en primer plano.
+fn real_key_down(
+    msg: u32,
+    flags: u32,
+    own: isize,
+    foreground_root: impl FnOnce() -> Option<NonZeroIsize>,
+) -> bool {
     (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-        && (vk == u32::from(VK_SPACE) || vk == u32::from(VK_RETURN))
         && flags & KEY_INJECTED == 0
         && own != 0
         && foreground_root().map(NonZeroIsize::get) == Some(own)
@@ -107,12 +191,17 @@ fn fresh(mark_ms: u64, now_ms: u64, max_age: Duration) -> bool {
     mark_ms != 0 && now_ms >= mark_ms && u128::from(now_ms - mark_ms) <= max_age.as_millis()
 }
 
-fn store_mark(now_ms: u64, point: Option<(i32, i32)>) {
-    if let Some((x, y)) = point {
+/// Apunta la marca de activación: `click` = (pulsado, soltado) o `None` para una tecla, más el
+/// rectángulo de la ventana en ese momento.
+fn store_mark(now_ms: u64, click: Option<((i32, i32), (i32, i32))>, rect: Rect) {
+    if let Some(((dx, dy), (x, y))) = click {
+        LAST_DX.store(dx, Ordering::Relaxed);
+        LAST_DY.store(dy, Ordering::Relaxed);
         LAST_X.store(x, Ordering::Relaxed);
         LAST_Y.store(y, Ordering::Relaxed);
     }
-    LAST_HAS_POINT.store(point.is_some(), Ordering::Relaxed);
+    store_rect(&LAST_RECT, rect);
+    LAST_HAS_POINT.store(click.is_some(), Ordering::Relaxed);
     // `max(1)`: el 0 significa «ninguna marca».
     LAST_REAL_MS.store(now_ms.max(1), Ordering::Relaxed);
 }
@@ -121,13 +210,44 @@ fn store_mark(now_ms: u64, point: Option<(i32, i32)>) {
 fn take_mark(now_ms: u64, max_age: Duration) -> Option<RealInput> {
     let mark_ms = LAST_REAL_MS.swap(0, Ordering::Relaxed);
     fresh(mark_ms, now_ms, max_age).then(|| RealInput {
-        point: LAST_HAS_POINT.load(Ordering::Relaxed).then(|| {
-            (
+        click: LAST_HAS_POINT.load(Ordering::Relaxed).then(|| RealClick {
+            down: (
+                LAST_DX.load(Ordering::Relaxed),
+                LAST_DY.load(Ordering::Relaxed),
+            ),
+            up: (
                 LAST_X.load(Ordering::Relaxed),
                 LAST_Y.load(Ordering::Relaxed),
-            )
+            ),
         }),
+        window_rect: load_rect(&LAST_RECT),
     })
+}
+
+/// Consume la marca de navegación (Tab) y dice si seguía vigente.
+fn take_nav(now_ms: u64, max_age: Duration) -> bool {
+    fresh(NAV_MS.swap(0, Ordering::Relaxed), now_ms, max_age)
+}
+
+/// Borra todas las marcas y el pulsado pendiente.
+fn clear_marks() {
+    LAST_REAL_MS.store(0, Ordering::SeqCst);
+    PEND_MS.store(0, Ordering::SeqCst);
+    NAV_MS.store(0, Ordering::SeqCst);
+}
+
+/// Rectángulo de la ventana propia en pantalla (`GetWindowRect`); `None` si falla (fallo cerrado).
+fn own_window_rect() -> Option<Rect> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `GetWindowRect` acepta cualquier HWND (falla con 0 si no es válido) y `rect` es un
+    // RECT válido y exclusivo durante la llamada.
+    let ok = unsafe { GetWindowRect(OWN_WINDOW.load(Ordering::Relaxed) as HWND, &mut rect) };
+    (ok != 0).then_some((rect.left, rect.top, rect.right, rect.bottom))
 }
 
 fn root_of(hwnd: HWND) -> Option<NonZeroIsize> {
@@ -166,40 +286,63 @@ fn foreground_root() -> Option<NonZeroIsize> {
 }
 
 /// Cuerpo de la *hook proc* del ratón, separado para poder probarlo con una consulta de ventana falsa.
+/// Un clic es pulsar y soltar, los dos reales y sobre la ventana propia, con la ventana en el mismo
+/// sitio: cualquier otro pulsado o soltado (inyectado, ajeno) borra el pulsado pendiente (falla
+/// cerrado). El *hook* es barato: `GetWindowRect` solo se pide cuando lo demás ya se cumple.
 fn on_mouse(
     n_code: i32,
     msg: u32,
     info: &MSLLHOOKSTRUCT,
     now_ms: u64,
     root_at: fn(POINT) -> Option<NonZeroIsize>,
+    own_rect: OwnRect,
 ) {
-    if n_code == HC_ACTION as i32
-        && real_mouse_mark(msg, info.flags, OWN_WINDOW.load(Ordering::Relaxed), || {
-            root_at(info.pt)
-        })
-    {
-        store_mark(now_ms, Some((info.pt.x, info.pt.y)));
+    if n_code != HC_ACTION as i32 || (msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP) {
+        return;
+    }
+    let real = real_mouse_mark(msg, info.flags, OWN_WINDOW.load(Ordering::Relaxed), || {
+        root_at(info.pt)
+    });
+    let rect = if real { own_rect() } else { None };
+    let Some(rect) = rect else {
+        PEND_MS.store(0, Ordering::Relaxed);
+        return;
+    };
+    let point = (info.pt.x, info.pt.y);
+    if msg == WM_LBUTTONDOWN {
+        PEND_X.store(point.0, Ordering::Relaxed);
+        PEND_Y.store(point.1, Ordering::Relaxed);
+        store_rect(&PEND_RECT, rect);
+        PEND_MS.store(now_ms.max(1), Ordering::Relaxed);
+    } else if PEND_MS.swap(0, Ordering::Relaxed) != 0 && load_rect(&PEND_RECT) == rect {
+        let down = (
+            PEND_X.load(Ordering::Relaxed),
+            PEND_Y.load(Ordering::Relaxed),
+        );
+        store_mark(now_ms, Some((down, point)), rect);
     }
 }
 
-/// Cuerpo de la *hook proc* del teclado (sin punto), separado por lo mismo.
+/// Cuerpo de la *hook proc* del teclado, separado por lo mismo: Espacio e Intro marcan una activación
+/// (con el rectángulo de la ventana) y Tab marca la navegación.
 fn on_key(
     n_code: i32,
     msg: u32,
     info: &KBDLLHOOKSTRUCT,
     now_ms: u64,
     foreground_root: fn() -> Option<NonZeroIsize>,
+    own_rect: OwnRect,
 ) {
-    if n_code == HC_ACTION as i32
-        && real_key_mark(
-            msg,
-            info.vkCode,
-            info.flags,
-            OWN_WINDOW.load(Ordering::Relaxed),
-            foreground_root,
-        )
-    {
-        store_mark(now_ms, None);
+    if n_code != HC_ACTION as i32 {
+        return;
+    }
+    let own = OWN_WINDOW.load(Ordering::Relaxed);
+    if real_key_mark(msg, info.vkCode, info.flags, own, foreground_root) {
+        if let Some(rect) = own_rect() {
+            store_mark(now_ms, None, rect);
+        }
+    } else if real_tab_mark(msg, info.vkCode, info.flags, own, foreground_root) {
+        NAV_MS.store(now_ms.max(1), Ordering::Relaxed);
     }
 }
 
@@ -221,7 +364,14 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
         // SAFETY: con HC_ACTION, `l_param` apunta a un MSLLHOOKSTRUCT válido durante la llamada;
         // `as_ref` cubre además el nulo.
         if let Some(info) = unsafe { (l_param as *const MSLLHOOKSTRUCT).as_ref() } {
-            on_mouse(n_code, w_param as u32, info, tick_ms(), root_at);
+            on_mouse(
+                n_code,
+                w_param as u32,
+                info,
+                tick_ms(),
+                root_at,
+                own_window_rect,
+            );
         }
     }
     call_next(n_code, w_param, l_param)
@@ -233,7 +383,14 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
         // SAFETY: con HC_ACTION, `l_param` apunta a un KBDLLHOOKSTRUCT válido durante la llamada;
         // `as_ref` cubre además el nulo.
         if let Some(info) = unsafe { (l_param as *const KBDLLHOOKSTRUCT).as_ref() } {
-            on_key(n_code, w_param as u32, info, tick_ms(), foreground_root);
+            on_key(
+                n_code,
+                w_param as u32,
+                info,
+                tick_ms(),
+                foreground_root,
+                own_window_rect,
+            );
         }
     }
     call_next(n_code, w_param, l_param)
@@ -270,7 +427,7 @@ fn unhook(hook: HHOOK) -> bool {
 
 fn reset_statics() {
     OWN_WINDOW.store(0, Ordering::SeqCst);
-    LAST_REAL_MS.store(0, Ordering::SeqCst);
+    clear_marks();
     INSTALLED.store(false, Ordering::SeqCst);
 }
 
@@ -331,7 +488,7 @@ impl InputGuard {
             return Err(e);
         }
         OWN_WINDOW.store(own_window.get(), Ordering::SeqCst);
-        LAST_REAL_MS.store(0, Ordering::SeqCst);
+        clear_marks();
         let mouse = match set_hook(WH_MOUSE_LL, Some(mouse_proc), module) {
             Ok(h) => h,
             Err(e) => {
@@ -361,6 +518,12 @@ impl InputGuard {
     pub fn take_real_input(&self, max_age: Duration) -> Option<RealInput> {
         take_mark(tick_ms(), max_age)
     }
+
+    /// Consume la marca de navegación (Tab real con la ventana propia en primer plano) y dice si
+    /// seguía vigente. No es una marca de activación: no cambia lo que devuelve `take_real_input`.
+    pub fn take_real_navigation(&self, max_age: Duration) -> bool {
+        take_nav(tick_ms(), max_age)
+    }
 }
 
 impl Drop for InputGuard {
@@ -374,7 +537,7 @@ impl Drop for InputGuard {
         if mouse_ok && keyboard_ok {
             reset_statics();
         } else {
-            LAST_REAL_MS.store(0, Ordering::SeqCst);
+            clear_marks();
         }
     }
 }
@@ -385,7 +548,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::Mutex;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_SHIFT, VK_TAB};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GetDesktopWindow, WM_KEYUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
     };
@@ -560,6 +723,19 @@ mod tests {
         Some(OTHER)
     }
 
+    // El rectángulo de la ventana propia que «ve» el hook en cada prueba.
+    const RECT_A: (i32, i32, i32, i32) = (10, 20, 110, 70);
+    const RECT_B: (i32, i32, i32, i32) = (300, 400, 420, 470);
+    fn rect_a() -> Option<(i32, i32, i32, i32)> {
+        Some(RECT_A)
+    }
+    fn rect_b() -> Option<(i32, i32, i32, i32)> {
+        Some(RECT_B)
+    }
+    fn no_rect() -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
     fn mouse_info(flags: u32, x: i32, y: i32) -> MSLLHOOKSTRUCT {
         MSLLHOOKSTRUCT {
             pt: POINT { x, y },
@@ -580,41 +756,287 @@ mod tests {
         }
     }
 
+    // Los estáticos nuevos se limpian en `reset_statics` (lo comprueba una prueba aparte).
     fn reset_for_test() {
+        reset_statics();
         OWN_WINDOW.store(OWN.get(), Ordering::SeqCst);
-        INSTALLED.store(false, Ordering::SeqCst);
-        LAST_REAL_MS.store(0, Ordering::SeqCst);
-        LAST_HAS_POINT.store(false, Ordering::SeqCst);
-        LAST_X.store(0, Ordering::SeqCst);
-        LAST_Y.store(0, Ordering::SeqCst);
     }
 
     const HC: i32 = HC_ACTION as i32;
 
-    #[test]
-    fn on_mouse_marks_only_real_events_over_own_window() {
-        let _g = lock();
-        reset_for_test();
-        on_mouse(-1, WM_LBUTTONDOWN, &mouse_info(0, 1, 2), 1000, own_root);
-        assert_eq!(take_mark(1000, MAX), None, "n_code < 0 no marca");
+    /// Botón izquierdo real sobre la ventana propia, con su rectángulo `rect_a`.
+    fn down(x: i32, y: i32, t: u64) {
         on_mouse(
             HC,
             WM_LBUTTONDOWN,
-            &mouse_info(LLMHF_INJECTED, 1, 2),
+            &mouse_info(0, x, y),
+            t,
+            own_root,
+            rect_a,
+        );
+    }
+    fn up(x: i32, y: i32, t: u64) {
+        on_mouse(HC, WM_LBUTTONUP, &mouse_info(0, x, y), t, own_root, rect_a);
+    }
+    fn key_down(vk: u16, t: u64) {
+        on_key(
+            HC,
+            WM_KEYDOWN,
+            &key_info(u32::from(vk), 0),
+            t,
+            own_foreground,
+            rect_a,
+        );
+    }
+
+    fn click(down: (i32, i32), up: (i32, i32)) -> Option<RealInput> {
+        Some(RealInput {
+            click: Some(RealClick { down, up }),
+            window_rect: RECT_A,
+        })
+    }
+
+    fn key_input(window_rect: (i32, i32, i32, i32)) -> Option<RealInput> {
+        Some(RealInput {
+            click: None,
+            window_rect,
+        })
+    }
+
+    #[test]
+    fn a_real_press_alone_marks_nothing() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        assert_eq!(
+            take_mark(1000, MAX),
+            None,
+            "pulsar solo apunta un pendiente"
+        );
+    }
+
+    #[test]
+    fn press_and_release_over_own_window_make_a_click_with_both_points_and_the_rect() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        up(35, 45, 1100);
+        assert_eq!(take_mark(1200, MAX), click((30, 40), (35, 45)));
+        assert_eq!(take_mark(1200, MAX), None, "la marca se consume una vez");
+    }
+
+    #[test]
+    fn a_release_without_a_pending_press_marks_nothing() {
+        let _g = lock();
+        reset_for_test();
+        up(35, 45, 1000);
+        assert_eq!(take_mark(1000, MAX), None);
+    }
+
+    #[test]
+    fn the_release_consumes_the_pending_press() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        up(31, 41, 1010);
+        assert!(take_mark(1020, MAX).is_some());
+        // Un segundo soltar sin pulsar de nuevo no vale: el pendiente ya se gastó.
+        up(32, 42, 1030);
+        assert_eq!(take_mark(1040, MAX), None);
+    }
+
+    #[test]
+    fn an_injected_or_foreign_press_clears_the_pending_press() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        on_mouse(
+            HC,
+            WM_LBUTTONDOWN,
+            &mouse_info(LLMHF_INJECTED, 30, 40),
+            1010,
+            own_root,
+            rect_a,
+        );
+        up(35, 45, 1020);
+        assert_eq!(take_mark(1030, MAX), None, "pulsado inyectado");
+
+        reset_for_test();
+        down(30, 40, 1000);
+        on_mouse(
+            HC,
+            WM_LBUTTONDOWN,
+            &mouse_info(0, 500, 500),
+            1010,
+            other_root,
+            rect_a,
+        );
+        up(35, 45, 1020);
+        assert_eq!(take_mark(1030, MAX), None, "pulsado fuera de la ventana");
+    }
+
+    #[test]
+    fn a_drag_that_starts_outside_and_ends_inside_marks_nothing() {
+        let _g = lock();
+        reset_for_test();
+        on_mouse(
+            HC,
+            WM_LBUTTONDOWN,
+            &mouse_info(0, 500, 500),
+            1000,
+            other_root,
+            rect_a,
+        );
+        up(35, 45, 1100);
+        assert_eq!(take_mark(1100, MAX), None);
+    }
+
+    #[test]
+    fn an_injected_release_or_a_negative_n_code_marks_nothing() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        on_mouse(
+            HC,
+            WM_LBUTTONUP,
+            &mouse_info(LLMHF_INJECTED, 35, 45),
+            1010,
+            own_root,
+            rect_a,
+        );
+        assert_eq!(take_mark(1020, MAX), None, "soltado inyectado");
+
+        reset_for_test();
+        on_mouse(
+            -1,
+            WM_LBUTTONDOWN,
+            &mouse_info(0, 30, 40),
             1000,
             own_root,
+            rect_a,
         );
-        assert_eq!(take_mark(1000, MAX), None, "inyectado no marca");
-        on_mouse(HC, WM_LBUTTONDOWN, &mouse_info(0, 1, 2), 1000, other_root);
-        assert_eq!(take_mark(1000, MAX), None, "otra ventana no marca");
-        on_mouse(HC, WM_LBUTTONDOWN, &mouse_info(0, 30, 40), 1000, own_root);
+        up(35, 45, 1010);
         assert_eq!(
-            take_mark(1200, MAX),
+            take_mark(1020, MAX),
+            None,
+            "n_code < 0 no apunta el pulsado"
+        );
+    }
+
+    #[test]
+    fn a_window_that_moves_between_press_and_release_marks_nothing() {
+        let _g = lock();
+        reset_for_test();
+        on_mouse(
+            HC,
+            WM_LBUTTONDOWN,
+            &mouse_info(0, 30, 40),
+            1000,
+            own_root,
+            rect_a,
+        );
+        on_mouse(
+            HC,
+            WM_LBUTTONUP,
+            &mouse_info(0, 30, 40),
+            1010,
+            own_root,
+            rect_b,
+        );
+        assert_eq!(take_mark(1020, MAX), None);
+    }
+
+    #[test]
+    fn the_mark_keeps_the_window_rect_of_the_moment_it_was_made() {
+        let _g = lock();
+        reset_for_test();
+        on_mouse(
+            HC,
+            WM_LBUTTONDOWN,
+            &mouse_info(0, 310, 410),
+            1000,
+            own_root,
+            rect_b,
+        );
+        on_mouse(
+            HC,
+            WM_LBUTTONUP,
+            &mouse_info(0, 311, 411),
+            1010,
+            own_root,
+            rect_b,
+        );
+        assert_eq!(
+            take_mark(1020, MAX),
             Some(RealInput {
-                point: Some((30, 40))
+                click: Some(RealClick {
+                    down: (310, 410),
+                    up: (311, 411)
+                }),
+                window_rect: RECT_B,
             })
         );
-        assert_eq!(take_mark(1200, MAX), None, "la marca se consume una vez");
+        reset_for_test();
+        on_key(
+            HC,
+            WM_KEYDOWN,
+            &key_info(u32::from(VK_SPACE), 0),
+            1000,
+            own_foreground,
+            rect_b,
+        );
+        assert_eq!(take_mark(1010, MAX), key_input(RECT_B));
+    }
+
+    #[test]
+    fn without_the_window_rect_there_is_no_mark() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        on_mouse(
+            HC,
+            WM_LBUTTONUP,
+            &mouse_info(0, 35, 45),
+            1010,
+            own_root,
+            no_rect,
+        );
+        assert_eq!(take_mark(1020, MAX), None, "clic sin rectángulo");
+
+        reset_for_test();
+        on_mouse(
+            HC,
+            WM_LBUTTONDOWN,
+            &mouse_info(0, 30, 40),
+            1000,
+            own_root,
+            no_rect,
+        );
+        up(35, 45, 1010);
+        assert_eq!(take_mark(1020, MAX), None, "pulsado sin rectángulo");
+
+        reset_for_test();
+        on_key(
+            HC,
+            WM_KEYDOWN,
+            &key_info(u32::from(VK_SPACE), 0),
+            1000,
+            own_foreground,
+            no_rect,
+        );
+        assert_eq!(take_mark(1010, MAX), None, "tecla sin rectángulo");
+    }
+
+    #[test]
+    fn reset_statics_clears_the_pending_press_and_the_navigation_mark() {
+        let _g = lock();
+        reset_for_test();
+        down(30, 40, 1000);
+        key_down(VK_TAB, 1000);
+        reset_for_test();
+        up(35, 45, 1010);
+        assert_eq!(take_mark(1020, MAX), None, "el pendiente no sobrevive");
+        assert!(!take_nav(1020, MAX), "la navegación no sobrevive");
     }
 
     #[test]
@@ -627,6 +1049,7 @@ mod tests {
             &key_info(u32::from(VK_SPACE), 0),
             1000,
             own_foreground,
+            rect_a,
         );
         assert_eq!(take_mark(1000, MAX), None);
         on_key(
@@ -635,6 +1058,7 @@ mod tests {
             &key_info(u32::from(VK_SPACE), LLKHF_INJECTED),
             1000,
             own_foreground,
+            rect_a,
         );
         assert_eq!(take_mark(1000, MAX), None);
         on_key(
@@ -643,6 +1067,7 @@ mod tests {
             &key_info(u32::from(VK_SPACE), 0),
             1000,
             other_foreground,
+            rect_a,
         );
         assert_eq!(take_mark(1000, MAX), None);
         on_key(
@@ -651,6 +1076,7 @@ mod tests {
             &key_info(u32::from(VK_SPACE), 0),
             1000,
             own_foreground,
+            rect_a,
         );
         assert_eq!(take_mark(1000, MAX), None, "soltar no marca");
         on_key(
@@ -659,38 +1085,88 @@ mod tests {
             &key_info(u32::from(VK_RETURN), 0),
             1000,
             own_foreground,
+            rect_a,
         );
-        assert_eq!(take_mark(1100, MAX), Some(RealInput { point: None }));
+        assert_eq!(take_mark(1100, MAX), key_input(RECT_A));
         assert_eq!(take_mark(1100, MAX), None);
     }
 
     #[test]
-    fn a_key_mark_after_a_mouse_mark_has_no_point_and_the_reverse_has() {
+    fn a_key_mark_after_a_click_mark_has_no_click_and_the_reverse_has() {
         let _g = lock();
         reset_for_test();
-        on_mouse(HC, WM_LBUTTONDOWN, &mouse_info(0, 7, 8), 1000, own_root);
-        on_key(
-            HC,
-            WM_KEYDOWN,
-            &key_info(u32::from(VK_SPACE), 0),
-            1010,
-            own_foreground,
+        down(7, 8, 1000);
+        up(7, 8, 1005);
+        key_down(VK_SPACE, 1010);
+        assert_eq!(take_mark(1020, MAX), key_input(RECT_A));
+        key_down(VK_SPACE, 1030);
+        down(9, 10, 1035);
+        up(9, 10, 1040);
+        assert_eq!(take_mark(1050, MAX), click((9, 10), (9, 10)));
+    }
+
+    #[test]
+    fn tab_marks_navigation_and_never_an_activation() {
+        let _g = lock();
+        reset_for_test();
+        key_down(VK_TAB, 1000);
+        assert_eq!(take_mark(1000, MAX), None, "Tab no es una activación");
+        assert!(take_nav(1100, MAX));
+        assert!(!take_nav(1100, MAX), "la navegación se consume una vez");
+        // Una marca de activación vigente no cambia ni se pierde con un Tab.
+        key_down(VK_SPACE, 1200);
+        key_down(VK_TAB, 1210);
+        assert_eq!(take_mark(1220, MAX), key_input(RECT_A));
+        down(30, 40, 1300);
+        up(31, 41, 1305);
+        key_down(VK_TAB, 1310);
+        assert_eq!(take_mark(1320, MAX), click((30, 40), (31, 41)));
+    }
+
+    #[test]
+    fn navigation_marks_only_a_real_tab_press_with_own_foreground() {
+        let _g = lock();
+        reset_for_test();
+        let tab = |msg, flags, root: fn() -> Option<NonZeroIsize>, n_code| {
+            on_key(
+                n_code,
+                msg,
+                &key_info(u32::from(VK_TAB), flags),
+                1000,
+                root,
+                rect_a,
+            );
+            take_nav(1000, MAX)
+        };
+        assert!(
+            !tab(WM_KEYDOWN, LLKHF_INJECTED, own_foreground, HC),
+            "inyectado"
         );
-        assert_eq!(take_mark(1020, MAX), Some(RealInput { point: None }));
-        on_key(
-            HC,
-            WM_KEYDOWN,
-            &key_info(u32::from(VK_SPACE), 0),
-            1030,
-            own_foreground,
+        assert!(
+            !tab(WM_KEYDOWN, 0, other_foreground, HC),
+            "otra ventana delante"
         );
-        on_mouse(HC, WM_LBUTTONDOWN, &mouse_info(0, 9, 10), 1040, own_root);
-        assert_eq!(
-            take_mark(1050, MAX),
-            Some(RealInput {
-                point: Some((9, 10))
-            })
+        assert!(!tab(WM_KEYUP, 0, own_foreground, HC), "soltar no marca");
+        assert!(!tab(WM_KEYDOWN, 0, own_foreground, -1), "n_code < 0");
+        assert!(
+            tab(WM_KEYDOWN, 0, own_foreground, HC),
+            "el caso bueno marca"
         );
+        // Mayúsculas por sí sola no es navegación; Mayúsculas+Tab llega como un VK_TAB más.
+        key_down(VK_SHIFT, 1010);
+        assert!(!take_nav(1010, MAX));
+        key_down(VK_TAB, 1020);
+        assert!(take_nav(1020, MAX));
+    }
+
+    #[test]
+    fn navigation_mark_expires() {
+        let _g = lock();
+        reset_for_test();
+        key_down(VK_TAB, 1000);
+        assert!(!take_nav(1501, MAX), "marca vieja");
+        key_down(VK_TAB, 2000);
+        assert!(take_nav(2500, MAX), "justo en max_age vale");
     }
 
     // Las procs de verdad (en Wine, sin pantalla): `CallNextHookEx` sin cadena devuelve 0 y no marcan.
@@ -740,7 +1216,8 @@ mod tests {
     fn take_mark_rejects_old_marks_and_consumes_them() {
         let _g = lock();
         reset_for_test();
-        on_mouse(HC, WM_LBUTTONUP, &mouse_info(0, 5, 6), 1000, own_root);
+        down(5, 6, 990);
+        up(5, 6, 1000);
         assert_eq!(take_mark(1501, MAX), None, "marca vieja");
         assert_eq!(take_mark(1001, MAX), None, "la vieja también se consumió");
     }
@@ -755,6 +1232,7 @@ mod tests {
             &key_info(u32::from(VK_SPACE), 0),
             0,
             own_foreground,
+            rect_a,
         );
         // El 0 es «ninguna marca»: se guarda como 1.
         assert!(take_mark(1, MAX).is_some());
@@ -820,6 +1298,7 @@ mod tests {
         let own = create_window();
         let first = InputGuard::install(own).expect("el primer install funciona");
         assert_eq!(first.take_real_input(MAX), None, "al instalar no hay marca");
+        assert!(!first.take_real_navigation(MAX), "ni de navegación");
         assert_eq!(
             InputGuard::install(own).err().map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists),

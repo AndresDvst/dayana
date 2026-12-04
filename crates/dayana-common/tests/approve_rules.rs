@@ -1,4 +1,4 @@
-//! W-06b (RF-05, O-1), fase RED: las reglas de «Aprobar» que comparten las dos ventanas.
+//! W-06b (RF-05, O-1): las reglas de «Aprobar» que comparten las dos ventanas.
 //!
 //! Contrato: `dayana_common::ui_text::{run_enabled, approve_enabled, seen_all, SEEN_EPSILON}`
 //! (se mueven desde `dayana-ui`, que los reexporta con la misma firma).

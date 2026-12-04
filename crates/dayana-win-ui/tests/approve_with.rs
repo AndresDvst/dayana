@@ -1,19 +1,22 @@
-//! W-06b (tanda B2-lógica), RF-05, M10, ADR-64 y O-1, fase RED: la decisión final de «Aprobar».
+//! W-06b (tanda B2), RF-05, M10, ADR-64 y O-1: la decisión final de «Aprobar». Es la única vía para
+//! aprobar: `ApprovalView::approve` no es pública.
 //!
 //! Contrato: `dayana_win_ui::{Activation, ScreenRect, ApproveInput, REAL_INPUT_MAX_AGE}` y
 //! `ApprovalView::approve_with(&self, now: Instant, input: &ApproveInput) -> Option<(u64, [u8; 32])>`.
-//! - `Activation::{Click { x, y }, Key}`: la marca real de `dayana-win32`.
+//! - `Activation::{Click { down, up }, Key}`: la marca real de `dayana-win32`.
 //! - `ScreenRect { left, top, right, bottom }`: píxeles físicos de pantalla, `[left,right) × [top,bottom)`.
-//! - `ApproveInput { activation: Option<Activation>, approve_rect, approve_focused, seen_all,
-//!   active_since: Option<Instant> }`.
+//! - `ApproveInput { activation, approve_rect, approve_focused, seen_all, active_since, window_unmoved }`.
 //! - `REAL_INPUT_MAX_AGE`: 250 ms.
-//! - `approve_with` da lo mismo que `approve(now)` solo si, además: la ventana está activa desde hace
-//!   `RUN_DELAY` (`approve_enabled`), se ve el final del texto y hay entrada real: un `Click` dentro
-//!   del rectángulo o una `Key` con «Aprobar» enfocado. Un instante raro no aprueba ni hace pánico.
+//! - `approve_with` da el id y el *digest* de lo mostrado solo si pasó `RUN_DELAY` desde que se pintó
+//!   la tarjeta y, además: la ventana está activa desde hace `RUN_DELAY` (`approve_enabled`), no se
+//!   movió (`window_unmoved`), se ve el final del texto y hay entrada real: un `Click` con `down` Y
+//!   `up` dentro del rectángulo, o una `Key` con «Aprobar» enfocado. Un instante raro no aprueba ni
+//!   hace pánico.
 
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
+use dayana_common::sha256::sha256;
 use dayana_common::ui_text::{RUN_DELAY, shown_digest};
 use dayana_win_ui::{Activation, ApprovalView, ApproveInput, REAL_INPUT_MAX_AGE, ScreenRect};
 
@@ -42,16 +45,22 @@ fn view(shown: Instant) -> ApprovalView {
 /// Todo en regla: clic en el centro del botón, final visto y ventana activa desde `shown`.
 fn good(shown: Instant) -> ApproveInput {
     ApproveInput {
-        activation: Some(Activation::Click { x: 140, y: 215 }),
+        activation: click(140, 215),
         approve_rect: RECT,
         approve_focused: false,
         seen_all: true,
         active_since: Some(shown),
+        window_unmoved: true,
     }
 }
 
+/// Un clic que se pulsa y se suelta en el mismo punto.
 fn click(x: i32, y: i32) -> Option<Activation> {
-    Some(Activation::Click { x, y })
+    drag((x, y), (x, y))
+}
+
+fn drag(down: (i32, i32), up: (i32, i32)) -> Option<Activation> {
+    Some(Activation::Click { down, up })
 }
 
 fn want(view: &ApprovalView) -> Option<(u64, [u8; 32])> {
@@ -70,8 +79,75 @@ fn approves_with_a_click_inside_the_button() {
     let view = view(shown);
     let now = shown + RUN_DELAY;
     assert_eq!(view.approve_with(now, &good(shown)), want(&view));
-    // Y da lo mismo que `approve`.
-    assert_eq!(view.approve_with(now, &good(shown)), view.approve(now));
+}
+
+#[test]
+fn the_decision_carries_the_card_id_and_the_digest_of_the_exact_bytes_shown() {
+    let shown = Instant::now();
+    let view = view(shown);
+    let now = shown + Duration::from_secs(3600);
+    let input = ApproveInput {
+        active_since: Some(shown),
+        ..good(shown)
+    };
+    let got = view.approve_with(now, &input);
+    assert_eq!(got.map(|(id, _)| id), view.card().approve_id);
+    assert_eq!(
+        got,
+        Some((
+            9,
+            sha256(b"Borrar archivo\0Mover a la papelera: informe.txt")
+        ))
+    );
+}
+
+#[test]
+fn a_click_needs_both_the_press_and_the_release_inside_the_button() {
+    let shown = Instant::now();
+    let view = view(shown);
+    let now = shown + RUN_DELAY;
+    let with = |activation| ApproveInput {
+        activation,
+        ..good(shown)
+    };
+    let (inside, outside) = ((140, 215), (10, 10));
+    assert_eq!(
+        view.approve_with(now, &with(drag(inside, inside))),
+        want(&view)
+    );
+    // Un arrastre que empieza fuera y acaba dentro, o al revés, no aprueba.
+    assert_eq!(view.approve_with(now, &with(drag(outside, inside))), None);
+    assert_eq!(view.approve_with(now, &with(drag(inside, outside))), None);
+    assert_eq!(view.approve_with(now, &with(drag(outside, outside))), None);
+}
+
+#[test]
+fn nothing_is_approved_if_the_window_moved() {
+    let shown = Instant::now();
+    let view = view(shown);
+    let now = shown + RUN_DELAY;
+    let moved = ApproveInput {
+        window_unmoved: false,
+        ..good(shown)
+    };
+    assert_eq!(view.approve_with(now, &moved), None);
+    // Tampoco con una tecla y «Aprobar» enfocado.
+    let moved_key = ApproveInput {
+        activation: Some(Activation::Key),
+        approve_focused: true,
+        ..moved
+    };
+    assert_eq!(view.approve_with(now, &moved_key), None);
+    // Y con la ventana quieta, la misma entrada sí aprueba.
+    assert_eq!(view.approve_with(now, &good(shown)), want(&view));
+}
+
+#[test]
+fn a_clock_before_the_shown_time_neither_approves_nor_panics() {
+    let base = Instant::now();
+    let view = view(base + Duration::from_secs(10));
+    let input = good(base + Duration::from_secs(10));
+    assert_eq!(view.approve_with(base, &input), None);
 }
 
 #[test]
@@ -166,11 +242,20 @@ fn nothing_is_approved_before_the_card_delay() {
     let shown = Instant::now();
     let view = view(shown);
     // La ventana lleva activa desde mucho antes, pero la tarjeta se pintó hace menos de 1,5 s.
+    let Some(long_ago) = shown.checked_sub(Duration::from_secs(60)) else {
+        // El reloj de este equipo arrancó hace menos de 60 s: no se puede construir el caso.
+        return;
+    };
     let input = ApproveInput {
-        active_since: Some(shown - Duration::from_secs(60)),
+        active_since: Some(long_ago),
         ..good(shown)
     };
     let early = shown + RUN_DELAY - Duration::from_millis(1);
+    assert_eq!(view.approve_with(shown, &input), None);
+    assert_eq!(
+        view.approve_with(shown + Duration::from_millis(1), &input),
+        None
+    );
     assert_eq!(view.approve_with(early, &input), None);
     assert_eq!(view.approve_with(shown + RUN_DELAY, &input), want(&view));
 }
