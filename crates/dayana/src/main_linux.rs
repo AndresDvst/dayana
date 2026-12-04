@@ -49,7 +49,7 @@ use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
-use dayana_common::ram::{TOPE_INVALID_NOTE, checked_tope, read_ram};
+use dayana_common::ram::{read_ram, tope_note};
 use dayana_voice::vad::ORT_LIB;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
@@ -245,11 +245,14 @@ fn check_ram_tope(config_file: &Path) {
     let Ok(config) = dayana_common::config::Config::load(config_file) else {
         return;
     };
+    // shortcut: el tope solo se valida y se avisa, no limita nada (ADR-73: no es un límite duro);
+    // revisar tras medir en el PC (M-RAM, R-153).
     match read_ram() {
-        Ok(ram) if checked_tope(config.ram().tope_mb, ram.total_mb).is_none() => {
-            tracing::warn!("{TOPE_INVALID_NOTE}");
+        Ok(ram) => {
+            if let Some(note) = tope_note(config.ram().tope_mb, ram.total_mb) {
+                tracing::warn!("{note}");
+            }
         }
-        Ok(_) => {}
         Err(e) => tracing::warn!("no se pudo leer la RAM para validar tope_mb: {e}"),
     }
 }

@@ -454,8 +454,10 @@ impl Default for AlertsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RamConfig {
-    /// La RAM total que se da por buena en vez de la leída (para probar o equipos raros).
+    /// Informativa: la escribe el instalador (ADR-73). La validación del tope usa la RAM leída con
+    /// `read_ram`, no esta.
     pub total_mb: Option<u64>,
+    /// El tope de memoria en MB. No se valida aquí: validar siempre con `ram::tope_note`/`checked_tope`.
     pub tope_mb: u64,
 }
 

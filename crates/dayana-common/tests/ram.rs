@@ -13,7 +13,7 @@
 
 use dayana_common::ram::{
     DEFAULT_TOPE_MB, MIN_TOPE_MB, RamAdvice, RamInfo, TOPE_INVALID_NOTE, WHISPER_NEED_MB,
-    checked_tope, enough_for_whisper, parse_meminfo, ram_advice, read_ram,
+    checked_tope, enough_for_whisper, parse_meminfo, ram_advice, read_ram, tope_note,
 };
 
 #[test]
@@ -115,4 +115,27 @@ fn the_real_ram_has_a_total_and_the_available_fits_in_it() {
     let ram = read_ram().expect("la RAM de esta máquina");
     assert!(ram.total_mb > 0, "{ram:?}");
     assert!(ram.avail_mb <= ram.total_mb, "{ram:?}");
+}
+
+#[test]
+fn tope_note_warns_only_for_an_invalid_tope() {
+    assert_eq!(tope_note(511, 8192), Some(TOPE_INVALID_NOTE));
+    assert_eq!(tope_note(1024, 8192), None);
+}
+
+#[test]
+fn a_meminfo_with_a_zero_total_is_not_a_valid_reading() {
+    assert_eq!(parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n"), None);
+}
+
+/// Caza un error de unidades entre `read_ram` y el envoltorio de Win32 (bytes a MB).
+#[cfg(windows)]
+#[test]
+fn on_windows_the_total_is_the_win32_one_in_mb() {
+    let total = dayana_win32::memory_status().expect("memory_status").0;
+    // La lectura es en dos momentos distintos, pero el total físico no cambia.
+    assert_eq!(
+        read_ram().expect("read_ram").total_mb,
+        total / (1024 * 1024)
+    );
 }

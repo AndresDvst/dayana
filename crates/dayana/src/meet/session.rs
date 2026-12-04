@@ -147,6 +147,8 @@ pub struct Session<'a, R: CommandRunner> {
     ending: Option<EndReason>,
     /// Hay una racha de «ocupado» ya avisada con `warn!`.
     busy_warned: bool,
+    /// Hay una racha de «sin memoria» ya avisada con `warn!`.
+    no_memory_warned: bool,
     /// Intentos del trozo actual con la ranura ocupada desde que la reunión termina.
     busy_at_end: u32,
 }
@@ -428,6 +430,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             current: None,
             ending: None,
             busy_warned: false,
+            no_memory_warned: false,
             busy_at_end: 0,
         })
     }
@@ -570,6 +573,9 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             }
         };
         let interrupted = matches!(result, Err(SttError::Cancelled)) && cancel.is_cancelled();
+        if !interrupted && !matches!(result, Err(SttError::NoMemory)) {
+            self.no_memory_warned = false;
+        }
         if !interrupted && !matches!(result, Err(SttError::Busy)) {
             if self.busy_warned {
                 tracing::info!("meet: el Whisper local vuelve a estar libre");
@@ -603,6 +609,18 @@ impl<'a, R: CommandRunner> Session<'a, R> {
                     tracing::debug!("meet: se reintenta el trozo con el Whisper local ocupado");
                     self.current = Some(seg);
                 }
+            }
+            // Sin RAM para el Whisper local (W-13a): el trozo se pierde, sin reintento y sin remoto.
+            // Un `warn!` por racha.
+            Err(SttError::NoMemory) => {
+                if !self.no_memory_warned {
+                    tracing::warn!(
+                        "meet: sin memoria para el Whisper local; los trozos se pierden"
+                    );
+                    self.no_memory_warned = true;
+                }
+                self.book.lost += 1;
+                self.book.write(&failed_line(seg.offset));
             }
             Ok(heard) if keep(&heard) => {
                 self.book

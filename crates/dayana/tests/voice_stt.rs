@@ -1037,6 +1037,7 @@ async fn ranura_el_segundo_no_lanza_nada_mientras_el_primero_tenga_el_ayudante()
     assert_eq!(slot.available_permits(), 1);
 }
 
+// Requiere ≥ 500 MB disponibles en el equipo de pruebas (`read_ram` real, W-13a).
 #[tokio::test]
 async fn ranura_dos_fallback_de_from_config_con_el_mismo_semaforo_la_comparten() {
     let env = Env::new();
@@ -1617,6 +1618,7 @@ fn from_config_con_clave_tiene_remoto_sin_filtrar_la_clave() {
     }
 }
 
+// Requiere ≥ 500 MB disponibles en el equipo de pruebas (`read_ram` real, W-13a).
 #[tokio::test]
 async fn from_config_lanza_el_ayudante_con_models_dir_whisper_model_y_de_1_a_4_hilos() {
     let env = Env::new();
@@ -1659,6 +1661,7 @@ async fn from_config_lanza_el_ayudante_con_models_dir_whisper_model_y_de_1_a_4_h
     assert!((1..=4).contains(&threads), "hilos = {threads}");
 }
 
+// Requiere ≥ 500 MB disponibles en el equipo de pruebas (`read_ram` real, W-13a).
 #[tokio::test]
 async fn fallback_release_libera_el_ayudante_local() {
     let env = Env::new();
@@ -1828,7 +1831,11 @@ async fn si_no_se_puede_leer_la_ram_se_lanza_igual_y_se_avisa_en_el_registro() {
         env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), ram_unreadable);
     assert_eq!(go_local(&mut t).await.expect("transcribe").text, "hola");
     assert!(env.path("lanzado").exists());
-    assert!(log.text().contains("WARN"), "{}", log.text());
+    assert!(
+        log.text().contains("no se pudo leer la RAM"),
+        "{}",
+        log.text()
+    );
     t.release().await;
 }
 
@@ -1878,6 +1885,9 @@ async fn con_el_local_sin_memoria_el_audio_no_vuelve_al_remoto_ni_lo_toca_local_
     let mut f = Fallback::new(Some(Box::new(remote)), Box::new(local));
     assert_eq!(go(&mut f).await, Err(SttError::NoMemory));
     assert_eq!(spy.calls(), 1, "el remoto lo intentó una vez y se enfrió");
+    // Segunda petición: el remoto está enfriado y el audio no vuelve a salir.
+    assert_eq!(go(&mut f).await, Err(SttError::NoMemory));
+    assert_eq!(spy.calls(), 1, "enfriado: el remoto no recibe la segunda");
     for _ in 0..3 {
         assert_eq!(
             f.local_only(&AUDIO, &CancellationToken::new()).await,
