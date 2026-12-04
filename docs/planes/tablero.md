@@ -12,7 +12,9 @@
 | #28 W-02b | Source sin AsFd | media | — | ⬜ E3 |
 | #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | ⬜ E2 |
 | #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | — | ⬜ E2 (la prueba del PC, la orquestadora por SSH) |
-| #31 W-04 | Demonio en Windows en modo texto | alta | — | ⬜ E1 |
+| #63 W-04a | dayana-common compila en Windows: Db, write_atomic, Secrets con DPAPI | alta | — | ⬜ E1 |
+| #64 W-04b | dayana compila en Windows: lo de Linux tras cfg con stubs que fallan cerrado | alta | — | ⬜ E1 |
+| #31 W-04c | Demonio de Windows en modo texto (`dayana --text`; lo crítico se deniega) | alta | — | ⬜ E1 |
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
 | #33 W-06a | Textos de la interfaz en dayana-common | media | — | ⬜ E3 |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | ⬜ E1 |

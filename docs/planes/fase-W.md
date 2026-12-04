@@ -238,28 +238,55 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-03. **G3:** la prueba del PC de arriba (es la puerta).
 
-### W-04 · El demonio compila en Windows (modo texto)
+### W-04a · `dayana-common` compila en Windows
+> **W-04 se divide en W-04a, W-04b y W-04c** (orquestadora, 2026-12-04, a partir del análisis de E1 en el #31): tal como estaba, «`cargo build -p dayana` en verde» quedaba muy lejos. Donde el plan dice «depende de W-04», se entiende **W-04c**.
+- **Requisitos:** CC-03.5 y RF-08.3 · ADR-68, ADR-72 y M2. **Riesgo:** alto (secretos y archivos privados).
+- **Entra:**
+  - `proc` tras `cfg(unix)`;
+  - `Db` en Windows: sin `.mode(0o600)` ni `PermissionsExt`; un archivo normal y sin enlace, en la carpeta con la ACE del marcador (ADR-67);
+  - `write_atomic` y `copy_atomic` de Windows: `create_private_file` + `FlushFileBuffers` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`, con `dir_synced = true` (en Windows no se sincroniza la carpeta con `File::open(dir)`);
+  - `Secrets` con una costura para DPAPI y `secrets.bin`; `check_mode` solo en unix;
+  - **en `dayana-win32` (ADR-72),** lo que falte: `SHGetKnownFolderPath`, `GetModuleFileNameW`, `SetDefaultDllDirectories`/`SetDllDirectoryW`, leer la ACL (D-95), `MoveFileExW` y `FlushFileBuffers`, y una forma de crear con DACL un archivo de **nombre fijo** (`dayana.db`, `secrets.bin`).
+- **Pruebas:**
+  - `Secrets` con un doble de DPAPI: los bytes nunca llegan en claro al registro, y un DPAPI que falla da `Err`, no claves vacías;
+  - `write_atomic`: si falla el `MoveFileExW`, el archivo anterior queda intacto;
+  - las pruebas de `dayana-common` pasan en Wine.
+- **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common`). **G2:** RR, SFH, PTA, **SEC**. **Depende de:** W-02a y W-03. **G3:** DPAPI en el PC (G3-E1).
+
+### W-04b · `dayana` compila en Windows
+- **Requisitos:** ADR-62 y ADR-71. **Riesgo:** medio.
+- **Entra:**
+  - lo que es solo de Linux y sigue fuera de `platform/linux` (`voice`, `meet`, `tools/fs`, `tools/process`, `tools/command`, `exec`, `calendar_login`, `alerts/{tick,unread}`, `voices`…) pasa tras `cfg(target_os = "linux")`, con *stubs* que **fallan cerrado** donde el código común los llama;
+  - los validadores puros que W-01a movió (`claude_code::resolve`, `is_folder_name`, `desktop::normalize_url`, `media::clean_field`…) vuelven a código común;
+  - `policy/caller.rs` sin `crate::reaper` fuera de `cfg`;
+  - **`dayana-voice` pasa a dependencia solo de Linux** hasta W-09a (decisión de la orquestadora, 2026-12-04);
+  - `tests/common` dividido en una parte común y otra de Linux (`UnixStream`, `/proc`).
+- **No entra:** cambiar la lógica en Linux.
+- **Aceptación:** `cargo build --target x86_64-pc-windows-gnu -p dayana` en verde; G1-L sin cambios en el número de pruebas; la prueba común de `classify` (de W-01a) pasa en Wine.
+- **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA. **Depende de:** W-04a y W-02b. **G3:** —.
+
+### W-04c · El demonio de Windows en modo texto
+- **Decisión (orquestadora, 2026-12-04):** en W-04c **lo crítico se deniega siempre** (fallo cerrado). No se aprueba por stdin, porque RF-05 exige la ventana de Dayana; la aprobación llega con W-05 y W-06b.
+
 - **Requisitos:** RF-01 (3 proveedores y respaldo), CC-03.5 y RF-08.3 · ADR-62, ADR-68, ADR-71 y ADR-75 · R-141. **Riesgo:** alto (secretos).
 - **Entra:**
   - `platform/windows` en `dayana`;
   - **al principio de cada `main`:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)` y `SetDllDirectoryW("")` (M3);
   - las carpetas conocidas **solo con `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), sin variables de entorno (A8);
   - **la carpeta de binarios** sale de `GetModuleFileNameW`. Al arrancar se comprueba que su ACL no da escritura a quien no sea administrador; **si la da, fallo cerrado**: el demonio no arranca, lo registra y la bandeja avisa (D-95);
-  - `Secrets::load` con DPAPI sobre `LocalAppData\Dayana\secrets.bin` (B1);
-  - `write_atomic(Private)` de Windows con `create_private_file`, `FlushFileBuffers` y `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` (C1 y M2);
-  - el demonio arranca sin voz ni IPC, y el modo texto funciona por la CLI que ya exista.
+  - `Secrets::load` con el DPAPI real sobre `LocalAppData\Dayana\secrets.bin` (B1), usando la costura de W-04a;
+  - el demonio arranca sin voz ni IPC, con un modo nuevo **`dayana --text`** (stdin/stdout) sobre `daemon::enqueue`/`run_worker`; las herramientas de solo lectura funcionan y lo crítico se deniega.
 - **No entra:** la tubería (W-05) ni las herramientas del PC.
 - **Pruebas:**
   - **respaldo entre proveedores** (CC-03.3), que se vuelven a ejecutar en Wine con *mocks*, sin red;
-  - `Secrets` con un doble de DPAPI: los bytes nunca llegan en claro al registro; un DPAPI que falla → `Err` (no claves vacías);
   - la comprobación de la ACL de los binarios con un doble que da escritura a `Users` → el demonio no arranca y lo registra;
-  - `write_atomic`: si falla el `MoveFileExW`, el archivo anterior queda intacto.
+  - `dayana --text`: una acción crítica pedida por el modelo se deniega y queda en el registro de acciones (RF-08.3).
 - **Aceptación:**
   - `cargo build --target …-gnu -p dayana` en verde;
   - la comprobación con `objdump` de G1-W en verde;
   - las pruebas de proveedores y de la sesión pasan en Wine.
-- **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common -p dayana`). **G2:** RR, SFH, PTA, **SEC**.
-- **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
+- **G1:** G1-L + G1-W + G1-Wine (`-p dayana`). **G2:** RR, SFH, PTA, **SEC**.
+- **Depende de:** W-04b. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
 - **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
 - **De W-03 (SEC, 2026-12-04):** la DACL de proceso `(D;;GA;;;<marcador>)` se lee de vuelta (`GetSecurityInfo`) en una prueba de Wine. Si la máscara no queda traducida a derechos de proceso, se pone explícita (`0x001FFFFF`).
 
@@ -841,7 +868,9 @@ Se instala con `install.ps1` de W-08c (D-86).
 | W-02b | Source sin AsFd | type: chore, priority: medium, os: common, area: voice | Windows | W-01b |
 | W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | type: security, priority: high, os: windows | Windows | W-01b |
 | W-07s | Pico de la barrera (token de 7 SID) en el PC | type: security, priority: critical, os: windows, area: tools, needs real test | Windows | W-03 |
-| W-04 | Demonio en Windows en modo texto | type: feature, priority: high, os: windows, area: providers | Windows | W-02a, W-02b, W-03 |
+| W-04a | dayana-common compila en Windows: Db, write_atomic, Secrets con DPAPI | type: security, priority: high, os: windows, area: data | Windows | W-02a, W-03 |
+| W-04b | dayana compila en Windows: lo de Linux tras cfg con stubs | type: chore, priority: high, os: common | Windows | W-04a, W-02b |
+| W-04c | Demonio en Windows en modo texto (modo texto; lo crítico se deniega) | type: feature, priority: high, os: windows, area: providers | Windows | W-04b |
 | W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | type: security, priority: high, os: windows, area: approvals | Windows | W-04 |
 | W-06a | Textos de la interfaz en dayana-common | type: chore, priority: medium, os: common, area: window | Windows | W-01b |
 | W-06b | Ventana Slint mínima con aprobación protegida | type: feature, priority: high, os: windows, area: window | Windows | W-05, W-06a |
