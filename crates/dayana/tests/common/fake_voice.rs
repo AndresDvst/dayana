@@ -389,7 +389,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
 
-use dayana::voice::capture::{AudioConfig, FRAME_BYTES, Launcher, Source, WatchdogTiming};
+use dayana::voice::capture::{AudioConfig, FRAME_BYTES, Launcher, Source, WatchdogTiming, poll_fd};
 use dayana_voice::wake::FRAME_SAMPLES;
 
 fn ms(n: u64) -> Duration {
@@ -425,7 +425,11 @@ impl AsFd for Sock {
     }
 }
 
-impl Source for Sock {}
+impl Source for Sock {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.0, timeout)
+    }
+}
 
 /// Fuente cuyo `poll` dice «hay datos» (el otro extremo está cerrado) pero `read` falla con `kind`.
 /// Apunta en `dropped` cuando el hilo la suelta.
@@ -448,7 +452,11 @@ impl AsFd for FailingRead {
     }
 }
 
-impl Source for FailingRead {}
+impl Source for FailingRead {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.sock, timeout)
+    }
+}
 
 impl Drop for FailingRead {
     fn drop(&mut self) {
@@ -509,4 +517,152 @@ pub fn fast() -> AudioConfig {
         },
         ..AudioConfig::default()
     }
+}
+
+// ====================================================================================
+// W-02b: fuentes sin descriptor de archivo (`Source` sin `AsFd`; la espera es de cada fuente)
+// ====================================================================================
+
+/// Fuente sin descriptor: las tramas llegan por un canal. `wait_readable` espera con `recv_timeout`
+/// y `read` entrega lo que haya o `WouldBlock`; al soltar el emisor da EOF. Ni `AsFd` ni sockets.
+pub struct ChanSource {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+/// Una `ChanSource` y el emisor con el que la prueba le manda bytes.
+pub fn chan_source() -> (ChanSource, std::sync::mpsc::Sender<Vec<u8>>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (
+        ChanSource {
+            rx,
+            pending: Vec::new(),
+        },
+        tx,
+    )
+}
+
+impl Read for ChanSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pending.is_empty() {
+            match self.rx.try_recv() {
+                Ok(bytes) => self.pending = bytes,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.pending.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
+impl Source for ChanSource {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        if !self.pending.is_empty() {
+            return Ok(true);
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(bytes) => {
+                self.pending = bytes;
+                Ok(true)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
+            // El emisor cerrado es el EOF: `read` dará 0.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(true),
+        }
+    }
+}
+
+/// Lo que vio una [`IdleSource`]: se queda en la prueba cuando la fuente se mueve al hilo.
+#[derive(Clone, Default)]
+pub struct IdleStats {
+    pub waits: Arc<AtomicUsize>,
+    pub reads: Arc<AtomicUsize>,
+    /// El plazo que recibió cada `wait_readable`, en orden.
+    pub timeouts: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl IdleStats {
+    pub fn waits(&self) -> usize {
+        self.waits.load(Ordering::SeqCst)
+    }
+
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    pub fn timeouts(&self) -> Vec<Duration> {
+        self.timeouts.lock().expect("mutex").clone()
+    }
+}
+
+/// `ChanSource` cuyas primeras esperas fallan con los `kind` dados (uno por llamada); después se
+/// porta como ella. Para los brazos de error de `wait_readable`: `Interrupted` y «otro error».
+pub struct FlakyWait {
+    inner: ChanSource,
+    errors: VecDeque<io::ErrorKind>,
+}
+
+pub fn flaky_wait(errors: &[io::ErrorKind]) -> (FlakyWait, std::sync::mpsc::Sender<Vec<u8>>) {
+    let (inner, tx) = chan_source();
+    (
+        FlakyWait {
+            inner,
+            errors: errors.iter().copied().collect(),
+        },
+        tx,
+    )
+}
+
+impl Read for FlakyWait {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Source for FlakyWait {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        match self.errors.pop_front() {
+            Some(kind) => Err(kind.into()),
+            None => self.inner.wait_readable(timeout),
+        }
+    }
+}
+
+/// Fuente muda y abierta que cuenta sus llamadas. Su `wait_readable` respeta el plazo (duerme
+/// `timeout` y dice «sin datos»), como lo haría un `poll`: si el bucle gira sin esperar, se nota.
+/// Duerme por su cuenta: por eso la prueba anti giro vigila el bucle y no `poll_fd` (esa tiene las
+/// suyas en `record.rs`).
+pub struct IdleSource(IdleStats);
+
+pub fn idle_source() -> (IdleSource, IdleStats) {
+    let stats = IdleStats::default();
+    (IdleSource(stats.clone()), stats)
+}
+
+impl Read for IdleSource {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        self.0.reads.fetch_add(1, Ordering::SeqCst);
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl Source for IdleSource {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        self.0.waits.fetch_add(1, Ordering::SeqCst);
+        self.0.timeouts.lock().expect("mutex").push(timeout);
+        std::thread::sleep(timeout);
+        Ok(false)
+    }
+}
+
+/// Máximo de vueltas que puede dar un bucle sano en `window` esperando `poll` en cada una: lo
+/// esperado (`window / poll`) con margen ×3 y 3 más para el arranque. Un bucle que gira sin
+/// esperar da miles.
+pub fn max_turns(window: Duration, poll: Duration) -> usize {
+    (window.as_millis() / poll.as_millis()) as usize * 3 + 3
 }
