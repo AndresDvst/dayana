@@ -174,7 +174,12 @@ fn listing(page: Result<NotePage, DbError>, empty: &str) -> ToolOutput {
 /// para que un título «password» con el cuerpo «hunter2» no deje el secreto a la vista; a cambio, un
 /// título como «token» oculta el cuerpo, y ocultar de más es lo prudente.
 fn shown(note: &StoredNote) -> String {
-    hide_secrets(&format!("{}: {}", clean(&note.title), clean(&note.body)))
+    let body = clean(&note.body);
+    // Un cuerpo vacío tras el saneado (AR-04: nota con solo título) no deja «título: » colgando.
+    if body.trim().is_empty() {
+        return hide_secrets(&clean(&note.title));
+    }
+    hide_secrets(&format!("{}: {body}", clean(&note.title)))
 }
 
 /// Una nota en una sola línea: los separadores de línea y los tabuladores pasan a espacio, y el resto
@@ -483,6 +488,47 @@ mod tests {
         assert_eq!(
             line(&stored(7, "compra", "leche")),
             "#7 · 2026-11-12 09:00 · compra: leche"
+        );
+    }
+
+    #[test]
+    fn a_line_without_body_shows_only_the_title() {
+        // También un cuerpo que el saneado deja en blanco (espacios, saltos o caracteres de control).
+        for body in ["", "   ", "\n\t", "\u{200b}\u{1b}"] {
+            assert_eq!(
+                line(&stored(7, "compra", body)),
+                "#7 · 2026-11-12 09:00 · compra",
+                "{body:?}"
+            );
+        }
+    }
+
+    // AR-04: una nota con solo título se guarda de verdad, se lista, se encuentra por el título y en
+    // el bloque «sobre ti» sale sin «: » colgando.
+    #[test]
+    fn a_note_without_body_is_saved_listed_searched_and_shown_in_the_block() {
+        let (_d, db) = open();
+        let out = run(&db, &add("comprar pan", "", None, true), Channel::Text, NOW);
+        assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+        let out = run(&db, &authorized(NoteAction::List), Channel::Text, NOW);
+        assert_eq!(
+            out.content,
+            "#1 · 2026-11-12 10:00 · comprar pan · sobre ti"
+        );
+        let q = NoteAction::Search {
+            query: "pan".into(),
+        };
+        let out = run(&db, &authorized(q), Channel::Text, NOW);
+        assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+        assert_eq!(
+            out.content,
+            "#1 · 2026-11-12 10:00 · comprar pan · sobre ti"
+        );
+        assert_eq!(
+            block(&db),
+            Some(format!(
+                "{USER_DATA_OPEN}\n- comprar pan\n{USER_DATA_CLOSE}"
+            ))
         );
     }
 

@@ -2,7 +2,8 @@
 //! controlador (U07b) y pausa con la pantalla bloqueada (U08).
 
 pub mod capture;
-pub mod lock;
+#[cfg(target_os = "linux")]
+pub use crate::platform::linux::voice::lock;
 pub mod start;
 pub mod stt;
 pub mod text;

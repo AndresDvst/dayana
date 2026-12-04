@@ -622,7 +622,7 @@ mod tests {
     }
 
     /// MB-11: el proxy llama a los métodos de cuentas que publica el demonio (MB-10b,
-    /// `crates/dayana/src/dbus.rs`): `StartGoogleLogin(s, as)`, `FinishGoogleLogin`,
+    /// `crates/dayana/src/platform/linux/dbus.rs`): `StartGoogleLogin(s, as)`, `FinishGoogleLogin`,
     /// `DisconnectGoogle` y `AccountStatus`, sin renombrar.
     #[test]
     fn the_proxy_uses_the_daemon_names_for_accounts() {
@@ -639,7 +639,7 @@ mod tests {
         }
         // La firma del demonio, sin espacios, desde `async fn` hasta su `{`: así una divergencia
         // de tipos no compila en verde aunque cada lado compile por su cuenta.
-        let daemon = include_str!("../../dayana/src/dbus.rs");
+        let daemon = include_str!("../../dayana/src/platform/linux/dbus.rs");
         let signature = |name: &str| -> String {
             let start = daemon
                 .find(&format!("async fn {name}("))

@@ -124,6 +124,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - `#[cfg(target_os="linux")]` en cada `mod`;
   - las dependencias `rustix`, `zbus` y `landlock` en `[target.'cfg(target_os="linux")'.dependencies]`;
   - `compile_error!` para cualquier SO que no sea Linux ni Windows.
+  - **`voice/` del crate `dayana`** (orquestadora, 2026-12-04, a partir del análisis de E3): a `platform/linux` van **solo** `Recorder` (`pw-record`, en `voice/capture/record.rs`) y `voice/lock.rs`. **Se quedan comunes** el trait `Source`, `FrameReader` (`frames.rs`), el bucle del detector (`thread.rs`) y `watchdog.rs`; si no compilan sin el `poll` de `rustix`, ese `use` queda tras `cfg(unix)` hasta W-02b. Un reexport en `voice::capture` conserva las rutas de `meet/*`, `voice/start.rs` y las pruebas.
 - **No entra:**
   - cambios de lógica;
   - ningún trait nuevo;
@@ -136,11 +137,11 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - RSS del demonio en reposo en la VPS igual al de antes de mover, ±1 MB (se mide antes y después en la misma VPS; los 17,9 MB de AR-18 son del PC).
 - **G1:** G1-L + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-00. **G3:** —.
 - **Va sola.**
+- **Desvío aceptado (E1, 2026-12-04):** no se crea `platform/linux/desktop/gnome/`. `gsettings`, el portal y `gnome-terminal` están dentro de `tools/desktop.rs`, `desktop/screenshot.rs` y `claude_code.rs`, y separarlos rompería el 90 % de similitud. El `poll` de `thread.rs` va tras `cfg(target_os = "linux")`, porque `rustix` es dependencia solo de Linux.
 
 ### W-01b · Mover sin cambiar en `dayana-voice`, `dayana-ui` y `dayana-stt`
 - **Requisitos:** ADR-62 y ADR-71. **Riesgo:** medio.
 - **Entra:**
-  - `voice/capture` y `voice/lock` → `platform/linux`;
   - `dayana-ui` (GTK) entero tras `cfg(target_os="linux")`: `gtk4` y `libadwaita` como dependencias de Linux, y un `main` vacío con un mensaje en los demás SO;
   - `dayana-stt`: solo el `cfg` de lo que dependa de Linux, si hay algo.
 - **No entra:** el trait `Source` (W-02b).
@@ -150,6 +151,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - el mismo número de pruebas, incluidas las 204 del banco;
   - `gjs` en verde.
 - **G1:** G1-L + banco + gjs + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-01a. **G3:** —. **Va sola.**
+- **Ajuste (E1, 2026-12-04):** `dayana-stt` no se toca: todo es de Linux, y su lado de Windows lo hace W-09b. En `dayana-ui` se pone el `cfg` sin mover archivos, porque la isla lee sus rutas.
 
 ### W-02a · Costuras de archivos y rutas
 - **Requisitos:** CC-03.5 y RF-05 (rutas sensibles) · ADR-68 y ADR-62. **Riesgo:** medio (secretos).
@@ -176,6 +178,8 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:** un doble de `Source` sin descriptor de archivo que pasa por el bucle del detector.
 - **Aceptación:** banco con 204 pruebas o más; RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
+- **También el `poll` de `meet/capture.rs`** (líneas 270-278 en `main` el 2026-12-04): espera sobre el fd de un `Source`, como `voice/capture/thread.rs`. Sale con el mismo cambio (E3, 2026-12-04).
+
 
 ### W-03 · Crate `dayana-win32`: reglas de `unsafe`, DPAPI, `final_path`, DACL al crear y `MARKER_SID`
 - **Requisitos:** RNF-04 y CC-03.5 · ADR-72, ADR-65, ADR-67 y ADR-68 · R-149 y R-150. **Riesgo:** alto.
@@ -256,6 +260,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - las pruebas de proveedores y de la sesión pasan en Wine.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common -p dayana`). **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
+- **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).

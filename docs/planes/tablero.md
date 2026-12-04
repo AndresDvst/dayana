@@ -41,7 +41,7 @@
 | #7 PN-7 | Icono del tipo de archivo en la burbuja del adjunto | baja | — | ⬜ E3 |
 | #23 PN-8 | Elegir en Ajustes la posición de la isla (arriba, derecha, abajo o izquierda) | media | — | ⬜ E4 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
-| #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | — | 🔄 E2 |
+| #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
 | #12 AR-18 | Medir si la RAM vuelve a reposo tras hablar | media | Medirlo cuando haya Linux | ⬜ |
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
