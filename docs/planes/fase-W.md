@@ -603,6 +603,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Aceptación:** banco en verde; G1-W en verde; `grep -rn ORT_DYLIB_PATH crates` solo aparece en código de Linux o en esa prueba.
 - **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, **SEC** (dependencia nueva y DLL).
 - **Depende de:** G3-E1. **G3:** la activación con la voz real y la RAM en reposo con el micrófono abierto.
+- **Desvío aceptado (E3, 2026-12-04):** el trait `Source` vive en `dayana::voice`, que solo compila en Linux, y `dayana-voice` no puede implementarlo. `WasapiSource` da `Read` y `wait_readable` con la misma firma, y el `impl Source` de tres líneas entra en **W-09b**, cuando `voice` compile en Windows. La parte 2 va en dos tandas: 2a (`check_library` con el SID dueño, ACL de la DLL y de su carpeta, y versión por recurso) y 2b (`wasapi` 0.26, el reproductor y `ScreenSaver` con WTS).
 
 ### W-09b · `dayana-stt.exe`, `whisper-cli.exe` y `piper.exe` con barrera
 - **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 y ADR-67 · R-136 y R-146. **Riesgo:** RF-05 (barrera).
