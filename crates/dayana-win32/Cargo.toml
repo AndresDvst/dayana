@@ -13,8 +13,14 @@ workspace = true
 # `net` da `NamedPipeServer` (firma de `pipe_client_exe`); versión ya fijada en el workspace.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
 windows-sys = { version = "0.61", default-features = false, features = [
+    # Dispositivos Bluetooth emparejados: BluetoothFindFirstDevice y compañía (W-12b).
+    "Win32_Devices_Bluetooth",
     # HANDLE, BOOL, LocalFree y los códigos de error.
     "Win32_Foundation",
+    # WlanOpenHandle, WlanEnumInterfaces, WlanGetAvailableNetworkList y WlanConnect (Wi-Fi, W-12b).
+    "Win32_NetworkManagement_WiFi",
+    # WLAN_CONNECTION_PARAMETERS solo existe con esta feature (arrastra DOT11_BSSID_LIST).
+    "Win32_NetworkManagement_Ndis",
     # SECURITY_ATTRIBUTES y GetTokenInformation (TokenUser).
     "Win32_Security",
     # Convertir SDDL y SID de y a texto (DACL al crear, MARKER_SID).
@@ -32,6 +38,23 @@ windows-sys = { version = "0.61", default-features = false, features = [
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
 ] }
+
+# WinRT (W-12b): `Windows.Devices.Radios` no existe en `windows-sys`. 0.62 comparte `windows-link` 0.2 con
+# `windows-sys` 0.61, así que no entra un segundo juego de bibliotecas de importación.
+windows = { version = "0.62", default-features = false, features = [
+    # Radio, RadioState, RadioKind y RadioAccessStatus (leer, encender y apagar el Wi-Fi y el Bluetooth).
+    "Devices_Radios",
+    # IAsyncOperation y AsyncStatus (las esperas con plazo).
+    "Foundation",
+    # IVectorView, que devuelve `GetRadiosAsync`.
+    "Foundation_Collections",
+    # CoInitializeEx y CoUninitialize (MTA para WinRT).
+    "Win32_System_Com",
+    # RPC_E_CHANGED_MODE (el guardián de COM).
+    "Win32_Foundation",
+] }
+# `IAsyncOperation` y `AsyncStatus`: `windows` no los reexporta. Ya está en el grafo como dependencia de `windows`.
+windows-future = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3"

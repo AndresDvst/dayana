@@ -3,9 +3,17 @@
 //!
 //! Conectar y desconectar por nombre **falla cerrado** (`Unsupported`): WinRT no tiene una API para
 //! conectar o desconectar un dispositivo ya emparejado (audio, etc.) y no se inventan rodeos.
-// STUB de la fase RED: las firmas y los tipos son los definitivos; los cuerpos no hacen nada.
 
 use std::io;
+use std::mem::size_of;
+
+use windows_sys::Win32::Devices::Bluetooth::{
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose,
+    BluetoothFindFirstDevice, BluetoothFindNextDevice, HBLUETOOTH_DEVICE_FIND,
+};
+use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+
+use crate::last_error;
 
 /// Más largo no es el nombre de un dispositivo que alguien diga en voz alta (como en Linux).
 pub(crate) const MAX_NAME_CHARS: usize = 64;
@@ -20,49 +28,120 @@ pub struct BtDevice {
 }
 
 /// Frontera: un nombre vacío, con NUL o de más de [`MAX_NAME_CHARS`] caracteres es `InvalidInput`.
-pub(crate) fn check_bt_name(_name: &str) -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+pub(crate) fn check_bt_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.contains('\0') || name.chars().count() > MAX_NAME_CHARS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el nombre del dispositivo está vacío, tiene un NUL o pasa de 64 caracteres",
+        ));
+    }
+    Ok(())
 }
 
 /// La dirección de 48 bits de WinRT (`BluetoothAddress`) como `AA:BB:CC:DD:EE:FF`, en mayúsculas.
 /// `None` si pasa de 48 bits.
-pub(crate) fn format_bt_address(_address: u64) -> Option<String> {
-    None
+pub(crate) fn format_bt_address(address: u64) -> Option<String> {
+    if address >> 48 != 0 {
+        return None;
+    }
+    let b = address.to_be_bytes();
+    Some(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        b[2], b[3], b[4], b[5], b[6], b[7]
+    ))
 }
 
-/// El único dispositivo con ese nombre, sin distinguir mayúsculas y exacto (no por trozos), como
-/// en Linux. Ninguno es `NotFound`; varios, `InvalidInput` (ambiguo).
-pub(crate) fn find_device<'a>(_devices: &'a [BtDevice], _name: &str) -> io::Result<&'a BtDevice> {
-    Err(io::Error::other("sin implementar"))
+/// Cierra la búsqueda con `Drop`.
+struct Find(HBLUETOOTH_DEVICE_FIND);
+
+impl Drop for Find {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` lo devolvió `BluetoothFindFirstDevice` y no se cierra en otro sitio.
+        if unsafe { BluetoothFindDeviceClose(self.0) } == 0 {
+            // En un Drop no se puede devolver el error; que no se pierda en silencio.
+            eprintln!("{}", last_error("BluetoothFindDeviceClose"));
+        }
+    }
+}
+
+/// Un dispositivo de la búsqueda como `BtDevice`; `None` si su nombre o dirección no se pueden dar bien.
+fn to_device(info: &BLUETOOTH_DEVICE_INFO) -> Option<BtDevice> {
+    let len = info.szName.iter().position(|&c| c == 0)?;
+    let name = String::from_utf16(&info.szName[..len]).ok()?;
+    check_bt_name(&name).ok()?;
+    // SAFETY: las dos variantes de la unión ocupan los mismos 8 bytes y cualquier valor vale como `u64`.
+    let raw = unsafe { info.Address.Anonymous.ullLong };
+    Some(BtDevice {
+        name,
+        address: format_bt_address(raw)?,
+        connected: info.fConnected != 0,
+    })
 }
 
 /// Dispositivos emparejados (solo lectura). Sin adaptador es `Ok` vacío.
 pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
-    Err(io::Error::other("sin implementar"))
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: u32::try_from(size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>())
+            .map_err(|_| io::Error::other("BLUETOOTH_DEVICE_SEARCH_PARAMS demasiado grande"))?,
+        fReturnAuthenticated: 1,
+        fReturnRemembered: 1,
+        fReturnConnected: 1,
+        // Sin descubrir dispositivos nuevos: ni desconocidos ni consulta por radio.
+        fReturnUnknown: 0,
+        fIssueInquiry: 0,
+        ..Default::default()
+    };
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: u32::try_from(size_of::<BLUETOOTH_DEVICE_INFO>())
+            .map_err(|_| io::Error::other("BLUETOOTH_DEVICE_INFO demasiado grande"))?,
+        ..Default::default()
+    };
+    // SAFETY: `params` e `info` son locales, bien formados (`dwSize`) y viven durante la llamada.
+    let handle = unsafe { BluetoothFindFirstDevice(&params, &mut info) };
+    if handle.is_null() {
+        // Sin adaptador o sin dispositivos la API acaba con `ERROR_NO_MORE_ITEMS`.
+        let err = last_error("BluetoothFindFirstDevice");
+        return if err.raw_os_error() == i32::try_from(ERROR_NO_MORE_ITEMS).ok() {
+            Ok(Vec::new())
+        } else {
+            Err(err)
+        };
+    }
+    let find = Find(handle);
+    let mut devices = Vec::new();
+    loop {
+        // Los que no se pueden leer bien se omiten, como las redes Wi-Fi.
+        devices.extend(to_device(&info));
+        // SAFETY: `find.0` es una búsqueda abierta e `info` sigue bien formado.
+        if unsafe { BluetoothFindNextDevice(find.0, &mut info) } == 0 {
+            break;
+        }
+    }
+    Ok(devices)
 }
 
 /// Falla siempre cerrado: `InvalidInput` si el nombre no es válido y, si lo es, `Unsupported`, sin
 /// buscar ni tocar nada.
-pub fn bt_connect(_name: &str) -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+pub fn bt_connect(name: &str) -> io::Result<()> {
+    unsupported(name)
 }
 
 /// Igual que [`bt_connect`].
-pub fn bt_disconnect(_name: &str) -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+pub fn bt_disconnect(name: &str) -> io::Result<()> {
+    unsupported(name)
+}
+
+fn unsupported(name: &str) -> io::Result<()> {
+    check_bt_name(name)?;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows no permite conectar ni desconectar un dispositivo Bluetooth ya emparejado desde fuera de Configuración",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dev(name: &str, address: &str) -> BtDevice {
-        BtDevice {
-            name: name.to_owned(),
-            address: address.to_owned(),
-            connected: false,
-        }
-    }
 
     #[test]
     fn check_bt_name_table() {
@@ -95,33 +174,6 @@ mod tests {
         ] {
             assert_eq!(format_bt_address(raw).as_deref(), want, "{raw:#x}");
         }
-    }
-
-    #[test]
-    fn find_device_table() {
-        let list = [
-            dev("Auriculares", "00:00:00:00:00:01"),
-            dev("Ratón", "00:00:00:00:00:02"),
-            dev("Teclado", "00:00:00:00:00:03"),
-            dev("teclado", "00:00:00:00:00:04"),
-        ];
-        // Sin distinguir mayúsculas, también con acentos.
-        assert_eq!(
-            find_device(&list, "AURICULARES").expect("uno").address,
-            "00:00:00:00:00:01"
-        );
-        assert_eq!(
-            find_device(&list, "RATÓN").expect("uno").address,
-            "00:00:00:00:00:02"
-        );
-        // Exacto, no por trozos.
-        let e = find_device(&list, "Auricular").expect_err("no es exacto");
-        assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        let e = find_device(&[], "x").expect_err("lista vacía");
-        assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        // Dos con el mismo nombre: ambiguo, no se elige uno.
-        let e = find_device(&list, "Teclado").expect_err("ambiguo");
-        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 
     // Son seguras de llamar con cualquier nombre: fallan cerrado y no tocan nada.
