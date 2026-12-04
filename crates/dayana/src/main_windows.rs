@@ -137,6 +137,16 @@ fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
         .parent()
         .ok_or_else(|| StartError::Exe(std::io::Error::other("el ejecutable no tiene carpeta")))?;
     daemon::check_startup_acls(exe_dir, &paths, check_not_writable_by_others)?;
+    // Restos de una ejecución anterior (ADR-67, R-151). Es higiene, no protección: si falla, se arranca igual.
+    if let Some(tmp) = &paths.tmp_dir
+        && let Err(e) = daemon::clear_tmp(tmp)
+    {
+        // Sin ruta: el registro aún no existe y no debe llevar datos personales.
+        eprintln!(
+            "dayana: no se pudo limpiar la carpeta temporal ({:?})",
+            e.kind()
+        );
+    }
     // Arranque degradado (ADR-36): una configuración rota no impide servir.
     let loaded = daemon::load_degraded(&paths);
     Ok((paths, exe, loaded))
