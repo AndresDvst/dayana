@@ -206,6 +206,28 @@ fn target_name(target: CaptureTarget) -> &'static str {
     }
 }
 
+/// Comprueba, antes de tocar WASAPI, que el PID del loopback existe. Windows no lo valida al abrir
+/// el loopback por proceso: sin esto, un PID muerto colgaría o daría un error confuso en vez de
+/// fallar al momento. El PID 0 no es un proceso válido. `alive` es el resultado crudo de la
+/// comprobación de vida: un `Err` se propaga (falla cerrado) y `Ok(false)` significa proceso muerto.
+#[cfg(any(windows, test))]
+fn ensure_app_process(pid: u32, alive: io::Result<bool>) -> io::Result<()> {
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio de una app: el PID 0 no es un proceso",
+        ));
+    }
+    match alive {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "audio de una app: el proceso no existe",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Muestras de la cola de la fuente real: ~2 s a 16 kHz (128 KB), para respetar CC-01.
 #[cfg(windows)]
 const QUEUE_SAMPLES: usize = 2 * CAPTURE_RATE as usize;
@@ -236,6 +258,8 @@ impl WasapiSource {
     /// Captura solo el audio del proceso `pid` (y sus hijos), a 16 kHz mono f32. Error claro si el PID
     /// no existe o Windows es anterior al build 20348.
     pub fn open_app_loopback(pid: u32) -> io::Result<WasapiSource> {
+        // Windows no comprueba el PID al abrir el loopback: se verifica antes, aquí.
+        ensure_app_process(pid, dayana_win32::window_list::process_alive(pid))?;
         Self::open_target(CaptureTarget::App(pid))
     }
 
@@ -662,6 +686,33 @@ mod tests {
         );
         assert_eq!(idle_limit(CaptureTarget::App(1234)), None);
         assert_eq!(idle_limit(CaptureTarget::WholeSystem), None);
+    }
+
+    // --- El PID del loopback debe existir antes de abrir WASAPI (W-12a) ---
+
+    #[test]
+    fn app_process_rejects_pid_zero() {
+        let e = ensure_app_process(0, Ok(true)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn app_process_rejects_missing_process() {
+        let e = ensure_app_process(1234, Ok(false)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!e.to_string().contains("1234"));
+    }
+
+    #[test]
+    fn app_process_propagates_check_error() {
+        let e = ensure_app_process(1234, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn app_process_accepts_live_process() {
+        assert!(ensure_app_process(std::process::id(), Ok(true)).is_ok());
     }
 
     // --- Qué hacer sin evento (W-12a): micro muerto, loopback vivo y espera fallida ---
