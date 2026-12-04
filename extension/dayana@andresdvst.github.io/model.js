@@ -636,3 +636,56 @@ export function characterActorName(layer) {
     const i = typeof layer === 'string' ? ACTOR_LAYERS.indexOf(layer) : -1;
     return i < 0 ? null : CHARACTER_ACTOR_NAMES[i];
 }
+
+// W-P8 (RF-06.12, ADR-76): junto a qué borde va la isla. La copia en Rust es dayana_common::island;
+// las dos se comprueban con tests/island_origin_cases.tsv y tests/island_position_names.tsv.
+export const ISLAND_POSITIONS = Object.freeze(['top', 'right', 'bottom', 'left']);
+const ISLAND_MARGIN = 8;
+
+// Lo desconocido (o sin demonio) es 'top': la isla siempre tiene dónde ponerse.
+export function islandPositionFor(raw) {
+    return ISLAND_POSITIONS.includes(raw) ? raw : 'top';
+}
+
+// Esquina superior izquierda de la isla en el área de trabajo: a 8 px del borde elegido y centrada
+// (hacia abajo) en el otro eje; si no cabe con margen a los dos lados, al principio con el margen.
+export function islandOrigin(workArea, size, position) {
+    const fits = (room, len) => len + 2 * ISLAND_MARGIN <= room;
+    const center = (start, room, len) => fits(room, len) ? start + Math.floor((room - len) / 2) : start + ISLAND_MARGIN;
+    const {x, y, width, height} = workArea;
+    const cx = center(x, width, size.width);
+    const cy = center(y, height, size.height);
+    switch (position) {
+    case 'bottom':
+        return {x: cx, y: fits(height, size.height) ? y + height - size.height - ISLAND_MARGIN : y + ISLAND_MARGIN};
+    case 'left':
+        return {x: x + ISLAND_MARGIN, y: cy};
+    case 'right':
+        return {x: fits(width, size.width) ? x + width - size.width - ISLAND_MARGIN : x + ISLAND_MARGIN, y: cy};
+    default:
+        return {x: cx, y: y + ISLAND_MARGIN};
+    }
+}
+
+// Lo que llega en IslandPosition. Sin texto (null o undefined: el demonio aún no está o se está
+// reiniciando tras Ajustes → Aplicar), la isla no se mueve; un texto desconocido es 'top' y `unknown`.
+export function nextIslandPosition(current, raw) {
+    if (typeof raw !== 'string')
+        return {position: current, unknown: false};
+    return {position: islandPositionFor(raw), unknown: !ISLAND_POSITIONS.includes(raw)};
+}
+
+// Solo de la isla de GNOME: la píldora queda anclada donde la pone islandOrigin y el panel crece
+// hacia dentro de la pantalla (encima de la píldora en 'bottom'). El actor entero solo se desplaza
+// si no cabe en el área de trabajo, para que la tarjeta de aprobación (RF-05) nunca se salga.
+export function islandPlacement(workArea, pillSize, actorSize, position) {
+    const anchor = islandOrigin(workArea, {width: actorSize.width, height: pillSize.height}, position);
+    let y = position === 'bottom' ? anchor.y + pillSize.height - actorSize.height : anchor.y;
+    if (actorSize.height + 2 * ISLAND_MARGIN <= workArea.height) {
+        const top = workArea.y + ISLAND_MARGIN;
+        y = Math.min(Math.max(y, top), workArea.y + workArea.height - actorSize.height - ISLAND_MARGIN);
+    } else {
+        y = workArea.y + ISLAND_MARGIN;
+    }
+    return {x: anchor.x, y};
+}

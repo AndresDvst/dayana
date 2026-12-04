@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod dbus_api;
 pub mod fsutil;
+pub mod island;
 pub mod localtime;
 pub mod paths;
 pub mod proc;

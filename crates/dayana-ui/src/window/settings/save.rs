@@ -169,6 +169,7 @@ impl Settings {
             voice,
             alerts: plan.alerts.as_ref(),
             apps_off: plan.apps_off,
+            ui: None,
         };
         let written = draft.save(&paths.config_file).map_err(|e| {
             format!(

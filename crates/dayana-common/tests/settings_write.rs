@@ -1347,6 +1347,7 @@ fn draft_none(path: &Path) -> Result<Written, dayana_common::config::SaveConfigE
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
+        ui: None,
     }
     .save(path)
 }
@@ -1406,4 +1407,147 @@ fn written_and_keeps_unreadable_and_needs_both_syncs() {
     };
     assert_eq!(w(true, true).and(w(true, false)), w(true, true));
     assert_eq!(w(true, false).and(w(false, true)), w(false, true));
+}
+
+// ---------------------------------------------------------------- W-P8: [ui] island_position (RF-06.12, ADR-76)
+//
+// Contrato (RED): `Config::island_position() -> IslandPosition` (`dayana_common::island`); `[ui]
+// island_position = "top"|"right"|"bottom"|"left"`, `top` sin la sección; un texto desconocido es `top`
+// con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.ui: Option<IslandPosition>`
+// (`None` conserva lo que hay en el archivo). Los `ConfigDraft { .. }` que ya existen (alerts_config.rs,
+// este archivo) ganan `ui: None`.
+
+const W_P8_BASE: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n";
+
+fn island_of(ui: &str) -> dayana_common::island::IslandPosition {
+    Config::parse(&format!("{W_P8_BASE}{ui}"))
+        .expect("config válido")
+        .island_position()
+}
+
+#[test]
+fn ui_island_position_is_read_and_defaults_to_top() {
+    use dayana_common::island::IslandPosition as P;
+    assert_eq!(island_of(""), P::Top);
+    assert_eq!(island_of("\n[ui]\n"), P::Top);
+    for (name, want) in [
+        ("top", P::Top),
+        ("right", P::Right),
+        ("bottom", P::Bottom),
+        ("left", P::Left),
+    ] {
+        assert_eq!(
+            island_of(&format!("\n[ui]\nisland_position = \"{name}\"\n")),
+            want,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn ui_island_position_of_the_wrong_type_or_an_unknown_field_is_a_parse_error() {
+    use dayana_common::config::ConfigError;
+    let err = Config::parse(&format!("{W_P8_BASE}\n[ui]\nisland_position = 3\n"))
+        .expect_err("no es texto");
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    let err =
+        Config::parse(&format!("{W_P8_BASE}\n[ui]\nrota = true\n")).expect_err("campo desconocido");
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    assert!(err.to_string().contains("[ui]: island_position"), "{err}");
+}
+
+/// Un despachador de `tracing` mínimo que guarda el texto de cada evento (sin `tracing-subscriber`: no
+/// hay crates nuevos).
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, _: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{v:?} "));
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().expect("registro").push(text.0);
+    }
+}
+
+#[test]
+fn an_unknown_island_position_is_top_with_a_warning_that_does_not_quote_the_value() {
+    use dayana_common::island::IslandPosition as P;
+    // Sin un segundo despachador vivo, el interés del `warn!` puede quedar en caché como «nunca»
+    // (véase `pin_dispatchers` de crates/dayana/tests/alerts.rs).
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let log = Lines::default();
+    let got = tracing::subscriber::with_default(log.clone(), || {
+        island_of("\n[ui]\nisland_position = \"bogus-valor-unico\"\n")
+    });
+    assert_eq!(got, P::Top);
+    let lines = log.0.lock().expect("registro").clone();
+    assert!(!lines.is_empty(), "tiene que avisar con un warn!");
+    assert!(
+        lines.iter().all(|l| !l.contains("bogus-valor-unico")),
+        "el aviso no cita el valor: {lines:?}"
+    );
+    // Un valor válido no avisa.
+    let quiet = Lines::default();
+    let got = tracing::subscriber::with_default(quiet.clone(), || {
+        island_of("\n[ui]\nisland_position = \"left\"\n")
+    });
+    assert_eq!(got, P::Left);
+    let lines = quiet.0.lock().expect("registro").clone();
+    assert!(lines.is_empty(), "un valor válido no avisa: {lines:?}");
+}
+
+fn draft_ui(path: &Path, ui: Option<dayana_common::island::IslandPosition>) {
+    dayana_common::config::ConfigDraft {
+        providers: &[prov(ProviderKind::Groq, "otro")],
+        voice: &VoiceConfig::default(),
+        alerts: None,
+        apps_off: None,
+        ui,
+    }
+    .save(path)
+    .expect("guardar");
+}
+
+#[test]
+fn saving_from_settings_keeps_ui_unless_asked_to_change_it() {
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    fs::write(
+        &path,
+        format!("{W_P8_BASE}\n[ui]\nisland_position = \"right\"\n"),
+    )
+    .expect("previo");
+    draft_ui(&path, None);
+    let back = Config::load(&path).expect("relee");
+    assert_eq!(back.island_position(), P::Right, "None conserva [ui]");
+    assert_eq!(
+        back.providers()[0].model,
+        "otro",
+        "y sí guardó los proveedores"
+    );
+    draft_ui(&path, Some(P::Left));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(text.contains("island_position = \"left\""), "{text}");
+    assert_eq!(
+        Config::parse(&text).expect("relee").island_position(),
+        P::Left
+    );
 }
