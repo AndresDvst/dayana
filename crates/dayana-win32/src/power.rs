@@ -1,9 +1,24 @@
 //! Batería y energía (W-10b, ADR-70): `GetSystemPowerStatus`, `LockWorkStation`, `SetSuspendState` y
 //! `ExitWindowsEx`. La aprobación de apagar, reiniciar y cerrar sesión (RF-05) vive en `dayana`: aquí
 //! solo se ejecuta lo que ya se autorizó.
-// STUB de la fase RED: los cuerpos no hacen nada real; la fase GREEN los implementa.
 
 use std::io;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+};
+use windows_sys::Win32::System::Power::{
+    GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState,
+};
+use windows_sys::Win32::System::Shutdown::{
+    EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT, ExitWindowsEx, LockWorkStation, SHTDN_REASON_FLAG_PLANNED,
+};
+
+use crate::{last_error, open_own_token};
 
 /// Estado de la corriente y de la batería, ya traducido de los valores crudos de Win32.
 /// `None` es «desconocido»: nunca se inventa un valor por defecto.
@@ -27,47 +42,160 @@ pub enum SessionEnd {
     Logoff,
 }
 
+/// `BatteryFlag`: valor de «desconocido», bit de «sin batería» y bit de «cargando».
+const FLAG_UNKNOWN: u8 = 255;
+const FLAG_NO_BATTERY: u8 = 128;
+const FLAG_CHARGING: u8 = 8;
+
 /// Traduce los tres campos crudos de `SYSTEM_POWER_STATUS`. Pura, para probarla sin Windows.
-pub fn power_status_from(_ac_line: u8, _battery_flag: u8, _percent: u8) -> PowerStatus {
-    unimplemented!("W-10b GREEN")
+pub fn power_status_from(ac_line: u8, battery_flag: u8, percent: u8) -> PowerStatus {
+    let ac = match ac_line {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let has_battery = (battery_flag != FLAG_UNKNOWN).then_some(battery_flag & FLAG_NO_BATTERY == 0);
+    PowerStatus {
+        ac,
+        has_battery,
+        charging: has_battery.map(|has| has && battery_flag & FLAG_CHARGING != 0),
+        // 255 es «desconocido» y más de 100 no es un porcentaje: ninguno se recorta a un valor falso.
+        percent: (has_battery != Some(false) && percent <= 100).then_some(percent),
+    }
 }
 
 /// Lee `GetSystemPowerStatus`.
 pub fn power_status() -> io::Result<PowerStatus> {
-    Err(io::Error::other("sin implementar"))
+    let mut raw = SYSTEM_POWER_STATUS {
+        ACLineStatus: 0,
+        BatteryFlag: 0,
+        BatteryLifePercent: 0,
+        SystemStatusFlag: 0,
+        BatteryLifeTime: 0,
+        BatteryFullLifeTime: 0,
+    };
+    // SAFETY: `raw` es un `SYSTEM_POWER_STATUS` válido y escribible durante la llamada.
+    let ok = unsafe { GetSystemPowerStatus(&mut raw) };
+    if ok == 0 {
+        return Err(last_error("GetSystemPowerStatus"));
+    }
+    Ok(power_status_from(
+        raw.ACLineStatus,
+        raw.BatteryFlag,
+        raw.BatteryLifePercent,
+    ))
 }
 
 /// `LockWorkStation`.
 pub fn lock_workstation() -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+    // SAFETY: `LockWorkStation` no tiene precondiciones ni parámetros.
+    let ok = unsafe { LockWorkStation() };
+    if ok == 0 {
+        return Err(last_error("LockWorkStation"));
+    }
+    Ok(())
 }
 
 /// Parámetros de `SetSuspendState`: `(hibernar, forzar, sin_eventos_de_despertar)`.
 pub fn suspend_args() -> (bool, bool, bool) {
-    unimplemented!("W-10b GREEN")
+    (false, false, false)
 }
 
 /// Suspende el equipo (`SetSuspendState` sin hibernar ni forzar).
+// shortcut: con la hibernación activada Windows puede hibernar en vez de suspender (limitación conocida de
+// la API); si molesta en el PC, pasar a `SetThreadExecutionState` o a la API de energía de WinRT.
 pub fn suspend() -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+    let (hibernate, force, no_wake_events) = suspend_args();
+    // SAFETY: `SetSuspendState` solo recibe tres indicadores; no hay punteros.
+    let ok = unsafe { SetSuspendState(hibernate, force, no_wake_events) };
+    if !ok {
+        return Err(last_error("SetSuspendState"));
+    }
+    Ok(())
 }
 
-/// Indicadores `EWX_*` de `ExitWindowsEx` para cada caso.
-pub fn exit_flags(_end: SessionEnd) -> u32 {
-    unimplemented!("W-10b GREEN")
+/// Indicadores `EWX_*` de `ExitWindowsEx` para cada caso. Ninguno lleva `EWX_FORCE`: cerrar a la fuerza
+/// pierde los datos sin guardar.
+pub fn exit_flags(end: SessionEnd) -> u32 {
+    match end {
+        SessionEnd::Poweroff => EWX_POWEROFF,
+        SessionEnd::Reboot => EWX_REBOOT,
+        SessionEnd::Logoff => EWX_LOGOFF,
+    }
 }
 
 /// Motivo de `ExitWindowsEx`: apagado planificado (`SHTDN_REASON_FLAG_PLANNED`), sin otra causa.
-pub const EXIT_REASON: u32 = 0;
+pub const EXIT_REASON: u32 = SHTDN_REASON_FLAG_PLANNED;
 
 /// Si hace falta habilitar `SE_SHUTDOWN_NAME` en el token propio antes de llamar.
-pub fn needs_shutdown_privilege(_end: SessionEnd) -> bool {
-    unimplemented!("W-10b GREEN")
+pub fn needs_shutdown_privilege(end: SessionEnd) -> bool {
+    matches!(end, SessionEnd::Poweroff | SessionEnd::Reboot)
+}
+
+/// Habilita o deshabilita `SeShutdownPrivilege` en el token propio. `AdjustTokenPrivileges` devuelve
+/// éxito aunque no asigne el privilegio, así que se mira `ERROR_NOT_ALL_ASSIGNED`.
+fn set_shutdown_privilege(token: &OwnedHandle, enable: bool) -> io::Result<()> {
+    let mut luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: `SE_SHUTDOWN_NAME` es una cadena ancha estática terminada en NUL, el nombre del sistema es
+    // nulo (equipo local) y `luid` es un puntero de salida válido.
+    let ok = unsafe { LookupPrivilegeValueW(ptr::null(), SE_SHUTDOWN_NAME, &mut luid) };
+    if ok == 0 {
+        return Err(last_error("LookupPrivilegeValueW"));
+    }
+    let state = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: if enable { SE_PRIVILEGE_ENABLED } else { 0 },
+        }],
+    };
+    // SAFETY: `token` se abrió con TOKEN_ADJUST_PRIVILEGES; `state` es válido durante la llamada y los
+    // punteros de estado previo y de longitud son nulos, que la API admite.
+    let ok = unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &state,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("AdjustTokenPrivileges"));
+    }
+    // SAFETY: `GetLastError` no tiene precondiciones; se lee justo tras la llamada anterior.
+    if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "AdjustTokenPrivileges: el token no tiene SeShutdownPrivilege",
+        ));
+    }
+    Ok(())
 }
 
 /// Apaga, reinicia o cierra la sesión. Nunca fuerza el cierre de las apps (no se pierden datos).
-pub fn end_session(_end: SessionEnd) -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+pub fn end_session(end: SessionEnd) -> io::Result<()> {
+    let token = if needs_shutdown_privilege(end) {
+        let token = open_own_token(TOKEN_ADJUST_PRIVILEGES)?;
+        set_shutdown_privilege(&token, true)?;
+        Some(token)
+    } else {
+        None
+    };
+    // SAFETY: `ExitWindowsEx` solo recibe indicadores; no hay punteros.
+    let ok = unsafe { ExitWindowsEx(exit_flags(end), EXIT_REASON) };
+    let exit = if ok == 0 {
+        Err(last_error("ExitWindowsEx"))
+    } else {
+        Ok(())
+    };
+    // El privilegio no se deja habilitado en el token del demonio. Si falla la llamada, manda su error.
+    let restore = token.map_or(Ok(()), |t| set_shutdown_privilege(&t, false));
+    exit.and(restore)
 }
 
 #[cfg(test)]

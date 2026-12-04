@@ -27,11 +27,40 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_JobObjects",
     # GetNamedPipeClientProcessId.
     "Win32_System_Pipes",
+    # GetSystemPowerStatus y SetSuspendState (batería y suspender, W-10b).
+    "Win32_System_Power",
+    # LockWorkStation y ExitWindowsEx con sus indicadores EWX_* (bloquear, apagar y reiniciar, W-10b).
+    "Win32_System_Shutdown",
     # GetSystemDirectoryW (`system_cmd_exe`).
     "Win32_System_SystemInformation",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
 ] }
+
+# COM y WinRT (W-10b): `IAudioEndpointVolume` y SMTC no existen en `windows-sys`. 0.62 comparte
+# `windows-link` 0.2 con `windows-sys` 0.61, así que no entra un segundo juego de bibliotecas de importación.
+windows = { version = "0.62", default-features = false, features = [
+    # CoInitializeEx, CoUninitialize y CoCreateInstance.
+    "Win32_System_Com",
+    # `IMMDevice::Activate` pide PROPVARIANT (aunque se pase nulo) y, con él, `Win32_System_Variant`.
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    # IMMDeviceEnumerator, MMDeviceEnumerator y los valores eRender, eCapture y eConsole.
+    "Win32_Media_Audio",
+    # IAudioEndpointVolume: volumen y silencio.
+    "Win32_Media_Audio_Endpoints",
+    # RPC_E_CHANGED_MODE (el guardián de COM).
+    "Win32_Foundation",
+    # SMTC: GlobalSystemMediaTransportControlsSessionManager y sus sesiones.
+    "Media_Control",
+    # IAsyncOperation y AsyncStatus (las esperas con plazo).
+    "Foundation",
+    # IVectorView, que devuelve `GetSessions`.
+    "Foundation_Collections",
+] }
+# `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. Ya está en el grafo
+# como dependencia de `windows`, así que no entra ningún crate nuevo.
+windows-future = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3"

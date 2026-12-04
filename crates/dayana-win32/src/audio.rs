@@ -1,8 +1,23 @@
 //! Volumen y micrófono (W-10b, ADR-70) con `IAudioEndpointVolume` (COM). Ninguna prueba cambia el
 //! volumen ni el silencio reales.
-// STUB de la fase RED: los cuerpos no hacen nada real; la fase GREEN los implementa.
 
 use std::io;
+use std::marker::PhantomData;
+use std::ptr;
+
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+
+/// Error de COM o WinRT como `io::Error`, con el nombre de la API por delante.
+pub(crate) fn com_err(api: &str, err: windows::core::Error) -> io::Error {
+    io::Error::other(format!("{api}: {err}"))
+}
 
 /// Lo que suben o bajan «subir» y «bajar» el volumen, como `wpctl set-volume 5%+` en Linux.
 pub const VOLUME_STEP: u8 = 5;
@@ -14,50 +29,156 @@ pub enum VolumeStep {
     Down,
 }
 
+/// COM iniciado en el hilo que llama. `CoUninitialize` se llama en el mismo hilo, por eso no es `Send`.
+/// Los objetos COM que se creen con él tienen que soltarse antes: se declaran después del guardián.
+pub(crate) struct ComGuard {
+    /// Falso si el hilo ya estaba en otro modo (`RPC_E_CHANGED_MODE`): no hay nada que deshacer.
+    owned: bool,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ComGuard {
+    pub(crate) fn init() -> io::Result<Self> {
+        // SAFETY: no hay puntero reservado (`None`) y `COINIT_MULTITHREADED` es un modo válido.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // `S_OK` y `S_FALSE` (ya iniciado con el mismo modo) suman una cuenta que hay que deshacer.
+        let owned = if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            hr.ok().map_err(|e| com_err("CoInitializeEx", e))?;
+            true
+        };
+        Ok(Self {
+            owned,
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: empareja el `CoInitializeEx` de `init`, en el mismo hilo (el guardián no es `Send`).
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Porcentaje (0 a 100) → escalar de `IAudioEndpointVolume` (0.0 a 1.0). Más de 100 es `InvalidInput`.
-pub fn percent_to_scalar(_percent: u8) -> io::Result<f32> {
-    unimplemented!("W-10b GREEN")
+pub fn percent_to_scalar(percent: u8) -> io::Result<f32> {
+    if percent > 100 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("el volumen {percent} pasa de 100"),
+        ));
+    }
+    Ok(f32::from(percent) / 100.0)
 }
 
 /// Escalar (0.0 a 1.0) → porcentaje, redondeado al más cercano. NaN o fuera de rango es `InvalidData`:
 /// el dispositivo no debería darlo, y recortarlo ocultaría un fallo.
-pub fn scalar_to_percent(_scalar: f32) -> io::Result<u8> {
-    unimplemented!("W-10b GREEN")
+pub fn scalar_to_percent(scalar: f32) -> io::Result<u8> {
+    if !(0.0..=1.0).contains(&scalar) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("el dispositivo dio un volumen fuera de 0 a 1: {scalar}"),
+        ));
+    }
+    // Rango ya comprobado: el resultado está entre 0 y 100.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok((scalar * 100.0).round() as u8)
 }
 
 /// Porcentaje tras un paso de `VOLUME_STEP`, sin salirse de 0 a 100.
-pub fn step_percent(_current: u8, _step: VolumeStep) -> u8 {
-    unimplemented!("W-10b GREEN")
+pub fn step_percent(current: u8, step: VolumeStep) -> u8 {
+    match step {
+        VolumeStep::Up => current.saturating_add(VOLUME_STEP).min(100),
+        VolumeStep::Down => current.saturating_sub(VOLUME_STEP),
+    }
+}
+
+/// Abre el *endpoint* por defecto de `flow` y le pasa su volumen a `f`. El guardián de COM se declara
+/// antes que el objeto, así que se suelta después.
+fn with_endpoint<T>(
+    flow: EDataFlow,
+    f: impl FnOnce(&IAudioEndpointVolume) -> io::Result<T>,
+) -> io::Result<T> {
+    let _com = ComGuard::init()?;
+    // SAFETY: COM está iniciado en este hilo y el CLSID es el de `MMDeviceEnumerator`.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| com_err("CoCreateInstance(MMDeviceEnumerator)", e))?;
+    // SAFETY: `enumerator` es un objeto COM vivo; `flow` y `eConsole` son valores válidos.
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+        .map_err(|e| com_err("GetDefaultAudioEndpoint", e))?;
+    // SAFETY: `device` es un objeto COM vivo y no se pasan parámetros de activación.
+    let volume: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| com_err("IMMDevice::Activate", e))?;
+    f(&volume)
+}
+
+fn get_percent(volume: &IAudioEndpointVolume) -> io::Result<u8> {
+    // SAFETY: `volume` es un objeto COM vivo.
+    let scalar = unsafe { volume.GetMasterVolumeLevelScalar() }
+        .map_err(|e| com_err("GetMasterVolumeLevelScalar", e))?;
+    scalar_to_percent(scalar)
+}
+
+fn set_percent(volume: &IAudioEndpointVolume, percent: u8) -> io::Result<()> {
+    let scalar = percent_to_scalar(percent)?;
+    // SAFETY: `volume` es un objeto COM vivo; el contexto de evento nulo es válido.
+    unsafe { volume.SetMasterVolumeLevelScalar(scalar, ptr::null()) }
+        .map_err(|e| com_err("SetMasterVolumeLevelScalar", e))
+}
+
+fn get_mute(volume: &IAudioEndpointVolume) -> io::Result<bool> {
+    // SAFETY: `volume` es un objeto COM vivo.
+    let muted = unsafe { volume.GetMute() }.map_err(|e| com_err("GetMute", e))?;
+    Ok(muted.as_bool())
+}
+
+fn set_mute(volume: &IAudioEndpointVolume, muted: bool) -> io::Result<()> {
+    // SAFETY: `volume` es un objeto COM vivo; el contexto de evento nulo es válido.
+    unsafe { volume.SetMute(muted, ptr::null()) }.map_err(|e| com_err("SetMute", e))
 }
 
 /// Volumen del altavoz por defecto, de 0 a 100.
 pub fn speaker_volume() -> io::Result<u8> {
-    Err(io::Error::other("sin implementar"))
+    with_endpoint(eRender, get_percent)
 }
 
 /// Si el altavoz por defecto está silenciado.
 pub fn speaker_muted() -> io::Result<bool> {
-    Err(io::Error::other("sin implementar"))
+    with_endpoint(eRender, get_mute)
 }
 
 /// Fija el volumen del altavoz. Más de 100 es `InvalidInput` y no toca el dispositivo.
-pub fn set_speaker_volume(_percent: u8) -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+pub fn set_speaker_volume(percent: u8) -> io::Result<()> {
+    percent_to_scalar(percent)?;
+    with_endpoint(eRender, |volume| set_percent(volume, percent))
 }
 
 /// Sube o baja el volumen un paso y devuelve el porcentaje resultante.
-pub fn step_speaker_volume(_step: VolumeStep) -> io::Result<u8> {
-    Err(io::Error::other("sin implementar"))
+pub fn step_speaker_volume(step: VolumeStep) -> io::Result<u8> {
+    with_endpoint(eRender, |volume| {
+        let next = step_percent(get_percent(volume)?, step);
+        set_percent(volume, next)?;
+        Ok(next)
+    })
 }
 
 /// Alterna el silencio del altavoz y devuelve el estado nuevo (`true` = silenciado).
 pub fn toggle_speaker_mute() -> io::Result<bool> {
-    Err(io::Error::other("sin implementar"))
+    with_endpoint(eRender, |volume| {
+        let next = !get_mute(volume)?;
+        set_mute(volume, next)?;
+        Ok(next)
+    })
 }
 
 /// Silencia o activa el micrófono por defecto (el *endpoint* de captura).
-pub fn set_microphone_mute(_muted: bool) -> io::Result<()> {
-    Err(io::Error::other("sin implementar"))
+pub fn set_microphone_mute(muted: bool) -> io::Result<()> {
+    with_endpoint(eCapture, |volume| set_mute(volume, muted))
 }
 
 #[cfg(test)]
