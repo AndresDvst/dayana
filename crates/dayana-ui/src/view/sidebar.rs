@@ -1,6 +1,7 @@
 //! MB-17a (ADR-47 §1–3): las reglas puras de la barra lateral y del personaje de la ventana. Las
 //! pruebas están en `tests/window_view.rs` (módulo `mb17a`).
 
+use dayana_common::accent::Rgb;
 use dayana_common::config::ProviderKind;
 use dayana_common::dbus_api::WireState;
 
@@ -13,7 +14,7 @@ pub use dayana_common::ui_text::{
     provider_label, provider_line, sidebar_state_label, state_color,
 };
 
-/// El color pedido no está en [`STATE_COLORS`].
+/// El color pedido no es un `#RRGGBB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BadColor;
 
@@ -85,10 +86,10 @@ pub fn mute_label(state: &str) -> Option<&'static str> {
     }
 }
 
-/// `currentColor` pasa a `color`, que solo puede ser uno de [`STATE_COLORS`] (igualdad exacta):
-/// nada de fuera entra en el SVG.
+/// `currentColor` pasa a `color`, que solo puede ser un `#RRGGBB` exacto (`Rgb::parse_hex`): con el
+/// acento elegido ya no hay tabla, pero nada más que seis dígitos hexadecimales entra en el SVG.
 pub fn tint_svg(svg: &str, color: &str) -> Result<String, BadColor> {
-    if !STATE_COLORS.contains(&color) {
+    if Rgb::parse_hex(color).is_none() {
         return Err(BadColor);
     }
     Ok(svg.replace("currentColor", color))

@@ -169,7 +169,8 @@ impl Settings {
             voice,
             alerts: plan.alerts.as_ref(),
             apps_off: plan.apps_off,
-            ui: dayana_ui::island_position_to_save(&self.loaded.borrow(), now),
+            island_position: dayana_ui::island_position_to_save(&self.loaded.borrow(), now),
+            accent: dayana_ui::accent_to_save(&self.loaded.borrow(), now),
         };
         let written = draft.save(&paths.config_file).map_err(|e| {
             format!(

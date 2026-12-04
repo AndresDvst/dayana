@@ -96,7 +96,8 @@ fn save(path: &Path, loaded: IslandPosition, now: IslandPosition) {
         voice: &voice,
         alerts: Some(&alerts),
         apps_off: None,
-        ui: island_position_to_save(&snap(loaded), &snap(now)),
+        island_position: island_position_to_save(&snap(loaded), &snap(now)),
+        accent: None,
     }
     .save(path)
     .expect("guardar");
@@ -249,9 +250,21 @@ fn selector_index_matches_island_position_all() {
 fn write_config_passes_the_island_position_to_the_draft() {
     // Sin esto, Guardar pisaría o ignoraría la posición de la isla aunque el selector funcione.
     let save_rs = include_str!("../src/window/settings/save.rs");
+    // Solo líneas de código y solo producción: ni un comentario ni esta misma prueba la satisfacen.
+    let code: String = save_rs
+        .split(concat!("#[cfg(", "test)]"))
+        .next()
+        .unwrap_or(save_rs)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        save_rs.contains("ui: dayana_ui::island_position_to_save("),
-        "el ConfigDraft de write_config debe pasar `ui:` con island_position_to_save(): sin eso \
+        code.contains(concat!(
+            "island_position: dayana_ui::",
+            "island_position_to_save("
+        )),
+        "el ConfigDraft de write_config debe pasar `island_position:` con island_position_to_save(): sin eso \
          Guardar pisaría o ignoraría la posición de la isla (ADR-76)"
     );
 }

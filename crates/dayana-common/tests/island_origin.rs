@@ -9,14 +9,9 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use dayana_common::island::{IslandPosition, Point, Rect, Size, island_origin};
-use std::path::PathBuf;
 
 /// Las líneas de un .tsv de la isla (sin comentarios ni vacías), partidas por el tabulador.
-fn cases(name: &str) -> Vec<Vec<String>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extension/dayana@andresdvst.github.io/tests")
-        .join(name);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+fn cases(text: &str) -> Vec<Vec<String>> {
     text.lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.split('\t').map(str::to_owned).collect())
@@ -32,7 +27,9 @@ fn ints(field: &str) -> Vec<i32> {
 
 #[test]
 fn island_origin_matches_the_shared_table() {
-    let rows = cases("island_origin_cases.tsv");
+    let rows = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/island_origin_cases.tsv"
+    ));
     assert_eq!(rows.len(), 29, "la tabla trae 29 casos");
     for row in rows {
         assert_eq!(row.len(), 4, "cuatro columnas: {row:?}");
@@ -62,10 +59,12 @@ fn island_origin_matches_the_shared_table() {
 
 #[test]
 fn the_position_names_are_the_four_valid_ones_in_order() {
-    let valid: Vec<String> = cases("island_position_names.tsv")
-        .into_iter()
-        .map(|r| r[0].clone())
-        .collect();
+    let valid: Vec<String> = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/island_position_names.tsv"
+    ))
+    .into_iter()
+    .map(|r| r[0].clone())
+    .collect();
     assert_eq!(valid, ["top", "right", "bottom", "left"]);
     let all: Vec<&str> = IslandPosition::ALL.iter().map(|p| p.as_str()).collect();
     assert_eq!(all, valid);

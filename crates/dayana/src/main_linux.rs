@@ -350,7 +350,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         Arc::new(Voices::new(paths.models_dir.clone(), Options::production())),
         voice_config.piper_voice().to_owned(),
     )
-    .with_island_position(loaded.island_position());
+    .with_island_position(loaded.island_position())
+    .with_accent(loaded.accent());
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -854,7 +855,8 @@ mod tests {
     /// W-P8: sin esta línea la isla iría siempre arriba, aunque `[ui] island_position` diga otra cosa.
     #[test]
     fn the_daemon_publishes_the_configured_island_position() {
-        // Solo el código de producción (hasta el módulo de pruebas), y la cadena sin escribir entera aquí.
+        // shortcut: prueba de texto (construir Service necesita el bus); si se extrae la construcción de Service a una función, probarla de verdad.
+        // Solo el código de producción y con `concat!`: si no, esta misma línea haría cierta la prueba.
         let source = include_str!("main_linux.rs");
         let production = source
             .split(concat!("#[cfg", "(test)]"))
@@ -865,7 +867,23 @@ mod tests {
                 ".with_island_position(",
                 "loaded.island_position())"
             )),
-            "main.rs debe pasar la posición cargada a Service: sin ello la isla iría siempre arriba"
+            "main_linux.rs debe pasar la posición cargada a Service: sin ello la isla iría siempre arriba"
+        );
+    }
+
+    /// W-P5: sin esta línea la isla usaría siempre el acento por defecto, aunque `[ui] accent` diga otro.
+    #[test]
+    fn the_daemon_publishes_the_configured_accent() {
+        // shortcut: prueba de texto (construir Service necesita el bus); si se extrae la construcción de Service a una función, probarla de verdad.
+        // Solo el código de producción y con `concat!`: si no, esta misma línea haría cierta la prueba.
+        let source = include_str!("main_linux.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .unwrap_or(source);
+        assert!(
+            production.contains(concat!(".with_accent(", "loaded.accent())")),
+            "main_linux.rs debe pasar el acento cargado a Service: sin ello la isla ignoraría [ui] accent"
         );
     }
 

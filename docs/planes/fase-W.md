@@ -15,7 +15,7 @@
 **Comandos de la G1:**
 - **G1-L** (G1 completa de Linux, ADR-71): `cargo fmt --all -- --check` · `cargo clippy --all-targets --all-features -- -D warnings` · `cargo test --workspace` (con el **mismo número de pruebas que antes o más**) · `cargo deny check` · `grep -rn "allow(unsafe_code)" crates` (solo las excepciones de ADR-22, las pruebas con `set_var` y, desde W-03, `crates/dayana-win32/src/lib.rs`).
   - **+banco:** `cargo test -p dayana-voice --features bench`, si la unidad toca `dayana-voice`.
-  - **+gjs:** `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que salen las cinco líneas «todo bien» (con `gjs -m tests/*.test.js` solo corre el primero), si toca `dayana-ui` o `extension/`.
+  - **+gjs:** `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que sale una línea «todo bien» por cada archivo `tests/*.test.js` (seis desde W-P5) (con `gjs -m tests/*.test.js` solo corre el primero), si toca `dayana-ui` o `extension/`.
 - **G1-W:**
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --target-dir target/win -- -D warnings`;
   - `cargo build --target x86_64-pc-windows-gnu --target-dir target/win -p dayana` (más `-p dayana-win-ui` desde W-06b);
@@ -299,6 +299,10 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
 - **De W-03 (SEC, 2026-12-04):** la DACL de proceso `(D;;GA;;;<marcador>)` se lee de vuelta (`GetSecurityInfo`) en una prueba de Wine. Si la máscara no queda traducida a derechos de proceso, se pone explícita (`0x001FFFFF`).
 - **De W-04a (2026-12-04):** W-04c añade a `dayana-win32` `SHGetKnownFolderPath`, `SetDefaultDllDirectories`/`SetDllDirectoryW` y la lectura de la ACL de la carpeta de binarios (D-95), con sus pruebas. La carpeta sale de `std::env::current_exe()`.
+- **De W-04a (SEC y E1, 2026-12-04; detalle en el #31):**
+  - **W-04c bloquea la entrega 1:** W-04a no lee la ACL de un `dayana.db` o un `secrets.bin` que ya existan (D-95). W-04c la comprueba al arrancar y, si da escritura a otro, falla cerrado.
+  - **La carpeta de datos se crea con la DACL de ADR-67**, porque `-wal` y `-shm` de SQLite heredan la DACL de la carpeta. Se comprueba en la G3-E1.
+- **De W-09a, parte 1 (RR y SEC, 2026-12-04):** cuando W-04c quite el fallo cerrado de `dayana_voice::check_library`, en **el mismo cambio** entra la comprobación de la ACL de la carpeta del ejecutable y de la DLL (que no la pueda escribir quien no sea administrador).
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
@@ -372,6 +376,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** `cargo build -p dayana-win-ui --target …-gnu` en verde; `cargo deny check` en verde con la excepción acotada; la comprobación con `objdump` en verde.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-win-ui`). **G2:** RR, SFH, PTA, **SEC** (dependencias nuevas y aprobaciones).
 - **Depende de:** W-05 y W-06a. **G3:** M-RAM, y S5 en G3-E1.
+- **Reasignada a E4** (orquestadora, 2026-12-04), para aliviar el camino crítico de E1. Se hace con dobles de la tubería y se entrega cuando W-05 esté en `main`.
 
 ### M-RAM · Medida de la RAM en el PC (R-138), no es código
 - Se hace en el PC, con los binarios de W-06b:
@@ -523,6 +528,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + G1-W. **G2:** ShR (PowerShell), **SEC**, SFH, PTA; RR por `--detect`.
 - **Depende de:** W-04 (y W-06b, para copiar `dayana-win-ui.exe`). **Tiene que estar en `main` antes de G3-E1.** **G3:** S15 en G3-E1.
 - **De la prueba real de W-07s (2026-12-04):** `icacls /deny "*<MARKER_SID>:…"` **no se aplica** (el SID no corresponde a ninguna cuenta: «no se efectuó ninguna asignación…»). Las ACE del marcador se ponen con `Set-Acl` y `System.Security.Principal.SecurityIdentifier` (o con SDDL), y se leen de vuelta con `(Get-Acl).Sddl` para comprobarlas.
+- **Cambio de orden (orquestadora, 2026-12-04):** W-13a (`dayana --detect`, E4) va **antes** que W-08c y depende de W-04b. W-08c usa ese `--detect` y no trae uno mínimo propio.
 
 ### G3-E1 · G3 de la entrega 1, en el PC
 Se instala con `install.ps1` de W-08c (D-86).
@@ -670,6 +676,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas:** los modelos de las vistas (puros) con datos de prueba de SQLite.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA.
 - **Depende de:** M-RAM aceptable y W-10a (comparten `dayana-win-ui`). **G3:** el Narrador.
+- **De W-04a (2026-12-04):** `tests/localtime.rs::local_times_in_three_zones` y, desde el #66, `db::tests::reminders_follow_the_time_zone_of_the_process` (la hora local de los recordatorios, `localtime` de SQLite) se ignoran en Windows, porque `TZ` con nombres IANA es de glibc. Esta unidad, o la de recordatorios que use la hora local en Windows, añade su prueba equivalente con la zona de Windows.
 
 ### W-11b · Ventana Slint: acciones, ajustes, PN-5, PN-7 y el selector de PN-8
 - **Requisitos:** RF-06.7, RF-08.3 y PN-5/PN-7/PN-8 (RF-06.9, RF-06.11 y RF-06.12) · ADR-63, ADR-73, ADR-74 y ADR-76. **Riesgo:** medio (configuración).
@@ -778,7 +785,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - los nombres exactos de las claves de `--detect` (SO, escritorio y RAM), fijados y documentados. En Linux funciona **sin el demonio en marcha y sin configuración**, porque `install.sh` lo llama recién compilado, antes de escribir `config.toml`;
   - `--detect` da ya el veredicto `ram_advice` (`Ok` / `Warn4G` / `Confirm2G`), además de `total_mb`, para que `install.sh` no repita los umbrales;
   - la prueba de «salida estable» incluye Linux con `XDG_CURRENT_DESKTOP=GNOME` y con otro valor.
-
+- **Cambio de orden (orquestadora, 2026-12-04):** W-13a depende de **W-04b** (no de W-08c) y va antes que W-08c, que la usa. La lleva E4.
 
 ### W-13b · `install.ps1` completo
 - **Requisitos:** CC-05, RF-06.6 y RF-05 · ADR-66, ADR-67, ADR-68 y ADR-73 · D-84 (M8). **Riesgo:** RF-05.

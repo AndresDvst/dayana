@@ -9,6 +9,7 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::time::Duration;
 
+use dayana_common::accent::Accent;
 use dayana_common::dbus_api::{
     ApprovalWire, BUS_NAME, DayanaProxy, MeetWire, NextMeeting, UNVERIFIED_CALLER,
 };
@@ -165,6 +166,10 @@ pub enum Event {
     Meet(MeetWire),
     /// No se pudo leer `Meet`: no se sabe si graba, y la pista de la voz se oculta.
     MeetFailed,
+    /// La propiedad `Accent` (RF-06.9), ya validada.
+    Accent(Accent),
+    /// No se pudo leer `Accent` o no se entiende: se queda el acento que había.
+    AccentFailed,
 }
 
 fn meeting_event((state, title, start): (String, String, i64)) -> Event {
@@ -173,6 +178,17 @@ fn meeting_event((state, title, start): (String, String, i64)) -> Event {
 
 fn meet_event((state, _, _): (String, i64, u32)) -> Event {
     Event::Meet(MeetWire::parse(&state))
+}
+
+fn accent_event(text: String) -> Event {
+    match Accent::parse(&text) {
+        Some(accent) => Event::Accent(accent),
+        None => {
+            // Sin citar el valor: viene del bus.
+            warn("el demonio mandó un acento que no se reconoce");
+            Event::AccentFailed
+        }
+    }
 }
 
 fn providers_event(live: Vec<(String, String, String)>) -> Event {
@@ -239,6 +255,7 @@ struct Link {
     alerts: PropertyStream<'static, Vec<(u64, String, String)>>,
     next_meeting: PropertyStream<'static, (String, String, i64)>,
     meet: PropertyStream<'static, (String, i64, u32)>,
+    accent: PropertyStream<'static, String>,
 }
 
 async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
@@ -325,6 +342,8 @@ async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> 
         // Sin la propiedad en el demonio, su flujo no da nada nunca: la tarjeta sigue oculta.
         let next_meeting = proxy.receive_next_meeting_changed().await;
         let meet = proxy.receive_meet_changed().await;
+        // Tras un `ReloadConfig` el demonio se reabre y este flujo da el acento nuevo.
+        let accent = proxy.receive_accent_changed().await;
         Ok(Link {
             proxy,
             epoch,
@@ -334,6 +353,7 @@ async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> 
             alerts,
             next_meeting,
             meet,
+            accent,
         })
     };
     tokio::time::timeout(OPEN_TIMEOUT, opened)
@@ -362,6 +382,7 @@ async fn linked(
         mut alerts,
         mut next_meeting,
         mut meet,
+        mut accent,
     } = link;
     loop {
         tokio::select! {
@@ -410,6 +431,12 @@ async fn linked(
             change = next(&mut meet) => match change {
                 Some(change) => {
                     read(change, proxy.meet(), events, meet_event, Event::MeetFailed).await
+                }
+                None => return Ok(Next::Reopen),
+            },
+            change = next(&mut accent) => match change {
+                Some(change) => {
+                    read(change, proxy.accent(), events, accent_event, Event::AccentFailed).await
                 }
                 None => return Ok(Next::Reopen),
             },

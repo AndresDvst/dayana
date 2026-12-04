@@ -1,0 +1,15 @@
+# Qué color de acento se pone encima del violeta de serie (W-P5, RF-06.9, D-60): accent_to_apply de view/accent.rs y accentToApply de model.js.
+# Comentarios: las líneas que empiezan por "# " (almohadilla y espacio). Columnas, separadas por tabulador: <acento> <alto contraste> <acento del sistema> <esperado>.
+# Acento: "-" (aún no llegó), "system" o #RRGGBB. Alto contraste: 0 o 1. Sistema: "-" (sin leer) o #RRGGBB. Esperado: "-" (nada que aplicar) o #RRGGBB.
+-	0	-	-
+-	0	#3584E4	-
+#3584E4	1	-	-
+system	1	#3584E4	-
+#A78BFA	0	-	-
+#A78BFA	0	#3584E4	-
+system	0	-	-
+system	0	#A78BFA	-
+system	0	#3584E4	#3584E4
+#3584E4	0	-	#3584E4
+#3584E4	0	#EE5500	#3584E4
+#EE5500	1	-	-

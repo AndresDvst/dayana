@@ -2535,7 +2535,8 @@ mod mb17a {
     }
 
     #[test]
-    fn tint_rejects_anything_outside_the_table() {
+    fn tint_rejects_anything_that_is_not_rrggbb() {
+        // W-P5 (RF-06.9): ya no hay tabla, vale cualquier `#RRGGBB`; la prueba de los válidos está en `accent_view.rs`.
         let svg = r#"<svg><path fill="currentColor"/></svg>"#;
         let table_color = STATE_COLORS[0];
         let evil = [
@@ -2555,13 +2556,8 @@ mod mb17a {
             format!("{table_color} "),
             format!("{table_color}\n"),
             format!("{table_color}\0"),
-            // Con la forma de un color válido pero fuera de la tabla.
-            "#123456".to_owned(),
         ];
         for c in evil {
-            if STATE_COLORS.contains(&c.as_str()) {
-                continue; // por si #123456 llegara a ser un color de estado
-            }
             assert_eq!(tint_svg(svg, &c), Err(BadColor), "{c:?}");
         }
     }

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use dayana_common::accent::Accent;
 use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
 use dayana_common::dbus_api::WireMood;
@@ -1056,6 +1057,15 @@ impl Loaded {
         self.config
             .as_ref()
             .map_or(IslandPosition::Top, Config::island_position)
+    }
+
+    /// CC-03, valor por defecto justificado (RF-06.9): sin configuración, el acento por defecto; el
+    /// aviso ya está en `warnings`.
+    #[must_use]
+    pub fn accent(&self) -> Accent {
+        self.config
+            .as_ref()
+            .map_or_else(Accent::default, Config::accent)
     }
 
     /// Las claves: las de `secrets.toml`, o ninguna si no cargó.
