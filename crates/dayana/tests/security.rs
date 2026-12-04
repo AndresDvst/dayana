@@ -5514,6 +5514,12 @@ fn los_comodines_raros_de_bash_no_se_saltan_las_rutas_protegidas() {
         ("cat ~/**/secrets.toml", NEVER),
         ("cat ~/.config/{dayana,x}/secrets.toml", NEVER),
         ("cat ~/{.config/dayana,x}/secrets.toml", NEVER),
+        // Una `/` dentro de la llave parte el patrón: los componentes no cuadran y se trata como `**`.
+        ("cat ~/{x/y,.config}/dayana/secrets.toml", NEVER),
+        ("cat ~/{x/y,.config}/gcloud/x", NEVER),
+        ("cat ~/{.config/gcloud,x}/x", NEVER),
+        // Un `]` escapado dentro del conjunto lo hace raro: casa con todo.
+        ("cat ~/.ss[\\]h]/known_hosts", PROT),
         (
             "gio cat 'file:///home/prueba/.config/day*/secrets.toml'",
             NEVER,
@@ -5607,5 +5613,23 @@ fn los_comodines_de_uso_corriente_siguen_libres() {
         "cat ~/proyecto/id_rsa.pub",
     ] {
         assert_eq!(classify(&run(cmd), &e), Risk::Allow, "{cmd}");
+    }
+}
+
+/// Un `?` en el nombre de la carpeta personal casa con un carácter UTF-8 entero, como bash (#74).
+#[cfg(target_os = "linux")]
+#[test]
+fn un_interrogante_casa_con_un_caracter_utf8_de_la_carpeta_personal() {
+    let e = env_at(PathBuf::from("/home/andrés"), DAEMON_PID);
+    // Control: sin comodín, `~/.ssh` pide confirmar.
+    assert_eq!(
+        classify(&run("cat /home/andrés/.ssh/known_hosts"), &e),
+        PROTECTED
+    );
+    for cmd in [
+        "cat /home/andr?s/.ssh/known_hosts",
+        "cat /home/andr[x]s/.ssh/known_hosts",
+    ] {
+        assert_eq!(classify(&run(cmd), &e), PROTECTED, "{cmd}");
     }
 }

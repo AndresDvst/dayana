@@ -332,7 +332,9 @@ pub(crate) fn glob_targets(pattern: &Path, env: &PolicyEnv) -> Vec<PathBuf> {
         let mut end = n;
         let mut matched = true;
         for (p, c) in pat[..n].iter().zip(&comps[..n]) {
-            if p.as_encoded_bytes() == b"**" {
+            // Una llave sin su pareja en este componente es que una `/` partió `{a/b,c}`: los
+            // componentes siguientes ya no cuadran, y se trata como `**` (conservador).
+            if p.as_encoded_bytes() == b"**" || braces_split(p.as_encoded_bytes()) {
                 end = comps.len();
                 break;
             }
@@ -351,6 +353,11 @@ pub(crate) fn glob_targets(pattern: &Path, env: &PolicyEnv) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// ¿Lleva el componente un `{` o un `}` sin su pareja dentro de él?
+fn braces_split(comp: &[u8]) -> bool {
+    comp.iter().filter(|&&b| b == b'{').count() != comp.iter().filter(|&&b| b == b'}').count()
 }
 
 /// Los componentes de una ruta ya normalizada: la raíz y los nombres.
@@ -435,6 +442,8 @@ pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
     // Dónde sigue el patrón tras el último `*` y desde qué byte del nombre se reintenta.
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
+        // Cuántos bytes consume un `?` o un `[…]` simple: un carácter entero, como bash en UTF-8.
+        let mut step = 1;
         let next = match token(pat, p) {
             Some(Tok::Rest) => return true,
             Some(Tok::Star(next)) => {
@@ -442,16 +451,20 @@ pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
                 star = Some((p, n));
                 continue;
             }
-            Some(Tok::One(next)) => Some(next),
+            Some(Tok::One(next)) => {
+                step = char_len(name, n);
+                Some(next)
+            }
             Some(Tok::Lit(c, next)) => (c == name[n]).then_some(next),
-            None => pat
-                .get(p)
-                .is_some_and(|&c| c == b'?' || c == name[n])
-                .then_some(p + 1),
+            None if pat.get(p) == Some(&b'?') => {
+                step = char_len(name, n);
+                Some(p + 1)
+            }
+            None => (pat.get(p) == Some(&name[n])).then_some(p + 1),
         };
         if let Some(next) = next {
             p = next;
-            n += 1;
+            n += step;
         } else if let Some((sp, sn)) = star {
             star = Some((sp, sn + 1));
             p = sp;
@@ -468,6 +481,20 @@ pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
         }
     }
     p == pat.len()
+}
+
+/// Los bytes del carácter UTF-8 que empieza en `name[n]`; uno si no es el inicio de una secuencia válida.
+fn char_len(name: &[u8], n: usize) -> usize {
+    let len = match name[n] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => return 1,
+    };
+    match name.get(n..n + len) {
+        Some(seq) if std::str::from_utf8(seq).is_ok() => len,
+        _ => 1,
+    }
 }
 
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
@@ -1791,6 +1818,13 @@ mod tests {
                 ("a[b]c", "axyc", false),
                 // Sin cierre, el `[` sigue siendo literal.
                 ("a[b", "axb", false),
+                // Una `\` dentro del conjunto lo hace raro: casa con todo lo que queda.
+                ("a[\\]]c", "a]c", true),
+                // `?` y un conjunto simple consumen un carácter UTF-8 entero, como bash.
+                ("andr?s", "andrés", true),
+                ("andr[x]s", "andrés", true),
+                ("andr?s", "andrs", false),
+                ("andr??s", "andrés", false),
             ] {
                 assert_eq!(
                     glob_bytes(pat.as_bytes(), name.as_bytes()),
@@ -1832,6 +1866,17 @@ mod tests {
             }
         }
 
+        /// Una `/` dentro de `{…}` parte el patrón en componentes que no cuadran: se trata como `**`.
+        #[test]
+        fn una_llave_partida_por_una_barra_llega_a_la_raiz() {
+            assert!(
+                targets("/home/prueba/{x/y,.config}/dayana/secrets.toml")
+                    .contains(Path::new("/home/prueba/.config/dayana/secrets.toml"))
+            );
+            // El prefijo anterior a la llave tiene que casar.
+            assert!(targets("/home/otro/{x/y,.config}/dayana/secrets.toml").is_empty());
+        }
+
         #[test]
         fn un_componente_doble_asterisco_casa_con_el_resto_de_la_raiz() {
             assert!(
@@ -1853,6 +1898,14 @@ mod tests {
                 glob_targets(Path::new("/x/*"), &env),
                 vec![PathBuf::from("/")]
             );
+        }
+
+        /// Una secuencia UTF-8 no válida (un inicio sin continuación) cuenta un byte.
+        #[test]
+        fn un_interrogante_cuenta_un_byte_si_la_secuencia_utf8_no_es_valida() {
+            assert!(glob_bytes(b"a?c", b"a\xC3c"));
+            assert!(glob_bytes(b"a?", b"a\xC3"));
+            assert!(!glob_bytes(b"a?", b"a\xC3\xA9\xA9"));
         }
 
         #[test]
