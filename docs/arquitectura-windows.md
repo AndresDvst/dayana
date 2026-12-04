@@ -278,7 +278,8 @@
 
   **No contiene código malicioso aprobado:**
   - puede persistir con el Programador de tareas o WMI por COM, con claves Run o con servicios (si es administrador);
-  - y lee todo el perfil del usuario.
+  - lee todo el perfil del usuario;
+  - y puede inyectarse en otros procesos del usuario de integridad media (`PROCESS_VM_WRITE` sobre `explorer`, el navegador o una PowerShell abierta) y salir de la barrera con el token completo. Pasa porque el SID del usuario es uno de los SID restrictivos (sin él no se podría leer el perfil) y porque el hijo sigue en integridad media. Es la misma clase de riesgo que el Programador de tareas o WMI. La mejora, integridad baja para las órdenes sin aprobación, está en el #85 (A4 de la re-revisión de SEC de W-07b T1, 2026-12-04).
 
   **La defensa real es la aprobación (RF-05) y la lista negra (ADR-70).**
 - **Descartado:**
