@@ -48,6 +48,8 @@ landlock = "0.4.7"
 # Solo de Windows (ADR-72): el `unsafe` de Win32 vive en este crate; ya está en el workspace.
 [target.'cfg(windows)'.dependencies]
 dayana-win32 = { path = "../dayana-win32" }
+# La tubería con nombre (`NamedPipeServer`, W-05); ya la trae dayana-win32.
+tokio = { version = "1.54.1", default-features = false, features = ["net"] }
 
 [features]
 # Solo pruebas: `RealRunner::run_with_signal`, para simular un grupo que no se puede matar (M2). La

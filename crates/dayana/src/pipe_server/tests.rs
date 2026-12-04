@@ -1,0 +1,1133 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+
+//! W-05 (#32, RNF-04, RF-05, ADR-65, D1 y D2), fase RED: el servidor de la tubería con un `Transport`
+//! doble y un `ClientInfo` falso. Corre en la G1 de Linux; lo que depende de Windows de verdad (DACL,
+//! PID real) va en `dayana-win32` y en el PC (G3-E1).
+//!
+//! CONTRATO que fijan estas pruebas (para `gan-generator`), en `crate::pipe_server`
+//! (`#[cfg(any(windows, test))]`; todo `pub`). Los mensajes son los de `dayana_common::pipe`:
+//!
+//! - `struct ClientInfo { pub exe_ok: bool, pub pid: u32, pub creation_time: u64 }` (`Debug`, `Clone`,
+//!   `Copy`): lo que `pipe_client_exe`, `same_image` y `process_creation_time` dicen del cliente.
+//! - `trait Transport` con `async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>>` (una línea
+//!   SIN el `\n`; `None` = el otro lado cerró; `Err` = línea de más de 1 MiB o fallo de E/S; tiene que
+//!   ser cancelable: lo usa un `select!`) y `async fn write_line(&mut self, line: &[u8]) ->
+//!   io::Result<()>` (recibe la línea de `encode_line`, CON su `\n`).
+//! - `struct NonceTable`:
+//!   - `NonceTable::new(rng: impl FnMut() -> io::Result<[u8; 32]> + Send + 'static) -> Self`;
+//!   - `issue(&mut self, role: NonceRole, pid: u32, creation_time: u64) -> io::Result<[u8; 32]>` (si
+//!     el generador falla, `Err` y no se emite nada);
+//!   - `redeem(&mut self, nonce: &[u8; 32], pid: u32, creation_time: u64) -> Option<NonceRole>`: de un
+//!     solo uso; si el PID o la hora no son los de `issue`, `None` y el *nonce* queda QUEMADO.
+//! - `fn digest_matches(view: &ApprovalView, digest: &[u8; 32]) -> bool` (D1): en tiempo constante
+//!   contra `shown_digest(&approval_card(&ApprovalWire::from(view))?)`.
+//! - `const MAX_CONNECTIONS: usize = 8;` y `const IDLE_LIMIT: Duration = 300 s`.
+//! - (`ConnLimit` y `ConnPermit` se quitaron en #32 G2-A2: el límite de conexiones lo pone el sistema
+//!   con el conjunto fijo de `MAX_CONNECTIONS` instancias.)
+//! - `struct Ctx<'a> { pub nonces: &'a Mutex<NonceTable>, pub approvals: &'a Approvals,
+//!   pub requests: &'a mpsc::Sender<Request>, pub shutdown: &'a CancellationToken,
+//!   pub slot: &'a TurnSlot, pub open_window: &'a dyn Fn() -> io::Result<()> }` (`Mutex` de `std`).
+//! - `enum Closed { Done, Eof, Rejected, Idle, Protocol }` (`Debug`, `PartialEq`, `Eq`):
+//!   `Done` = se atendió `OpenWindow`; `Eof` = el otro lado cerró o falló la E/S; `Rejected` = la
+//!   política dijo que no (exe, *nonce*, PID u hora); `Idle` = pasó `IDLE_LIMIT` sin mensajes;
+//!   `Protocol` = una línea que no se entiende (no es JSON, no es UTF-8, campo desconocido, `call`
+//!   desconocido, o un mensaje que no toca: el primero no es un `Opening`, o después de un `Hello`
+//!   llega otro `Hello`), o una línea demasiado larga.
+//! - `async fn handle_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &Ctx<'_>) -> Closed`:
+//!   1. si `!client.exe_ok`: `Rejected`, sin leer nada más;
+//!   2. el primer mensaje es un `Opening`. `OpenWindow` llama a `ctx.open_window` una vez y termina
+//!      con `Done`, sin leer nada más. `Hello`: `NonceTable::redeem` con el PID y la hora del
+//!      cliente; `None` -> `Rejected`; `Some(rol)` -> `classify_pipe_client(true, Some(rol))`;
+//!   3. tras un `Hello` válido, el servidor envía SIEMPRE primero `ServerMsg::Prop(Prop::Approval(x))`:
+//!      la pendiente (`ApprovalWire::from(&view)`) o `None`. Una `SudoWindow(n)` solo recibe la
+//!      pendiente si su id es `n` (`may_read_sudo_request`); si no, `None`. Después, un `Prop` cada
+//!      vez que cambia `approvals.watch()` (con el mismo filtro);
+//!   4. cada `Call` se contesta con `Reply { id, ok, error }` (`error: None` si `ok`; `Some(..)` si no):
+//!      - `allowed(Method::…, clase)` de la tabla común, si no `ok: false` (SendText, Approve,
+//!        Reject, Cancel);
+//!      - `Approve { approval, digest }`: `ApprovalId::new(approval)` (0 -> `ok: false`),
+//!        `approver(clase, id)` (`None` -> `ok: false`), la pendiente tiene que ser esa id y
+//!        `digest_matches` (si no, `ok: false`, un `tracing::warn!` con UNA línea, sin el texto, el
+//!        título ni el *nonce*, y NO se llama a `Approvals::answer`: sigue pendiente); si todo
+//!        cuadra, `Approvals::answer(id, by, true)` y `ok` = lo que devuelva;
+//!      - `Reject { approval }`: igual, sin *digest*, con `answer(id, by, false)`;
+//!      - `SendText { text }`: `daemon::enqueue(ctx.requests, ctx.shutdown, &text, false,
+//!        TurnChannel::Text)`; `ok: true` en cuanto entra en la cola (`false` si `EnqueueError`);
+//!        cuando el turno acaba bien, `ServerMsg::Message { role: "assistant", text }`;
+//!      - `Cancel`: `ctx.slot.cancel()` y `ok: true`;
+//!   5. un `Call` con un *digest* o un id mal formados nunca llega a `answer`;
+//!   6. una línea que no se entiende cierra con `Protocol`; el cierre del otro lado, con `Eof`;
+//!   7. pasados `IDLE_LIMIT` sin mensajes cierra con `Idle`, salvo `Window` e `Island` (no cierran
+//!      nunca por inactividad). La cuenta empieza al aceptar (también antes del primer mensaje) y se
+//!      reinicia con cada línea recibida.
+
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dayana_common::callers::{ApprovalId, CallerClass};
+use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::pipe::{
+    Call, CallKind, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
+};
+use dayana_common::ui_text::{approval_card, shown_digest};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable, Transport, digest_matches,
+    handle_connection,
+};
+use crate::agent::{SessionId, TurnChannel, TurnError};
+use crate::daemon::{Request, TurnSlot};
+use crate::policy::approval::{
+    ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
+};
+use crate::policy::risk::{Reason, Risk};
+use crate::tools::{Action, CommandLine};
+
+const PID: u32 = 4242;
+const BORN: u64 = 133_000_000_000_000_000;
+
+fn id(n: u64) -> ApprovalId {
+    ApprovalId::new(n).expect("el id de prueba no es 0")
+}
+
+fn client() -> ClientInfo {
+    ClientInfo {
+        exe_ok: true,
+        pid: PID,
+        creation_time: BORN,
+    }
+}
+
+/// El *nonce* que da el generador de prueba la `n`-ésima vez (1, 2, …): todos los bytes valen `n`.
+fn nth_nonce(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+fn counter_rng() -> NonceTable {
+    let mut n = 0u8;
+    NonceTable::new(move || {
+        n += 1;
+        Ok([n; 32])
+    })
+}
+
+// ---- NonceTable ----
+
+#[test]
+fn a_nonce_is_redeemed_once_and_keeps_its_role() {
+    let mut table = counter_rng();
+    let roles = [
+        NonceRole::Window,
+        NonceRole::Island,
+        NonceRole::SudoWindow(id(5)),
+    ];
+    let nonces: Vec<[u8; 32]> = roles
+        .iter()
+        .map(|r| table.issue(*r, PID, BORN).expect("emitir"))
+        .collect();
+    assert_eq!(nonces[0], nth_nonce(1), "viene del generador inyectado");
+    assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2]);
+    for (nonce, role) in nonces.iter().zip(roles) {
+        assert_eq!(table.redeem(nonce, PID, BORN), Some(role));
+        assert_eq!(table.redeem(nonce, PID, BORN), None, "de un solo uso");
+    }
+}
+
+#[test]
+fn an_unknown_nonce_is_none_and_burns_nothing() {
+    let mut table = counter_rng();
+    let good = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
+    assert_eq!(table.redeem(&[0xEE; 32], PID, BORN), None);
+    assert_eq!(table.redeem(&good, PID, BORN), Some(NonceRole::Window));
+}
+
+#[test]
+fn the_right_pid_with_another_creation_time_is_rejected_and_burns_the_nonce() {
+    let mut table = counter_rng();
+    let nonce = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
+    // Un PID reutilizado: el mismo número, otro proceso (otra hora de creación).
+    assert_eq!(table.redeem(&nonce, PID, BORN + 1), None);
+    // Fallo cerrado: ni siquiera el cliente de verdad lo puede usar después.
+    assert_eq!(table.redeem(&nonce, PID, BORN), None);
+}
+
+#[test]
+fn another_pid_is_rejected_and_burns_the_nonce() {
+    let mut table = counter_rng();
+    let nonce = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
+    assert_eq!(table.redeem(&nonce, PID + 1, BORN), None);
+    assert_eq!(table.redeem(&nonce, PID, BORN), None);
+}
+
+#[test]
+fn a_failing_generator_issues_nothing() {
+    let mut table = NonceTable::new(|| Err(io::Error::other("sin entropía")));
+    assert!(table.issue(NonceRole::Window, PID, BORN).is_err());
+}
+
+// ---- digest_matches (D1) ----
+
+fn view(title: &str, detail: &str) -> ApprovalView {
+    ApprovalView {
+        id: id(3),
+        kind: ApprovalKind::Normal,
+        title: title.to_owned(),
+        detail: detail.to_owned(),
+        action: String::new(),
+        expires_at: 99,
+        voice_ok: true,
+    }
+}
+
+fn digest_of(view: &ApprovalView) -> [u8; 32] {
+    shown_digest(&approval_card(&ApprovalWire::from(view)).expect("tarjeta"))
+}
+
+#[test]
+fn the_digest_is_the_one_of_what_the_window_shows() {
+    let view = view("Ejecutar un comando", "ls -la\nen /home");
+    assert!(digest_matches(&view, &digest_of(&view)));
+    let mut wrong = digest_of(&view);
+    wrong[31] ^= 1;
+    assert!(!digest_matches(&view, &wrong));
+    assert!(!digest_matches(&view, &[0; 32]));
+    // El de otra aprobación no vale.
+    let other = self::view("Ejecutar un comando", "rm -rf /home");
+    assert!(!digest_matches(&view, &digest_of(&other)));
+}
+
+/// Texto Unicode: lo que se firma es lo que se MUESTRA (sin ancho cero ni controles), en UTF-8.
+#[test]
+fn the_digest_covers_the_shown_unicode_text_not_the_raw_one() {
+    let view = view(
+        "Añadir « ñandú » 😀",
+        "日本語 e\u{301}\u{200B} fin \u{202E}x",
+    );
+    let shown = approval_card(&ApprovalWire::from(&view)).expect("tarjeta");
+    assert!(!shown.text.contains('\u{200B}') && !shown.text.contains('\u{202E}'));
+    // Calculado a mano con el texto mostrado: título ‖ 0x00 ‖ detalle.
+    let by_hand = dayana_common::sha256::sha256(
+        &[shown.title.as_bytes(), &[0u8], shown.text.as_bytes()].concat(),
+    );
+    assert!(digest_matches(&view, &by_hand));
+    // El del texto sin limpiar no coincide: el cliente no firmó eso.
+    let raw = dayana_common::sha256::sha256(
+        &[view.title.as_bytes(), &[0u8], view.detail.as_bytes()].concat(),
+    );
+    assert_ne!(raw, by_hand);
+    assert!(!digest_matches(&view, &raw));
+}
+
+// ---- constantes ----
+
+/// El conjunto de instancias es el límite de conexiones (lo aplica el sistema: ERROR_PIPE_BUSY al 9.º).
+#[test]
+fn the_pool_size_and_the_idle_limit_are_the_documented_ones() {
+    assert_eq!(MAX_CONNECTIONS, 8);
+    assert_eq!(IDLE_LIMIT, Duration::from_secs(300));
+}
+
+// ---- el bucle de una conexión ----
+
+struct Duplex {
+    inbound: mpsc::UnboundedReceiver<Vec<u8>>,
+    outbound: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl Transport for Duplex {
+    async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.inbound.recv().await)
+    }
+
+    async fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        assert_eq!(line.last(), Some(&b'\n'), "cada línea acaba en salto");
+        self.outbound
+            .send(line.to_vec())
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// El otro extremo de la tubería: el cliente.
+struct Peer {
+    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl Peer {
+    fn send<T: serde::Serialize>(&self, msg: &T) {
+        let mut line = encode_line(msg).expect("codificar");
+        line.pop();
+        self.send_raw(&line);
+    }
+
+    fn send_raw(&self, line: &[u8]) {
+        if let Some(tx) = &self.tx {
+            // Si el servidor ya cerró, la línea se pierde: es lo que se quiere comprobar.
+            tx.send(line.to_vec()).ok();
+        }
+    }
+
+    fn close(&mut self) {
+        self.tx = None;
+    }
+
+    async fn recv(&mut self) -> ServerMsg {
+        let bytes = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
+            .await
+            .expect("el servidor tenía que contestar")
+            .expect("el servidor cerró sin contestar");
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        parse_server_msg(&bytes[..bytes.len() - 1]).expect("el servidor habla el contrato")
+    }
+}
+
+fn duplex() -> (Duplex, Peer) {
+    let (to_server, inbound) = mpsc::unbounded_channel();
+    let (outbound, from_server) = mpsc::unbounded_channel();
+    (
+        Duplex { inbound, outbound },
+        Peer {
+            tx: Some(to_server),
+            rx: from_server,
+        },
+    )
+}
+
+struct Env {
+    nonces: Mutex<NonceTable>,
+    approvals: Arc<Approvals>,
+    tx: mpsc::Sender<Request>,
+    rx: Mutex<mpsc::Receiver<Request>>,
+    shutdown: CancellationToken,
+    slot: TurnSlot,
+    opened: AtomicUsize,
+}
+
+impl Env {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel(4);
+        Self {
+            nonces: Mutex::new(counter_rng()),
+            approvals: Approvals::new(),
+            tx,
+            rx: Mutex::new(rx),
+            shutdown: CancellationToken::new(),
+            slot: TurnSlot::default(),
+            opened: AtomicUsize::new(0),
+        }
+    }
+
+    fn issue(&self, role: NonceRole) -> [u8; 32] {
+        self.issue_for(role, PID, BORN)
+    }
+
+    fn issue_for(&self, role: NonceRole, pid: u32, born: u64) -> [u8; 32] {
+        self.nonces
+            .lock()
+            .expect("candado")
+            .issue(role, pid, born)
+            .expect("emitir")
+    }
+
+    fn queued(&self) -> Option<Request> {
+        self.rx.lock().expect("candado").try_recv().ok()
+    }
+
+    /// Publica una aprobación `normal` y devuelve la tarea que espera la decisión y su vista.
+    async fn pend(&self) -> (JoinHandle<Decision>, ApprovalView) {
+        let approvals = Arc::clone(&self.approvals);
+        let task = tokio::spawn(async move {
+            let action = Action::Command(CommandLine {
+                command: "ls -la ~/Documentos".into(),
+                why: String::new(),
+            });
+            let text = describe(&action, &Risk::Confirm(Reason::UnverifiedCommand), "listar")
+                .expect("cabe en la ventana");
+            approvals.request(text, &CancellationToken::new()).await
+        });
+        let mut watch = self.approvals.watch();
+        let view = watch
+            .wait_for(Option::is_some)
+            .await
+            .expect("el emisor sigue vivo")
+            .clone()
+            .expect("hay pendiente");
+        (task, view)
+    }
+
+    /// Como `pend`, pero una aprobación de `sudo`: solo la contesta la ventana de administrador.
+    async fn pend_sudo(&self) -> (JoinHandle<Decision>, ApprovalView) {
+        let approvals = Arc::clone(&self.approvals);
+        let task = tokio::spawn(async move {
+            let action = Action::Command(CommandLine {
+                command: "sudo apt update".into(),
+                why: String::new(),
+            });
+            let text = describe(&action, &Risk::Confirm(Reason::Sudo), "actualizar")
+                .expect("cabe en la ventana");
+            approvals.request(text, &CancellationToken::new()).await
+        });
+        let mut watch = self.approvals.watch();
+        let view = watch
+            .wait_for(Option::is_some)
+            .await
+            .expect("el emisor sigue vivo")
+            .clone()
+            .expect("hay pendiente");
+        (task, view)
+    }
+
+    /// La aprobación sigue sin contestar (ni aprobada ni rechazada).
+    async fn assert_pending(&self, task: &JoinHandle<Decision>) {
+        tokio::task::yield_now().await;
+        assert!(
+            self.approvals.watch().borrow().is_some(),
+            "la aprobación ya no está pendiente"
+        );
+        assert!(!task.is_finished(), "la tarea de la aprobación terminó");
+    }
+
+    /// Atiende una conexión con `script` como cliente. Devuelve por qué cerró el servidor.
+    async fn run_as<F>(&self, info: ClientInfo, script: F) -> Closed
+    where
+        F: AsyncFnOnce(&mut Peer),
+    {
+        let (mut conn, mut peer) = duplex();
+        let open = || {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let ctx = Ctx {
+            nonces: &self.nonces,
+            approvals: &self.approvals,
+            requests: &self.tx,
+            shutdown: &self.shutdown,
+            slot: &self.slot,
+            open_window: &open,
+        };
+        // Con el reloj pausado, una conexión que no cierra cuando debía se quedaría esperando para
+        // siempre: el tope la convierte en un fallo con mensaje (el más largo de las pruebas son 2 h).
+        let serve = async {
+            tokio::time::timeout(
+                Duration::from_secs(4 * 3600),
+                handle_connection(&mut conn, info, &ctx),
+            )
+            .await
+            .expect("la conexión debía haberse cerrado y sigue abierta")
+        };
+        let (closed, ()) = tokio::join!(serve, script(&mut peer));
+        closed
+    }
+
+    async fn run<F>(&self, script: F) -> Closed
+    where
+        F: AsyncFnOnce(&mut Peer),
+    {
+        self.run_as(client(), script).await
+    }
+}
+
+fn hello(nonce: [u8; 32]) -> Opening {
+    Opening::Hello { nonce }
+}
+
+fn call(id: u64, call: CallKind) -> Call {
+    Call { id, call }
+}
+
+fn approve(id: u64, approval: u64, digest: [u8; 32]) -> Call {
+    call(id, CallKind::Approve { approval, digest })
+}
+
+fn approval_prop(view: &ApprovalView) -> ServerMsg {
+    ServerMsg::Prop(Prop::Approval(Some(ApprovalWire::from(view))))
+}
+
+fn no_approval() -> ServerMsg {
+    ServerMsg::Prop(Prop::Approval(None))
+}
+
+fn ok_reply(id: u64) -> ServerMsg {
+    ServerMsg::Reply {
+        id,
+        ok: true,
+        error: None,
+    }
+}
+
+fn assert_refused(msg: &ServerMsg, call_id: u64) {
+    assert!(
+        matches!(msg, ServerMsg::Reply { id, ok: false, error: Some(_) } if *id == call_id),
+        "se esperaba el rechazo de la llamada {call_id}: {msg:?}"
+    );
+}
+
+// -- sin Hello --
+
+#[tokio::test(start_paused = true)]
+async fn an_approve_without_hello_is_refused_and_the_approval_stays_pending() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let closed = env
+        .run(async |peer| {
+            // Ni siquiera con el digest correcto: sin Hello no hay rol.
+            peer.send(&approve(1, view.id.get(), digest_of(&view)));
+            env.assert_pending(&task).await;
+        })
+        .await;
+    assert_eq!(closed, Closed::Protocol);
+    env.assert_pending(&task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_nonce_only_open_window_goes_through_and_it_ends_the_connection() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let closed = env
+        .run(async |peer| {
+            peer.send(&Opening::OpenWindow);
+            // Lo que venga detrás no se lee: ni un Approve con el digest bueno.
+            peer.send(&approve(1, view.id.get(), digest_of(&view)));
+        })
+        .await;
+    assert_eq!(closed, Closed::Done);
+    assert_eq!(env.opened.load(Ordering::SeqCst), 1);
+    env.assert_pending(&task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_exe_is_rejected_and_opens_nothing() {
+    let env = Env::new();
+    let (task, _view) = env.pend().await;
+    let unknown = ClientInfo {
+        exe_ok: false,
+        ..client()
+    };
+    let nonce = env.issue(NonceRole::Window);
+    let closed = env
+        .run_as(unknown, async |peer| peer.send(&hello(nonce)))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+    let closed = env
+        .run_as(unknown, async |peer| peer.send(&Opening::OpenWindow))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+    assert_eq!(env.opened.load(Ordering::SeqCst), 0);
+    env.assert_pending(&task).await;
+}
+
+// -- el nonce --
+
+#[tokio::test(start_paused = true)]
+async fn the_nonce_works_once_a_second_connection_with_it_is_rejected() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    let first = env
+        .run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            peer.close();
+        })
+        .await;
+    assert_eq!(first, Closed::Eof);
+    let second = env.run(async |peer| peer.send(&hello(nonce))).await;
+    assert_eq!(second, Closed::Rejected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reused_pid_with_another_creation_time_is_rejected_and_the_nonce_is_burned() {
+    let env = Env::new();
+    let (task, _view) = env.pend().await;
+    let nonce = env.issue(NonceRole::Window);
+    let impostor = ClientInfo {
+        creation_time: BORN + 1,
+        ..client()
+    };
+    let closed = env.run_as(impostor, async |p| p.send(&hello(nonce))).await;
+    assert_eq!(closed, Closed::Rejected);
+    // Quemado: el cliente de verdad tampoco entra ya.
+    let closed = env.run(async |p| p.send(&hello(nonce))).await;
+    assert_eq!(closed, Closed::Rejected);
+    env.assert_pending(&task).await;
+}
+
+/// D2: la conexión queda atada al hijo al que se dio el nonce.
+#[tokio::test(start_paused = true)]
+async fn a_nonce_presented_by_another_process_is_rejected() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    let other = ClientInfo {
+        pid: PID + 1,
+        ..client()
+    };
+    let closed = env.run_as(other, async |p| p.send(&hello(nonce))).await;
+    assert_eq!(closed, Closed::Rejected);
+    let closed = env.run(async |p| p.send(&hello(nonce))).await;
+    assert_eq!(closed, Closed::Rejected, "quemado");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_valid_hello_is_answered_with_the_current_approval_first() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    let closed = env
+        .run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            // Una aprobación nueva llega sola.
+            let (_task, view) = env.pend().await;
+            assert_eq!(peer.recv().await, approval_prop(&view));
+            peer.close();
+        })
+        .await;
+    assert_eq!(closed, Closed::Eof);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hello_with_an_approval_already_pending_gets_it_first() {
+    let env = Env::new();
+    let (_task, view) = env.pend().await;
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        peer.close();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lines_that_do_not_fit_the_protocol_close_the_connection_without_panic() {
+    let env = Env::new();
+    let bad_calls: Vec<Vec<u8>> = vec![
+        b"{".to_vec(),
+        b"no es json".to_vec(),
+        vec![0xff, 0xfe],
+        br#"{"id":1,"call":{"format_disk":{}}}"#.to_vec(),
+        br#"{"id":1,"call":"cancel","extra":1}"#.to_vec(),
+        // Un segundo Hello no es un Call.
+        serde_json::to_vec(&hello(nth_nonce(9))).expect("json"),
+        br#"{"id":1,"call":{"approve":{"approval":3,"digest":"zz"}}}"#.to_vec(),
+    ];
+    for line in bad_calls {
+        let nonce = env.issue(NonceRole::Window);
+        let closed = env
+            .run(async |peer| {
+                peer.send(&hello(nonce));
+                assert_eq!(peer.recv().await, no_approval());
+                peer.send_raw(&line);
+            })
+            .await;
+        assert_eq!(
+            closed,
+            Closed::Protocol,
+            "{:?}",
+            String::from_utf8_lossy(&line)
+        );
+    }
+}
+
+/// Una línea de más de 1 MiB llega al servidor como un error del transporte.
+#[tokio::test(start_paused = true)]
+async fn an_oversize_line_from_the_transport_closes_with_protocol() {
+    struct TooLong;
+    impl Transport for TooLong {
+        async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "línea demasiado larga",
+            ))
+        }
+        async fn write_line(&mut self, _line: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let env = Env::new();
+    let open = || Ok(());
+    let ctx = Ctx {
+        nonces: &env.nonces,
+        approvals: &env.approvals,
+        requests: &env.tx,
+        shutdown: &env.shutdown,
+        slot: &env.slot,
+        open_window: &open,
+    };
+    let closed = handle_connection(&mut TooLong, client(), &ctx).await;
+    assert_eq!(closed, Closed::Protocol);
+}
+
+// -- aprobar y rechazar --
+
+#[tokio::test(start_paused = true)]
+async fn the_right_digest_approves_once_and_a_second_approve_does_nothing() {
+    for (role, by) in [
+        (NonceRole::Window, ApprovedBy::Window),
+        (NonceRole::Island, ApprovedBy::Island),
+    ] {
+        let env = Env::new();
+        let (task, view) = env.pend().await;
+        let nonce = env.issue(role);
+        let closed = env
+            .run(async |peer| {
+                peer.send(&hello(nonce));
+                assert_eq!(peer.recv().await, approval_prop(&view));
+                peer.send(&approve(8, view.id.get(), digest_of(&view)));
+                let got = [peer.recv().await, peer.recv().await];
+                assert!(got.contains(&ok_reply(8)), "{got:?}");
+                assert!(got.contains(&no_approval()), "{got:?}");
+                // Una segunda aprobación del mismo id no hace nada.
+                peer.send(&approve(9, view.id.get(), digest_of(&view)));
+                assert_refused(&peer.recv().await, 9);
+                peer.close();
+            })
+            .await;
+        assert_eq!(closed, Closed::Eof);
+        match task.await.expect("la tarea de la aprobación") {
+            Decision::Approved(granted) => {
+                assert_eq!(granted.by(), by);
+                assert_eq!(granted.id(), view.id);
+            }
+            other => panic!("se esperaba Approved, salió {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_digest_is_refused_logged_without_the_text_and_stays_pending() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let nonce = env.issue(NonceRole::Window);
+    let (log, _guard) = capture_log();
+    let closed = env
+        .run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, approval_prop(&view));
+            let mut wrong = digest_of(&view);
+            wrong[0] ^= 0xFF;
+            peer.send(&approve(5, view.id.get(), wrong));
+            assert_refused(&peer.recv().await, 5);
+            env.assert_pending(&task).await;
+            // La misma conexión sigue valiendo: el bueno sí aprueba.
+            peer.send(&approve(6, view.id.get(), digest_of(&view)));
+            let got = [peer.recv().await, peer.recv().await];
+            assert!(got.contains(&ok_reply(6)), "{got:?}");
+            peer.close();
+        })
+        .await;
+    assert_eq!(closed, Closed::Eof);
+    assert!(matches!(task.await, Ok(Decision::Approved(_))));
+    let text = log.text();
+    let warns = text.lines().filter(|l| l.contains("WARN")).count();
+    assert_eq!(warns, 1, "una línea de aviso por el rechazo:\n{text}");
+    // Ni el texto de la aprobación ni el nonce, en ninguna forma.
+    for secret in [
+        view.title.as_str(),
+        view.detail.as_str(),
+        "ls -la",
+        "Documentos",
+        &"01".repeat(32),
+        "1, 1, 1",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "el registro lleva {secret:?}:\n{text}"
+        );
+    }
+}
+
+/// RF-05: una aprobación de `sudo` solo la contesta su ventana. Con el digest bueno, la ventana normal
+/// pasa el filtro de la tabla, pero `Approvals::answer` dice que no: el cliente recibe un rechazo.
+#[tokio::test(start_paused = true)]
+async fn an_approve_that_answer_refuses_gets_a_refusal_and_the_approval_stays_pending() {
+    let env = Env::new();
+    let (task, view) = env.pend_sudo().await;
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        peer.send(&approve(5, view.id.get(), digest_of(&view)));
+        assert_refused(&peer.recv().await, 5);
+        env.assert_pending(&task).await;
+        peer.close();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_id_or_id_zero_is_refused_even_with_the_pending_ones_digest() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        for (call_id, approval) in [(1, view.id.get() + 1), (2, 0), (3, u64::MAX)] {
+            peer.send(&approve(call_id, approval, digest_of(&view)));
+            assert_refused(&peer.recv().await, call_id);
+        }
+        env.assert_pending(&task).await;
+        peer.close();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reject_needs_no_digest_and_rejects() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        peer.send(&call(
+            4,
+            CallKind::Reject {
+                approval: view.id.get(),
+            },
+        ));
+        let got = [peer.recv().await, peer.recv().await];
+        assert!(got.contains(&ok_reply(4)), "{got:?}");
+        peer.close();
+    })
+    .await;
+    assert_eq!(task.await.expect("la tarea"), Decision::Rejected);
+}
+
+// -- permisos con la tabla común --
+
+#[tokio::test(start_paused = true)]
+async fn an_island_cannot_send_text_but_can_cancel() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Island);
+    let token = CancellationToken::new();
+    env.slot.publish_for_test(token.clone());
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            1,
+            CallKind::SendText {
+                text: "hola".into(),
+            },
+        ));
+        assert_refused(&peer.recv().await, 1);
+        assert!(env.queued().is_none(), "nada llegó a la cola");
+        peer.send(&call(2, CallKind::Cancel));
+        assert_eq!(peer.recv().await, ok_reply(2));
+        assert!(token.is_cancelled());
+        peer.close();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    assert_eq!(view.id.get(), 1, "Approvals::new cuenta desde 1");
+    let nonce = env.issue(NonceRole::SudoWindow(id(2)));
+    let token = CancellationToken::new();
+    env.slot.publish_for_test(token.clone());
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        // La pendiente es la 1, no la suya: no la ve.
+        assert_eq!(peer.recv().await, no_approval());
+        // Con el digest bueno de la 1: la tabla (`approver`) dice que no.
+        peer.send(&approve(1, 1, digest_of(&view)));
+        assert_refused(&peer.recv().await, 1);
+        peer.send(&call(2, CallKind::Reject { approval: 1 }));
+        assert_refused(&peer.recv().await, 2);
+        peer.send(&call(
+            3,
+            CallKind::SendText {
+                text: "hola".into(),
+            },
+        ));
+        assert_refused(&peer.recv().await, 3);
+        peer.send(&call(4, CallKind::Cancel));
+        assert_refused(&peer.recv().await, 4);
+        assert!(!token.is_cancelled());
+        assert!(env.queued().is_none());
+        env.assert_pending(&task).await;
+        peer.close();
+    })
+    .await;
+    // Y la tabla común sigue siendo la de siempre.
+    assert!(crate::policy::caller::allowed(
+        crate::policy::caller::Method::Approve,
+        CallerClass::SudoWindow(id(2))
+    ));
+}
+
+// -- SendText y Cancel --
+
+#[tokio::test(start_paused = true)]
+async fn send_text_reaches_the_queue_and_the_answer_comes_back_as_a_message() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            7,
+            CallKind::SendText {
+                text: "hola 😀".into(),
+            },
+        ));
+        assert_eq!(peer.recv().await, ok_reply(7));
+        let request = env.queued().expect("la petición está en la cola");
+        assert_eq!(request.text, "hola 😀");
+        assert_eq!(request.channel, TurnChannel::Text);
+        assert!(!request.new_session);
+        assert!(request.resume.is_none() && request.attachment.is_none());
+        assert!(
+            request
+                .reply
+                .send(Ok((SessionId(1), "respuesta".to_owned())))
+                .is_ok()
+        );
+        assert_eq!(
+            peer.recv().await,
+            ServerMsg::Message {
+                role: "assistant".to_owned(),
+                text: "respuesta".to_owned()
+            }
+        );
+        peer.close();
+    })
+    .await;
+}
+
+/// Un turno que falla (no por `Cancel`) llega como mensaje de rol `error`, con el texto de `TurnError`
+/// y nada de lo que escribió el cliente.
+#[tokio::test(start_paused = true)]
+async fn a_failed_turn_arrives_as_an_error_message_without_the_clients_text() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            7,
+            CallKind::SendText {
+                text: "TEXTO-SECRETO-DEL-CLIENTE".into(),
+            },
+        ));
+        assert_eq!(peer.recv().await, ok_reply(7));
+        let request = env.queued().expect("la petición está en la cola");
+        assert!(request.reply.send(Err(TurnError::TimedOut)).is_ok());
+        let msg = peer.recv().await;
+        assert_eq!(
+            msg,
+            ServerMsg::Message {
+                role: "error".to_owned(),
+                text: TurnError::TimedOut.to_string()
+            }
+        );
+        let ServerMsg::Message { text, .. } = msg else {
+            panic!("se esperaba un mensaje");
+        };
+        assert!(!text.contains("SECRETO"), "{text}");
+        peer.close();
+    })
+    .await;
+}
+
+/// `Cancelled` lo pidió el usuario: no se le muestra nada.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_sends_nothing() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            7,
+            CallKind::SendText {
+                text: "hola".into(),
+            },
+        ));
+        assert_eq!(peer.recv().await, ok_reply(7));
+        let request = env.queued().expect("la petición está en la cola");
+        assert!(request.reply.send(Err(TurnError::Cancelled)).is_ok());
+        // Con el reloj pausado, esto deja correr al servidor: si fuera a mandar algo, ya lo habría hecho.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        peer.send(&call(8, CallKind::Cancel));
+        assert_eq!(peer.recv().await, ok_reply(8), "lo primero es la respuesta");
+        peer.close();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_text_that_cannot_be_queued_is_reported_and_queues_nothing() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        for (call_id, text) in [
+            (1, String::new()),
+            (2, "   ".to_owned()),
+            (3, "a".repeat(40 * 1024)),
+        ] {
+            peer.send(&call(call_id, CallKind::SendText { text }));
+            assert_refused(&peer.recv().await, call_id);
+        }
+        assert!(env.queued().is_none());
+        peer.close();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_cancels_the_running_turn() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    let token = CancellationToken::new();
+    env.slot.publish_for_test(token.clone());
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(3, CallKind::Cancel));
+        assert_eq!(peer.recv().await, ok_reply(3));
+        assert!(token.is_cancelled());
+        peer.close();
+    })
+    .await;
+}
+
+// -- inactividad --
+
+#[tokio::test(start_paused = true)]
+async fn a_window_connection_is_never_closed_for_inactivity() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    let still_open = tokio::time::timeout(
+        Duration::from_secs(3600),
+        env.run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            // Se queda quieta mucho más que 5 minutos.
+            tokio::time::sleep(Duration::from_secs(7200)).await;
+        }),
+    )
+    .await;
+    assert!(
+        still_open.is_err(),
+        "la ventana no debía cerrarse: {still_open:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_island_connection_is_never_closed_for_inactivity() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Island);
+    let still_open = tokio::time::timeout(
+        Duration::from_secs(3600),
+        env.run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            tokio::time::sleep(Duration::from_secs(7200)).await;
+        }),
+    )
+    .await;
+    assert!(
+        still_open.is_err(),
+        "la isla no debía cerrarse: {still_open:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_connection_closes_after_five_idle_minutes_and_activity_resets_the_count() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::SudoWindow(id(2)));
+    let started = tokio::time::Instant::now();
+    let closed = env
+        .run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            // Llamadas que no hacen nada (no es su id): solo cuentan como actividad.
+            for call_id in [1, 2] {
+                tokio::time::sleep(Duration::from_secs(299)).await;
+                peer.send(&call(call_id, CallKind::Reject { approval: 7 }));
+                assert_refused(&peer.recv().await, call_id);
+            }
+            // Y ahora, callada.
+        })
+        .await;
+    assert_eq!(closed, Closed::Idle);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(299 * 2 + 300)
+            && elapsed < Duration::from_secs(299 * 2 + 310),
+        "cerró a los {elapsed:?}"
+    );
+}
+
+/// Antes del primer mensaje también cuenta: ocho conexiones mudas no pueden agotar las plazas.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_never_speaks_is_closed_at_the_limit() {
+    let env = Env::new();
+    let started = tokio::time::Instant::now();
+    // El cliente sigue abierto (`run` lo conserva) pero mudo.
+    let closed = env.run(async |_peer| ()).await;
+    assert_eq!(closed, Closed::Idle);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= IDLE_LIMIT && elapsed < IDLE_LIMIT + Duration::from_secs(10),
+        "cerró a los {elapsed:?}"
+    );
+}
+
+// -- registro de pruebas --
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("candado")).into_owned()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("candado").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+/// Un despachador fijo para todo el binario (misma razón que en `tests/alerts.rs`): sin él, con un
+/// solo despachador vivo, el interés de un `warn!` se guarda en caché con el del primer hilo que lo toca.
+fn pin_dispatchers() {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+}
+
+fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+    pin_dispatchers();
+    let log = Log::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    (log, tracing::subscriber::set_default(sub))
+}

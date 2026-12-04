@@ -12,8 +12,14 @@ pub mod audio;
 mod com;
 pub mod input_guard;
 pub mod media;
+mod pipe;
 pub mod power;
 pub mod window_style;
+
+pub use pipe::{
+    Child, create_pipe_pool, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl, process_creation_time,
+    process_id, same_image, spawn_child,
+};
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
@@ -33,7 +39,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
@@ -620,19 +626,10 @@ fn private_file_sddl(user_sid: &str) -> String {
     format!("D:P(D;;FA;;;{MARKER_SID})(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;;;;OW)")
 }
 
-/// Crea `<dir>\<aleatorio>.tmp` con `CREATE_NEW` y la DACL puesta al crear.
-///
-/// `dir` pasa la misma validación de entrada que `final_path` (`check_input_path`: absoluta, sin
-/// `\\?\`, flujos ni nombres reservados; si no, `InvalidInput`), y quien llama debe pasarla ya resuelta con
-/// `final_path` y protegida para el marcador: `FILE_DELETE_CHILD` en la carpeta permite borrar o
-/// renombrar el `.tmp` aunque el archivo lo deniegue (ADR-67: `(D;OICI;…;;;marcador)` en las
-/// carpetas de Dayana). Hay que soltar el `File` antes de renombrar (lo hará `write_atomic`, W-04).
-pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
-    // Se valida antes de gastar aleatoriedad o abrir el token.
-    check_input_path(dir)?;
-    to_wide(dir.as_os_str())?;
-    let mut bytes = [0u8; 16];
-    let len = to_u32(bytes.len())?;
+/// `N` bytes del generador aleatorio del sistema (`BCryptGenRandom`), para nombres y *nonces*.
+pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    let len = to_u32(N)?;
     // SAFETY: `bytes` tiene `len` bytes escribibles; con `BCRYPT_USE_SYSTEM_PREFERRED_RNG` el
     // algoritmo debe ser nulo.
     let status = unsafe {
@@ -648,6 +645,21 @@ pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
             "BCryptGenRandom falló (NTSTATUS {status:#010x})"
         )));
     }
+    Ok(bytes)
+}
+
+/// Crea `<dir>\<aleatorio>.tmp` con `CREATE_NEW` y la DACL puesta al crear.
+///
+/// `dir` pasa la misma validación de entrada que `final_path` (`check_input_path`: absoluta, sin
+/// `\\?\`, flujos ni nombres reservados; si no, `InvalidInput`), y quien llama debe pasarla ya resuelta con
+/// `final_path` y protegida para el marcador: `FILE_DELETE_CHILD` en la carpeta permite borrar o
+/// renombrar el `.tmp` aunque el archivo lo deniegue (ADR-67: `(D;OICI;…;;;marcador)` en las
+/// carpetas de Dayana). Hay que soltar el `File` antes de renombrar (lo hará `write_atomic`, W-04).
+pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
+    // Se valida antes de gastar aleatoriedad o abrir el token.
+    check_input_path(dir)?;
+    to_wide(dir.as_os_str())?;
+    let bytes = random_bytes::<16>()?;
     let mut name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     name.push_str(".tmp");
     create_private_file_named(dir, &name)
@@ -1216,14 +1228,19 @@ const MAX_SDDL_TEXT: usize = 32_768;
 pub fn file_dacl_sddl(path: &Path) -> io::Result<String> {
     check_input_path(path)?;
     let file = open_read_control(path)?;
+    dacl_sddl(file.as_raw_handle(), SE_FILE_OBJECT)
+}
+
+/// DACL del objeto abierto con `READ_CONTROL` (archivo, tubería…) en SDDL; nunca un texto vacío.
+fn dacl_sddl(handle: HANDLE, kind: SE_OBJECT_TYPE) -> io::Result<String> {
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
-    // no pedidos (dueño, grupo, SACL) son nulos.
+    // SAFETY: `handle` es un handle abierto con `READ_CONTROL` que quien llama mantiene vivo; los
+    // punteros de salida son válidos y los no pedidos (dueño, grupo, SACL) son nulos.
     let rc = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
+            handle,
+            kind,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -1755,34 +1772,39 @@ impl RestrictedChild {
     /// `KILL_ON_JOB_CLOSE` lo mata a él y a su árbol. Se puede llamar varias veces, también tras
     /// terminar: el código de salida no cambia. Un tiempo mayor que unos 49 días se recorta a eso.
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
-        // `INFINITE` (u32::MAX) no se admite nunca: el límite máximo es el anterior.
-        let millis =
-            u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |m| m.min(INFINITE - 1));
-        // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`.
-        let waited = unsafe { WaitForSingleObject(self.process.as_raw_handle(), millis) };
-        if waited == WAIT_FAILED {
-            // Leído justo después de la llamada.
-            return Err(last_error("WaitForSingleObject"));
-        }
-        if waited == WAIT_TIMEOUT {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("el proceso no terminó en {timeout:?}"),
-            ));
-        }
-        if waited != WAIT_OBJECT_0 {
-            return Err(io::Error::other(format!(
-                "WaitForSingleObject devolvió {waited:#x}"
-            )));
-        }
-        let mut code = 0u32;
-        // SAFETY: `process` es un handle abierto con `PROCESS_QUERY_LIMITED_INFORMATION`; `code` es de salida.
-        let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) };
-        if ok == 0 {
-            return Err(last_error("GetExitCodeProcess"));
-        }
-        Ok(code)
+        wait_process(&self.process, timeout)
     }
+}
+
+/// Espera como mucho `timeout` a que el proceso termine y da su código de salida (`RestrictedChild::wait`
+/// y `Child::wait`). El *handle* necesita `SYNCHRONIZE` y `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn wait_process(process: &OwnedHandle, timeout: Duration) -> io::Result<u32> {
+    // `INFINITE` (u32::MAX) no se admite nunca: el límite máximo es el anterior.
+    let millis = u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |m| m.min(INFINITE - 1));
+    // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), millis) };
+    if waited == WAIT_FAILED {
+        // Leído justo después de la llamada.
+        return Err(last_error("WaitForSingleObject"));
+    }
+    if waited == WAIT_TIMEOUT {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("el proceso no terminó en {timeout:?}"),
+        ));
+    }
+    if waited != WAIT_OBJECT_0 {
+        return Err(io::Error::other(format!(
+            "WaitForSingleObject devolvió {waited:#x}"
+        )));
+    }
+    let mut code = 0u32;
+    // SAFETY: `process` es un handle abierto con `PROCESS_QUERY_LIMITED_INFORMATION`; `code` es de salida.
+    let ok = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) };
+    if ok == 0 {
+        return Err(last_error("GetExitCodeProcess"));
+    }
+    Ok(code)
 }
 
 /// Lanza `exe` con la barrera de ADR-67 (token restringido de 7 SID dentro de un *job*), con fallo
@@ -3318,3 +3340,7 @@ mod tests {
         check_file_not_writable_by_others(&file).expect("System32 no es escribible por otros");
     }
 }
+
+// Al final: `dayana-common/tests/win32_token_elevation.rs` toma como producción lo anterior al primer `#[cfg(test)]`.
+#[cfg(test)]
+mod pipe_tests;

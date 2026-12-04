@@ -31,8 +31,10 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_LibraryLoader",
     # CreateJobObjectW, SetInformationJobObject y AssignProcessToJobObject (barrera, W-07s).
     "Win32_System_JobObjects",
-    # GetNamedPipeClientProcessId.
+    # GetNamedPipeClientProcessId y CreatePipe (tubería anónima del nonce, W-05).
     "Win32_System_Pipes",
+    # CompareStringOrdinal (`same_image`, comparar rutas sin distinguir mayúsculas, W-05).
+    "Win32_Globalization",
     # GetSystemPowerStatus y SetSuspendState (batería y suspender, W-10b).
     "Win32_System_Power",
     # LockWorkStation y ExitWindowsEx con sus indicadores EWX_* (bloquear, apagar y reiniciar, W-10b).

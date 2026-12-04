@@ -6,10 +6,9 @@ use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveFolder, DriveId,
     DrivePlan, FolderRef, FsAction, GmailAction, Mail, NoteAction, Reply, SystemAction,
 };
-use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
+use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
 use std::cell::Cell;
-use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,21 +26,8 @@ const MIN_BLANK_RUN: usize = 3;
 /// Línea fija de la aprobación de una nota `about_user` (F2-U18, SEC M2).
 const ABOUT_USER_NOTICE: &str = "Se leerá en todas tus sesiones futuras";
 
-/// Contador en memoria desde 1; en D-Bus, 0 significa «ninguna». Por eso nunca es 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ApprovalId(NonZeroU64);
-
-impl ApprovalId {
-    /// `None` si `n` es 0. Puede ser pública: una id sola no aprueba nada, hace falta un [`Granted`],
-    /// que solo crea [`Approvals::answer`] (G2 de F2, TD A1; el límite de eso, en [`Granted`]).
-    pub fn new(n: u64) -> Option<Self> {
-        NonZeroU64::new(n).map(Self)
-    }
-
-    pub fn get(self) -> u64 {
-        self.0.get()
-    }
-}
+/// Contador en memoria desde 1; vive en `dayana-common` para compartirlo con la tubería de Windows.
+pub use dayana_common::callers::ApprovalId;
 
 /// Quién contestó la aprobación (la misma que se guarda en `actions.approved_by`).
 pub use dayana_common::db::ApprovedBy;
@@ -139,6 +125,24 @@ pub struct ApprovalView {
     /// `false` si la voz no puede contestarla (un correo, CC-11.10): la sesión de voz no la lee y
     /// manda a la isla o a la ventana. Va por D-Bus solo para la pista de voz de la UI (MB-15v).
     pub voice_ok: bool,
+}
+
+/// La vista en el cable; el detalle va entero (nadie lo recorta, G2 de F2-U04) y `expires_at` satura
+/// en `i64::MAX`. Sin aprobación pendiente, el cable lleva `ApprovalWire::default()`.
+impl From<&ApprovalView> for ApprovalWire {
+    fn from(v: &ApprovalView) -> Self {
+        ApprovalWire {
+            id: v.id.get(),
+            kind: v.kind.as_wire().to_owned(),
+            title: v.title.clone(),
+            detail: v.detail.clone(),
+            // Solo falla pasado `i64::MAX` segundos Unix (y `request` ya satura al sumar el plazo):
+            // saturar dice «aún no caduca», que es verdad, y el plazo real lo aplica `Approvals`, no
+            // la isla.
+            expires_at: i64::try_from(v.expires_at).unwrap_or(i64::MAX),
+            voice_ok: v.voice_ok,
+        }
+    }
 }
 
 /// Texto y tipo de una aprobación. Campos privados: solo lo construye [`describe`], así que lo que
@@ -245,6 +249,22 @@ impl Approvals {
         Self::starting_after(ms)
     }
 
+    /// En Windows, los milisegundos de `SystemTime` desde 1970 (W-05, D5): el reloj de pared puede
+    /// saltar atrás con la hora, pero reiniciar el demonio lleva más que cualquier salto normal, y
+    /// la ventana vieja no sobrevive a él (ADR-65: su tubería y su *nonce* mueren con el demonio).
+    #[cfg(windows)]
+    pub fn from_clock() -> Arc<Self> {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok())
+            // Un reloj antes de 1970 o fuera de rango: desde 0 las ids siguen sin repetirse en esta
+            // ejecución (mismo criterio que `boot_ms`).
+            .unwrap_or(0);
+        debug_assert!(ms < 1 << 53, "ms desde 1970 {ms} >= 2^53");
+        Self::starting_after(ms)
+    }
+
     fn starting_after(last: u64) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
@@ -258,8 +278,8 @@ impl Approvals {
 
     /// Una máquina que rechaza toda aprobación al momento y sin publicar nada: lo crítico se deniega
     /// siempre, sin canal para preguntar. El texto que recibe el modelo dice que el usuario la rechazó.
-    // shortcut: en Windows no hay canal de aprobación hasta W-05 (ventana) y W-06b (tubería); quitarlo
-    // cuando llegue, y el texto al modelo deja de mentir sobre quién rechazó.
+    // shortcut: solo el modo `--text` de Windows (sin nadie a quien preguntar); el modo `--pipe` usa
+    // `from_clock`. Quitarlo si `--text` se retira, y mientras, el texto al modelo miente sobre quién rechazó.
     pub fn rejecting() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
