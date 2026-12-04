@@ -19,6 +19,7 @@ const XML = `<node>
     <property name="Alerts" type="a(tss)" access="read"/>
     <property name="Meet" type="(sxu)" access="read"/>
     <property name="IslandPosition" type="s" access="read"/>
+    <property name="Accent" type="s" access="read"/>
     <method name="SetMuted">
       <arg name="muted" type="b" direction="in"/>
     </method>
@@ -129,6 +130,7 @@ export class Daemon {
                 alerts: this._prop('Alerts', 'a(tss)'),
                 meet: this._prop('Meet', '(sxu)'),
                 islandPosition: this._prop('IslandPosition', 's'),
+                accent: this._prop('Accent', 's'),
             });
         } catch (e) {
             console.warn(`Dayana: fallo al dibujar el estado: ${e.message}`);

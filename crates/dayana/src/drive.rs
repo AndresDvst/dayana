@@ -25,7 +25,7 @@ use crate::policy::Authorized;
 use crate::tools::fs::{
     NewDownload, PrepareError, check_download_off, create_download_off, read_upload,
 };
-use crate::tools::media::clean_field;
+use crate::tools::validate::clean_field;
 use crate::tools::{
     Action, CANCELLED, DriveAction, DriveFolder, DriveId, DrivePlan, Halted, blocking, done,
 };

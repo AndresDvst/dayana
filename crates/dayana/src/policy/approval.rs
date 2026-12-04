@@ -187,6 +187,7 @@ pub enum DescribeError {
 /// Milisegundos de `now` (una lectura de `CLOCK_BOOTTIME`): de donde parten las ids de
 /// [`Approvals::from_clock`].
 #[must_use]
+#[cfg(target_os = "linux")]
 pub fn boot_ms(now: rustix::time::Timespec) -> u64 {
     let ms = now
         .tv_sec
@@ -234,6 +235,7 @@ impl Approvals {
     /// R-42, R-38): tras un re-exec de `ReloadConfig`, una ventana vieja no puede contestar con su
     /// id una aprobación nueva. Ese reloj no salta hacia atrás con NTP ni con la hora, y entre
     /// reinicios del sistema no importa: ninguna ventana vieja sobrevive.
+    #[cfg(target_os = "linux")]
     pub fn from_clock() -> Arc<Self> {
         let ms = boot_ms(rustix::time::clock_gettime(rustix::time::ClockId::Boottime));
         // Las ids viajan a GJS como `Number`: por encima de 2^53 perderían precisión.

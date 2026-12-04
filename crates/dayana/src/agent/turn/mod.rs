@@ -35,6 +35,7 @@ pub(crate) use steps::cancelled_result;
 #[cfg(test)]
 mod ar04_probe;
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod attach_tests;
 #[cfg(test)]
 #[path = "resume_tests.rs"]

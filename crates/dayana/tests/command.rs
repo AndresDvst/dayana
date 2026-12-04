@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F2-U06b: `run_command` por el ejecutor. Sin red. Con `FakeRunner` se mira qué argv, entorno y plazo
 //! se piden; con `RealRunner` solo se lanzan programas inocuos de lectura, dentro de un `TempDir`.

@@ -1,0 +1,11 @@
+# Los 9 nombres de accent-color de GNOME y su color en libadwaita (W-P5, RF-06.9): GNOME_ACCENTS de model.js y adw::AccentColor::to_rgba en la ventana.
+# Comentarios: las líneas que empiezan por "# ". Columnas, separadas por tabulador: <nombre> <#RRGGBB>.
+blue	#3584E4
+teal	#2190A4
+green	#3A944A
+yellow	#C88800
+orange	#ED5B00
+red	#E62D42
+pink	#D56199
+purple	#9141AC
+slate	#6F8396

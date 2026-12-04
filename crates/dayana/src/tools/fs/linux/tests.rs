@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use super::*;
-use super::{guard::*, prepare::*, read::*, trash::*, write::*};
+use super::{guard::*, read::*, trash::*, write::*};
 use crate::exec::{CmdOutput, CmdSpec, CommandRunner};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
 use crate::policy::authorize;

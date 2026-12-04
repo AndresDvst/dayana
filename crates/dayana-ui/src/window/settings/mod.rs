@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use dayana_common::accent::Accent;
 use dayana_common::config::{
     AlertsConfig, AppsOff, Config, ConfigError, ProviderConfig, ProviderKind, VoiceConfig,
 };
@@ -63,6 +64,8 @@ struct ReadConfig {
     sections: Option<(AlertsConfig, AppsOff)>,
     /// `Top` si el archivo no se pudo leer, como los demás campos.
     island_position: IslandPosition,
+    /// El acento por defecto si el archivo no se pudo leer.
+    accent: Accent,
     note: String,
 }
 
@@ -86,6 +89,8 @@ pub struct Settings {
     stt: adw::ComboRow,
     /// «Posición de la isla», en Avisos (W-P8).
     island: adw::ComboRow,
+    /// «Color de acento», junto a la posición de la isla (W-P5).
+    accent: adw::ComboRow,
     stt_note: gtk::Label,
     piper: voice::Piper,
     message: gtk::Label,
@@ -117,7 +122,7 @@ impl Settings {
             .build();
         let (voice_group, stt, stt_note, piper) = voice::widgets();
         let (repos_group, add_repo) = alerts::widgets();
-        let (island_group, island) = alerts::island_widgets();
+        let (island_group, island, accent) = alerts::island_widgets();
         // Junto a los botones (AR-10d): ocupa lo que sobra a su izquierda.
         let message = text("", &["caption"]);
         message.set_wrap(true);
@@ -185,6 +190,7 @@ impl Settings {
             sections_read: Cell::new(true),
             stt,
             island,
+            accent,
             stt_note,
             piper,
             message,
@@ -271,6 +277,7 @@ impl Settings {
             voice,
             sections,
             island_position,
+            accent,
             note,
         } = self.read_config();
         self.set_sections(sections);
@@ -282,6 +289,9 @@ impl Settings {
         }
         self.set_stt(voice.stt);
         self.set_island_position(island_position);
+        // Antes de `set_accent`: sin elección en la fila, `accent_choice` lee `loaded`.
+        self.loaded.borrow_mut().accent = accent;
+        self.set_accent(accent);
         let voice_note = self.set_voice(&voice);
         let original_threshold = voice.wake_threshold();
         *self.voice.borrow_mut() = voice;
@@ -290,6 +300,8 @@ impl Settings {
         let mut loaded = self.snapshot();
         // Un umbral llevado a su rango cuenta como cambio: hay algo por guardar (PT M-2).
         loaded.wake_threshold = original_threshold;
+        // Un acento que la lista no tiene deja la fila sin elección: lo cargado es el del archivo.
+        loaded.accent = accent;
         *self.loaded.borrow_mut() = loaded;
         self.load_keys();
         // El motivo de un `secrets.toml` ilegible también aquí, no solo en la pestaña Voz.
@@ -309,6 +321,7 @@ impl Settings {
             voice: VoiceConfig::default(),
             sections,
             island_position: IslandPosition::default(),
+            accent: Accent::default(),
             note,
         };
         let Some(paths) = &self.paths else {
@@ -321,6 +334,7 @@ impl Settings {
                 voice: config.voice().clone(),
                 sections: Some((config.alerts().clone(), config.apps_off())),
                 island_position: config.island_position(),
+                accent: config.accent(),
                 note: String::new(),
             },
             Err(ConfigError::Io { source, .. })
@@ -334,8 +348,8 @@ impl Settings {
                 None,
                 format!(
                     "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página \
-                     y las apps quedarán apagadas salvo las que enciendas en Apps (la posición de la isla se \
-                     conserva si no la cambias); el archivo de ahora se copia antes a config.toml.ilegible.",
+                     y las apps quedarán apagadas salvo las que enciendas en Apps (la posición de la isla y el acento se \
+                     conservan si no los cambias); el archivo de ahora se copia antes a config.toml.ilegible.",
                     one_line(&strip_unsafe(&e.to_string()))
                 ),
             ),
@@ -357,6 +371,7 @@ impl Settings {
             noise_w,
             wake_threshold: self.threshold_shown(),
             island_position: self.island_position_choice(),
+            accent: self.accent_choice(),
         }
     }
 

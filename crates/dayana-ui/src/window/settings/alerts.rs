@@ -4,10 +4,12 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
+use dayana_common::accent::Accent;
 use dayana_common::config::{AlertsConfig, AppsOff};
 use dayana_common::island::IslandPosition;
 use dayana_ui::{
-    AlertSwitches, ISLAND_POSITIONS, can_add_repo, island_position_at, island_position_index,
+    ACCENTS, AlertSwitches, ISLAND_POSITIONS, accent_choice, accent_index, can_add_repo,
+    island_position_at, island_position_index,
 };
 
 use super::{Settings, entry, icon_button, text};
@@ -121,6 +123,7 @@ impl Settings {
             self.set_sections(read.sections);
             // Lo que haya en el archivo ahora, para que `loaded` no quede en `Top` si decía otra.
             self.set_island_position(read.island_position);
+            self.set_accent(read.accent);
             return None;
         }
         self.sections_read.set(false);
@@ -192,16 +195,23 @@ impl Settings {
     }
 }
 
-/// El grupo «Isla» de Avisos con el selector de su borde (W-P8, RF-06.12).
-pub(super) fn island_widgets() -> (adw::PreferencesGroup, adw::ComboRow) {
+/// El grupo «Apariencia» de Avisos: el borde de la isla (W-P8, RF-06.12) y el color de acento (W-P5, RF-06.9).
+pub(super) fn island_widgets() -> (adw::PreferencesGroup, adw::ComboRow, adw::ComboRow) {
     let row = super::combo(
         "Posición de la isla",
         &ISLAND_POSITIONS.map(|(_, l)| l),
         island_position_index(IslandPosition::default()),
     );
-    let group = adw::PreferencesGroup::builder().title("Isla").build();
+    let accent = super::combo(
+        "Color de acento",
+        &ACCENTS.map(|(_, l)| l),
+        accent_index(Accent::default()).unwrap_or(gtk::INVALID_LIST_POSITION),
+    );
+    accent.set_subtitle("Con Contraste alto se usan los colores del sistema");
+    let group = adw::PreferencesGroup::builder().title("Apariencia").build();
     group.add(&row);
-    (group, row)
+    group.add(&accent);
+    (group, row, accent)
 }
 
 impl Settings {
@@ -216,5 +226,17 @@ impl Settings {
 
     pub(super) fn set_island_position(&self, position: IslandPosition) {
         self.island.set_selected(island_position_index(position));
+    }
+
+    /// El acento elegido; si la fila no tiene elección (un `#RRGGBB` del archivo que la lista no
+    /// trae), el ya cargado: no se escribe nada que nadie eligió.
+    // shortcut: un #RRGGBB escrito a mano no tiene fila; si se pide, una fila «Personalizado».
+    pub(super) fn accent_choice(&self) -> Accent {
+        accent_choice(self.accent.selected(), self.loaded.borrow().accent)
+    }
+
+    pub(super) fn set_accent(&self, accent: Accent) {
+        self.accent
+            .set_selected(accent_index(accent).unwrap_or(gtk::INVALID_LIST_POSITION));
     }
 }

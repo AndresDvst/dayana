@@ -108,7 +108,7 @@ impl AlertStore {
     }
 
     /// Un almacén que llama a `hook` en el instante de guardar cada aviso.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_push_hook(hook: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             rows: watch::Sender::new(Vec::new()),
@@ -340,7 +340,9 @@ pub fn provider_alerts(before: &[SlotStatus], after: &[SlotStatus]) -> Vec<Strin
 
 mod calendar;
 mod pipelines;
+#[cfg(target_os = "linux")]
 mod tick;
+#[cfg(target_os = "linux")]
 mod unread;
 
 #[cfg(target_os = "linux")]
@@ -355,5 +357,7 @@ pub use pipelines::{
     PipelineMonitor, PipelineWatch, Run, RunState, minimal_env, parse_runs, pipeline_branch,
     send_pipeline_tick,
 };
+#[cfg(target_os = "linux")]
 pub use tick::{DiskSample, DiskWatch, disk_percent, from_statvfs, remind_due, run_tick};
+#[cfg(target_os = "linux")]
 pub use unread::{restore_unread, save_unread_for_reexec, take_unread, unread_file};

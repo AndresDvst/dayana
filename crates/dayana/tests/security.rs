@@ -1,10 +1,11 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! Pruebas de seguridad de RF-05 (CC-03.3) con `Action` reales. Sin red. La tabla usa rutas que no
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
 mod common;
-use common::policy_env::env_at;
+use common::policy_env::{env_at, quoted};
 
 use common::approve;
 use common::fake_runner::FakeRunner;
@@ -1166,7 +1167,7 @@ fn con_xdg_fuera_de_la_carpeta_personal_secrets_toml_no_se_toca_nunca() {
         assert_eq!(classify(&read(paths.config_file.clone()), &env), PROTECTED);
         assert_eq!(classify(&read(paths.db_file.clone()), &env), PROTECTED);
         assert_eq!(classify(&search(xdg.path().to_path_buf()), &env), PROTECTED);
-        let cat = run(&format!("cat {}", secrets.display()));
+        let cat = run(&format!("cat {}", quoted(&secrets)));
         assert!(matches!(classify(&cat, &env), Risk::Deny(_)), "{tainted}");
     }
     let r = authorize(
@@ -1175,6 +1176,54 @@ fn con_xdg_fuera_de_la_carpeta_personal_secrets_toml_no_se_toca_nunca() {
         approved(ApprovedBy::Window),
     );
     assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+}
+
+/// Una ruta con espacios, entrecomillada, no evade la lista negra: `shlex` la deja entera y el
+/// comando se niega igual que sin espacios (comillas simples y dobles).
+#[test]
+fn una_ruta_entrecomillada_con_espacios_no_evade_la_proteccion_de_secrets_toml() {
+    let h = home();
+    let xdg = TempDir::new().expect("TempDir");
+    // El espacio es a propósito: no depende del `TMPDIR` de quien lance la prueba.
+    let (config, data) = (
+        xdg.path().join("mi carpeta/cfg"),
+        xdg.path().join("mi carpeta/data"),
+    );
+    let paths = Paths::resolve(
+        &h.env.home,
+        Some(config.as_os_str()),
+        Some(data.as_os_str()),
+    );
+    let env = PolicyEnv {
+        config_dir: paths.config_dir.clone(),
+        data_dir: paths.data_dir.clone(),
+        ..h.env.clone()
+    };
+    let secrets = paths.secrets_file.to_string_lossy().into_owned();
+    assert!(secrets.contains(' '), "{secrets}");
+    for cmd in [
+        format!("cat '{secrets}'"),
+        format!("cat \"{secrets}\""),
+        format!("cat {}", quoted(&paths.secrets_file)),
+    ] {
+        for tainted in [false, true] {
+            let env = PolicyEnv {
+                tainted,
+                ..env.clone()
+            };
+            assert!(
+                matches!(classify(&run(&cmd), &env), Risk::Deny(_)),
+                "{cmd} (tainted: {tainted})"
+            );
+        }
+    }
+    // Control: un archivo libre en la misma carpeta con espacio no se niega; el `Deny` viene de
+    // `secrets.toml` y no de que la ruta tenga espacios.
+    let otro = xdg.path().join("mi carpeta/otro.txt");
+    std::fs::create_dir_all(otro.parent().expect("padre")).expect("carpeta");
+    std::fs::write(&otro, "x").expect("archivo");
+    let libre = run(&format!("cat {}", quoted(&otro)));
+    assert_eq!(classify(&libre, &env), Risk::Allow);
 }
 
 /// SEC M2: historiales, tokens y conversaciones de Claude Code piden confirmación para leerse; lo
@@ -2598,12 +2647,12 @@ fn un_programa_dado_por_ruta_que_existe_pide_aprobacion() {
     );
     let risk = |cmd: &str| classify_command_in(cmd, &e, &[]);
     let unv = Risk::Confirm(Reason::UnverifiedCommand);
-    assert_eq!(risk(&format!("{} x", tool.display())), unv);
+    assert_eq!(risk(&format!("{} x", quoted(&tool))), unv);
     assert_eq!(risk("./mi-herramienta x"), unv); // relativa al directorio de trabajo, que es `home`
     // El peor entre `UnverifiedCommand` y la fila del `basename`.
     let rm = home.path().join("rm");
     assert_eq!(
-        risk(&format!("{} x", rm.display())),
+        risk(&format!("{} x", quoted(&rm))),
         Risk::Confirm(Reason::Delete)
     );
 }
@@ -4016,10 +4065,13 @@ fn rutas_a_traves_de_proc_root_se_niegan() {
     h.file(".config/dayana/secrets.toml");
     h.file("Documentos/x");
     let via = |rel: &str| format!("/proc/self/root{}", h.h(rel).display());
+    // Entrecomilladas para los comandos: `TMPDIR` puede llevar espacios.
+    let qvia = |rel: &str| quoted(via(rel));
+    let qh = |rel: &str| quoted(h.h(rel));
     for c in [
-        format!("cat {}", via(".config/gcloud/x")),
-        format!("cat {}", via(".config/dayana/secrets.toml")),
-        format!("ls {}", via(".config/gcloud")),
+        format!("cat {}", qvia(".config/gcloud/x")),
+        format!("cat {}", qvia(".config/dayana/secrets.toml")),
+        format!("ls {}", qvia(".config/gcloud")),
     ] {
         assert!(is_deny(h.risk(&run(&c))), "{c}");
     }
@@ -4028,26 +4080,25 @@ fn rutas_a_traves_de_proc_root_se_niegan() {
     });
     assert!(is_deny(h.risk(&new)));
     // Control: la misma ruta sin pasar por /proc sigue libre.
-    let libre = format!("cat {}", h.h("Documentos/x").display());
+    let libre = format!("cat {}", qh("Documentos/x"));
     assert_eq!(h.risk(&run(&libre)), Risk::Allow);
     // Escribir, copiar y mover, también lo libre; cada uno, con su control sin /proc.
-    let directo = |rel: &str| h.h(rel).display().to_string();
     for (negado, control) in [
         (
-            format!("cp {} /tmp/y", via(".config/gcloud/x")),
-            format!("cp {} /tmp/y", directo("Documentos/x")),
+            format!("cp {} /tmp/y", qvia(".config/gcloud/x")),
+            format!("cp {} /tmp/y", qh("Documentos/x")),
         ),
         (
-            format!("mv {} {}", via("Documentos/x"), via("z")),
-            format!("mv {} {}", directo("Documentos/x"), directo("z")),
+            format!("mv {} {}", qvia("Documentos/x"), qvia("z")),
+            format!("mv {} {}", qh("Documentos/x"), qh("z")),
         ),
         (
-            format!("sed -i s/a/b/ {}", via("Documentos/x")),
-            format!("sed -i s/a/b/ {}", directo("Documentos/x")),
+            format!("sed -i s/a/b/ {}", qvia("Documentos/x")),
+            format!("sed -i s/a/b/ {}", qh("Documentos/x")),
         ),
         (
-            format!("git -C {} status", via("Documentos")),
-            format!("git -C {} status", directo("Documentos")),
+            format!("git -C {} status", qvia("Documentos")),
+            format!("git -C {} status", qh("Documentos")),
         ),
     ] {
         assert!(is_deny(h.risk(&run(&negado))), "{negado}");

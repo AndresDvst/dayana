@@ -1,9 +1,7 @@
 //! Base de datos SQLite de Dayana: sesiones, turnos (solo añadir), notas y registro de acciones.
 //! Esquema en `schema.sql` (docs/arquitectura.md §9). Versionado con `PRAGMA user_version`.
 
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -50,6 +48,8 @@ impl Db {
         prepare_file(path)?;
         // Sin CREATE: el archivo ya lo creó `prepare_file` con modo 600. `NOFOLLOW`: un enlace
         // puesto tras la comprobación no se sigue.
+        // shortcut: en Windows el VFS de SQLite no aplica NOFOLLOW; allí defienden `check_private_file`
+        // (`symlink_metadata`) y la DACL de la carpeta, que se comprueba en G3-E1.
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -104,7 +104,8 @@ impl Db {
         }
         check_private_file(path)?;
         // Sin `SQLITE_OPEN_CREATE`: si el archivo desaparece entre medias, falla en vez de crearlo.
-        // `NOFOLLOW`: un enlace puesto tras la comprobación tampoco se sigue.
+        // `NOFOLLOW`: un enlace puesto tras la comprobación tampoco se sigue. En Windows el VFS de
+        // SQLite no lo aplica: ahí defienden `check_private_file` y la DACL de la carpeta (G3-E1).
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -192,12 +193,14 @@ fn notes_only(ctx: AuthContext<'_>) -> Authorization {
 
 /// Crea el archivo vacío con modo 600 si no existe: guarda conversaciones y notas, y SQLite
 /// copia ese modo a `-wal` y `-shm`. Si ya existe, exige lo mismo que a `secrets.toml`.
+#[cfg(unix)]
 fn prepare_file(path: &Path) -> Result<(), DbError> {
+    use std::os::unix::fs::OpenOptionsExt;
     let io = |source| DbError::Io {
         path: path.to_path_buf(),
         source,
     };
-    match OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -209,23 +212,67 @@ fn prepare_file(path: &Path) -> Result<(), DbError> {
     }
 }
 
+/// Como la de Unix, pero el archivo nace con la DACL privada (ADR-67); la carpeta ya lleva la ACE
+/// del marcador. El `File` se suelta antes de volver: SQLite lo abre sin compartirlo con nadie más.
+/// `-wal` y `-shm` heredan la DACL de la carpeta de datos, que se protege en W-04b/W-04c (ADR-67).
+#[cfg(windows)]
+fn prepare_file(path: &Path) -> Result<(), DbError> {
+    prepare_file_with(path, dayana_win32::create_private_file_named)
+}
+
+/// [`prepare_file`] con el creador dado (las pruebas pasan dobles, porque Wine no reproduce lo que
+/// hace `CreateFile` sobre una carpeta en Windows real).
+#[cfg(windows)]
+fn prepare_file_with(
+    path: &Path,
+    create: impl FnOnce(&Path, &str) -> std::io::Result<(std::fs::File, std::path::PathBuf)>,
+) -> Result<(), DbError> {
+    let io = |source| DbError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let (Some(dir), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(std::ffi::OsStr::to_str),
+    ) else {
+        return Err(io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "la ruta no tiene carpeta o el nombre no es UTF-8",
+        )));
+    };
+    // `CreateFile` sobre una carpeta da acceso denegado (sin BACKUP_SEMANTICS): el tipo se mira antes
+    // de abrir, con el mismo motivo que en `open_existing`. Si no existe, se crea como siempre.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return check_private_file(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    match create(dir, name) {
+        Ok((file, _)) => {
+            drop(file);
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => check_private_file(path),
+        Err(e) => Err(io(e)),
+    }
+}
+
 /// Un archivo normal, sin enlace y sin acceso de grupo ni de otros (lo mismo que `secrets.toml`).
-/// Si no existe, `Io` con `NotFound`.
+/// Si no existe, `Io` con `NotFound`. En Windows no se lee la ACL (D-95, W-04c).
 fn check_private_file(path: &Path) -> Result<(), DbError> {
     let meta = std::fs::symlink_metadata(path).map_err(|source| DbError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let kind = meta.file_type();
-    let mode = meta.permissions().mode() & 0o7777;
     let reason = if kind.is_symlink() {
         "es un enlace simbólico".to_owned()
     } else if kind.is_dir() {
         "es un directorio".to_owned()
     } else if !kind.is_file() {
         "no es un archivo normal".to_owned()
-    } else if mode & 0o077 != 0 {
-        format!("modo {mode:o}")
+    } else if let Some(reason) = group_or_other_access(&meta) {
+        reason
     } else {
         return Ok(());
     };
@@ -233,6 +280,18 @@ fn check_private_file(path: &Path) -> Result<(), DbError> {
         path: path.to_path_buf(),
         reason,
     })
+}
+
+#[cfg(unix)]
+fn group_or_other_access(meta: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o7777;
+    (mode & 0o077 != 0).then(|| format!("modo {mode:o}"))
+}
+
+#[cfg(not(unix))]
+fn group_or_other_access(_meta: &std::fs::Metadata) -> Option<String> {
+    None
 }
 
 /// Ajustes de cada conexión, de `open` y de `open_existing`: modo defensivo, `busy_timeout` de
@@ -264,5 +323,10 @@ fn user_version(conn: &Connection) -> Result<i64, DbError> {
     }
 }
 
+// `tests` corre en todas partes (lo de modos y enlaces va con `cfg(unix)` dentro); `tests_windows`, solo en Windows.
+// clippy solo reconoce `cfg(test)` a secas para `allow-*-in-tests`.
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_windows;

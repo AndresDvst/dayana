@@ -8,7 +8,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
-import {animationPlan, blinkDelayMs, characterActorName, moodFor, moodPlan, poseColor, poseFor, tintKey, tintSvg} from './model.js';
+import {animationPlan, blinkDelayMs, characterActorName, glowStyle, moodFor, moodPlan, poseColor, poseFor, tintKey, tintSvg} from './model.js';
 
 const LAYERS = Object.keys(poseFor(null).layers);
 // Centro de cada parte en el lienzo de 100×100, para escalar o girar sobre sí misma.
@@ -28,6 +28,8 @@ export class Character {
         this._size = size;
         this._pose = poseFor(null);
         this._mood = null;
+        // W-P5: #RRGGBB del acento o null (el violeta de serie).
+        this._accent = null;
         this._blinkId = 0;
         this._moodId = 0;
         // Texto de cada simbólico: string, null si no se pudo leer, o ausente (pendiente o sin pedir).
@@ -76,6 +78,17 @@ export class Character {
         this._pose = pose;
         this._mood = null;
         this._apply();
+    }
+
+    // El acento de la isla (accentToApply). La caché `tintKey` incluye el color; se vacía para que no crezca
+    // con cada color. Una emoción en curso no se corta: el `_apply` de su temporizador recoge el acento nuevo.
+    setAccent(hex) {
+        if (hex === this._accent)
+            return;
+        this._accent = hex;
+        this._tinted.clear();
+        if (this._mood === null)
+            this._apply(false);
     }
 
     // 18 px en la píldora y 32 px con la isla desplegada (ADR-46): el mismo personaje, sin otro vivo a
@@ -135,7 +148,7 @@ export class Character {
         if (plan.blink)
             this._armBlink();
         if (plan.glow)
-            this.actor.add_style_class_name('dayana-char-glow');
+            this._setGlow(true);
     }
 
     // Para todo y deja cada capa en su sitio. Si remove_all_transitions() dispara algún onComplete, la
@@ -148,13 +161,24 @@ export class Character {
         if (this._moodId)
             GLib.Source.remove(this._moodId);
         this._moodId = 0;
-        this.actor.remove_style_class_name('dayana-char-glow');
+        this._setGlow(false);
         for (const a of [this.actor, ...Object.values(this._actors)]) {
             a.remove_all_transitions();
             a.set_scale(1, 1);
             a.set_translation(0, 0, 0);
             a.rotation_angle_z = 0;
             a.opacity = 255;
+        }
+    }
+
+    // El halo: la clase pone el violeta de serie y, con acento, el estilo en línea lo cambia (el actor no usa otro).
+    _setGlow(on) {
+        if (on) {
+            this.actor.add_style_class_name('dayana-char-glow');
+            this.actor.set_style(glowStyle(this._accent));
+        } else {
+            this.actor.remove_style_class_name('dayana-char-glow');
+            this.actor.set_style(null);
         }
     }
 
@@ -182,7 +206,7 @@ export class Character {
             }
             return this._fileIcons.get(file);
         }
-        const color = poseColor(this._pose.pose, layer);
+        const color = poseColor(this._pose.pose, layer, this._accent);
         const key = tintKey(file, color);
         if (this._tinted.has(key))
             return this._tinted.get(key);

@@ -34,6 +34,7 @@
 use std::fmt::{Debug, Display};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -42,17 +43,20 @@ use dayana_common::config::{
     read_small_file, render, save_config,
 };
 use dayana_common::dbus_api::DayanaProxy;
-use dayana_common::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
+#[cfg(unix)]
+use dayana_common::fsutil::copy_atomic;
+use dayana_common::fsutil::{FileAccess, Written, write_atomic};
 use dayana_common::secrets::{
-    ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, remove_google,
-    save_google_since, save_key,
+    ApiKey, GoogleCreds, Secrets, is_valid_key, remove_google, save_google_since, save_key,
 };
+use dayana_common::secrets::{SaveKeyError, SecretsError};
 use tempfile::TempDir;
 
 fn dir() -> TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
 }
@@ -106,6 +110,7 @@ fn voice(stt: &str, whisper: &str, piper: &str) -> VoiceConfig {
 
 // ---------------------------------------------------------------- write_atomic
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_new_file_is_600() {
     let d = dir();
@@ -116,6 +121,7 @@ fn write_atomic_new_file_is_600() {
     assert_eq!(names(d.path()), ["a.toml"], "sin temporal");
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_normal_is_644() {
     let d = dir();
@@ -124,6 +130,7 @@ fn write_atomic_normal_is_644() {
     assert_eq!(mode(&p), 0o644);
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_private_and_normal_fix_the_mode_when_replacing() {
     // El modo del archivo de antes no se hereda: lo manda el acceso pedido, en los dos sentidos.
@@ -138,6 +145,7 @@ fn write_atomic_private_and_normal_fix_the_mode_when_replacing() {
     assert_eq!(fs::read(&p).expect("leer"), b"y");
 }
 
+#[cfg(unix)]
 #[test]
 fn copy_atomic_copies_with_the_requested_access() {
     let d = dir();
@@ -155,6 +163,7 @@ fn copy_atomic_copies_with_the_requested_access() {
     assert_eq!(names(d.path()).len(), 3, "sin temporales");
 }
 
+#[cfg(unix)]
 #[test]
 fn copy_atomic_private_fixes_the_mode_of_an_existing_destination() {
     let d = dir();
@@ -175,10 +184,12 @@ fn write_atomic_replaces_content() {
     fs::write(&p, "viejo").expect("previo");
     write_atomic(&p, b"nuevo", FileAccess::Private, |_| Ok(())).expect("escribe");
     assert_eq!(fs::read(&p).expect("leer"), b"nuevo");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     assert_eq!(names(d.path()), ["a.toml"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_refuses_a_symlink_and_leaves_the_target_intact() {
     let d = dir();
@@ -202,6 +213,7 @@ fn write_atomic_refuses_a_directory() {
     assert_eq!(names(d.path()), ["carpeta"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_in_a_read_only_directory_fails_and_keeps_the_original() {
     let d = dir();
@@ -446,7 +458,9 @@ fn save_config_valid_keeps_a_bak_with_the_previous_bytes() {
 
     let bak = d.path().join("config.toml.bak");
     assert_eq!(fs::read_to_string(&bak).expect("bak"), PREVIO);
+    #[cfg(unix)]
     assert_eq!(mode(&bak), 0o600);
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let back = Config::load(&p).expect("se lee igual");
     assert_eq!(back.providers(), providers.as_slice());
@@ -465,6 +479,7 @@ fn save_config_without_previous_file_makes_no_bak() {
     )
     .expect("guarda");
     assert_eq!(names(d.path()), ["config.toml"]);
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
 }
 
@@ -529,8 +544,7 @@ fn secrets_render_follows_provider_order_and_round_trips() {
         last = pos;
     }
     let d = dir();
-    let p = d.path().join("secrets.toml");
-    write_atomic(&p, text.as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
+    let p = secrets_file(&d, &text, 0o600);
     let back = Secrets::load(&p).expect("carga");
     for kind in ProviderKind::ALL {
         assert_eq!(
@@ -542,11 +556,37 @@ fn secrets_render_follows_provider_order_and_round_trips() {
 
 // ---------------------------------------------------------------- save_key
 
+/// Deja `secrets.toml` como lo dejaría Dayana: en claro con ese modo en Unix; en Windows no hay modo y
+/// el contenido va sellado con DPAPI (ADR-67).
 fn secrets_file(d: &TempDir, contenido: &str, modo: u32) -> PathBuf {
     let p = d.path().join("secrets.toml");
-    fs::write(&p, contenido).expect("previo");
-    fs::set_permissions(&p, fs::Permissions::from_mode(modo)).expect("chmod");
+    #[cfg(unix)]
+    {
+        fs::write(&p, contenido).expect("previo");
+        fs::set_permissions(&p, fs::Permissions::from_mode(modo)).expect("chmod");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            modo, 0o600,
+            "en Windows no hay modos: una prueba con otro modo es solo de Unix"
+        );
+        fs::write(
+            &p,
+            dayana_win32::dpapi_protect(contenido.as_bytes()).expect("sellar"),
+        )
+        .expect("previo");
+    }
     p
+}
+
+/// El contenido del archivo de secretos ya sin sellar (en Unix es el propio archivo).
+fn read_plain(p: &Path) -> String {
+    #[cfg(unix)]
+    return fs::read_to_string(p).expect("leer");
+    #[cfg(windows)]
+    String::from_utf8(dayana_win32::dpapi_unprotect(&fs::read(p).expect("leer")).expect("desellar"))
+        .expect("utf-8")
 }
 
 #[test]
@@ -554,6 +594,7 @@ fn save_key_creates_the_file_in_600_when_missing() {
     let d = dir();
     let p = d.path().join("secrets.toml");
     save_key(&p, ProviderKind::Nvidia, "nv-123").expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -582,6 +623,7 @@ fn save_key_keeps_other_entries_even_if_not_in_providers() {
         s.get(ProviderKind::Nvidia).map(ApiKey::expose),
         Some("nv-123")
     );
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
 }
 
@@ -621,10 +663,7 @@ fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
             "{malo:?} filtrado: {}",
             shown(&e)
         );
-        assert_eq!(
-            fs::read_to_string(&p).expect("leer"),
-            "groq = \"previa-1\"\n"
-        );
+        assert_eq!(read_plain(&p), "groq = \"previa-1\"\n");
         assert_eq!(names(d.path()), ["secrets.toml"]);
 
         let d = dir();
@@ -634,6 +673,7 @@ fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_refuses_an_insecure_or_invalid_file_and_leaves_it_byte_identical() {
     let valida = "SECRETO_OK-1";
@@ -677,6 +717,7 @@ fn save_key_refuses_an_insecure_or_invalid_file_and_leaves_it_byte_identical() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_refuses_a_directory_and_a_symlink() {
     let d = dir();
@@ -699,6 +740,7 @@ fn save_key_refuses_a_directory_and_a_symlink() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_result_is_always_600() {
     let d = dir();
@@ -731,6 +773,7 @@ fn write_atomic_reports_the_directory_sync_when_it_works() {
     assert!(w.dir_synced, "en un TempDir la carpeta se sincroniza");
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     let tmp_name = format!(".a.toml.{}.tmp", std::process::id());
@@ -759,6 +802,7 @@ fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     assert!(!p.exists());
 }
 
+#[cfg(unix)]
 /// Escribe con los dos accesos y exige el modo exacto, sea cual sea la `umask` del proceso.
 fn assert_exact_modes() {
     let d = dir();
@@ -772,6 +816,7 @@ fn assert_exact_modes() {
     assert_eq!(mode(&normal), 0o644, "la umask no recorta Normal");
 }
 
+#[cfg(unix)]
 /// Con `umask 0277` el `open` deja 0o400 en los dos (quita el bit de escritura del dueño), así
 /// que solo el `fchmod` posterior da 0o600 y 0o644. Con la `umask` de siempre (022), 0o644 saldría
 /// solo y la prueba no vería si falta el `fchmod`. Como no hay `libc` ni `unsafe`, la `umask` se
@@ -806,6 +851,7 @@ fn write_atomic_sets_the_exact_mode_even_past_the_umask() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_says_when_the_temp_file_could_not_be_removed() {
     let d = dir();
@@ -850,6 +896,7 @@ fn a_missing_config_directory_is_a_clear_error_and_is_not_created() {
     assert!(!missing.exists(), "no se crea la carpeta");
 }
 
+#[cfg(unix)]
 #[test]
 fn save_config_through_a_symlink_fails_without_touching_the_victim_or_making_a_bak() {
     let d = dir();
@@ -1000,8 +1047,7 @@ fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
     // Orden: proveedores primero y luego gcal_client_id, gcal_secret, gcal_refresh.
     assert_eq!(s.render(), format!("groq = \"gsk_fake-1\"\n{GCAL}"));
     // Ida y vuelta por el disco.
-    let out = d.path().join("otra.toml");
-    write_atomic(&out, s.render().as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
+    let out = secrets_file(&d, &s.render(), 0o600);
     let back = Secrets::load(&out).expect("recarga");
     assert_eq!(back.google(), s.google());
     assert_eq!(back.render(), s.render());
@@ -1043,10 +1089,7 @@ fn an_incomplete_gcal_trio_is_not_lost_when_another_key_is_saved() {
         "el filtro del registro también la conoce"
     );
     save_key(&p, ProviderKind::Groq, "gsk_fake-1").expect("guarda");
-    assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
-        format!("groq = \"gsk_fake-1\"\n{only_id}")
-    );
+    assert_eq!(read_plain(&p), format!("groq = \"gsk_fake-1\"\n{only_id}"));
     let s = Secrets::load(&p).expect("recarga");
     assert!(s.google().is_none());
     // Y al completar el trío, la parcial se sustituye entera.
@@ -1078,6 +1121,7 @@ fn save_google_keeps_every_other_entry_and_leaves_600() {
     let d = dir();
     let p = secrets_file(&d, "groq = \"groq-clave-1\"\nopenai = \"oa-1\"\n", 0o600);
     save_google_since(&p, creds("id-1", "sec_1", "1//ref_1"), SINCE).expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -1111,6 +1155,7 @@ fn save_google_creates_the_file_in_600_when_missing() {
     let d = dir();
     let p = d.path().join("secrets.toml");
     save_google_since(&p, creds("id-1", "sec_1", "ref-1"), SINCE).expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     assert!(Secrets::load(&p).expect("carga").google().is_some());
 }
@@ -1128,12 +1173,13 @@ fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_fil
                 save_google_since(&p, creds(v[0], v[1], v[2]), SINCE).expect_err("debía fallar");
             assert!(matches!(e, SaveKeyError::BadKey), "{malo:?}/{pos}: {e:?}");
             assert!(!shown(&e).contains("SECRETO"), "filtrado: {}", shown(&e));
-            assert_eq!(fs::read_to_string(&p).expect("leer"), previo);
+            assert_eq!(read_plain(&p), previo);
             assert_eq!(names(d.path()), ["secrets.toml"]);
         }
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     let d = dir();
@@ -1267,6 +1313,7 @@ fn save_google_since_writes_the_trio_and_the_date_in_600() {
     let d = dir();
     let p = secrets_file(&d, "groq = \"gsk_fake-1\"\n", 0o600);
     save_google_since(&p, creds("id-1", "sec_1", "1//ref_1"), SINCE).expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -1280,10 +1327,10 @@ fn save_google_since_writes_the_trio_and_the_date_in_600() {
     );
     assert_eq!(names(d.path()), ["secrets.toml"], "sin temporales");
     // Un valor malo no toca el archivo.
-    let before = fs::read_to_string(&p).expect("leer");
+    let before = read_plain(&p);
     let e = save_google_since(&p, creds("SECRETO 1", "b", "c"), SINCE).expect_err("malo");
     assert!(matches!(e, SaveKeyError::BadKey), "{e:?}");
-    assert_eq!(fs::read_to_string(&p).expect("leer"), before);
+    assert_eq!(read_plain(&p), before);
 }
 
 #[test]
@@ -1295,9 +1342,10 @@ fn remove_google_drops_refresh_and_since_but_keeps_the_client_and_the_rest() {
         0o600,
     );
     remove_google(&p).expect("borra");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
+        read_plain(&p),
         format!("openai = \"oa-1\"\ngroq = \"gsk_fake-1\"\n{CLIENT}")
     );
     let s = Secrets::load(&p).expect("recarga");
@@ -1313,7 +1361,7 @@ fn remove_google_drops_refresh_and_since_but_keeps_the_client_and_the_rest() {
     // Idempotente: volver a desconectar no falla ni cambia nada.
     remove_google(&p).expect("otra vez");
     assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
+        read_plain(&p),
         format!("openai = \"oa-1\"\ngroq = \"gsk_fake-1\"\n{CLIENT}")
     );
 }
@@ -1327,6 +1375,7 @@ fn remove_google_without_a_secrets_file_creates_nothing() {
     assert!(names(d.path()).is_empty(), "sin temporales");
 }
 
+#[cfg(unix)]
 #[test]
 fn remove_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     let d = dir();
@@ -1350,10 +1399,7 @@ fn the_client_alone_is_disconnected_not_partial() {
     assert_eq!(s.keys().count(), 2);
     // Se reescribe tal cual al guardar otra clave.
     save_key(&p, ProviderKind::Groq, "gsk_fake-1").expect("guarda");
-    assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
-        format!("groq = \"gsk_fake-1\"\n{CLIENT}")
-    );
+    assert_eq!(read_plain(&p), format!("groq = \"gsk_fake-1\"\n{CLIENT}"));
 }
 
 #[test]
@@ -1415,10 +1461,12 @@ fn saving_over_an_unreadable_config_keeps_every_app_off_and_a_copy_of_the_file()
     );
     let back = Config::parse(&fs::read_to_string(&path).expect("leer")).expect("relee");
     assert_eq!(back.apps_off(), AppsOff::ALL);
+    #[cfg(unix)]
     assert_eq!(mode(&path), 0o600);
     // Lo que había no se pierde: queda en `.ilegible` (600), no en `.bak`.
     let copy = d.path().join("config.toml.ilegible");
     assert_eq!(fs::read_to_string(&copy).expect("copia"), broken);
+    #[cfg(unix)]
     assert_eq!(mode(&copy), 0o600);
     assert!(!d.path().join("config.toml.bak").exists());
     // Sobre uno válido ya no hay rescate.
@@ -1432,7 +1480,8 @@ fn draft_none(path: &Path) -> Result<Written, dayana_common::config::SaveConfigE
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
-        ui: None,
+        island_position: None,
+        accent: None,
     }
     .save(path)
 }
@@ -1452,6 +1501,7 @@ fn saving_over_a_config_larger_than_64_kib_keeps_every_app_off_and_copies_it_who
     assert_eq!(back.apps_off(), AppsOff::ALL);
     let copy = d.path().join("config.toml.ilegible");
     assert_eq!(fs::read_to_string(&copy).expect("copia"), big);
+    #[cfg(unix)]
     assert_eq!(mode(&copy), 0o600);
     assert!(!d.path().join("config.toml.bak").exists());
 }
@@ -1459,6 +1509,7 @@ fn saving_over_a_config_larger_than_64_kib_keeps_every_app_off_and_copies_it_who
 /// SEC M-1: un FIFO en lugar de `config.toml` no se abre (bloquearía) ni se copia, y
 /// `write_atomic` lo rechaza sin tocarlo.
 #[test]
+#[cfg(unix)]
 // En `dayana-common` no hay `reaper` ni `sweep` que pueda recoger el `mkfifo`.
 #[allow(clippy::disallowed_methods)]
 fn saving_over_a_fifo_fails_without_opening_it_or_making_a_copy() {
@@ -1498,9 +1549,9 @@ fn written_and_keeps_unreadable_and_needs_both_syncs() {
 //
 // Contrato (RED): `Config::island_position() -> IslandPosition` (`dayana_common::island`); `[ui]
 // island_position = "top"|"right"|"bottom"|"left"`, `top` sin la sección; un texto desconocido es `top`
-// con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.ui: Option<IslandPosition>`
+// con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.island_position: Option<IslandPosition>`
 // (`None` conserva lo que hay en el archivo). Los `ConfigDraft { .. }` que ya existen (alerts_config.rs,
-// este archivo) ganan `ui: None`.
+// este archivo) ganan `island_position: None`.
 
 const W_P8_BASE: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n";
 
@@ -1604,7 +1655,8 @@ fn draft_ui(path: &Path, ui: Option<dayana_common::island::IslandPosition>) {
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
-        ui,
+        island_position: ui,
+        accent: None,
     }
     .save(path)
     .expect("guardar");
@@ -1635,4 +1687,282 @@ fn saving_from_settings_keeps_ui_unless_asked_to_change_it() {
         Config::parse(&text).expect("relee").island_position(),
         P::Left
     );
+}
+
+// ---------------------------------------------------------------- W-P5: [ui] accent (RF-06.9, ADR-74)
+//
+// Contrato (RED): `Config::accent() -> Accent` (`dayana_common::accent`); `[ui] accent = "system" |
+// "#RRGGBB"`, `Accent::default()` sin la clave; un texto que no es ninguno de los dos es el valor por
+// defecto con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.accent:
+// Option<Accent>` con la semántica de `ui` (`None` conserva lo que hay en el archivo, también el de uno
+// ilegible; `Some(el de por defecto)` no lo escribe). `[ui]` solo se escribe si alguna de sus claves no
+// es la de por defecto. Los `ConfigDraft { .. }` que ya existen ganan `accent: None`.
+
+fn accent_of(ui: &str) -> dayana_common::accent::Accent {
+    Config::parse(&format!("{W_P8_BASE}{ui}"))
+        .expect("config válido")
+        .accent()
+}
+
+fn blue() -> dayana_common::accent::Accent {
+    dayana_common::accent::Accent::Color(dayana_common::accent::Rgb {
+        r: 0x35,
+        g: 0x84,
+        b: 0xE4,
+    })
+}
+
+#[test]
+fn ui_accent_is_read_and_defaults_to_the_default_accent() {
+    use dayana_common::accent::Accent;
+    assert_eq!(accent_of(""), Accent::default());
+    assert_eq!(accent_of("\n[ui]\n"), Accent::default());
+    assert_eq!(
+        accent_of("\n[ui]\nisland_position = \"left\"\n"),
+        Accent::default()
+    );
+    assert_eq!(accent_of("\n[ui]\naccent = \"system\"\n"), Accent::System);
+    assert_eq!(accent_of("\n[ui]\naccent = \"#3584E4\"\n"), blue());
+    assert_eq!(accent_of("\n[ui]\naccent = \"#3584e4\"\n"), blue());
+}
+
+#[test]
+fn ui_accent_and_island_position_are_independent() {
+    use dayana_common::island::IslandPosition;
+    let config = Config::parse(&format!(
+        "{W_P8_BASE}\n[ui]\nisland_position = \"left\"\naccent = \"system\"\n"
+    ))
+    .expect("config válido");
+    assert_eq!(config.island_position(), IslandPosition::Left);
+    assert_eq!(config.accent(), dayana_common::accent::Accent::System);
+}
+
+#[test]
+fn ui_accent_of_the_wrong_type_is_a_parse_error_and_the_message_names_the_key() {
+    use dayana_common::config::ConfigError;
+    let err = Config::parse(&format!("{W_P8_BASE}\n[ui]\naccent = 3\n")).expect_err("no es texto");
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    let err =
+        Config::parse(&format!("{W_P8_BASE}\n[ui]\nrota = true\n")).expect_err("campo desconocido");
+    assert!(
+        err.to_string().contains("island_position, accent"),
+        "la lista de campos válidos de [ui] nombra accent: {err}"
+    );
+}
+
+#[test]
+fn an_invalid_accent_is_the_default_with_a_warning_that_does_not_quote_the_value() {
+    use dayana_common::accent::Accent;
+    // Véase la nota de `pin_dispatchers` en la prueba de `island_position`.
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    for bad in ["violeta-valor-unico", "#FFF", "#GGGGGG", "", "3584E4"] {
+        let log = Lines::default();
+        let got = tracing::subscriber::with_default(log.clone(), || {
+            accent_of(&format!("\n[ui]\naccent = \"{bad}\"\n"))
+        });
+        assert_eq!(got, Accent::default(), "{bad:?}");
+        let lines = log.0.lock().expect("registro").clone();
+        assert!(!lines.is_empty(), "{bad:?}: tiene que avisar con un warn!");
+        assert!(
+            lines.iter().all(|l| l.contains("accent")
+                && !l.contains(&format!("\"{bad}\""))
+                && (bad.is_empty() || !l.contains(bad))),
+            "el aviso nombra la clave y no cita el valor ({bad:?}): {lines:?}"
+        );
+    }
+    // Un valor válido, o sin la clave, no avisa.
+    for ui in [
+        "\n[ui]\naccent = \"system\"\n",
+        "\n[ui]\naccent = \"#3584E4\"\n",
+        "",
+    ] {
+        let quiet = Lines::default();
+        tracing::subscriber::with_default(quiet.clone(), || accent_of(ui));
+        let lines = quiet.0.lock().expect("registro").clone();
+        assert!(lines.is_empty(), "{ui:?} no avisa: {lines:?}");
+    }
+}
+
+fn draft_accent(
+    path: &Path,
+    ui: Option<dayana_common::island::IslandPosition>,
+    accent: Option<dayana_common::accent::Accent>,
+) {
+    dayana_common::config::ConfigDraft {
+        providers: &[prov(ProviderKind::Groq, "otro")],
+        voice: &VoiceConfig::default(),
+        alerts: None,
+        apps_off: None,
+        island_position: ui,
+        accent,
+    }
+    .save(path)
+    .expect("guardar");
+}
+
+#[test]
+fn saving_with_accent_none_keeps_the_accent_and_the_island_position_of_the_file() {
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    fs::write(
+        &path,
+        format!("{W_P8_BASE}\n[ui]\nisland_position = \"right\"\naccent = \"#3584E4\"\n"),
+    )
+    .expect("previo");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("relee");
+    assert_eq!(back.accent(), blue(), "None conserva el acento");
+    assert_eq!(back.island_position(), P::Right, "y la posición");
+    assert_eq!(
+        back.providers()[0].model,
+        "otro",
+        "y sí guardó los proveedores"
+    );
+    // Pedir solo uno conserva el otro.
+    draft_accent(&path, Some(P::Left), None);
+    let back = Config::load(&path).expect("relee");
+    assert_eq!((back.island_position(), back.accent()), (P::Left, blue()));
+    draft_accent(&path, None, Some(dayana_common::accent::Accent::System));
+    let back = Config::load(&path).expect("relee");
+    assert_eq!(
+        (back.island_position(), back.accent()),
+        (P::Left, dayana_common::accent::Accent::System)
+    );
+}
+
+#[test]
+fn saving_some_accent_writes_it_and_ui_has_both_keys_under_one_header() {
+    use dayana_common::accent::{Accent, VIOLET};
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // Un acento que no sea el de la plataforma: el por defecto no se escribe (ADR-74).
+    let some = if Accent::default() == Accent::System {
+        Accent::Color(VIOLET)
+    } else {
+        Accent::System
+    };
+    draft_accent(&path, Some(P::Left), Some(some));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert_eq!(text.matches("[ui]").count(), 1, "{text}");
+    assert!(text.contains("island_position = \"left\""), "{text}");
+    assert!(
+        text.contains(&format!("accent = \"{}\"", some.as_config_str())),
+        "{text}"
+    );
+    let back = Config::parse(&text).expect("relee");
+    assert_eq!((back.island_position(), back.accent()), (P::Left, some));
+    draft_accent(&path, Some(P::Top), Some(blue()));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(text.contains("accent = \"#3584E4\""), "{text}");
+    assert!(
+        !text.contains("island_position"),
+        "la posición por defecto no se escribe: {text}"
+    );
+    assert_eq!(Config::parse(&text).expect("relee").accent(), blue());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn saving_the_default_accent_and_the_default_position_writes_no_ui() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // Sobre un archivo que sí tenía los dos.
+    fs::write(
+        &path,
+        format!("{W_P8_BASE}\n[ui]\nisland_position = \"right\"\naccent = \"system\"\n"),
+    )
+    .expect("previo");
+    draft_accent(&path, Some(P::Top), Some(Accent::default()));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(!text.contains("[ui]"), "{text}");
+    assert!(!text.contains("accent"), "{text}");
+    assert_eq!(
+        Config::parse(&text).expect("relee").accent(),
+        Accent::default()
+    );
+}
+
+#[test]
+fn an_unreadable_file_keeps_its_accent_when_saving_with_none() {
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // No se lee (clave desconocida en [alerts]) pero su `[ui]` es de fiar: se rescata entero.
+    fs::write(
+        &path,
+        "[alerts]\nbogus = 1\n\n[ui]\nisland_position = \"left\"\naccent = \"#3584E4\"\n",
+    )
+    .expect("previo ilegible");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("el nuevo se lee");
+    assert_eq!((back.island_position(), back.accent()), (P::Left, blue()));
+    assert!(d.path().join("config.toml.ilegible").exists());
+}
+
+#[test]
+fn saving_the_default_accent_over_a_system_accent_leaves_only_the_island_position() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    fs::write(&path, format!("{W_P8_BASE}\n[ui]\naccent = \"system\"\n")).expect("previo");
+    draft_accent(&path, Some(P::Left), Some(Accent::default()));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(
+        text.ends_with("\n[ui]\nisland_position = \"left\"\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn saving_with_none_over_an_invalid_accent_writes_it_normalized() {
+    use dayana_common::accent::Accent;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // Un valor desconocido se lee como el de por defecto, y se guarda sin la clave.
+    fs::write(&path, format!("{W_P8_BASE}\n[ui]\naccent = \"violeta\"\n")).expect("previo");
+    draft_accent(&path, None, None);
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(
+        !text.contains("accent") && !text.contains("violeta"),
+        "{text}"
+    );
+    assert_eq!(
+        Config::load(&path).expect("relee").accent(),
+        Accent::default()
+    );
+}
+
+#[test]
+fn an_unreadable_file_rescues_each_ui_key_on_its_own() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // `accent = 5` tiene un tipo erróneo: `left` se conserva y el acento es el de por defecto.
+    fs::write(
+        &path,
+        "[alerts]\nbogus = 1\n\n[ui]\nisland_position = \"left\"\naccent = 5\n",
+    )
+    .expect("previo ilegible");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("el nuevo se lee");
+    assert_eq!(
+        (back.island_position(), back.accent()),
+        (P::Left, Accent::default())
+    );
+    // Y al revés: una posición con un tipo erróneo no pierde un acento válido.
+    fs::write(
+        &path,
+        "[alerts]\nbogus = 1\n\n[ui]\nisland_position = 7\naccent = \"#3584E4\"\n",
+    )
+    .expect("previo ilegible");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("el nuevo se lee");
+    assert_eq!((back.island_position(), back.accent()), (P::Top, blue()));
 }
