@@ -9,6 +9,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dayana_common::ram::{RamInfo, enough_for_whisper};
 use dayana_voice::stt_wire::{
     self, EXIT_PROTOCOL, EXIT_SETUP, MAX_SAMPLES, READY, RESPONSE_HEADER, Status,
 };
@@ -97,6 +98,8 @@ pub struct LocalTranscriber {
     /// Un permiso por ayudante vivo, compartido por todos los `LocalTranscriber` del demonio: nunca
     /// dos Whisper locales a la vez (CC-01.3, ADR-37).
     slot: Arc<Semaphore>,
+    /// Lector de la RAM (`read_ram` en producción; las pruebas inyectan uno falso).
+    ram: fn() -> io::Result<RamInfo>,
     /// Durante una petición está fuera (`take`): si el futuro se suelta a medias, el ayudante, con
     /// el protocolo a medio camino, muere con él (`kill_on_drop`) y no se reutiliza.
     live: Option<Live>,
@@ -104,26 +107,42 @@ pub struct LocalTranscriber {
 
 impl LocalTranscriber {
     /// `helper` es la ruta ya resuelta (las pruebas pasan un `sh` falso); `threads` va de 1 a 4;
-    /// `slot` es la ranura compartida (1 permiso en producción, ADR-37).
+    /// `slot` es la ranura compartida (1 permiso en producción, ADR-37); `ram` dice cuánta memoria
+    /// queda antes de cargar Whisper (W-13a).
     #[must_use]
     pub fn new(
         helper: PathBuf,
         model: PathBuf,
         threads: usize,
         slot: Arc<Semaphore>,
+        ram: fn() -> io::Result<RamInfo>,
     ) -> LocalTranscriber {
         LocalTranscriber {
             helper,
             model,
             threads,
             slot,
+            ram,
             live: None,
         }
     }
 
-    /// Pide la ranura, lanza el ayudante y espera su «listo». La ranura se pide antes del `spawn`:
-    /// mientras otro tenga su ayudante, este no lanza nada (ADR-37).
+    /// Mira la RAM, pide la ranura, lanza el ayudante y espera su «listo». La ranura se pide antes
+    /// del `spawn`: mientras otro tenga su ayudante, este no lanza nada (ADR-37).
     async fn launch(&self, cancel: &CancellationToken) -> Result<Live, SttError> {
+        // Antes de la ranura: sin memoria no se espera a nadie. Si no se puede leer, se sigue:
+        // no saber la RAM no impide transcribir.
+        match (self.ram)() {
+            Ok(ram) if !enough_for_whisper(ram.avail_mb) => {
+                tracing::warn!(
+                    avail_mb = ram.avail_mb,
+                    "voz: sin memoria para el Whisper local"
+                );
+                return Err(SttError::NoMemory);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("voz: no se pudo leer la RAM, se lanza Whisper igual: {e}"),
+        }
         let slot = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(SttError::Cancelled),

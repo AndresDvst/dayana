@@ -25,8 +25,8 @@ use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
 use crate::voice::text::{
-    self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_VOICE_APPROVALS, SAY_YES_NO,
-    STT_FAILED, WINDOW_OPENED,
+    self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_MEMORY, NO_VOICE_APPROVALS,
+    SAY_YES_NO, STT_FAILED, WINDOW_OPENED,
 };
 use crate::voice::tts::Cue;
 

@@ -299,6 +299,204 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Las rutas protegidas a las que puede llegar un patrón con comodines (`*`, `?`, `[…]`), ya
+/// expandido (`~` y lo relativo unidos a `home`) y normalizado con `lexical`. Compara componente a
+/// componente, sin mirar el disco: si el patrón tiene tantos componentes como una raíz o más y casan
+/// los primeros, devuelve la raíz; si es más corto y casa con su principio, devuelve la raíz truncada
+/// (un antepasado), para que la regla de `Access::Search` la vea. `each_path` pasa cada una por su
+/// `check`, y así cada regla aplica su propio acceso.
+// shortcut: la comparación es léxica, así que un enlace simbólico a una raíz protegida seguido de un comodín (`~/enlace/*`) no se ve, y una raíz protegida que es un enlace simbólico (`~/.ssh` → `~/dotfiles/ssh`) no se compara por su destino; se mejorará resolviendo con `resolve` el prefijo sin comodines y las raíces si aparece un caso.
+pub(crate) fn glob_targets(pattern: &Path, env: &PolicyEnv) -> Vec<PathBuf> {
+    // Sin una carpeta personal absoluta no se sabe qué casa con qué: `/` es antepasado de todo y fuerza
+    // la comprobación del antepasado, así que el fallo es cerrado.
+    if !env.home.is_absolute() {
+        return vec![PathBuf::from("/")];
+    }
+    let roots = CONFIRM_READ
+        .iter()
+        .chain(CONFIRM_WRITE.iter())
+        .chain(NEVER.iter())
+        .map(|rel| env.home.join(rel))
+        .chain([
+            env.config_dir.clone(),
+            env.data_dir.clone(),
+            env.config_dir.join("secrets.toml"),
+        ]);
+    let pat = glob_components(pattern);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let root = lexical(&root);
+        let comps = glob_components(&root);
+        let n = pat.len().min(comps.len());
+        // Un componente `**` casa con 0 o más de la raíz: si el prefijo anterior casó, es la raíz entera.
+        let mut end = n;
+        let mut matched = true;
+        for (p, c) in pat[..n].iter().zip(&comps[..n]) {
+            // Una llave sin su pareja en este componente es que una `/` partió `{a/b,c}`: los
+            // componentes siguientes ya no cuadran, y se trata como `**` (conservador).
+            if p.as_encoded_bytes() == b"**" || braces_split(p.as_encoded_bytes()) {
+                end = comps.len();
+                break;
+            }
+            if !glob_bytes(p.as_encoded_bytes(), c.as_encoded_bytes()) {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        // Patrón más corto: el antepasado de la raíz con su misma longitud; si no, la raíz.
+        let hit: PathBuf = comps[..end].iter().collect();
+        if !out.contains(&hit) {
+            out.push(hit);
+        }
+    }
+    out
+}
+
+/// ¿Lleva el componente un `{` o un `}` sin su pareja dentro de él?
+fn braces_split(comp: &[u8]) -> bool {
+    comp.iter().filter(|&&b| b == b'{').count() != comp.iter().filter(|&&b| b == b'}').count()
+}
+
+/// Los componentes de una ruta ya normalizada: la raíz y los nombres.
+fn glob_components(path: &Path) -> Vec<&OsStr> {
+    path.components()
+        .filter(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+        .map(Component::as_os_str)
+        .collect()
+}
+
+/// Un elemento del patrón que no es un byte literal ni `?`.
+enum Tok {
+    /// Casa con cero o más bytes; el patrón sigue en el índice.
+    Star(usize),
+    /// Casa con un solo byte; el patrón sigue en el índice.
+    One(usize),
+    /// Casa con ese byte, escapado con `\`; el patrón sigue en el índice.
+    Lit(u8, usize),
+    /// Casa con todo lo que queda del nombre (lo conservador cuando no se entiende el patrón).
+    Rest,
+}
+
+/// El elemento de `pat[p]`, si no es un literal ni `?`.
+/// - `*` es `Star`. `{a,b}` y `{1..3}` también (como un `*`); un `{` sin cierre o anidado es `Rest`, y `{}` o
+///   `{x}`, sin coma ni `..`, son literales, como en bash (`find -exec cat {} \;`).
+/// - `\x` es el byte `x`, como bash al quitar las comillas (`.\ssh` es `.ssh`).
+/// - Un `[…]` simple casa con un byte. Pero, como en bash, un `]` justo tras `[`, `[!` o `[^` es un
+///   miembro, y `[:clase:]`, `[.x.]` y `[=x=]` llevan su propio `]`, y dentro de él una `\` escapa: en
+///   esos casos no se sigue la gramática y es `Rest`. Sin `]`, el `[` es literal.
+fn token(pat: &[u8], p: usize) -> Option<Tok> {
+    match pat.get(p)? {
+        b'*' => Some(Tok::Star(p + 1)),
+        b'\\' => pat.get(p + 1).map(|&c| Tok::Lit(c, p + 2)),
+        b'{' => match pat[p..].iter().position(|&b| b == b'}') {
+            None => Some(Tok::Rest),
+            Some(i) => {
+                let inner = &pat[p + 1..p + i];
+                if inner.contains(&b'{') {
+                    return Some(Tok::Rest);
+                }
+                (inner.contains(&b',') || inner.windows(2).any(|w| w == b".."))
+                    .then_some(Tok::Star(p + i + 1))
+            }
+        },
+        b'[' => {
+            let start = match pat.get(p + 1) {
+                Some(b'!' | b'^') => p + 2,
+                _ => p + 1,
+            };
+            if pat.get(start) == Some(&b']') {
+                return Some(Tok::Rest);
+            }
+            let close = start + pat[start..].iter().position(|&b| b == b']')?;
+            let inner = &pat[start..close];
+            let odd = inner.contains(&b'\\')
+                || inner
+                    .windows(2)
+                    .any(|w| w[0] == b'[' && matches!(w[1], b':' | b'.' | b'='));
+            Some(if odd { Tok::Rest } else { Tok::One(close + 1) })
+        }
+        _ => None,
+    }
+}
+
+/// ¿Casa `name` con `pat`? `*` y `?` como en `bash`; un `[…]` simple casa con un solo byte, como `?`
+/// (lo conservador con su contenido: no se mira), y un `[` sin cierre es literal. Las formas que no se
+/// siguen (`token`) casan con todo lo que queda, y un `}` sin su `{` en este componente (cerraba una
+/// llave abierta en otro, `{.config/dayana,x}/y`) casa con cualquier nombre. `*`, `?` y `[…]` casan
+/// también con nombres que empiezan por punto (sin seguir a `dotglob`), porque herramientas como
+/// `find -name` sí lo hacen: así `rm ~/*` da `Deny` por `near_config`, y se acepta, porque con
+/// `bash -f` ese comodín no se expande. Sobre bytes, iterativo y con un solo punto de retroceso:
+/// O(n·m), sin retroceso exponencial.
+pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
+    let count = |c: u8| pat.iter().filter(|&&b| b == c).count();
+    let first = |c: u8| pat.iter().position(|&b| b == c);
+    let stray_close =
+        count(b'}') > count(b'{') || first(b'}').is_some_and(|c| first(b'{').is_none_or(|o| c < o));
+    if stray_close {
+        return true;
+    }
+    let (mut p, mut n) = (0, 0);
+    // Dónde sigue el patrón tras el último `*` y desde qué byte del nombre se reintenta.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        // Cuántos bytes consume un `?` o un `[…]` simple: un carácter entero, como bash en UTF-8.
+        let mut step = 1;
+        let next = match token(pat, p) {
+            Some(Tok::Rest) => return true,
+            Some(Tok::Star(next)) => {
+                p = next;
+                star = Some((p, n));
+                continue;
+            }
+            Some(Tok::One(next)) => {
+                step = char_len(name, n);
+                Some(next)
+            }
+            Some(Tok::Lit(c, next)) => (c == name[n]).then_some(next),
+            None if pat.get(p) == Some(&b'?') => {
+                step = char_len(name, n);
+                Some(p + 1)
+            }
+            None => (pat.get(p) == Some(&name[n])).then_some(p + 1),
+        };
+        if let Some(next) = next {
+            p = next;
+            n += step;
+        } else if let Some((sp, sn)) = star {
+            star = Some((sp, sn + 1));
+            p = sp;
+            n = sn + 1;
+        } else {
+            return false;
+        }
+    }
+    loop {
+        match token(pat, p) {
+            Some(Tok::Star(next)) => p = next,
+            Some(Tok::Rest) => return true,
+            _ => break,
+        }
+    }
+    p == pat.len()
+}
+
+/// Los bytes del carácter UTF-8 que empieza en `name[n]`; uno si no es el inicio de una secuencia válida.
+fn char_len(name: &[u8], n: usize) -> usize {
+    let len = match name[n] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => return 1,
+    };
+    match name.get(n..n + len) {
+        Some(seq) if std::str::from_utf8(seq).is_ok() => len,
+        _ => 1,
+    }
+}
+
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
 /// dotfiles). Si una no se resuelve, no se sabe adónde lleva y todo da `Confirm`.
 fn roots(list: &[&str], env: &PolicyEnv) -> io::Result<Vec<PathBuf>> {
@@ -1521,5 +1719,338 @@ mod tests {
             assert_eq!(f.prot(rel, Read), Confirm, "{rel}");
         }
         assert_eq!(f.prot("usb/.Trashy/a", Read), Free);
+    }
+
+    // ---- #74: comodines en los argumentos de ruta ----
+
+    #[cfg(target_os = "linux")]
+    mod glob {
+        use super::*;
+        use std::collections::BTreeSet;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        fn env() -> PolicyEnv {
+            PolicyEnv::for_tests("/home/prueba", 4242)
+        }
+
+        /// Las raíces a las que llega el patrón, sin repeticiones ni orden.
+        fn targets(pattern: &str) -> BTreeSet<PathBuf> {
+            glob_targets(Path::new(pattern), &env())
+                .into_iter()
+                .collect()
+        }
+
+        fn set(paths: &[&str]) -> BTreeSet<PathBuf> {
+            paths.iter().map(PathBuf::from).collect()
+        }
+
+        #[test]
+        fn glob_bytes_casa_literales_y_los_comodines_como_bash() {
+            for (pat, name, want) in [
+                ("abc", "abc", true),
+                ("abc", "abd", false),
+                ("abc", "abcd", false),
+                ("", "", true),
+                ("", "a", false),
+                ("*", "", true),
+                ("*", "abc", true),
+                ("a*c", "abbc", true),
+                ("a*c", "ac", true),
+                ("a*c", "abbd", false),
+                ("*.toml", "secrets.toml", true),
+                ("*.toml", "secrets.tom", false),
+                ("?", "", false),
+                ("?", "a", true),
+                ("??", "a", false),
+                ("d?yana", "dayana", true),
+                ("d?yana", "dyana", false),
+                ("secrets.t?ml", "secrets.toml", true),
+                ("day*", "dayana", true),
+                ("gclo*", "gcloud", true),
+                ("**", "x", true),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        /// Un `[…]` cerrado casa con un solo byte, como `?`; sin cierre, el `[` es literal.
+        #[test]
+        fn glob_bytes_trata_un_conjunto_entre_corchetes_como_un_solo_byte() {
+            for (pat, name, want) in [
+                ("secrets.[t]oml", "secrets.toml", true),
+                ("secrets.[t]oml", "otro.toml", false),
+                ("[t]oml", "toml", true),
+                ("[ab]", "z", true),
+                ("[ab]", "zzz", false),
+                ("[ab]", "", false),
+                ("a[b]c", "axc", true),
+                ("a[b]c", "axyc", false),
+                ("a[b", "a[b", true),
+                ("a[b", "axb", false),
+                ("[x@y]", ".", true),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        /// Como en bash: un `]` justo tras `[`, `[!` o `[^` es un miembro, y `[:clase:]`, `[.x.]` y
+        /// `[=x=]` llevan su propio `]`. Con eso (o con `\`) el conjunto se vuelve conservador: el
+        /// resto del componente casa con cualquier cosa. El conjunto simple sigue siendo un byte.
+        #[test]
+        fn glob_bytes_sigue_a_bash_con_los_conjuntos_raros() {
+            for (pat, name, want) in [
+                (".ss[[:alpha:]]", ".ssh", true),
+                (".s[]s]h", ".ssh", true),
+                ("[!]x]", "a", true),
+                ("[^]x]", "a", true),
+                ("a[[.x.]]c", "axc", true),
+                ("a[[=x=]]c", "axc", true),
+                ("a[b]c", "axc", true),
+                ("a[b]c", "axyc", false),
+                // Sin cierre, el `[` sigue siendo literal.
+                ("a[b", "axb", false),
+                // Una `\` dentro del conjunto lo hace raro: casa con todo lo que queda.
+                ("a[\\]]c", "a]c", true),
+                // `?` y un conjunto simple consumen un carácter UTF-8 entero, como bash.
+                ("andr?s", "andrés", true),
+                ("andr[x]s", "andrés", true),
+                ("andr?s", "andrs", false),
+                ("andr??s", "andrés", false),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        /// La barra invertida escapa como en bash; `{a,b}` es un `*`; un `{` sin cierre o un `}` suelto
+        /// casan con todo; `{}` y `{x}` (sin coma) son literales.
+        #[test]
+        fn glob_bytes_trata_la_barra_invertida_y_las_llaves_como_bash() {
+            for (pat, name, want) in [
+                (".\\ssh", ".ssh", true),
+                (".\\ssh", ".sh", false),
+                (".s\\sh*", ".sshx", true),
+                (".s\\sh*", "zzz", false),
+                ("s\\a\\b\\", "sab\\", true),
+                ("a\\*", "a*", true),
+                ("a\\*", "ab", false),
+                ("{dayana,x}", "dayana", true),
+                ("{dayana,x}", "otro", true),
+                ("{day,x}ana", "dayana", true),
+                ("{day,x}ana", "dayan", false),
+                ("{1..3}", "2", true),
+                ("{.ssh", "lo-que-sea", true),
+                ("id_rsa,x}", "id_rsa", true),
+                ("{a,{b,c}}", "zz", true),
+                ("{}", "{}", true),
+                ("{}", "x", false),
+                ("{x}", "x", false),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        /// Una `/` dentro de `{…}` parte el patrón en componentes que no cuadran: se trata como `**`.
+        #[test]
+        fn una_llave_partida_por_una_barra_llega_a_la_raiz() {
+            assert!(
+                targets("/home/prueba/{x/y,.config}/dayana/secrets.toml")
+                    .contains(Path::new("/home/prueba/.config/dayana/secrets.toml"))
+            );
+            // El prefijo anterior a la llave tiene que casar.
+            assert!(targets("/home/otro/{x/y,.config}/dayana/secrets.toml").is_empty());
+        }
+
+        #[test]
+        fn un_componente_doble_asterisco_casa_con_el_resto_de_la_raiz() {
+            assert!(
+                targets("/home/prueba/**/secrets.toml")
+                    .contains(Path::new("/home/prueba/.config/dayana/secrets.toml"))
+            );
+            assert!(targets("/home/prueba/**").contains(Path::new("/home/prueba/.ssh")));
+            // El prefijo anterior al `**` tiene que casar.
+            assert!(targets("/home/otro/**/secrets.toml").is_empty());
+        }
+
+        #[test]
+        fn con_una_home_no_absoluta_se_fuerza_la_comprobacion_del_antepasado() {
+            let env = PolicyEnv {
+                home: PathBuf::from("relativa"),
+                ..env()
+            };
+            assert_eq!(
+                glob_targets(Path::new("/x/*"), &env),
+                vec![PathBuf::from("/")]
+            );
+        }
+
+        /// Una secuencia UTF-8 no válida (un inicio sin continuación) cuenta un byte.
+        #[test]
+        fn un_interrogante_cuenta_un_byte_si_la_secuencia_utf8_no_es_valida() {
+            assert!(glob_bytes(b"a?c", b"a\xC3c"));
+            assert!(glob_bytes(b"a?", b"a\xC3"));
+            assert!(!glob_bytes(b"a?", b"a\xC3\xA9\xA9"));
+        }
+
+        #[test]
+        fn glob_bytes_acepta_nombres_que_no_son_utf8() {
+            assert!(glob_bytes(b"a?c", b"a\xffc"));
+            assert!(glob_bytes(b"a*", b"a\xff\xfe"));
+            assert!(glob_bytes(b"\xff*", b"\xffabc"));
+            assert!(!glob_bytes(b"\xffa", b"\xfeb"));
+        }
+
+        /// `*a`×500 + `b` contra `a`×1000 es el caso que hunde a un buscador con retroceso: aquí tiene que
+        /// terminar enseguida y decir que no casa.
+        #[test]
+        fn glob_bytes_con_un_patron_hostil_termina() {
+            let pat = format!("{}b", "*a".repeat(500));
+            let name = "a".repeat(1000);
+            let t = std::time::Instant::now();
+            assert!(!glob_bytes(pat.as_bytes(), name.as_bytes()));
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "{:?}",
+                t.elapsed()
+            );
+            // Y casa de verdad cuando la `b` está.
+            assert!(glob_bytes(pat.as_bytes(), format!("{name}b").as_bytes()));
+        }
+
+        #[test]
+        fn un_comodin_en_un_componente_llega_a_la_raiz_protegida() {
+            assert_eq!(targets("/home/prueba/.ss?"), set(&["/home/prueba/.ssh"]));
+            assert_eq!(targets("/home/prueba/.ss*"), set(&["/home/prueba/.ssh"]));
+            assert_eq!(targets("/home/prueba/.gnu*"), set(&["/home/prueba/.gnupg"]));
+        }
+
+        #[test]
+        fn un_comodin_y_lo_que_sigue_devuelve_la_raiz_y_no_la_ruta_entera() {
+            // El patrón es más largo que la raíz: se devuelve la raíz, que es lo que lo contiene.
+            assert!(
+                targets("/home/prueba/.ss?/known_hosts").contains(Path::new("/home/prueba/.ssh"))
+            );
+            assert!(
+                targets("/home/prueba/.config/gclo*/x")
+                    .contains(Path::new("/home/prueba/.config/gcloud"))
+            );
+        }
+
+        #[test]
+        fn un_comodin_llega_a_secrets_toml_y_a_la_carpeta_de_dayana() {
+            let secrets = Path::new("/home/prueba/.config/dayana/secrets.toml");
+            for pattern in [
+                "/home/prueba/.config/day*/secrets.toml",
+                "/home/prueba/.config/d?yana/secrets.toml",
+                "/home/prueba/.config/*/secrets.toml",
+                "/home/prueba/.config/dayana/secrets.t?ml",
+                "/home/prueba/.config/dayana/secrets.[t]oml",
+                "/home/prueba/.config/dayana/*.toml",
+            ] {
+                assert!(targets(pattern).contains(secrets), "{pattern}");
+            }
+            assert!(
+                targets("/home/prueba/.config/day*/x")
+                    .contains(Path::new("/home/prueba/.config/dayana"))
+            );
+        }
+
+        #[test]
+        fn un_comodin_en_la_carpeta_personal_tambien_llega() {
+            for pattern in ["/home/pr*/.ssh/x", "/*/prueba/.ssh/x"] {
+                let got = targets(pattern);
+                assert!(
+                    got.contains(Path::new("/home/prueba/.ssh")),
+                    "{pattern}: {got:?}"
+                );
+            }
+            // `prueba?` pide un carácter más que `prueba`: no llega a nada.
+            assert!(targets("/home/prueba?/.ssh/x").is_empty());
+        }
+
+        #[test]
+        fn un_patron_mas_corto_que_la_raiz_devuelve_el_antepasado() {
+            // `.conf*` casa con el principio de `.config/dayana`, `.config/gh`…: el antepasado común.
+            assert_eq!(
+                targets("/home/prueba/.conf*"),
+                set(&["/home/prueba/.config"])
+            );
+            assert_eq!(
+                targets("/home/prueba/.local/sh*"),
+                set(&["/home/prueba/.local/share"])
+            );
+            // Más corto que todo: llega hasta la carpeta personal, que es antepasada de cada raíz.
+            assert!(targets("/home/pru*").contains(Path::new("/home/prueba")));
+        }
+
+        #[test]
+        fn un_patron_que_no_casa_con_nada_protegido_no_devuelve_nada() {
+            for pattern in [
+                "/home/prueba/*.rs",
+                "/home/prueba/notas/*.md",
+                "/home/prueba/proyecto/*.txt",
+                "/home/prueba/Documentos/*",
+                "/etc/*",
+                "/home/otro/.ss?",
+            ] {
+                assert!(
+                    targets(pattern).is_empty(),
+                    "{pattern}: {:?}",
+                    targets(pattern)
+                );
+            }
+        }
+
+        #[test]
+        fn un_patron_sin_comodin_que_no_es_protegido_no_devuelve_nada() {
+            assert!(targets("/home/prueba/notas/a.txt").is_empty());
+        }
+
+        #[test]
+        fn un_componente_que_no_es_utf8_no_rompe_ni_oculta_la_raiz() {
+            let odd = OsStr::from_bytes(b"\xff?");
+            let pattern = Path::new("/home/prueba/.ssh").join(odd);
+            let got: BTreeSet<PathBuf> = glob_targets(&pattern, &env()).into_iter().collect();
+            assert!(got.contains(Path::new("/home/prueba/.ssh")), "{got:?}");
+            let none = Path::new("/home/prueba").join(OsStr::from_bytes(b"\xff*"));
+            assert!(glob_targets(&none, &env()).is_empty());
+        }
+
+        #[test]
+        fn las_carpetas_de_dayana_fuera_de_home_tambien_son_raices() {
+            let env = PolicyEnv {
+                config_dir: PathBuf::from("/srv/xdg/cfg/dayana"),
+                data_dir: PathBuf::from("/srv/xdg/data/dayana"),
+                ..env()
+            };
+            let got: BTreeSet<PathBuf> =
+                glob_targets(Path::new("/srv/xdg/cfg/day*/secrets.toml"), &env)
+                    .into_iter()
+                    .collect();
+            assert!(
+                got.contains(Path::new("/srv/xdg/cfg/dayana/secrets.toml")),
+                "{got:?}"
+            );
+            let data: BTreeSet<PathBuf> = glob_targets(Path::new("/srv/xdg/data/d*/x"), &env)
+                .into_iter()
+                .collect();
+            assert!(data.contains(Path::new("/srv/xdg/data/dayana")), "{data:?}");
+        }
     }
 }

@@ -48,6 +48,7 @@ use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
+use dayana_common::ram::{read_ram, tope_note};
 use dayana_voice::vad::ORT_LIB;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
@@ -227,6 +228,24 @@ fn calendar_client(loaded: &Loaded, alerts: &AlertStore) -> Option<Arc<Calendar>
     }
 }
 
+/// `[ram] tope_mb` entre 512 y la RAM física (ADR-73): si no, se avisa y se usa 1024. Hoy solo avisa
+/// (no hay un límite duro del proceso). Un `config.toml` ilegible ya dejó su aviso en `load_degraded`.
+fn check_ram_tope(config_file: &Path) {
+    let Ok(config) = dayana_common::config::Config::load(config_file) else {
+        return;
+    };
+    // shortcut: el tope solo se valida y se avisa, no limita nada (ADR-73: no es un límite duro);
+    // revisar tras medir en el PC (M-RAM, R-153).
+    match read_ram() {
+        Ok(ram) => {
+            if let Some(note) = tope_note(config.ram().tope_mb, ram.total_mb) {
+                tracing::warn!("{note}");
+            }
+        }
+        Err(e) => tracing::warn!("no se pudo leer la RAM para validar tope_mb: {e}"),
+    }
+}
+
 /// Lo que se comprueba antes de que exista el registro, en este orden.
 fn prepare() -> Result<(Paths, Loaded, rustix::io::Result<()>), StartError> {
     let paths = user_paths()?;
@@ -256,6 +275,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     for warning in loaded.warnings() {
         tracing::warn!("arranque degradado: {warning}");
     }
+    check_ram_tope(&paths.config_file);
     // D2 del cierre de F5: los avisos sin leer del demonio de antes del re-exec. Sin
     // `XDG_RUNTIME_DIR` no hay dónde guardarlos ni leerlos (se avisa al guardar).
     let unread_path = unread_file(std::env::var_os("XDG_RUNTIME_DIR").as_deref());
