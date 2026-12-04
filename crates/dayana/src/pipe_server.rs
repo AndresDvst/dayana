@@ -44,15 +44,18 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// #84: la pausa siguiente a `prev`. `Duration::ZERO` (sin fallos previos o tras un éxito) da
 /// `BACKOFF_MIN`; después se dobla y se queda en `BACKOFF_MAX`.
 pub fn next_backoff(prev: Duration) -> Duration {
-    // RED: sin implementar.
-    prev
+    // `min` antes de doblar: con `Duration::MAX` no desborda.
+    if prev.is_zero() {
+        BACKOFF_MIN
+    } else {
+        prev.min(BACKOFF_MAX).saturating_mul(2).min(BACKOFF_MAX)
+    }
 }
 
 /// #84: si el fallo número `failures` seguido de `connect` (1 el primero) se registra con `warn!`:
 /// el primero y después uno de cada diez, para no llenar el registro.
-pub fn should_log_failure(_failures: u32) -> bool {
-    // RED: sin implementar.
-    true
+pub fn should_log_failure(failures: u32) -> bool {
+    failures == 1 || failures.is_multiple_of(10)
 }
 
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
@@ -152,7 +155,16 @@ pub enum Closed {
 
 async fn send<T: Transport, M: serde::Serialize>(conn: &mut T, msg: &M) -> io::Result<()> {
     let line = encode_line(msg).map_err(io::Error::other)?;
-    conn.write_line(&line).await
+    // Sin datos del cliente en el registro (ni nonce ni texto).
+    match tokio::time::timeout(WRITE_LIMIT, conn.write_line(&line)).await {
+        Ok(written) => written,
+        Err(_elapsed) => {
+            tracing::warn!(
+                "tubería: el cliente no lee; se cierra la conexión por el plazo de escritura"
+            );
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
 }
 
 enum Next {

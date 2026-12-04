@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_win32::{
-    Child, nonce_pipe, pipe_client_exe, process_creation_time, process_id, same_image, spawn_child,
+    Child, disconnect_pipe, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
+    same_image, spawn_child,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -20,7 +21,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::{ClientInfo, Ctx, NonceTable, Transport, handle_connection};
+use super::{
+    ClientInfo, Ctx, NonceTable, Transport, handle_connection, next_backoff, should_log_failure,
+};
 use crate::daemon::{Request, TurnSlot, lock_recovering};
 use crate::policy::approval::Approvals;
 
@@ -171,41 +174,62 @@ pub struct Shared {
     pub launcher: WindowLauncher,
 }
 
-/// Pausa tras un fallo de `connect`, para no girar en caliente si falla siempre.
-const CONNECT_RETRY: Duration = Duration::from_millis(100);
-
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
 /// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
-/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Solo devuelve (con `Err`) cuando ya no
-/// queda ninguna instancia viva.
+/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
+/// `Err` solo cuando ya no queda ninguna instancia viva.
 pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::Result<()> {
     let mut instances: JoinSet<()> = JoinSet::new();
     for pipe in pool {
         instances.spawn(serve_instance(pipe, Arc::clone(&shared)));
     }
-    while let Some(done) = instances.join_next().await {
-        if let Err(e) = done {
-            tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
+    loop {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return Ok(()),
+            done = instances.join_next() => match done {
+                Some(Err(e)) => {
+                    tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
+                }
+                Some(Ok(())) => {}
+                None => {
+                    return Err(io::Error::other(
+                        "ya no queda ninguna instancia de la tubería",
+                    ));
+                }
+            },
         }
     }
-    Err(io::Error::other(
-        "ya no queda ninguna instancia de la tubería",
-    ))
 }
 
 /// Una instancia: espera un cliente, lo atiende, la desconecta y vuelve a esperar. Termina solo si no
-/// se puede desconectar: sin recrearla, esa instancia se pierde y las demás siguen.
+/// se puede desconectar (sin recrearla, esa instancia se pierde y las demás siguen) o al apagar. Si
+/// `connect` falla seguido, la pausa crece hasta `BACKOFF_MAX` y solo se registra de vez en cuando.
 async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
+    let mut failures: u32 = 0;
+    let mut pause = Duration::ZERO;
     loop {
-        if let Err(e) = pipe.connect().await {
-            tracing::warn!(error = %e, "tubería: falló connect; se reintenta");
-            if let Err(e) = pipe.disconnect() {
+        let connected = tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            connected = pipe.connect() => connected,
+        };
+        if let Err(e) = connected {
+            failures = failures.saturating_add(1);
+            pause = next_backoff(pause);
+            if should_log_failure(failures) {
+                tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
+            }
+            if let Err(e) = disconnect_pipe(&pipe) {
                 tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
                 return;
             }
-            tokio::time::sleep(CONNECT_RETRY).await;
+            tokio::select! {
+                () = shared.shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
             continue;
         }
+        failures = 0;
+        pause = Duration::ZERO;
         let info = client_info(&pipe, shared.launcher.ui_exe());
         let mut transport = PipeTransport::new(pipe);
         let open = || shared.launcher.open(&shared.nonces);
@@ -220,7 +244,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
         let closed = handle_connection(&mut transport, info, &ctx).await;
         tracing::debug!(?closed, "tubería: conexión cerrada");
         pipe = transport.into_inner();
-        if let Err(e) = pipe.disconnect() {
+        if let Err(e) = disconnect_pipe(&pipe) {
             tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
             return;
         }

@@ -11,7 +11,10 @@ use std::ptr;
 use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{
+    ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
+    SetHandleInformation,
+};
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
@@ -46,6 +49,9 @@ fn pipe_boot_sddl(user_sid: &str) -> String {
     format!("D:P(D;;GA;;;{MARKER_SID})(A;;GA;;;{user_sid})")
 }
 
+/// Máximo de instancias de una tubería con nombre que admite `tokio` (y Win32).
+const MAX_POOL: usize = 254;
+
 /// Crea `count` instancias del servidor de la tubería `name`, sin clientes remotos, y deja la tubería con
 /// la DACL exacta de `pipe_server_sddl` del usuario actual. Falla cerrado: si cualquier paso falla,
 /// devuelve `Err` y las instancias ya creadas se sueltan. Hay que llamarla dentro de un *runtime* de
@@ -71,6 +77,13 @@ pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeSer
             "el conjunto de instancias de la tubería no puede estar vacío",
         ));
     }
+    // `max_instances` de tokio entra en pánico por encima de 254 (el máximo de Win32).
+    if count > MAX_POOL {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el conjunto de instancias de la tubería no puede pasar de 254",
+        ));
+    }
     let sid = current_user_sid()?;
     let sd = sddl_to_descriptor(&pipe_boot_sddl(&sid))?;
     let mut attrs = SECURITY_ATTRIBUTES {
@@ -82,7 +95,10 @@ pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeSer
     options
         .first_pipe_instance(true)
         .reject_remote_clients(true)
-        .write_dac(true);
+        .write_dac(true)
+        // Tope = `count`: una instancia ajena colada en el arranque deja al demonio sin arrancar, y tras
+        // el conjunto no cabe ninguna más.
+        .max_instances(count);
     // SAFETY: `attrs` y el descriptor al que apunta (`sd`) viven durante la llamada; la DACL de arranque
     // se aplica al crear, sin ventana en la que la tubería tenga otra.
     let first = unsafe {
@@ -91,7 +107,9 @@ pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeSer
     let mut pool = Vec::with_capacity(count);
     pool.push(first);
     let mut rest = ServerOptions::new();
-    rest.first_pipe_instance(false).reject_remote_clients(true);
+    rest.first_pipe_instance(false)
+        .reject_remote_clients(true)
+        .max_instances(count);
     for _ in 1..count {
         // Sin atributos: el descriptor es el de la tubería, ya fijado por la primera.
         pool.push(rest.create(name)?);
@@ -100,11 +118,20 @@ pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeSer
     Ok(pool)
 }
 
-/// #84: desconecta una instancia para reutilizarla. `ERROR_PIPE_NOT_CONNECTED` (233, la instancia no tenía
-/// cliente) cuenta como éxito: si no, una instancia en escucha se perdería por un fallo transitorio.
+/// #84: desconecta una instancia para reutilizarla. `ERROR_PIPE_NOT_CONNECTED` (233) y
+/// `ERROR_PIPE_LISTENING` (536), la instancia no tenía cliente, cuentan como éxito: si no, una instancia
+/// en escucha se perdería por un fallo transitorio.
 pub fn disconnect_pipe(server: &NamedPipeServer) -> io::Result<()> {
-    // RED: sin traducir el 233.
-    server.disconnect()
+    match server.disconnect() {
+        Err(e)
+            if [ERROR_PIPE_NOT_CONNECTED, ERROR_PIPE_LISTENING]
+                .iter()
+                .any(|code| e.raw_os_error() == Some(code.cast_signed())) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// Fija la DACL de la tubería (no de una instancia) con `SetSecurityInfo`, protegida. El *handle* tiene
