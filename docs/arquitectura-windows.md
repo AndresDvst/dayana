@@ -237,7 +237,7 @@
     - La pone el instalador, en la fase sin elevar.
   - **Entradas temporales de los hijos (N1):**
     - `LocalAppData\Dayana-tmp\<aleatorio>\` es una carpeta hermana, también fuera de las denegadas;
-    - cada copia se crea con `CREATE_NEW` y `D:P(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`: el marcador solo puede leerla;
+    - cada copia se crea con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`. El marcador solo puede leerla, porque la denegación de escritura va primero; sin ella, el SID del usuario de la lista restringida le dejaría escribir (nota MEDIA de la re-revisión 2);
     - **se borra al terminar el hijo**, también si falla o vence su tiempo;
     - al arrancar, el demonio borra lo que quede de una ejecución anterior.
   - **Procesos de Dayana (A3):** el demonio y cada `dayana-win-ui` que lanza ponen su DACL de proceso (`SetSecurityInfo`) con `(D;;GA;;;<marcador>)`. El comando no puede leer la memoria del demonio ni inyectarse en la interfaz.
