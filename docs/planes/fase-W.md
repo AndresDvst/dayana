@@ -58,7 +58,7 @@ W-00 ─► W-01a ─► W-01b ─┬─► W-02a ─┬─► W-04 ─► W-05 
                         │          └──────────────────► (W-04)     │   │
                         ├─► W-06a ──────────────────► (W-06b)      │   │
                         ├─► W-07a ─────────────────────────────────┤   │
-                        ├─► W-P5 ─► W-P8 · W-P6 · W-P7             ▼   ▼
+                        ├─► W-P8 ─► W-P5 · W-P6 · W-P7             ▼   ▼
                         │                  W-08a, W-08b (tras W-06b y W-07a/b) ─► G3-E1
 G3-E1 ─► W-09a ─► W-09b ─► W-10a (+W-P8) ┬─► W-11a ─► W-11b ─► G3-E2
                  W-10b ∥ W-10c ──────────┘ (W-10b/c, tras W-04)
@@ -68,7 +68,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **W-01a y W-01b van solas:** ninguna otra unidad de código a la vez.
 - **W-07s es una puerta.** El mantenedor lo prueba en el PC en cuanto se fusiona W-03, en paralelo con W-04, con la ACE del marcador puesta a mano en una carpeta de prueba. **Si falla, se paran W-07b, W-09b y W-12c** y se escala (R-135: se ajusta la lista de SID, **nunca se quita la restricción**).
 - **W-08c tiene que estar en `main` antes de G3-E1:** con él se instala para la prueba.
-- W-P5 necesita W-06a y choca con W-11b, que lo usa en Windows. W-P7 va antes de W-11b. **W-P8 va después de W-P5**, porque los dos tocan el objeto D-Bus, la extensión y los Ajustes de GTK. W-10a usa `island_origin` de W-P8.
+- W-P5 necesita W-06a y choca con W-11b, que lo usa en Windows. W-P7 va antes de W-11b. **W-P8 va antes que W-P5** (orquestadora, 2026-12-04: así W-10a no espera al acento), porque los dos tocan el objeto D-Bus, la extensión y los Ajustes de GTK. W-10a usa `island_origin` de W-P8.
 
 ### 0.4 Carriles (2 empleadas, hasta 3 unidades cada una y 2 `cargo` por sesión como mucho, 1 si la carga de la VPS pasa de ~10)
 
@@ -77,7 +77,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 | 1 | W-00 → W-01a → W-01b (solas) | — (espera) |
 | 2 | W-02a → W-04 → W-05 | W-02b · W-03 → **W-07s** (+ prueba del PC) · W-06a |
 | 3 | W-06b → M-RAM → W-08b · **W-08c** | W-07a · W-07b (si W-07s pasa) → W-08a |
-| 3' | — | W-P5 → W-P8 · W-P6 · W-P7 (Linux; usan `gjs`, que no compila) |
+| 3' | — | W-P8 → W-P5 · W-P6 · W-P7 (Linux; usan `gjs`, que no compila) |
 | 4 (E2) | W-09a → W-09b → W-10a | W-10b · W-10c |
 | 5 | W-11a → W-11b | W-12a · W-12b · W-12c (tras G3-E2) |
 | 6 | W-13a → W-13b | — |
@@ -87,7 +87,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **`dayana-win32` lo tocan W-03, W-07s, W-04 (DACL al crear), W-05 (BCrypt), W-06b (*hook*) y W-07b (token).** Cada unidad añade su propio módulo (`dpapi.rs`, `barrier.rs`, `pipe.rs`, `input.rs`…). En `lib.rs` solo se añaden líneas `mod`, y se fusionan en serie.
 - W-07a y W-07b no comparten archivos: política frente a ejecutor.
 - W-10b y W-10c tocan `tools/mod.rs` (el registro): se fusionan en serie.
-- W-P5 y W-P8 tocan el objeto D-Bus, `extension/` y los Ajustes de GTK: en serie.
+- W-P8 y W-P5 tocan el objeto D-Bus, `extension/` y los Ajustes de GTK: en serie, primero W-P8.
 
 ---
 
@@ -754,7 +754,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - la propiedad D-Bus `Accent` aparece en la prueba del contrato;
   - `gjs` de la isla.
 - **G1:** G1-L + gjs. **G2:** RR, SFH, PTA, **GSR**, TDA.
-- **Depende de:** W-06a. **G3:** Linux (#15, en pausa).
+- **Depende de:** W-06a y W-P8 (comparten el objeto D-Bus, la extensión y los Ajustes). **G3:** Linux (#15, en pausa).
 
 ### W-P6 · Icono de la carita (Linux)
 - **Requisitos:** PN-6 (RF-06.10) · ADR-74. **Riesgo:** bajo.
@@ -788,7 +788,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - la propiedad `IslandPosition` aparece en la prueba del contrato;
   - `gjs`: `_reposition()` con los 4 valores y con uno desconocido.
 - **G1:** G1-L + gjs. **G2:** RR, SFH, PTA, **GSR**, TDA.
-- **Depende de:** W-P5 (comparten el objeto D-Bus, la extensión y los Ajustes). **G3:** Linux.
+- **Depende de:** W-01b. Va antes que W-P5 (comparten el objeto D-Bus, la extensión y los Ajustes). **G3:** Linux.
 
 ---
 
@@ -849,10 +849,10 @@ Se instala con `install.ps1` de W-08c (D-86).
 | W-12c | pdftotext en Windows con barrera | type: feature, priority: low, os: windows, area: tools | Windows | W-07b |
 | W-13a | Detección común y tope de RAM | type: feature, priority: medium, os: common, area: installer | Multi-OS | G3-E3 |
 | W-13b | install.ps1 completo: descargas, modelos y preguntas | type: feature, priority: medium, os: windows, area: installer | Phase 6 · Installer | W-13a, W-08c |
-| W-P5 | Color de acento (PN-5) | type: accessibility, priority: low, os: common, area: window | Windows | W-06a |
+| W-P5 | Color de acento (PN-5) | type: accessibility, priority: low, os: common, area: window | Windows | W-06a, W-P8 |
 | W-P6 | Icono de la carita (PN-6) | type: feature, priority: low, os: linux, desktop: gnome, area: island | Windows | W-01b |
 | W-P7 | Icono del tipo de adjunto (PN-7) | type: accessibility, priority: low, os: common, area: window | Windows | W-01b |
-| W-P8 | Posición de la isla (PN-8) en Linux | type: feature, priority: low, os: common, desktop: gnome, area: island | Windows | W-P5 |
+| W-P8 | Posición de la isla (PN-8) en Linux | type: feature, priority: low, os: common, desktop: gnome, area: island | Windows | W-01b |
 
 ---
 
