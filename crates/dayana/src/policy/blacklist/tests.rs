@@ -69,6 +69,35 @@ fn un_find_que_borra_o_ejecuta_en_la_configuracion_se_niega_y_el_que_lee_pregunt
     );
 }
 
+/// #74: un comodín en la ruta de una búsqueda recursiva llega al antepasado de lo protegido.
+#[cfg(target_os = "linux")]
+#[test]
+fn un_find_con_un_comodin_que_alcanza_un_antepasado_de_lo_protegido_pregunta() {
+    let dir = tempfile::TempDir::new().expect("TempDir");
+    std::fs::write(dir.path().join("find"), "").expect("programa");
+    let env = PolicyEnv::for_tests("/home/prueba", 4242);
+    let at = |c: &str| classify_command_in(c, &env, &[dir.path().to_path_buf()]);
+    // Control: sin comodín ya preguntaba, y con un comodín que no alcanza nada protegido, no.
+    assert_eq!(
+        at("find /home/prueba/.config -name x"),
+        Risk::Confirm(Reason::ProtectedPath)
+    );
+    assert_eq!(at("find /home/prueba/notas -name x"), Risk::Allow);
+    assert_eq!(at("find /home/prueba/not* -name x"), Risk::Allow);
+    for c in [
+        "find /home/prueba/.conf* -name x",
+        "find /home/prueba/.conf?g -name x",
+        "find /home/prueba/.[c]onfig -name x",
+    ] {
+        assert_eq!(at(c), Risk::Confirm(Reason::ProtectedPath), "{c}");
+    }
+    // Y la raíz misma, con el acceso de lectura del propio `find`.
+    assert_eq!(
+        at("find /home/prueba/.ss? -name x"),
+        Risk::Confirm(Reason::ProtectedPath)
+    );
+}
+
 #[test]
 fn un_config_dir_vacio_o_raiz_no_niega_todo_lo_que_no_se_analiza() {
     for dir in ["", "/"] {

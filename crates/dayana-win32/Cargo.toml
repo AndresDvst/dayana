@@ -39,6 +39,10 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_JobObjects",
     # GetNamedPipeClientProcessId.
     "Win32_System_Pipes",
+    # GetSystemPowerStatus y SetSuspendState (batería y suspender, W-10b).
+    "Win32_System_Power",
+    # LockWorkStation y ExitWindowsEx con sus indicadores EWX_* (bloquear, apagar y reiniciar, W-10b).
+    "Win32_System_Shutdown",
     # GetModuleHandleW (módulo de los *hooks* de `input_guard`).
     "Win32_System_LibraryLoader",
     # DwmSetWindowAttribute (barra oscura y Mica) y DwmGetWindowAttribute (DWMWA_CLOAKED), `window_style`.
@@ -55,21 +59,32 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# WinRT (W-12b): `Windows.Devices.Radios` no existe en `windows-sys`. 0.62 comparte `windows-link` 0.2 con
-# `windows-sys` 0.61, así que no entra un segundo juego de bibliotecas de importación.
+# COM y WinRT (W-10b: `IAudioEndpointVolume` y SMTC; W-12b: `Windows.Devices.Radios`): nada de eso existe en
+# `windows-sys`. 0.62 comparte `windows-link` 0.2 con `windows-sys` 0.61, así que no entra un segundo juego de
+# bibliotecas de importación.
 windows = { version = "0.62", default-features = false, features = [
-    # Radio, RadioState, RadioKind y RadioAccessStatus (leer, encender y apagar el Wi-Fi y el Bluetooth).
+    # CoInitializeEx, CoUninitialize y CoCreateInstance (MTA para WinRT y COM).
+    "Win32_System_Com",
+    # `IMMDevice::Activate` pide PROPVARIANT (aunque se pase nulo) y, con él, `Win32_System_Variant`.
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    # IMMDeviceEnumerator, MMDeviceEnumerator y los valores eRender, eCapture y eConsole.
+    "Win32_Media_Audio",
+    # IAudioEndpointVolume: volumen y silencio.
+    "Win32_Media_Audio_Endpoints",
+    # RPC_E_CHANGED_MODE (el guardián de COM).
+    "Win32_Foundation",
+    # SMTC: GlobalSystemMediaTransportControlsSessionManager y sus sesiones.
+    "Media_Control",
+    # Radio, RadioState, RadioKind y RadioAccessStatus (leer, encender y apagar el Wi-Fi y el Bluetooth, W-12b).
     "Devices_Radios",
     # IAsyncOperation y AsyncStatus (las esperas con plazo).
     "Foundation",
-    # IVectorView, que devuelve `GetRadiosAsync`.
+    # IVectorView, que devuelven `GetSessions` y `GetRadiosAsync`.
     "Foundation_Collections",
-    # CoInitializeEx y CoUninitialize (MTA para WinRT).
-    "Win32_System_Com",
-    # RPC_E_CHANGED_MODE (el guardián de COM).
-    "Win32_Foundation",
 ] }
-# `IAsyncOperation` y `AsyncStatus`: `windows` no los reexporta. Ya está en el grafo como dependencia de `windows`.
+# `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
+# entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.
 windows-future = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]

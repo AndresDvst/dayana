@@ -538,6 +538,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Depende de:** W-04 (y W-06b, para copiar `dayana-win-ui.exe`). **Tiene que estar en `main` antes de G3-E1.** **G3:** S15 en G3-E1.
 - **De la prueba real de W-07s (2026-12-04):** `icacls /deny "*<MARKER_SID>:…"` **no se aplica** (el SID no corresponde a ninguna cuenta: «no se efectuó ninguna asignación…»). Las ACE del marcador se ponen con `Set-Acl` y `System.Security.Principal.SecurityIdentifier` (o con SDDL), y se leen de vuelta con `(Get-Acl).Sddl` para comprobarlas.
 - **Cambio de orden (orquestadora, 2026-12-04):** W-13a (`dayana --detect`, E4) va **antes** que W-08c y depende de W-04b. W-08c usa ese `--detect` y no trae uno mínimo propio.
+- **Reasignada a E4** (orquestadora, 2026-12-04), para que E1 siga con W-05. **Además:** el instalador detecta un UAC desactivado (`EnableLUA=0`) y avisa con claridad, porque sin UAC Dayana no arranca (W-04c, token elevado) y `sudo` se rechaza (D-93). Lo vimos en el PC del mantenedor.
 
 ### G3-E1 · G3 de la entrega 1, en el PC
 Se instala con `install.ps1` de W-08c (D-86).
@@ -603,6 +604,17 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Aceptación:** banco en verde; G1-W en verde; `grep -rn ORT_DYLIB_PATH crates` solo aparece en código de Linux o en esa prueba.
 - **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, **SEC** (dependencia nueva y DLL).
 - **Depende de:** G3-E1. **G3:** la activación con la voz real y la RAM en reposo con el micrófono abierto.
+- **Al construirla (E3, 2026-12-04), parte 1:** `dayana-voice` compila y pasa sus pruebas en Windows sin cambiar Linux. Se hizo antes de W-04c, por orden de la orquestadora; la LISTA espera a que W-04c esté en `main`.
+  - `rustix` pasa a `cfg(unix)`. `Owner` es el uid en Unix y una estructura vacía en Windows, sin inventar un uid.
+  - **`init_from` existe en `ort =2.0.0-rc.15`**: no hace falta `LoadLibraryExW`.
+  - `read_owned` en Windows abre con `FILE_FLAG_OPEN_REPARSE_POINT` y `FILE_SHARE_READ`, y decide sobre el descriptor abierto: rechaza puntos de reanálisis (enlaces, uniones y archivos de la nube sin descargar), lo que no sea un archivo regular y lo que pase del tope. Antes de abrir rechaza los flujos alternativos (`:`) y las rutas UNC o de dispositivo.
+  - `check_library` **falla cerrado** en Windows; `ort_lib_path()` es `onnxruntime.dll` junto a `current_exe()`, sin variables de entorno. El sha256 del modelo VAD sigue siendo obligatorio.
+- **Lo que la parte 2 (con W-04c) tiene que cerrar**, de la G2 de la parte 1:
+  - **el SID dueño** en `read_owned` (las referencias de voz no tienen sha256: hoy solo las protege la ACL del perfil). Decisión de la orquestadora: entra completo en W-09a, no como `shortcut:`;
+  - **al quitar el fallo cerrado de `check_library`:** la ACL de la DLL **y de su carpeta** (una carpeta del ejecutable que el usuario pueda escribir permite plantar la DLL); la versión, leída del recurso de versión, porque `LIB_PREFIX` y `version_in_name` son de Linux; y `SetDefaultDllDirectories` o `LOAD_LIBRARY_SEARCH_*` para las dependencias de la DLL;
+  - los componentes intermedios de la ruta (uniones en carpetas padre) solo los cubre la ACL del directorio: queda para la comprobación de W-04c;
+  - la prueba del enlace simbólico de Windows es `#[ignore]` (Wine no sigue enlaces): **se ejecuta en el PC con `--include-ignored` antes de cerrar** (`needs real test`).
+- **Desvío aceptado (E3, 2026-12-04):** el trait `Source` vive en `dayana::voice`, que solo compila en Linux, y `dayana-voice` no puede implementarlo. `WasapiSource` da `Read` y `wait_readable` con la misma firma, y el `impl Source` de tres líneas entra en **W-09b**, cuando `voice` compile en Windows. La parte 2 va en dos tandas: 2a (`check_library` con el SID dueño, ACL de la DLL y de su carpeta, y versión por recurso) y 2b (`wasapi` 0.26, el reproductor y `ScreenSaver` con WTS).
 
 ### W-09b · `dayana-stt.exe`, `whisper-cli.exe` y `piper.exe` con barrera
 - **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 y ADR-67 · R-136 y R-146. **Riesgo:** RF-05 (barrera).
@@ -661,6 +673,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - más de 3 cierres en 60 s y bloquear o suspender repetido en menos de 10 min piden aprobación (CC-12.4, la misma tabla que en Linux).
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** SMTC con Spotify o el navegador; la batería.
+- **Desvío aceptado (E3, 2026-12-04):** `MediaPauser`/SMTC (pausar la música mientras Dayana habla, MA-06) pasa a **W-09b**, porque depende de `voice`. Las 5 órdenes de música sí entran. Suspender con `SetSuspendState` responde «suspendiendo» tras unos 2 s sin error, porque la llamada bloquea hasta que el equipo despierta. Las herramientas van tras un trait `Os` con `RealOs` (`Executor::with_os`); sin él, todo da `NotExecuted`.
 
 ### W-10c · Fondo, captura, cerrar procesos y `wt` + `claude`
 - **Requisitos:** RF-07 y RF-05 · ADR-70 (M5 y M6). **Riesgo:** RF-05.
@@ -744,6 +757,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas (seguridad):** las mismas excepciones de aprobación de CC-12.4 que en Linux.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** conectar y desconectar en el PC.
+- **Desvío aceptado (E3, 2026-12-04):** `bt_connect` y `bt_disconnect` dan un `Error` claro («Windows no permite conectar ni desconectar por nombre; hazlo desde Configuración»), porque no hay API pública para eso; no se inventan acciones de radio. `wifi_connect` solo es «petición aceptada» y se confirma con `wifi_list`, con un tope.
 
 ### W-12c · `pdftotext` en Windows
 - **Requisitos:** PN-3 (PDF de 32 KiB, CC-13.8) · ADR-69 (A7) y ADR-70 · D-81. **Riesgo:** medio.

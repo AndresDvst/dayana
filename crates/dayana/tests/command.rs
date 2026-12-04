@@ -187,13 +187,14 @@ async fn allow_has_no_shell_so_star_and_tilde_are_not_expanded_by_one() {
     fs::write(home.path().join("b"), "").unwrap();
     let echo = path_of(home.path(), "echo");
     let (ex, fake) = fake_exec(vec![FakeRunner::ok(""); 3]);
-    for c in ["echo *", "echo ~/x", "echo ~"] {
+    // `a*` y no `*`: un `*` suelto en `home` alcanza `~/.ssh` y pide confirmación (#74).
+    for c in ["echo a*", "echo ~/x", "echo ~"] {
         ex.run(auth(home.path(), c, None), &CancellationToken::new())
             .await;
     }
     let argvs = fake.argvs();
     // El `*` llega literal; `~/x` y `~` se expanden a `home`, como al clasificar.
-    assert_eq!(argvs[0], vec![echo.clone(), "*".to_owned()]);
+    assert_eq!(argvs[0], vec![echo.clone(), "a*".to_owned()]);
     let tilde = home.path().join("x").to_string_lossy().into_owned();
     assert_eq!(argvs[1], vec![echo.clone(), tilde]);
     let alone = home.path().to_string_lossy().into_owned();

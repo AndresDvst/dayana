@@ -8,7 +8,11 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+pub mod audio;
+mod com;
 pub mod input_guard;
+pub mod media;
+pub mod power;
 pub mod window_style;
 
 use std::ffi::{OsStr, OsString, c_void};
@@ -46,9 +50,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    FILE_TYPE_UNKNOWN, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
-    VOLUME_NAME_DOS,
+    FILE_TYPE_UNKNOWN, GetFileInformationByHandle, GetFileType, GetFileVersionInfoSizeW,
+    GetFileVersionInfoW, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
+    VS_FIXEDFILEINFO, VerQueryValueW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
@@ -61,7 +66,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
     OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
@@ -74,7 +81,6 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 mod bt;
-mod com;
 mod radio;
 mod wlan;
 
@@ -498,8 +504,9 @@ fn open_own_token(access: u32) -> io::Result<OwnedHandle> {
     owned_handle(raw)
 }
 
-/// Lee una clase de `GetTokenInformation` en dos pasadas. El búfer es de `u64` para que quede alineado
-/// para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
+/// Lee una clase de `GetTokenInformation` en dos pasadas. Solo sirve para clases de tamaño variable:
+/// con las de tamaño fijo (p. ej. `TokenElevation`) Windows da ERROR_BAD_LENGTH en la primera.
+/// El búfer es de `u64` para que quede alineado para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
 fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     // Primera pasada: sin búfer; debe fallar con ERROR_INSUFFICIENT_BUFFER y dar el tamaño.
     let mut needed = 0u32;
@@ -809,12 +816,30 @@ pub fn harden_dll_search() -> io::Result<()> {
 /// `true` si el token del proceso está elevado (C8): Dayana no corre como administrador.
 pub fn is_elevated() -> io::Result<bool> {
     let token = open_own_token(TOKEN_QUERY)?;
-    const _: () = assert!(std::mem::align_of::<TOKEN_ELEVATION>() <= std::mem::align_of::<u64>());
-    let buf = token_info(&token, TokenElevation)?;
-    let elevation = buf.as_ptr().cast::<TOKEN_ELEVATION>();
-    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_ELEVATION` inicializado y
-    // alineado, y sigue vivo.
-    Ok(unsafe { (*elevation).TokenIsElevated } != 0)
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // Una sola llamada: `TokenElevation` es de tamaño fijo y la pasada de tamaño de `token_info` da
+    // ERROR_BAD_LENGTH en Windows real.
+    // SAFETY: `token` es un handle abierto con TOKEN_QUERY; `elevation` es un `TOKEN_ELEVATION` en la
+    // pila con su tamaño exacto y `returned` es válido; ambos viven durante la llamada.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            ptr::from_mut(&mut elevation).cast::<c_void>(),
+            to_u32(std::mem::size_of::<TOKEN_ELEVATION>())?,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetTokenInformation"));
+    }
+    if returned as usize != std::mem::size_of::<TOKEN_ELEVATION>() {
+        return Err(io::Error::other(
+            "GetTokenInformation(TokenElevation) devolvió un tamaño inesperado",
+        ));
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// SDDL de una carpeta privada (ADR-67): como `private_file_sddl`, pero heredable (`OICI`), para que
@@ -990,16 +1015,21 @@ fn read_ace(acl: *const ACL, index: u32) -> io::Result<AceInfo> {
 /// cerrado); el inseguro es `PermissionDenied` con el motivo.
 pub fn check_not_writable_by_others(path: &Path) -> io::Result<()> {
     check_input_path(path)?;
-    let user = current_user_sid()?;
     let file = open_read_control(path)?;
+    check_handle_not_writable_by_others(file.as_raw_handle())
+}
+
+/// Dueño y DACL de un objeto de archivos ya abierto (con `READ_CONTROL`), por `GetSecurityInfo`.
+/// `None` en las ACE = DACL nula.
+fn owner_and_aces(handle: HANDLE) -> io::Result<(String, Option<Vec<AceInfo>>)> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
-    // no pedidos (grupo, SACL) son nulos.
+    // SAFETY: `handle` es un handle abierto con `READ_CONTROL` que quien llama mantiene vivo; los
+    // punteros de salida son válidos y los no pedidos (grupo, SACL) son nulos.
     let rc = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -1034,8 +1064,104 @@ pub fn check_not_writable_by_others(path: &Path) -> io::Result<()> {
                 .collect::<io::Result<Vec<_>>>()?,
         )
     };
+    Ok((owner, aces))
+}
+
+/// D-95 sobre un handle abierto: dueño y DACL con `grants_write_to_others`.
+fn check_handle_not_writable_by_others(handle: HANDLE) -> io::Result<()> {
+    let user = current_user_sid()?;
+    let (owner, aces) = owner_and_aces(handle)?;
     grants_write_to_others(&owner, aces.as_deref(), &user)
         .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))
+}
+
+/// El SID dueño de `file`, un archivo YA ABIERTO: se lee de su handle con `GetSecurityInfo`, sin
+/// volver a resolver la ruta (sin TOCTOU). Es el SID completo, para comparar y nunca para mostrar.
+/// El handle necesita `READ_CONTROL` (lo incluye `GENERIC_READ`, el acceso de `File::open`).
+pub fn file_owner_sid(file: &File) -> io::Result<String> {
+    owner_and_aces(file.as_raw_handle()).map(|(owner, _)| owner)
+}
+
+/// D-95 sobre un archivo YA ABIERTO (`check_not_writable_by_others` por handle): mismo criterio y
+/// mismos errores, sin volver a resolver la ruta.
+pub fn check_file_not_writable_by_others(file: &File) -> io::Result<()> {
+    check_handle_not_writable_by_others(file.as_raw_handle())
+}
+
+/// Firma de `VS_FIXEDFILEINFO` (`dwSignature`).
+pub const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
+
+/// Tope del recurso de versión que se lee (un recurso normal mide unos KB): protege de un archivo
+/// que declare un tamaño absurdo.
+const MAX_VERSION_INFO_BYTES: u32 = 1 << 20;
+
+/// La versión de `VS_FIXEDFILEINFO`, decisión pura: `[mayor, menor, compilación, privada]` si la firma
+/// es la buena (`HIWORD(ms)`, `LOWORD(ms)`, `HIWORD(ls)`, `LOWORD(ls)`), o `None`.
+pub fn fixed_file_version(signature: u32, ms: u32, ls: u32) -> Option<[u16; 4]> {
+    if signature != FIXED_FILE_INFO_SIGNATURE {
+        return None;
+    }
+    // `& 0xFFFF` deja 16 bits: el `as u16` no puede truncar.
+    let word = |v: u32, shift: u32| ((v >> shift) & 0xFFFF) as u16;
+    Some([word(ms, 16), word(ms, 0), word(ls, 16), word(ls, 0)])
+}
+
+/// La versión del recurso de versión de un ejecutable o DLL (`VS_FIXEDFILEINFO`), sin cargarlo. `Err` si
+/// no se puede leer o no tiene recurso de versión (nunca un valor inventado).
+pub fn file_version(path: &Path) -> io::Result<[u16; 4]> {
+    check_input_path(path)?;
+    let wide = to_wide(path.as_os_str())?;
+    let mut ignored: u32 = 0;
+    // SAFETY: `wide` termina en NUL y vive durante la llamada; `ignored` es un `u32` escribible.
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut ignored) };
+    // 0 es el error; el motivo hay que leerlo justo después de la llamada.
+    if size == 0 {
+        return Err(last_error("GetFileVersionInfoSizeW"));
+    }
+    if size > MAX_VERSION_INFO_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "el recurso de versión pesa {size} bytes (el tope es {MAX_VERSION_INFO_BYTES})"
+            ),
+        ));
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: `wide` termina en NUL; `block` tiene `size` bytes escribibles y vive durante la llamada.
+    let ok = unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, block.as_mut_ptr().cast()) };
+    if ok == 0 {
+        return Err(last_error("GetFileVersionInfoW"));
+    }
+    let root = to_wide(OsStr::new("\\"))?;
+    let mut info: *mut c_void = ptr::null_mut();
+    let mut len: u32 = 0;
+    // SAFETY: `block` es el bloque que rellenó `GetFileVersionInfoW`; `root` termina en NUL; los
+    // punteros de salida son válidos. `info` apunta dentro de `block`, que sigue vivo.
+    let ok = unsafe { VerQueryValueW(block.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) };
+    if ok == 0 {
+        return Err(last_error("VerQueryValueW"));
+    }
+    // Wine no es Windows: se comprueba la longitud y no solo el puntero.
+    if info.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "VerQueryValueW: el recurso de versión fija no existe o es más corto de lo debido",
+        ));
+    }
+    // SAFETY: `info` no es nulo y apunta a `len >= size_of::<VS_FIXEDFILEINFO>()` bytes dentro de
+    // `block`; puede no estar alineado, de ahí `read_unaligned`.
+    let fixed = unsafe { ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>()) };
+    fixed_file_version(
+        fixed.dwSignature,
+        fixed.dwFileVersionMS,
+        fixed.dwFileVersionLS,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "el recurso de versión tiene una firma que no es la de VS_FIXEDFILEINFO",
+        )
+    })
 }
 
 /// Abre un archivo o carpeta con solo `READ_CONTROL` (sin compartir nada en contra). Sigue enlaces.
@@ -1289,6 +1415,19 @@ pub fn system_cmd_exe() -> io::Result<PathBuf> {
         )));
     }
     Ok(dir.join("cmd.exe"))
+}
+
+/// RAM física en bytes, `(total, disponible)`, por `GlobalMemoryStatusEx` (W-13a).
+pub fn memory_status() -> io::Result<(u64, u64)> {
+    // SAFETY: `MEMORYSTATUSEX` es una estructura de enteros; el valor cero es válido.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = to_u32(std::mem::size_of::<MEMORYSTATUSEX>())?;
+    // SAFETY: `status` es un `MEMORYSTATUSEX` con `dwLength` puesto y vive durante la llamada.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return Err(last_error("GlobalMemoryStatusEx"));
+    }
+    Ok((status.ullTotalPhys, status.ullAvailPhys))
 }
 
 /// Everyone, BUILTIN\Users, Authenticated Users y RESTRICTED (ADR-67): con ellos pasan las ACL normales.
@@ -2180,6 +2319,15 @@ mod tests {
         assert!(sid.starts_with("S-1-5-"), "{sid}");
         assert!(is_valid_sid(&sid));
         assert_ne!(sid, MARKER_SID);
+    }
+
+    // --- memoria (W-13a) ---
+
+    #[test]
+    fn memory_status_gives_a_total_and_an_available_that_fits_in_it() {
+        let (total, avail) = memory_status().expect("memoria");
+        assert!(total > 0, "total {total}");
+        assert!(avail <= total, "disponible {avail} > total {total}");
     }
 
     // --- tubería ---
@@ -3079,5 +3227,119 @@ mod tests {
             create_private_dir(&link).is_err(),
             "un punto de reanálisis no vale"
         );
+    }
+
+    // W-09a (2a): dueño por handle, D-95 por handle y versión del recurso.
+    // Para la GREEN: `GetFileVersionInfoSizeW` y `GetFileVersionInfoW` son de tamaño variable (doble
+    // llamada documentada), pero `VerQueryValueW("\\")` debe devolver una longitud >= `size_of::<VS_FIXEDFILEINFO>()`
+    // (Wine no es Windows: se comprueba la longitud, no solo el puntero).
+
+    const GOOD_SIG: u32 = 0xFEEF_04BD;
+
+    #[test]
+    fn fixed_file_version_reads_the_four_words_when_the_signature_is_good() {
+        // 1.21 en ms; compilación 2 y privada 3 en ls.
+        assert_eq!(
+            fixed_file_version(GOOD_SIG, 0x0001_0015, 0x0002_0003),
+            Some([1, 21, 2, 3])
+        );
+        assert_eq!(
+            fixed_file_version(GOOD_SIG, 0xFFFF_FFFF, 0),
+            Some([0xFFFF, 0xFFFF, 0, 0])
+        );
+    }
+
+    #[test]
+    fn fixed_file_version_rejects_a_bad_signature() {
+        for sig in [0, GOOD_SIG ^ 1, u32::MAX] {
+            assert_eq!(fixed_file_version(sig, 0x0001_0015, 0), None, "{sig:#x}");
+        }
+    }
+
+    #[test]
+    fn file_version_of_a_file_without_a_version_resource_is_an_error_about_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.dll");
+        std::fs::write(&f, b"x").expect("write");
+        let err = file_version(&f).expect_err("«x» no tiene recurso de versión");
+        // `Unsupported` es el esqueleto: el error tiene que venir de leer el archivo.
+        assert_ne!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert!(file_version(&dir.path().join("no-existe.dll")).is_err());
+        assert_ne!(
+            file_version(&dir.path().join("no-existe.dll"))
+                .expect_err("no existe")
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    #[ignore = "PC real: lee el recurso de versión de kernel32.dll; en Wine lo decide la DLL falsa"]
+    fn file_version_of_kernel32_has_a_major_of_at_least_6() {
+        let v = file_version(Path::new(r"C:\Windows\System32\kernel32.dll")).expect("versión");
+        assert!(v[0] >= 6, "{v:?}");
+    }
+
+    #[test]
+    fn file_owner_sid_of_a_fresh_temp_file_is_the_user_or_the_admins_when_elevated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        let owner = file_owner_sid(&file).expect("dueño del handle");
+        // Elevado, Windows pone de dueño a Administradores; sin elevar, al usuario.
+        let expected = if is_elevated().expect("elevación") {
+            ADMINS_SID.to_owned()
+        } else {
+            current_user_sid().expect("usuario")
+        };
+        assert_eq!(owner, expected);
+    }
+
+    #[test]
+    fn file_owner_sid_does_not_depend_on_the_path_after_opening() {
+        // El dueño sale del handle: renombrar el archivo abierto no lo cambia.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        let before = file_owner_sid(&file).expect("antes");
+        std::fs::rename(&f, dir.path().join("b.txt")).expect("renombrar");
+        assert_eq!(file_owner_sid(&file).expect("después"), before);
+    }
+
+    #[test]
+    fn check_file_not_writable_by_others_accepts_a_fresh_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        check_file_not_writable_by_others(&file).expect("un temporal propio es seguro");
+    }
+
+    #[test]
+    #[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre un temporal propio"]
+    // Prueba sin reaper y sin efectos fuera del tempdir.
+    #[allow(clippy::disallowed_methods)]
+    fn check_file_not_writable_by_others_refuses_a_file_that_users_can_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("abierto.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let status = std::process::Command::new("icacls")
+            .arg(&f)
+            .args(["/grant", "*S-1-5-32-545:F"])
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "icacls falló");
+        let file = File::open(&f).expect("open");
+        let err = check_file_not_writable_by_others(&file).expect_err("Users con control total");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    #[ignore = "PC real: solo lectura sobre una DLL de System32"]
+    fn check_file_not_writable_by_others_accepts_a_system32_dll() {
+        let file = File::open(r"C:\Windows\System32\kernel32.dll").expect("abrir kernel32");
+        check_file_not_writable_by_others(&file).expect("System32 no es escribible por otros");
     }
 }
