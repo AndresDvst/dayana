@@ -34,11 +34,11 @@ Verificación (si algo no cumple, no se sube):
 - [ ] Autores y *committers* solo con correo `noreply`: `git log --all --format='%ae%n%ce' | grep -v 'noreply' | sort -u` sale vacío (revisar las líneas `Co-Authored-By` aparte).
 - [ ] Búsqueda en contenido y mensajes; cada coincidencia se revisa una a una (las conocidas de la pasada 2 son fixtures falsas y datos acordados). El correo de contacto está permitido **solo** en `CODE_OF_CONDUCT.md`, `SECURITY.md`, `README.md`, `README.en.md` y la referencia del README (`docs/mockup/readme/README.borrador.md` y `mockup.html`); `gitleaks` no señala correos.
   ```bash
-  P='@(gmail|hotmail|outlook)\.com|/home/[a-z][a-z0-9_-]+|C:\\+Users\\+[A-Za-z]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|S-1-5-21-[0-9]|AIza[0-9A-Za-z_-]{30}|sk-[A-Za-z0-9_-]{20}|gh[pousr]_[A-Za-z0-9]{30}|desktop-[a-z]*[0-9][0-9a-z]{3,}'
+  P='(@|%40)(gmail|hotmail|outlook)\.com|/home/[a-z][a-z0-9_-]+|C:\\+Users\\+[A-Za-z]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|S-1-5-21-[0-9]|AIza[0-9A-Za-z_-]{30}|sk-[A-Za-z0-9_-]{20}|gh[pousr]_[A-Za-z0-9]{30}|desktop-[a-z]*[0-9][0-9a-z]{3,}'
   git log --all -p --text --format= -- . ':!CODE_OF_CONDUCT.md' ':!SECURITY.md' ':!README.md' ':!README.en.md' ':!docs/mockup/readme/README.borrador.md' ':!docs/mockup/readme/mockup.html' | grep -nE "$P"   # contenido
   git log --all --format='%B' | grep -nE "$P"                                                    # mensajes
   C=$(grep -ohE '[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[a-z]+' SECURITY.md | head -1)                    # el contacto vigente
-  git log --all -p --text --format= -- CODE_OF_CONDUCT.md SECURITY.md README.md README.en.md docs/mockup/readme/README.borrador.md docs/mockup/readme/mockup.html | sed "s/${C:?sin contacto}/(contacto)/g" | grep -nE "$P"
+  git log --all -p --text --format= -- CODE_OF_CONDUCT.md SECURITY.md README.md README.en.md docs/mockup/readme/README.borrador.md docs/mockup/readme/mockup.html | sed "s/${C:?sin contacto}/(contacto)/g; s/${C/@/%40}/(contacto)/g" | grep -nE "$P"
   ```
 - [ ] Nunca se versionaron: `git log --all --name-only --format= -- .privado CLAUDE.local.md '*secrets.toml' '.env*'` sale vacío.
 - [ ] `gitleaks` (instalado, 8.16.0), **siempre con `--redact`**, en el proyecto y en el clon limpio:

@@ -313,16 +313,16 @@ Its target is ≤ 100 MB of RAM at rest. Whisper and Piper are loaded only durin
 Dayana is open source and made with time and care. If it is useful to you, you can help it go on:
 
 <p align="center">
-  <a href="https://github.com/sponsors/AndresDvst"><img src="https://img.shields.io/badge/GitHub%20Sponsors-EA4AAA?style=for-the-badge" alt="Support on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/andrescampos"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge" alt="Buy me a coffee on Buy Me a Coffee"></a>
-  <a href="https://www.patreon.com/c/AndresCampos"><img src="https://img.shields.io/badge/Patreon-FF424D?style=for-the-badge" alt="Support on Patreon"></a>
+  <a href="https://github.com/sponsors/AndresDvst"><img src="https://img.shields.io/badge/GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support on GitHub Sponsors"></a>
+  <a href="https://buymeacoffee.com/andrescampos"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a coffee on Buy Me a Coffee"></a>
+  <a href="https://www.patreon.com/c/AndresCampos"><img src="https://img.shields.io/badge/Patreon-FF424D?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon"></a>
 </p>
 
 It also helps to **give a ⭐**, tell others about the project or open an issue.
 
-**Follow me:** [LinkedIn](https://www.linkedin.com/in/andrescamposg/) · [Instagram](https://www.instagram.com/andres.devback/) · [GitHub](https://github.com/AndresDvst)
+**Follow me:** [![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHRpdGxlPkxpbmtlZEluPC90aXRsZT48cmVjdCB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHJ4PSIzIiBmaWxsPSIjZmZmIi8%2BPHBhdGggZmlsbD0iIzBBNjZDMiIgZD0iTTQgOWgzLjR2MTFINHpNNS43IDMuNmEyIDIgMCAxMTAgNCAyIDIgMCAwMTAtNHpNOS42IDloMy4ydjEuNWMuNi0xIDEuOS0xLjggMy42LTEuOCAyLjkgMCAzLjYgMS45IDMuNiA0LjVWMjBoLTMuNHYtNmMwLTEuNC0uMy0yLjQtMS43LTIuNC0xLjYwMCAwLTEuOSAxLjIwMC0xLjkgMi41MDBWMjBIOS42MDB6Ii8%2BPC9zdmc%2B)](https://www.linkedin.com/in/andrescamposg/) [![Instagram](https://img.shields.io/badge/Instagram-E4405F?style=for-the-badge&logo=instagram&logoColor=white)](https://www.instagram.com/andres.devback/) [![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AndresDvst)
 
-📧 **Contact** (business and partnerships): [andresjcampos20@gmail.com](mailto:andresjcampos20@gmail.com)
+📧 **Contact** (business and partnerships): [![Email andresjcampos20@gmail.com](https://img.shields.io/badge/andresjcampos20%40gmail.com-EA4335?style=for-the-badge&logo=gmail&logoColor=white)](mailto:andresjcampos20@gmail.com)
 
 ## 🤝 Contributing
 
