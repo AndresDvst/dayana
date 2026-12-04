@@ -4,6 +4,7 @@
 //! `paths::protection`), así que la misma `Action` puede dar otro riesgo si cambian las carpetas o
 //! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
 
+#[cfg(not(windows))]
 use super::opens::opens_as;
 use super::paths::{self, Access, Protection};
 use crate::tools::{
@@ -185,9 +186,15 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             FsAction::Trash { path } => Risk::Confirm(Reason::Delete).worst(on_target(path, env)),
         },
         Action::Desktop(d) => match d {
+            // En Windows, además, `open` solo abre sin preguntar una URL http(s) válida (A6, W-08a).
+            #[cfg(windows)]
+            DesktopAction::OpenUrl { url } => {
+                external.worst(super::windows::elevate::open_risk(url))
+            }
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
-            DesktopAction::OpenUrl { .. }
-            | DesktopAction::WebSearch { .. }
+            #[cfg(not(windows))]
+            DesktopAction::OpenUrl { .. } => external,
+            DesktopAction::WebSearch { .. }
             | DesktopAction::Youtube { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
@@ -199,6 +206,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // reproductor o el cliente por defecto (AR-11b no lo mira); cerrarlo cuando la G3 lo pida,
             // negando por extensión o por el `.desktop` que resuelva `opens_as`.
             DesktopAction::OpenPath { path } => {
+                #[cfg(windows)]
+                let opens = super::windows::elevate::open_risk(&path.to_string_lossy());
+                #[cfg(not(windows))]
                 let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)
             }

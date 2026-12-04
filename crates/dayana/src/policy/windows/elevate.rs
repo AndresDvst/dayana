@@ -13,7 +13,7 @@
 //! - [`trash_check`]: cuándo no se manda algo a la papelera.
 //! - [`elevation_detail`]: la línea del registro de acciones (RF-08.3).
 
-use crate::policy::risk::Risk;
+use crate::policy::risk::{Reason, Risk};
 
 // Motivos de rechazo. Son constantes para que las pruebas distingan POR QUÉ se rechaza.
 
@@ -52,70 +52,219 @@ pub const TRASH_NO_BIN: &str = "el volumen no tiene papelera; no se borra";
 /// Ruta vacía o relativa.
 pub const TRASH_BAD_PATH: &str = "la ruta tiene que ser absoluta";
 
+/// Ruta absoluta con letra de unidad (`C:\…`; con `slash` también `C:/…`).
+fn is_drive_abs(p: &str, slash: bool) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || (slash && b[2] == b'/'))
+}
+
 /// `.exe` de `sudo` (A4). `name` es un nombre suelto (sin `\`, `/` ni `:`); sin extensión se busca
 /// `<name>.exe`, y cualquier extensión que no sea `.exe` se rechaza. Se busca en `path_dirs` (el PATH
 /// del SISTEMA, ya expandido), saltando las carpetas vacías o relativas. El primero que existe tiene que
 /// estar en una carpeta `admin_only`; si no, se rechaza sin seguir buscando (sería otra imagen distinta
 /// de la que resolvería el sistema).
-// RED: esqueleto; el cuerpo lo escribe el GREEN.
-#[allow(unused_variables)]
 pub fn sudo_exe(
     name: &str,
     path_dirs: &[String],
     exists: &dyn Fn(&str) -> bool,
     admin_only: &dyn Fn(&str) -> bool,
 ) -> Result<String, &'static str> {
-    todo!("W-08a parte 1")
+    // Windows quita los puntos y espacios finales: `reg.bat.` ejecutaría `reg.bat`.
+    if name.is_empty()
+        || name.contains(['\\', '/', ':'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+    {
+        return Err(SUDO_NAME_INVALID);
+    }
+    let file = match name.rsplit_once('.') {
+        None => format!("{name}.exe"),
+        Some((_, ext)) if ext.eq_ignore_ascii_case("exe") => name.to_string(),
+        Some(_) => return Err(SUDO_NOT_EXE),
+    };
+    for dir in path_dirs {
+        if !is_drive_abs(dir, false) || dir.split('\\').any(|c| c == "..") {
+            continue;
+        }
+        let base = dir.trim_end_matches('\\');
+        let full = format!("{base}\\{file}");
+        if exists(&full) {
+            // La raíz de una unidad (`C:`) vuelve a ser `C:\` para quien la compruebe.
+            let folder = if base.len() == 2 {
+                format!("{base}\\")
+            } else {
+                base.to_string()
+            };
+            return if admin_only(&folder) {
+                Ok(full)
+            } else {
+                Err(SUDO_NOT_ADMIN_DIR)
+            };
+        }
+    }
+    Err(SUDO_NOT_FOUND)
 }
 
 /// La cadena de `lpParameters`: argumentos citados con el algoritmo de `CommandLineToArgvW` (comillas si
 /// hay espacio, tabulador o el argumento está vacío; las barras antes de las comillas de cierre se
 /// duplican). Rechaza `"`, `%`, NUL, `\n` y `\r`.
-#[allow(unused_variables)]
 pub fn quote_args(args: &[String]) -> Result<String, &'static str> {
-    todo!("W-08a parte 1")
+    if args
+        .iter()
+        .any(|a| a.contains(['"', '%', '\0', '\n', '\r']))
+    {
+        return Err(ARG_FORBIDDEN);
+    }
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if a.is_empty() || a.contains([' ', '\t']) {
+                // Sin comillas dentro, solo las barras finales preceden a la comilla de cierre.
+                let slashes = a.len() - a.trim_end_matches('\\').len();
+                format!("\"{a}{}\"", "\\".repeat(slashes))
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    Ok(quoted.join(" "))
 }
 
 /// UAC tiene que estar activo (M7, D-93): `EnableLUA = 0` o `ConsentPromptBehaviorAdmin = 0` rechazan, y
 /// un valor ausente o ilegible (`None`) también (falla cerrado).
-#[allow(unused_variables)]
 pub fn uac_allows(
     enable_lua: Option<u32>,
     consent_prompt_admin: Option<u32>,
 ) -> Result<(), &'static str> {
-    todo!("W-08a parte 1")
+    match (enable_lua, consent_prompt_admin) {
+        (None, _) | (_, None) => Err(UAC_UNREADABLE),
+        (Some(0), _) => Err(UAC_DISABLED),
+        (_, Some(0)) => Err(UAC_CONSENT_OFF),
+        _ => Ok(()),
+    }
 }
 
 /// `winget.exe` real (ADR-66): solo acepta `<…>\WindowsApps\Microsoft.DesktopAppInstaller_<…>__8wekyb3d8bbwe`
 /// y devuelve `<appx_dir>\winget.exe`. Rechaza `None`, el alias del usuario, y las rutas relativas, UNC o
 /// con `..`. La DACL de la carpeta se comprueba fuera (parte 3).
-#[allow(unused_variables)]
 pub fn winget_exe(appx_dir: Option<&str>) -> Result<String, &'static str> {
-    todo!("W-08a parte 1")
+    let dir = appx_dir.ok_or(WINGET_BAD_DIR)?;
+    let parts: Vec<&str> = dir.split('\\').collect();
+    let (apps, package) = match parts.as_slice() {
+        [.., apps, package] => (*apps, *package),
+        _ => return Err(WINGET_BAD_DIR),
+    };
+    let ok = is_drive_abs(dir, false)
+        && !dir.contains('/')
+        && !parts.contains(&"..")
+        && apps.eq_ignore_ascii_case("WindowsApps")
+        && package.starts_with("Microsoft.DesktopAppInstaller_")
+        && package.ends_with("__8wekyb3d8bbwe");
+    if ok {
+        Ok(format!("{dir}\\winget.exe"))
+    } else {
+        Err(WINGET_BAD_DIR)
+    }
 }
+
+/// Extensiones que `ShellExecuteExW("open")` ejecuta o instala en vez de mostrar.
+const EXEC_EXT: &[&str] = &[
+    "exe",
+    "bat",
+    "cmd",
+    "ps1",
+    "lnk",
+    "scr",
+    "hta",
+    "vbs",
+    "js",
+    "msi",
+    "jar",
+    "url",
+    "cpl",
+    "library-ms",
+    "com",
+    "pif",
+];
 
 /// Riesgo de abrir `target` (una URL o una ruta) con `ShellExecuteExW("open")` (A6): una URL `http(s)`
 /// válida de 256 caracteres como mucho es `Allow`; `file:`, `ms-*:`, `search-ms:` y las rutas UNC, `Deny`;
 /// una ruta con extensión ejecutable, `Confirm(Execute)`; el resto de rutas locales, `Allow`.
-#[allow(unused_variables)]
 pub fn open_risk(target: &str) -> Risk {
-    todo!("W-08a parte 1")
+    // Un control o un espacio delante (`" https://…"`) cambia lo que el sistema entiende por «URL».
+    if target.is_empty()
+        || target.chars().any(char::is_control)
+        || target.starts_with(char::is_whitespace)
+    {
+        return Risk::Deny(OPEN_BAD_URL);
+    }
+    // `\\srv\x`, `//srv/x` y `\\?\UNC\…`: abrirlas filtra credenciales NTLM.
+    let mut lead = target.chars();
+    if matches!(lead.next(), Some('\\' | '/')) && matches!(lead.next(), Some('\\' | '/')) {
+        return Risk::Deny(OPEN_UNC);
+    }
+    // Un esquema tiene 2 o más caracteres: `C:\x` es una unidad, no un esquema.
+    let scheme = target.split_once(':').and_then(|(s, rest)| {
+        let valid = s.len() > 1
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        valid.then_some((s, rest))
+    });
+    if let Some((scheme, rest)) = scheme {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Risk::Deny(OPEN_SCHEME);
+        }
+        if target.chars().count() > 256 {
+            return Risk::Deny(OPEN_TOO_LONG);
+        }
+        let host = rest
+            .strip_prefix("//")
+            .and_then(|r| r.split(['/', '?', '#']).next())
+            .unwrap_or("");
+        let clean = !target.contains([' ', '\\']);
+        return if clean && !host.is_empty() {
+            Risk::Allow
+        } else {
+            Risk::Deny(OPEN_BAD_URL)
+        };
+    }
+    // Windows ignora los puntos y los espacios finales: `a.lnk.` abre `a.lnk`.
+    let last = target
+        .trim_end_matches(['.', ' '])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((_, ext)) if EXEC_EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)) => {
+            Risk::Confirm(Reason::Execute)
+        }
+        _ => Risk::Allow,
+    }
 }
 
 /// Si se puede mandar `path` a la papelera: no con un punto de reanálisis en el destino o en un
 /// antepasado, ni en un volumen sin papelera.
-#[allow(unused_variables)]
 pub fn trash_check(
     path: &str,
     reparse_in_path_or_ancestor: bool,
     volume_has_bin: bool,
 ) -> Result<(), &'static str> {
-    todo!("W-08a parte 1")
+    if !is_drive_abs(path, true) {
+        Err(TRASH_BAD_PATH)
+    } else if reparse_in_path_or_ancestor {
+        Err(TRASH_REPARSE)
+    } else if !volume_has_bin {
+        Err(TRASH_NO_BIN)
+    } else {
+        Ok(())
+    }
 }
 
 /// El detalle de una elevación para el registro de acciones (RF-08.3): un JSON de una línea con las
 /// claves `exe`, `sha256`, `params`, `result` y `approval`, sin caracteres de control.
-#[allow(unused_variables)]
 pub fn elevation_detail(
     exe: &str,
     sha256_hex: &str,
@@ -123,13 +272,30 @@ pub fn elevation_detail(
     result: &str,
     approval: &str,
 ) -> String {
-    todo!("W-08a parte 1")
+    let json = serde_json::json!({
+        "exe": exe,
+        "sha256": sha256_hex,
+        "params": params,
+        "result": result,
+        "approval": approval,
+    })
+    .to_string();
+    // serde_json ya escapa lo menor que U+0020; `DEL` y los controles C1 los escapamos aquí. Solo
+    // pueden estar dentro de una cadena, así que `\u00XX` sigue siendo JSON válido y sin pérdida.
+    json.chars()
+        .fold(String::with_capacity(json.len()), |mut out, c| {
+            if c.is_control() {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+            out
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::risk::Reason;
 
     const SYS32: &str = r"C:\Windows\System32";
 

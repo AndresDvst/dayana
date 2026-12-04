@@ -234,9 +234,8 @@ const DELETE: &[&str] = &["del", "erase", "rd", "rmdir", "format", "remove-item"
 /// Opciones de `robocopy` que borran en el destino o en el origen.
 const ROBOCOPY_DELETES: &[&str] = &["/mir", "/purge", "/move", "/mov"];
 /// Gestores de paquetes: todo es `Install` salvo `list`, `show` y `search`. (`npm`, `cargo`, `yarn` y
-/// `pnpm` tienen su propia regla.)
+/// `pnpm` tienen su propia regla, y `winget` instala por UAC: es `Sudo`.)
 const INSTALL: &[&str] = &[
-    "winget",
     "choco",
     "scoop",
     "pip",
@@ -313,6 +312,9 @@ fn by_name(name: &str, args: &[&str]) -> Risk {
         "gh" | "glab" => Risk::Confirm(Reason::GitForge),
         "shutdown" | "logoff" | "slidetoshutdown" => Risk::Confirm(Reason::Power),
         "wusa" => Risk::Confirm(Reason::Install),
+        // `winget` instala con UAC, por la ventana de `--sudo` y no por la de `Install` (ADR-66, W-08a).
+        "winget" if reads => Risk::Allow,
+        "winget" => Risk::Confirm(Reason::Sudo),
         // `sort /o salida` escribe (también pegado: `/osalida`).
         "sort"
             if args
