@@ -98,6 +98,7 @@ fn save(path: &Path, loaded: IslandPosition, now: IslandPosition) {
         apps_off: None,
         island_position: island_position_to_save(&snap(loaded), &snap(now)),
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
     .expect("guardar");

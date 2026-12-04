@@ -14,7 +14,7 @@ El repositorio **sigue privado** (CC-04). Hacerlo público es otra decisión de 
   - Lo permite la GPL y **no se obliga a pagar**.
   - Andrés quiere que se **reconozca** que el producto nace de Dayana. Eso es obligatorio por la atribución.
   - Se invita a hacer una **donación voluntaria**.
-- **Lo comercial queda para después** (Andrés, 2026-12-03): la licencia comercial aparte y si se pide CLA o DCO se deciden más adelante, **siempre antes de aceptar la primera contribución de fuera**. Sin CLA, el código de otros no se puede volver a licenciar.
+- **CLA** (decidido el 2026-12-04): [`CLA.md`](../../CLA.md). La licencia comercial aparte sigue para después.
 - **CLAUDE.md se divide en dos** (hecho en el #20, 2026-12-04):
   - **Uno público**, con las reglas para cualquier colaborador: normas de código, puertas, seguridad y commits.
   - **Uno privado fuera del repositorio**, que Claude también carga, con lo de Andrés: el rol de orquestador, la VPS, opencode, las sesiones y el `push` directo.
@@ -46,7 +46,7 @@ El repositorio **sigue privado** (CC-04). Hacerlo público es otra decisión de 
 - el formato de los commits;
 - cómo declarar la IA.
 
-El CLA o DCO se añade cuando se decida lo comercial.
+También lleva el CLA.
 
 ## 3. Antes de hacer público el repositorio (más adelante)
 
@@ -60,19 +60,18 @@ El CLA o DCO se añade cuando se decida lo comercial.
   Todo esto está en el #21.
   
   Además hay que buscar secretos con una herramienta como `gitleaks`, cuya instalación necesita aprobación.
-- **Si algo no debe salir**, se publica desde un historial limpio. Lo decide Andrés.
+- **Se publica la historia limpiada:** ver [`publicacion.md`](publicacion.md).
 - **Consulta legal recomendada** sobre el CLA, la licencia comercial y el copyright del código escrito con IA. En algunos países, lo generado por IA sin suficiente aporte humano puede no tener copyright.
-- **Cambiar CC-04 en REQUERIMIENTOS** (hoy dice «repositorio privado»).
+- **CC-04 en REQUERIMIENTOS:** cambiado en la v0.41.
 
 ## 4. Dudas para Andrés
 
-- **Para después (con lo comercial): ¿CLA o DCO?**
-  - El **CLA** permite la licencia comercial aparte, pero espanta a algunos colaboradores.
-  - El **DCO** (`git commit -s`) es más sencillo, pero no deja volver a licenciar el código de otros.
-  - Se decide antes de la primera contribución de fuera.
+Ninguna abierta.
 
+**Resuelta (2026-12-04):** **CLA**, no DCO.
 
 **Resueltas (2026-12-03):**
-- **Donaciones:** GitHub Sponsors, Ko-fi y PayPal. Los detalles se ven cuando se vaya a abrir el repositorio.
+- **Donaciones** (cambiado el 2026-12-04): GitHub Sponsors, Buy Me a Coffee y Patreon; los enlaces, en [`.github/FUNDING.yml`](../../.github/FUNDING.yml).
 - **Código de conducta:** Contributor Covenant 2.1.
-- **Atribución:** «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/Dayana-Agent)».
+- **Contacto** (2026-12-04): correo de contacto (provisional; después, uno corporativo), en `CODE_OF_CONDUCT.md`, `SECURITY.md` y los README (para empresas y colaboraciones). Ya no bloquea la publicación: solo falta el visto bueno final de Andrés.
+- **Atribución:** «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/dayana)».

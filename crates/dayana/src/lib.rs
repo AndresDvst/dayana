@@ -20,6 +20,7 @@ pub mod platform;
 pub mod policy;
 pub mod providers;
 pub mod redact;
+pub mod setup;
 #[cfg(test)]
 pub(crate) mod test_net;
 #[cfg(all(test, target_os = "linux"))]
