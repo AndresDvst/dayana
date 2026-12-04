@@ -52,14 +52,8 @@ pub(crate) fn main() -> ExitCode {
     if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
         return fail(&e);
     }
-    // W-07b T3: antes de crear hilos (el de tokio nace después) y antes de lanzar nada, el proceso y el
-    // escritorio se protegen de los hijos de `run_command`. Falla cerrado: sin eso no hay barrera.
-    if let Err(e) = daemon::protect_process(
-        dayana_win32::protect_own_process,
-        dayana_win32::protect_interactive_desktop,
-    ) {
-        return fail(&e);
-    }
+    // Leer los argumentos no crea hilos ni lanza nada: un uso incorrecto da su mensaje sin depender de la
+    // protección del proceso.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mode = match daemon::parse_daemon_args(&args) {
         Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
@@ -68,6 +62,14 @@ pub(crate) fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
+    // W-07b T3: antes de crear hilos (el de tokio nace después) y antes de lanzar nada, el proceso y el
+    // escritorio se protegen de los hijos de `run_command`. Falla cerrado: sin eso no hay barrera.
+    if let Err(e) = daemon::protect_process(
+        dayana_win32::protect_own_process,
+        dayana_win32::protect_interactive_desktop,
+    ) {
+        return fail(&e);
+    }
     let (paths, exe, loaded) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
