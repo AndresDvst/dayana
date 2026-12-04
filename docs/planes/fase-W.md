@@ -1,8 +1,8 @@
 # Fase W: versión de Windows (plan)
 
 > **Estado:** propuesta para el G0 (#4). No se implementa nada hasta que el mantenedor lo apruebe.
-> **Issue:** #3 (W-PLAN). **Base:** `docs/arquitectura-windows.md` (ADR-62 a ADR-75, R-132 a R-143, D-77 a D-85), `docs/planes/version-windows.md` §5-§6, CLAUDE.md §4, §7 y §13.
-> **Numeración:** en el documento de arquitectura, «Linux no cambia» es **ADR-71** y Slint es **ADR-63**. Aquí se citan con los números del documento.
+> **Issue:** #3 (W-PLAN). **Base:** `docs/arquitectura-windows.md` (ADR-62 a ADR-75, R-132 a R-152, D-77 a D-85 y D-90 a D-94; ronda de seguridad del 2026-12-04), `docs/planes/version-windows.md` §5-§6, CLAUDE.md §4, §7 y §13.
+> **Numeración:** en el documento de arquitectura, «Linux no cambia» es **ADR-71** y Slint es **ADR-63**. Aquí se citan con los números del documento. Las marcas `[planner]` de la arquitectura están todas pasadas a los criterios de su unidad.
 > **Modo ponytail:** el plan más pequeño que cumple los RF. **Descartado (una línea):** macOS, los escritorios de Linux distintos de GNOME, MSI y winget, AppContainer (D-80), WinUI 3 (D-78) y la firma de código (D-83).
 > **Cifras:** todas las de RAM de Windows son estimaciones de la arquitectura. Aquí no se da ninguna medida nueva.
 
@@ -16,8 +16,11 @@
 - **G1-L** (G1 completa de Linux, ADR-71): `cargo fmt --all -- --check` · `cargo clippy --all-targets --all-features -- -D warnings` · `cargo test --workspace` (con el **mismo número de pruebas que antes o más**) · `cargo deny check` · `grep -rn "allow(unsafe_code)" crates` (solo las excepciones de ADR-22, las pruebas con `set_var` y, desde W-03, `crates/dayana-win32/src/lib.rs`).
   - **+banco:** `cargo test -p dayana-voice --features bench`, si la unidad toca `dayana-voice`.
   - **+gjs:** `gjs -m tests/*.test.js`, si toca `dayana-ui` o `extension/`.
-- **G1-W:** `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --target-dir target/win -- -D warnings` y `cargo build --target x86_64-pc-windows-gnu --target-dir target/win -p dayana` (más `-p dayana-win-ui` desde W-06b).
-- **G1-Wine:** `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test --target x86_64-pc-windows-gnu --target-dir target/win -p <crates de la unidad> --lib`.
+- **G1-W:**
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --target-dir target/win -- -D warnings`;
+  - `cargo build --target x86_64-pc-windows-gnu --target-dir target/win -p dayana` (más `-p dayana-win-ui` desde W-06b);
+  - **desde W-04**, `x86_64-w64-mingw32-objdump -p <cada exe> | grep "DLL Name"` no muestra `libgcc_s_seh-1.dll`, `libwinpthread-1.dll` ni `libstdc++-6.dll` (M3).
+- **G1-Wine:** `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test --target x86_64-pc-windows-gnu --target-dir target/win -p <crates de la unidad> --lib`. **Solo valida la lógica y el protocolo, nunca la seguridad** (ADR-75, M4). Las DACL efectivas, los tokens, el *job*, DPAPI, UAC y la comprobación mutua de la tubería se prueban **en el PC** con su criterio escrito (§17 de la arquitectura y las G3 de este plan).
 - **G1-M:** en las unidades que mueven código, `git diff -M --stat main...` y `git diff -M main... -- '*tests*'`. Las pruebas de Linux solo pueden cambiar sus líneas `use`.
 - Todos los `cargo` llevan `CARGO_BUILD_JOBS=3` (y `nice -n 10` en las compilaciones), y antes se mira `free -g`.
 
@@ -25,6 +28,8 @@
 - **RR** `rust-reviewer` · **SFH** `silent-failure-hunter` · **PTA** `pr-test-analyzer` · **SEC** `security-reviewer`.
 - **TDA** `type-design-analyzer` · **GSR** `gnome-shell-reviewer` · **ShR** `shell-reviewer`.
 - Siempre: RR, SFH y PTA. Todo cambio en `dayana-win32` lleva RR y SEC (ADR-72).
+
+**Fallo cerrado (ADR-67 y ADR-72, regla 6):** toda función de seguridad devuelve `Err` ante cualquier fallo, y quien la llama **no ejecuta** la acción y lo registra. Afecta a token, *job*, DACL, escritorio, comprobación de la tubería, DPAPI y ACL de los binarios. Cada una lleva **pruebas del camino de fallo** (un doble que falla en cada paso → no se ejecuta y queda registrado).
 
 **Flujo por unidad (CLAUDE.md §7):** `code-explorer` (si toca código existente) → `tdd-guide` → `gan-generator` → G1 → G2 → G3 → `doc-updater` (`docs/construccion/W-xx.md`). Cada unidad es un issue (§13) con el hito «Windows», salvo W-13a y W-13b.
 
@@ -35,12 +40,12 @@
 | W-01 | W-01a (`dayana`) → W-01b (`dayana-voice`, `dayana-ui`, `dayana-stt`) | Cada mitad cabe en una revisión de `git diff -M` |
 | W-02 | W-02a (`write_atomic` + `Paths` + `protected_roots`) ∥ W-02b (`Source` sin `AsFd`) | Crates distintos: pueden ir en paralelo |
 | W-06 | W-06a (`ui_text` común, también en Linux) → W-06b (ventana Slint mínima) → **M-RAM** | Mide R-138 antes de portar el resto |
-| W-07 | W-07a (política pura: críticos de Windows y rutas protegidas) ∥ W-07b (job + token) | La política se prueba en Wine sin `unsafe` |
-| W-08 | W-08a (papelera, `open` y UAC) ∥ W-08b (bandeja, *toast* e icono .ico) | RF-05 por un lado y la interfaz por otro |
+| W-07 | **W-07s (pico de la barrera en el PC)** → W-07a (política pura: lista negra, rutas y normalización) ∥ W-07b (token, *job*, escritorio y DACL de proceso) | R-135: la barrera se prueba **antes** de construir encima |
+| W-08 | W-08a (`--shell-op`: papelera y `open`; UAC) ∥ W-08b (bandeja, *toast* e icono .ico) | RF-05 por un lado y la interfaz por otro |
 | W-10 | W-10a (isla) ∥ W-10b (música, volumen, energía y apagado) ∥ W-10c (fondo, captura, procesos y `wt`) | Más de 600 líneas juntas |
 | W-11 | W-11a (historial y notas) → W-11b (acciones, ajustes, PN-5 y PN-7 en Windows) | Portar las vistas, partido |
 | W-12 | W-12a (Meet) ∥ W-12b (Wi-Fi y Bluetooth) ∥ W-12c (`pdftotext`) | Independientes |
-| W-13 | W-13a (detección común y `[ram]` en el demonio) → W-13b (`install.ps1`) | Rust y PowerShell, con revisores distintos |
+| W-13 | W-13a (detección común y `[ram]` en el demonio) → W-13b (`install.ps1` en dos fases) | Rust y PowerShell, con revisores distintos |
 | — | **W-P5, W-P6 y W-P7** en Linux (ADR-74) | Unidades propias (pedido del encargo) |
 
 ### 0.3 Grafo de dependencias
@@ -48,28 +53,28 @@
 ```
 W-00 ─► W-01a ─► W-01b ─┬─► W-02a ─┬─► W-04 ─► W-05 ─► W-06b ─► M-RAM ─┐
   (instalar             ├─► W-02b ─┤                                   │
-   mingw y Wine)        ├─► W-03 ──┘──────► W-07b ──┐                  │
-                        ├─► W-06a ───────────────────┼──► (W-06b)       │
-                        ├─► W-07a ───────────────────┤                  │
-                        ├─► W-P5 ∥ W-P6 ∥ W-P7       │                  │
-                        │                            ▼                  ▼
-                        │                   W-08a, W-08b (tras W-06b y W-07a/b) ─► G3-E1
-                        │
+   mingw y Wine)        ├─► W-03 ──┼─► W-07s ═(PC: pasa)═► W-07b ──┐   │
+                        │          └──────────────────► (W-04)     │   │
+                        ├─► W-06a ──────────────────► (W-06b)      │   │
+                        ├─► W-07a ─────────────────────────────────┤   │
+                        ├─► W-P5 ∥ W-P6 ∥ W-P7                     ▼   ▼
+                        │                  W-08a, W-08b (tras W-06b y W-07a/b) ─► G3-E1
 G3-E1 ─► W-09a ─► W-09b ─► W-10a ┬─► W-11a ─► W-11b ─► G3-E2
                  W-10b ∥ W-10c ──┘ (W-10b/c, tras W-04)
 G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b ─► G3-final
 ```
 
 - **W-01a y W-01b van solas:** ninguna otra unidad de código a la vez.
-- W-P5 necesita W-06a (textos y tablas comunes) y choca con W-11b, que lo usa en Windows. W-P7 va antes de W-11b.
+- **W-07s es una puerta.** El mantenedor lo prueba en el PC en cuanto se fusiona W-03, en paralelo con W-04. **Si falla, se paran W-07b, W-09b y W-12c** y se escala (R-135: se ajusta la lista de SID, **nunca se quita la restricción**).
+- W-P5 necesita W-06a y choca con W-11b, que lo usa en Windows. W-P7 va antes de W-11b.
 
 ### 0.4 Carriles (2 empleadas, hasta 3 unidades cada una y 2 `cargo` por sesión como mucho, 1 si la carga de la VPS pasa de ~10)
 
 | Tramo | Empleada A | Empleada B |
 |---|---|---|
 | 1 | W-00 → W-01a → W-01b (solas) | — (espera) |
-| 2 | W-02a → W-04 → W-05 | W-02b · W-03 · W-06a |
-| 3 | W-06b → M-RAM → W-08b | W-07a · W-07b → W-08a |
+| 2 | W-02a → W-04 → W-05 | W-02b · W-03 → **W-07s** (+ prueba del PC) · W-06a |
+| 3 | W-06b → M-RAM → W-08b | W-07a · W-07b (si W-07s pasa) → W-08a |
 | 3' | — | W-P5 · W-P6 · W-P7 (Linux; usan `gjs`, que no compila) |
 | 4 (E2) | W-09a → W-09b → W-10a | W-10b · W-10c |
 | 5 | W-11a → W-11b | W-12a · W-12b · W-12c (tras G3-E2) |
@@ -77,6 +82,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 
 **Archivos que no pueden coincidir en paralelo:**
 - W-02a y W-03 tocan `Cargo.toml` del workspace: el segundo que se fusione resuelve.
+- **`dayana-win32` lo tocan W-03, W-07s, W-04 (DACL al crear), W-05 (BCrypt), W-06b (*hook*) y W-07b (token).** Cada unidad añade su propio módulo (`dpapi.rs`, `barrier.rs`, `pipe.rs`, `input.rs`…). En `lib.rs` solo se añaden líneas `mod`, y se fusionan en serie.
 - W-07a y W-07b no comparten archivos: política frente a ejecutor.
 - W-10b y W-10c tocan `tools/mod.rs` (el registro): se fusionan en serie.
 
@@ -85,20 +91,27 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 ## Entrega 1: texto, aprobaciones, ventana, `run_command`, UAC y bandeja
 
 ### W-00 · Cadena de compilación de Windows
-- **Requisitos:** CC-03.4 · ADR-75 y ADR-71. **Riesgo:** bajo.
+- **Requisitos:** CC-03.4 · ADR-75 y ADR-71 · M3 y M12. **Riesgo:** bajo.
 - **Previo:** el mantenedor aprueba e instala lo de arquitectura §16 (`rustup target add x86_64-pc-windows-gnu`, `mingw-w64` y `wine64`).
 - **Entra:**
-  - `.cargo/config.toml` con el enlazador de mingw;
+  - `.cargo/config.toml` con `[target.x86_64-pc-windows-gnu]`, `linker = "x86_64-w64-mingw32-gcc"` y `rustflags = ["-C","target-feature=+crt-static","-C","link-arg=-static-libgcc"]`;
+  - **`deny.toml` (M12):**
+    - `[graph] targets = ["x86_64-unknown-linux-gnu","x86_64-pc-windows-gnu"]`;
+    - `[advisories] yanked = "deny"`;
+    - `[sources] unknown-registry = "deny"` y `unknown-git = "deny"`;
+    - `[bans] wildcards = "deny"`;
+    - **ninguna GPL** en el `allow` global (la excepción de Slint va en W-06b);
   - `target/win` ya cubierto por `target/` en `.gitignore` (se comprueba);
   - una línea base de G1-W en `docs/construccion/W-00.md`: se registra cuántos errores hay, aún sin pasar.
 - **No entra:** ningún cambio en `.rs`.
 - **Pruebas:** ninguna nueva (no hay lógica).
 - **Aceptación:**
   - `x86_64-w64-mingw32-gcc --version`, `wine64 --version` y `rustup target list --installed` muestran lo instalado;
+  - `cargo deny check` en verde con las reglas nuevas. Si `wildcards` o `sources` rompen alguna dependencia actual, se para y se informa: no se relaja la regla;
   - G1-L en verde, sin cambios;
-  - la línea base de G1-W queda registrada.
+  - la línea base de G1-W queda registrada. La comprobación con `objdump` se registra como pendiente hasta que exista un exe (W-04).
 - **G1:** G1-L; G1-W solo se registra.
-- **G2:** RR. **Depende de:** la aprobación de la instalación. **G3:** —.
+- **G2:** RR, SEC (`deny.toml`). **Depende de:** la aprobación de la instalación. **G3:** —.
 
 ### W-01a · Mover sin cambiar lo solo de Linux en `dayana`
 - **Requisitos:** ADR-62 y ADR-71 · R-142. **Riesgo:** medio.
@@ -139,16 +152,17 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Requisitos:** CC-03.5 y RF-05 (rutas sensibles) · ADR-68 y ADR-62. **Riesgo:** medio (secretos).
 - **Entra:**
   - `write_atomic(path, bytes, FileAccess)` con `enum FileAccess { Private, Normal }`. En Linux, `Private` es 0600. **Se actualizan todas las llamadas**;
-  - `Paths::resolve(os_map) -> Paths`: función pura con el mapa de Linux y el de Windows (§6 de la arquitectura);
+  - `Paths::resolve(os_map) -> Paths`: función pura con el mapa de Linux y el de Windows (tabla de ADR-68: `config.toml` en `RoamingAppData\Dayana`; `secrets.bin`, `dayana.db`, los registros y los modelos en `LocalAppData\Dayana`). Recibe las carpetas conocidas ya resueltas, **nunca variables de entorno** (A8);
   - `fn protected_roots(&Paths) -> Vec<PathBuf>`, que en Linux hoy da lo mismo que `policy/paths.rs` y `blacklist`.
 - **No entra:**
-  - la DACL de Windows (W-04);
+  - el `write_atomic` de Windows (W-04);
   - las rutas protegidas de Windows (W-07a).
 - **Pruebas (primero):**
   - regresión del modo 0600 de `Private`;
-  - `Paths::resolve` con los dos mapas (pura, también en Wine);
+  - `Paths::resolve` con los dos mapas (pura, también en Wine): `secrets.bin` cae en `LocalAppData` y no en `RoamingAppData`;
   - `protected_roots` de Linux igual a la lista anterior (prueba de seguridad de CC-03.3).
-- **Aceptación:** comportamiento de Linux idéntico; el mapa de Windows da `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana\models`.
+- **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1: el mapa de `Paths` de Windows incluye `LocalAppData\Dayana-models` (modelos) y `LocalAppData\Dayana-tmp` (entradas temporales de los hijos), las dos **fuera** de `LocalAppData\Dayana`. En Linux, los modelos siguen donde están.
+- **Aceptación:** el comportamiento de Linux es idéntico.
 - **G1:** G1-L + G1-W (la parte que ya compile).
 - **G2:** RR, SFH, PTA, **SEC** (secretos y configuración), **TDA** (`FileAccess` y `Paths`).
 - **Depende de:** W-01b. **G3:** —.
@@ -160,62 +174,120 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** banco con 204 pruebas o más; RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
 
-### W-03 · Crate `dayana-win32` (política `unsafe`) con DPAPI, `final_path` y `pipe_client_exe`
-- **Requisitos:** RNF-04 y CC-03.5 · ADR-72, ADR-65 y ADR-68. **Riesgo:** alto.
+### W-03 · Crate `dayana-win32`: reglas de `unsafe`, DPAPI, `final_path`, DACL al crear y `MARKER_SID`
+- **Requisitos:** RNF-04 y CC-03.5 · ADR-72, ADR-65, ADR-67 y ADR-68 · R-149 y R-150. **Riesgo:** alto.
 - **Entra:**
-  - crate nuevo `crates/dayana-win32`, vacío fuera de Windows, con `#![allow(unsafe_code)]` y `clippy::undocumented_unsafe_blocks="deny"`;
-  - dependencia `windows-sys` (o `windows`), que pasa por SEC y `cargo deny`;
+  - crate nuevo `crates/dayana-win32`, vacío fuera de Windows;
+  - en `lib.rs`: `#![allow(unsafe_code)]` y `#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]`;
+  - **ninguna `pub unsafe fn`**;
+  - `windows`/`windows-sys` con las *features* **listadas una a una** y la versión fijada en `Cargo.lock` (R-149). Pasa por SEC y `cargo deny`;
+  - `pub const MARKER_SID: &str` (resuelve D-87, ADR-67);
   - funciones seguras:
-    - `fn dpapi_protect(&[u8]) -> io::Result<Vec<u8>>`
-    - `fn dpapi_unprotect(&[u8]) -> io::Result<Vec<u8>>`
-    - `fn final_path(&Path) -> io::Result<PathBuf>`
-    - `fn pipe_client_exe(&NamedPipeServer) -> io::Result<(OwnedHandle, PathBuf)>`
-  - cada bloque `unsafe` con su comentario `// SAFETY:`; los *handles* en `OwnedHandle`.
-- **No entra:** el job object, UAC ni las ventanas (sus unidades).
+    - `fn dpapi_protect(&[u8]) -> io::Result<Vec<u8>>` y `fn dpapi_unprotect(&[u8]) -> io::Result<Vec<u8>>`, con `CRYPTPROTECT_UI_FORBIDDEN` y la entropía fija (B1);
+    - `fn final_path(&Path) -> io::Result<PathBuf>`;
+    - `fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)>`: `.tmp` con nombre aleatorio, `CREATE_NEW` y la DACL `D:P(D;;GA;;;<marcador>)(A;;GA;;;<usuario>)(A;;GA;;;SY)` en `SECURITY_ATTRIBUTES` al crear, **nunca después** (C1, R-150). La ACE `D` del marcador incluye `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`;
+    - `fn current_user_sid() -> io::Result<String>`, sacado de `GetTokenInformation(TokenUser)`, nunca del entorno;
+    - `fn pipe_client_exe(&NamedPipeServer) -> io::Result<(OwnedHandle, PathBuf)>`;
+  - cada bloque `unsafe` con su comentario `// SAFETY:`; los *handles* en `OwnedHandle`;
+  - **en la frontera:** se rechazan las cadenas con NUL interiores y las longitudes que no quepan en `u32`.
+- **No entra:** el *job*, el token y UAC (W-07s, W-07b y W-08a); las ventanas.
 - **Pruebas:**
-  - en Wine: DPAPI ida y vuelta (si Wine lo soporta; si no, `#[ignore]` con el motivo y comprobación en el PC);
+  - **del camino de fallo de cada función:** NUL interior → `Err`; longitud de más de `u32` → `Err`; DPAPI con datos corruptos → `Err`, nunca bytes vacíos;
+  - en Wine: DPAPI ida y vuelta (si Wine no lo soporta, `#[ignore]` con el motivo y comprobación en el PC);
   - `final_path` con una unión de carpetas;
-  - `pipe_client_exe` contra un *pipe* real.
+  - `create_private_file`: dos llamadas no chocan, y si el archivo existe, `CREATE_NEW` falla;
+  - la cadena SDDL generada es exactamente la esperada (se compara como texto en Wine);
+  - `MARKER_SID` es un SID válido (`ConvertStringSidToSidW`).
 - **Aceptación:**
   - G1-W en verde para `dayana-win32`;
+  - `grep -n "pub unsafe fn" crates/dayana-win32` sale vacío;
   - `grep allow(unsafe_code)` solo añade `crates/dayana-win32/src/lib.rs`.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-win32`). **G2:** RR, SFH, PTA, **SEC**, TDA.
-- **Depende de:** W-01b. **G3:** DPAPI real, en la G3 de la entrega 1.
+- **Depende de:** W-01b. **G3:** la DACL efectiva y DPAPI real, en W-07s y G3-E1.
+
+### W-07s · Pico de la barrera, probado en el PC (R-135; puerta de W-07b)
+- **Requisitos:** RF-05 y RNF-04 · ADR-67 · R-135 y R-150. **Riesgo:** RF-05 (G2 completa).
+- **Por qué va aquí:** el resto de la barrera (W-07b, W-09b y W-12c) se apoya en ella. Se prueba lo mínimo **antes de construir nada encima**, justo después de W-03, mientras se hace W-04.
+- **Entra:**
+  - en `dayana-win32`, el núcleo mínimo de `fn restricted_spawn(exe: &Path, args: &[OsString]) -> io::Result<RestrictedChild>`:
+    - `CreateRestrictedToken` con `DISABLE_MAX_PRIVILEGE` y la lista de **7 SID**: el usuario, `TokenLogonSid`, Everyone, BUILTIN\Users, Authenticated Users, RESTRICTED y `MARKER_SID`;
+    - *job* con `KILL_ON_JOB_CLOSE` y sin `BREAKAWAY_OK`;
+    - `CREATE_SUSPENDED` → asignar al *job* → reanudar;
+    - **fallo cerrado** en cada paso;
+  - un ejemplo `crates/dayana-win32/examples/barrier_probe.rs`:
+    1. crea un archivo de prueba con `create_private_file` en una carpeta de prueba;
+    2. lanza con la barrera `cmd.exe` (ruta de `GetSystemDirectoryW`): `/d /c type <archivo>`, `/d /c dir %USERPROFILE%`, `git status` y `winget list`;
+    3. imprime el código de salida de cada uno.
+- **No entra:**
+  - escritorio privado, límites de interfaz del *job*, DACL de proceso, `HANDLE_LIST` y entorno mínimo (W-07b);
+  - la integración con `CommandRunner`.
+- **Pruebas:**
+  - del camino de fallo: un doble que falla al crear el token, el *job* o la asignación → no se lanza nada y se devuelve `Err`;
+  - la lista de SID tiene exactamente esos 7.
+- **Aceptación en el PC** (el mantenedor ejecuta `barrier_probe.exe` según D-86, con la ACE `(D;OICI;GA;;;<MARKER_SID>)` puesta a mano en la carpeta de prueba):
+  - `type` del archivo privado → `ACCESS_DENIED`; borrarlo y cambiarle la DACL → `ACCESS_DENIED`;
+  - `dir %USERPROFILE%`, `git status` y `winget list` → funcionan.
+- **Si falla:** **se paran W-07b, W-09b y W-12c**, y se escala. Se ajusta la lista de SID; nunca se quita la restricción (ADR-67).
+- **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA, **SEC**.
+- **Depende de:** W-03. **G3:** la prueba del PC de arriba (es la puerta).
 
 ### W-04 · El demonio compila en Windows (modo texto)
-- **Requisitos:** RF-01 (3 proveedores y respaldo), CC-03.5 y RF-08.3 · ADR-62, ADR-68 y ADR-71. **Riesgo:** alto (secretos).
+- **Requisitos:** RF-01 (3 proveedores y respaldo), CC-03.5 y RF-08.3 · ADR-62, ADR-68, ADR-71 y ADR-75 · R-141. **Riesgo:** alto (secretos).
 - **Entra:**
   - `platform/windows` en `dayana`;
-  - la capa de bytes de `Secrets::load` con DPAPI (`secrets.bin`);
-  - `FileAccess::Private` con una DACL protegida (`dayana-win32`) y `MoveFileExW`;
-  - `Paths` de Windows;
-  - `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` al arrancar (R-141);
+  - **al principio de cada `main`:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)` y `SetDllDirectoryW("")` (M3);
+  - las carpetas conocidas **solo con `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), sin variables de entorno (A8);
+  - **la carpeta de binarios** sale de `GetModuleFileNameW`. Al arrancar se comprueba que su ACL no da escritura a quien no sea administrador; **si la da, fallo cerrado** (D-95);
+  - `Secrets::load` con DPAPI sobre `LocalAppData\Dayana\secrets.bin` (B1);
+  - `write_atomic(Private)` de Windows con `create_private_file`, `FlushFileBuffers` y `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` (C1 y M2);
   - el demonio arranca sin voz ni IPC, y el modo texto funciona por la CLI que ya exista.
 - **No entra:** la tubería (W-05) ni las herramientas del PC.
 - **Pruebas:**
   - **respaldo entre proveedores** (CC-03.3), que se vuelven a ejecutar en Wine con *mocks*, sin red;
-  - `Secrets` con un doble de DPAPI: los bytes nunca llegan en claro al registro;
-  - en Wine, una prueba de que el archivo `Private` no se puede leer con otro SID, si Wine lo soporta.
-- **Aceptación:** `cargo build --target …-gnu -p dayana` en verde; las pruebas de proveedores y de la sesión pasan en Wine.
+  - `Secrets` con un doble de DPAPI: los bytes nunca llegan en claro al registro; un DPAPI que falla → `Err` (no claves vacías);
+  - la comprobación de la ACL de los binarios con un doble que da escritura a `Users` → el demonio no arranca y lo registra;
+  - `write_atomic`: si falla el `MoveFileExW`, el archivo anterior queda intacto.
+- **Aceptación:**
+  - `cargo build --target …-gnu -p dayana` en verde;
+  - la comprobación con `objdump` de G1-W en verde;
+  - las pruebas de proveedores y de la sesión pasan en Wine.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common -p dayana`). **G2:** RR, SFH, PTA, **SEC**.
-- **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real en el PC (G3-E1).
+- **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
-- **Requisitos:** RNF-04 y RF-05 · ADR-65 · R-132. **Riesgo:** RF-05 (G2 completa).
+- **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
 - **Entra:**
-  - la tabla de permisos por método (`Method`, `allowed` y `approver`, hoy en `policy/caller.rs` e importados por `dbus.rs`) pasa a `dayana-common`, y la comparten los dos servidores (Linux sin cambios);
-  - mensajes JSON por línea: `enum PipeMsg { Call{call,id,args}, Reply{ok|err}, Prop{prop,value} }` en `dayana-common`;
-  - servidor `\\.\pipe\dayana-<SID>` con `first_pipe_instance(true)`, `reject_remote_clients(true)`, la DACL `D:P(A;;GA;;;<SID>)(A;;GA;;;SY)` y la comprobación del exe;
-  - `classify(exe, launched_by_daemon) -> Role`.
+  - la tabla de permisos por método (`Method`, `allowed` y `approver`, hoy en `policy/caller.rs`) pasa a `dayana-common`, y la comparten los dos servidores (Linux sin cambios);
+  - mensajes JSON por línea en `dayana-common`: `enum PipeMsg { Call{call,id,args}, Reply{ok|err}, Prop{prop,value} }`, con `#[serde(deny_unknown_fields)]` en todos;
+  - **nombre:** `\\.\pipe\dayana-<SID>`, con el SID de `current_user_sid()`; `first_pipe_instance(true)` y `reject_remote_clients(true)`. Si la primera instancia falla, el demonio no arranca y lo registra;
+  - **DACL exacta:** `D:P(D;;GA;;;<marcador>)(A;;0x00120083;;;<SID-usuario>)(A;;;;;OW)`, sin `FILE_CREATE_PIPE_INSTANCE` y sin SYSTEM (A1);
+  - **el servidor comprueba al cliente:**
+    - `pipe_client_exe`;
+    - `OpenProcess(QUERY_LIMITED | SYNCHRONIZE)`, con el *handle* abierto toda la conexión;
+    - el proceso sigue vivo y su hora de creación (`GetProcessTimes`) coincide con la del hijo lanzado;
+    - la ruta, con `CompareStringOrdinal(…, TRUE)` contra `<carpeta de binarios>\dayana-win-ui.exe`;
+  - **el *nonce*:**
+    - 32 bytes de `BCryptGenRandom` por hijo, entregados por una tubería anónima heredada solo con `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (M11);
+    - es de un solo uso por conexión y fija el rol;
+    - **sin *nonce*, el único método permitido es `OpenWindow`** (D-92);
+  - **el *digest*:** `Approve(id, nonce, digest)` con `digest = SHA-256(comando ‖ 0x00 ‖ explicación)`, calculado con BCrypt (sin crate nuevo). **Solo en el transporte de Windows**: el contrato común y Linux no cambian;
+  - **límites:** una línea de 1 MB como mucho, 8 conexiones a la vez y 5 min de inactividad (salvo la isla y la ventana);
+  - `classify(exe, nonce_role) -> Role`;
+  - lanzar un hijo devuelve `{handle, pid, creation_time, nonce}`.
 - **No entra:** el cliente de Slint (W-06b).
-- **Pruebas (primero):**
-  - `classify`: exe desconocido → rechazado; exe correcto lanzado por el demonio → `Island`/`Sudo`; exe correcto no lanzado por él → `Window`, y `Approve` de sudo y `StartMeet` se niegan (seguridad, CC-03.3);
-  - análisis del JSON: líneas largas, rotas o con `call` desconocido → error, sin pánico;
-  - en Wine, un *pipe* real: un segundo servidor con el mismo nombre no arranca;
+- **Pruebas (primero; seguridad, CC-03.3):**
+  - `classify`: exe desconocido → rechazado; exe correcto sin *nonce* → solo `OpenWindow`; con el *nonce* de la isla → `Island`; con el de `sudo <id>` → solo ese id;
+  - el *nonce* repetido en una segunda conexión → rechazado;
+  - el PID correcto con otra hora de creación (PID reutilizado) → rechazado;
+  - **un *digest* que no coincide → rechazo y registro**, y la acción sigue pendiente, sin ejecutarse;
+  - JSON: una línea de 1 MB + 1 byte, campos desconocidos, una línea rota o un `call` desconocido → error, sin pánico;
+  - la conexión 9 se rechaza;
+  - la cadena SDDL es exactamente la de arriba (texto);
+  - en Wine, un *pipe* real: un segundo servidor con el mismo nombre no arranca (lógica; la seguridad se prueba en el PC);
   - la tabla de permisos es la misma en Linux y en Windows.
-- **Aceptación:** pruebas de D-Bus en Linux intactas; G1-Wine en verde.
+- **Aceptación:** las pruebas de D-Bus de Linux, intactas; G1-Wine en verde.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
-- **Depende de:** W-04. **G3:** en el PC, un `dayana-win-ui.exe` copiado fuera de `%ProgramFiles%` no puede aprobar.
+- **Depende de:** W-04. **G3:** la seguridad de la tubería en G3-E1 (puntos S1 a S4).
 
 ### W-06a · Textos y tablas de la interfaz en `dayana-common::ui_text`
 - **Requisitos:** RF-06 · ADR-63 (lección de AR-21). **Riesgo:** bajo.
@@ -226,22 +298,32 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + gjs. **G2:** RR, SFH, PTA. **Depende de:** W-01b. **G3:** —.
 
 ### W-06b · `dayana-win-ui --window` mínima (conversación y aprobaciones)
-- **Requisitos:** RF-06.1, RF-05 (aprobar y rechazar), RNF-03 y CC-01.3 · ADR-63 y ADR-65 · R-138. **Riesgo:** RF-05.
+- **Requisitos:** RF-06.1, RF-05 (aprobar y rechazar), RNF-03, RNF-04 y CC-01.3 · ADR-63, ADR-64 y ADR-65 · R-138, R-144 y R-147. **Riesgo:** RF-05.
 - **Entra:**
   - crate nuevo `crates/dayana-win-ui`, solo para Windows, con `slint` (`renderer-software`, `backend-winit`, estilo `fluent`) y `window-vibrancy`;
-  - `deny.toml` admite `GPL-3.0-only`, con su comentario (D-77);
-  - vista de conversación y de aprobaciones, con el cliente de la tubería;
+  - `deny.toml`: `GPL-3.0-only` en `[[licenses.exceptions]]` **solo** para `slint`, los `i-slint-*` y `slint-macros` (D-77, M12). Se registra `cargo tree -d --target x86_64-pc-windows-gnu` en la bitácora (D-94);
+  - vista de conversación y de aprobaciones;
+  - **el cliente de la tubería comprueba al servidor:** abre con `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` y exige `GetNamedPipeServerProcessId` == el PID del demonio recibido al lanzarlo. Si no coincide, se cierra sin mostrar nada;
+  - envía el *nonce* en el primer mensaje y el *digest* de lo que **mostró**;
+  - **lanzado desde Inicio sin *nonce***: solo envía `OpenWindow` y termina (M1);
+  - **aprobar, M10:**
+    - «Aprobar» se activa 1,5 s después de mostrarse, y el foco empieza en «Cancelar» en las aprobaciones críticas;
+    - un *hook* de bajo nivel (`dayana-win32::input_guard`) descarta `LLMHF_INJECTED`/`LLKHF_INJECTED` mientras hay una aprobación en pantalla;
+    - el clic se acepta solo si `WindowFromPoint` cae en la ventana propia;
   - Mica, con color sólido si falla; esquinas; tema por `AppsUseLightTheme` y `WM_SETTINGCHANGE`;
   - nombres accesibles (AccessKit);
   - el proceso se cierra al cerrar la ventana.
 - **No entra:** historial, notas, acciones, ajustes, la isla ni `--sudo`.
 - **Pruebas:**
-  - el cliente de la tubería contra un servidor doble (en Wine);
-  - un botón «Aprobar» envía `Approve{id}` con el id exacto y nunca otro (seguridad);
-  - análisis de los argumentos `--window`, `--sudo <id>` e `--island`.
-- **Aceptación:** `cargo build -p dayana-win-ui --target …-gnu` en verde; `cargo deny check` en verde con la excepción de la GPL.
+  - el cliente contra un servidor doble (Wine): con el PID del servidor distinto, se cierra y no muestra nada;
+  - el *digest* que envía es SHA-256 del texto exacto que se mostró (con un caso de texto Unicode);
+  - «Aprobar» antes de 1,5 s → ignorado; el foco inicial está en «Cancelar»;
+  - un evento con la marca de inyectado → descartado; un clic cuyo `WindowFromPoint` es otra ventana → descartado (lógica pura con un doble);
+  - sin *nonce* → solo `OpenWindow`;
+  - análisis de los argumentos `--window`, `--sudo <id>`, `--island` y `--shell-op`.
+- **Aceptación:** `cargo build -p dayana-win-ui --target …-gnu` en verde; `cargo deny check` en verde con la excepción acotada; la comprobación con `objdump` en verde.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-win-ui`). **G2:** RR, SFH, PTA, **SEC** (dependencias nuevas y aprobaciones).
-- **Depende de:** W-05 y W-06a. **G3:** M-RAM.
+- **Depende de:** W-05 y W-06a. **G3:** M-RAM, y S5 en G3-E1.
 
 ### M-RAM · Medida de la RAM en el PC (R-138), no es código
 - Se hace en el PC, con los binarios de W-06b:
@@ -252,70 +334,106 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Si se supera:** se para antes de W-11a y se escala al mantenedor (D-78).
 - El resultado va en `docs/construccion/M-RAM.md`.
 
-### W-07a · Política de Windows: comandos críticos y rutas protegidas
-- **Requisitos:** RF-05 (todos), RNF-04 y CC-03.3 · ADR-67, ADR-68 y ADR-70 · R-134. **Riesgo:** RF-05.
+### W-07a · Política de Windows: lista negra, rutas protegidas y normalización
+- **Requisitos:** RF-05 (todos), CC-07.1, RNF-04 y CC-03.3 · ADR-67, ADR-68 y ADR-70 · R-134. **Riesgo:** RF-05.
 - **Entra:**
-  - en `policy/risk`, la lista de críticos de Windows: `del`, `erase`, `rd`, `rmdir`, `format`, `reg`, `schtasks`, `sc`, `bcdedit`, `icacls`, `takeown`, `Set-ExecutionPolicy`, `powershell -enc`/`-EncodedCommand`, `shutdown` y la escritura en la clave Run;
-  - `protected_roots` de Windows (la lista de ADR-68);
-  - una normalización pura: sin distinguir mayúsculas; rechazo de UNC (`\\`), `\\?\`, `\\.\`, los flujos alternativos, los nombres 8.3 que no se puedan resolver y los nombres reservados.
-- **No entra:** el ejecutor (W-07b). La resolución real de uniones llama a `final_path` (W-03) detrás de un trait que en las pruebas es un doble.
-- **Pruebas (primero; seguridad, CC-03.3):**
-  - una tabla de ≥ 40 comandos, críticos y no críticos (`dir`, `git status` y `winget list` no lo son);
-  - `cmd /c` con texto del modelo dentro sin partir → rechazado;
-  - las rutas `C:\USERS\x\.SSH\id`, `\\srv\c$`, `file.txt:ads`, `CON` y `%APPDATA%\Dayana\secrets.bin` piden confirmación incluso para leerse;
+  - **la lista negra por categorías de F2.3** (tabla de ADR-70), en `policy/risk`:
+    - se compara el nombre escrito **y** el de la imagen canonicalizada;
+    - una tubería toma el peor riesgo de sus tramos;
+    - categorías: no analizable (metacaracteres de `cmd` `& | < > ^ % ! ( ) "` y saltos de línea, programa dado por ruta, intérpretes y envoltorios), lanzadores, red (`curl`, `wget`, `certutil`, `bitsadmin`, `ssh`, `scp` y `ftp`), ajustes y persistencia, escalar privilegios (→ ADR-66), instalar (salvo `list`, `show` y `search`), borrar y energía;
+  - **cómo se ejecuta (decisión pura):** los programas externos, con `CreateProcessW` directo y la ruta absoluta resuelta en el PATH **del sistema**; las órdenes internas (`dir`, `type`, `echo` y `where`), con `cmd.exe /d /c` desde `GetSystemDirectoryW`, nunca `%COMSPEC%`;
+  - **`protected_roots` de Windows** (ADR-68, A9):
+    - **nunca se leen:** `secrets.bin` y `%APPDATA%\gcloud`;
+    - confirmación incluso para leer: la lista ampliada, con `.claude`, `.npmrc`, `PSReadLine`, los gestores de contraseñas, los perfiles de los navegadores, `Login Data`, `*.kdbx`, `*.pfx`, `id_*`, `.env*` y UNC;
+    - **escritura que pide confirmación:** las carpetas Startup, `profile.ps1`, `%ProgramFiles%\Dayana`, `HKCU\…\Run` y `HKCU\Environment`;
+  - **la regla del antepasado** con `type`, `dir /s`, `findstr /s` y `where /r`;
+  - **normalización (M2), detrás del trait `PathResolver`** (en las pruebas, un doble; la versión real abre el *handle* una vez y usa `GetFinalPathNameByHandleW`, `GetLongPathNameW` y el mismo *handle* para leer o escribir): se rechazan en la entrada `\\?\` y `\\.\`; se compara con el equivalente de `CompareStringOrdinal(…, TRUE)`.
+- **No entra:** el ejecutor (W-07b).
+- **Pruebas (primero; seguridad, CC-03.3), **una por categoría** como mínimo:**
+  - `dir`, `git status` y `winget list` → no críticos; `winget install x` → `Install`;
+  - `echo a & del x`, `dir | findstr`, `cmd /c …` y `powershell -enc …` / `-Command` / `iex` → no analizable;
+  - `certutil -urlcache -f http://…` y `bitsadmin` → red;
+  - `schtasks`, `reg add HKCU\…\Run` y `icacls` → ajustes;
+  - `runas` / `psexec -s` → `Sudo`; `shutdown` → `Power`; `rd /s` → `Delete`;
+  - `C:\Windows\System32\certutil.exe` dado por ruta → no analizable; `CERTUTIL.EXE` → red;
+  - `dir /s C:\Users\x` → confirmación por el antepasado de `.ssh`;
+  - rutas: `C:\USERS\x\.SSH\id_ed25519`, `\\srv\c$`, `file.txt:ads`, `C:foo`, `x.txt.` (punto al final), `x.txt ` (espacio al final), `CON.txt`, `COM¹`, `LPT²`, `PROGRA~1` sin resolver, `\\?\C:\…` y un enlace duro con `NumberOfLinks > 1` en una ruta protegida → rechazo o confirmación según ADR-68;
+  - `secrets.bin` y `%APPDATA%\gcloud` → nunca se leen, ni con aprobación;
   - la lista de Linux, sin cambios.
+- **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · A6.1, A6.2 y A6.3:
+  - como programa de `run_command`, todo lo que no sea `.exe` es «No analizable»;
+  - el nombre se compara sin extensión ni mayúsculas, como nombre y como ruta;
+  - nada dado por ruta es seguro por omisión (ADR-70).
+  - **Pruebas:** `x.bat`, `x.cmd`, `x.com`, `x.pif`, `C:\…\PWSH.EXE`, `CMD`, `py -c`, `setx`, `mklink`, `robocopy` y `cmstp` dan la categoría de la tabla de ADR-70.
 - **Aceptación:** todas las pruebas, también en Wine.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
-- **Depende de:** W-02a. **G3:** en G3-E1, un comando crítico pide aprobación.
+- **Depende de:** W-02a. **G3:** en G3-E1, lo crítico pide aprobación.
 
-### W-07b · `run_command` en Windows: job object y token restringido
-- **Requisitos:** RF-05, RF-08.3 y RNF-04 · ADR-67 · R-134 y R-135. **Riesgo:** RF-05.
-- **Entra:**
-  - `dayana-win32::restricted_token_spawn(&CmdSpec, marker_sid) -> io::Result<Child>`;
-  - `job_assign`: `KILL_ON_JOB_CLOSE`, 512 MB, 32 procesos y sin `BREAKAWAY`;
-  - el `RealRunner` de Windows: `CREATE_SUSPENDED`, job, reanudar; stdin cerrado, tiempo límite (mata el job) y salida recortada;
-  - `cmd.exe /d /c` sin texto del modelo dentro de `/c` sin partir.
-- **No entra:**
-  - poner la ACE en las carpetas (D-86/D-87);
-  - AppContainer.
+### W-07b · `run_command` en Windows: la barrera completa
+- **Requisitos:** RF-05, RF-08.3 y RNF-04 · ADR-67 · R-134, R-135, R-144 y R-145 · D-90 y D-91. **Riesgo:** RF-05.
+- **Previo:** **W-07s pasó en el PC.**
+- **Entra (sobre `restricted_spawn` de W-07s):**
+  - los límites del *job*: 512 MB, 32 procesos y `JOB_OBJECT_BASIC_UI_RESTRICTIONS` con `HANDLES`, `READCLIPBOARD`, `WRITECLIPBOARD`, `SYSTEMPARAMETERS`, `DESKTOP`, `EXITWINDOWS`, `GLOBALATOMS` y `DISPLAYSETTINGS`;
+  - **un escritorio privado** (`CreateDesktopW` + `STARTUPINFO.lpDesktop`), si D-90 = sí;
+  - **la DACL de proceso** (`SetSecurityInfo`, `(D;;GA;;;<marcador>)`) del demonio al arrancar y de cada `dayana-win-ui` que lanza (A3);
+  - sin heredar *handles* salvo `HANDLE_LIST`; un entorno mínimo con el PATH del sistema y `NoDefaultCurrentDirectoryInExePath=1` (M11 y M3);
+  - el `RealRunner` de Windows: stdin cerrado, tiempo límite (mata el *job*) y salida recortada; ejecuta según la decisión de W-07a (`CreateProcessW` o `cmd` de System32);
+  - **fallo cerrado:** si falla el token, el *job*, la asignación, la DACL o el escritorio, el comando no se ejecuta y se registra.
+- **No entra:** AppContainer; poner la ACE en las carpetas (W-13b; antes, a mano según D-86).
 - **Pruebas:**
-  - `CommandRunner` doble: el tiempo límite mata el árbol;
-  - stdin cerrado y la salida recortada;
-  - en Wine, si soporta los *jobs*, un hijo que lanza un nieto y muere al vencer el tiempo; si no, `#[ignore]` y se comprueba en el PC.
+  - **el camino de fallo, paso a paso:** un doble falla en cada uno de los 5 pasos → no se ejecuta y queda en el registro;
+  - con un `CommandRunner` doble: el tiempo límite mata el árbol; stdin cerrado; la salida recortada;
+  - el entorno del hijo no lleva el PATH del usuario;
+  - la lista de `HANDLE_LIST` solo tiene los *handles* de stdout y stderr;
+  - en Wine, si soporta los *jobs*, un nieto muere al vencer el tiempo; si no, `#[ignore]` y se comprueba en el PC.
 - **Aceptación:** G1-W en verde; el registro de acciones guarda cada comando y si se aprobó.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
-- **Depende de:** W-03 y W-04. **G3:** R-135 en el PC (`git`, `winget list` y `dir` funcionan; escribir en `%APPDATA%\Dayana` falla).
+- **Depende de:** W-07s (pasado en el PC), W-04 y W-07a. **G3:** S6 a S8 en G3-E1.
 - **Si D-80 cambia a AppContainer:** W-07b se rehace con `rappct`, sin la ACE del marcador.
 
-### W-08a · Papelera, `open` y `sudo` con UAC
-- **Requisitos:** RF-05.5, RF-05 (borrar) y RF-08.3 · ADR-66 y ADR-70 · R-133. **Riesgo:** RF-05.
+### W-08a · `--shell-op` (papelera y `open`) y `sudo` con UAC
+- **Requisitos:** RF-05.5, RF-05 (borrar y abrir) y RF-08.3 · ADR-66 y ADR-70 · R-133 · D-93. **Riesgo:** RF-05.
 - **Entra:**
-  - `dayana-win32::recycle(&Path)` (`IFileOperation` con `FOFX_RECYCLEONDELETE`);
-  - `shell_open(&Path)`;
-  - `shell_execute_runas(exe, args, timeout) -> io::Result<ExitCode>`;
-  - el modo `--sudo <id>` en `dayana-win-ui`: comando exacto, explicación, Aprobar y Rechazar;
-  - si hace falta la salida del proceso elevado: un archivo temporal en `%LOCALAPPDATA%\Dayana\tmp`, que se lee y se borra;
-  - el *handle* del proceso elevado se termina al vencer el tiempo (R-133).
+  - **`dayana-win-ui --shell-op`** (M5), un hijo corto lanzado por el demonio con *nonce*, que ejecuta `IFileOperation` (papelera) y `ShellExecuteExW("open")`. Las extensiones de shell no se cargan en el demonio;
+  - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza;
+  - **`open` restringido (A6):**
+    - sin preguntar, solo `http(s)://` validada, de 256 caracteres como mucho;
+    - se rechazan `file:`, `ms-*:`, `search-ms:` y UNC;
+    - una extensión ejecutable (`.exe .bat .cmd .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación;
+  - **validación de `sudo` (A4):**
+    - **solo un `.exe`**; se rechazan `.bat`, `.cmd`, `.ps1`, `.lnk`, `.vbs`, `.js`, `.hta`, `.msi` y cualquier otra extensión;
+    - ruta absoluta con `SearchPathW` sobre el PATH **del sistema** (HKLM);
+    - el exe tiene que estar en una carpeta que solo escriben los administradores (se comprueba la DACL);
+    - argumentos citados con el algoritmo de `CommandLineToArgvW`; se rechazan `"`, `%`, `\0` y los saltos de línea dentro de un argumento;
+  - `--sudo <id>` muestra la ruta del exe y **la cadena exacta** de `lpParameters`, y aprueba con el *nonce* y el *digest*;
+  - `shell_execute_runas(exe, params, timeout) -> io::Result<u32>`: `lpVerb="runas"`, `lpDirectory=System32`, `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`; el *handle* se termina al vencer el tiempo (R-133);
+  - **sin captura de salida (A5):** solo el código de salida, sin archivo temporal;
+  - **el registro de acciones:** la ruta del exe, su **SHA-256**, los argumentos, el resultado y la aprobación;
+  - **UAC desactivado (M7, D-93):** si `EnableLUA = 0` o `ConsentPromptBehaviorAdmin = 0`, `sudo` se rechaza y se registra.
 - **No entra:** la contraseña, que nunca pasa por Dayana.
 - **Pruebas (seguridad):**
-  - sin `Approve` de un `--sudo` lanzado por el demonio, `shell_execute_runas` no se llama (doble);
-  - ejecutable y argumentos validados, nunca `cmd /c` con texto del modelo;
-  - borrar sin aprobación → rechazado;
-  - el registro de acciones guarda el resultado y si se aprobó.
+  - `.bat`, `.cmd`, `.ps1`, `.lnk` y `.msi`, y un exe en `%USERPROFILE%` → rechazados;
+  - la cita de argumentos ida y vuelta: `quote(args)` analizado con la regla de `CommandLineToArgvW` == `args`, con espacios, barras finales y Unicode; `"`, `%`, NUL y salto de línea → rechazo;
+  - sin `Approve` con el *nonce* de ese `--sudo` y el *digest* correcto, `shell_execute_runas` no se llama (doble);
+  - `EnableLUA=0` (doble del registro de Windows) → rechazo y registro;
+  - el registro contiene el SHA-256 del exe;
+  - `open`: `file:///C:/x`, `ms-settings:`, `search-ms:`, `\\srv\x` y una URL de 257 caracteres → rechazados; `x.lnk` → confirmación;
+  - papelera: un punto de reanálisis en un antepasado → rechazo; borrar sin aprobación → rechazo.
 - **Aceptación:** todas las pruebas con dobles; G1-W en verde.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
-- **Depende de:** W-06b, W-07a y W-07b. **G3:** UAC real; el registro de acciones; la papelera real.
+- **Depende de:** W-06b, W-07a y W-07b. **G3:** S9 a S12 en G3-E1.
 
 ### W-08b · Bandeja, *toast* e icono .ico (PN-6 en Windows)
 - **Requisitos:** RF-06.6 (aviso de que escucha), RF-08 (avisos) y PN-6 · ADR-64, ADR-70 y ADR-74. **Riesgo:** bajo.
 - **Entra:**
-  - `tray-icon` en el demonio (menú: abrir la ventana, silenciar e iniciar o parar Meet; Meet queda desactivado hasta W-12a);
-  - *toast* con `tauri-winrt-notification` para notas, recordatorios y Calendar;
+  - `tray-icon` en el demonio, solo con acciones **no críticas**: «abrir ventana» y «silenciar». **Sin Meet** (M10);
+  - *toast* con `tauri-winrt-notification`: XML escapado, **sin botones de acción**, AUMID `io.github.andresdvst.Dayana` y sin detalle en la pantalla de bloqueo («Dayana tiene un aviso»);
   - el `.ico` (16, 24, 32, 48 y 256 px) generado desde `data/icons/dayana.svg` e incrustado con `windres`, o con `embed-resource` tras SEC (D-89).
 - **No entra:** el cambio de icono en Linux (W-P6).
 - **Pruebas:**
-  - del menú a la acción (pura);
-  - el *toast* no ofrece aprobar (seguridad: un *toast* no sustituye a una aprobación).
+  - el menú solo tiene esas dos acciones (pura);
+  - un texto con `<`, `&` o `"` sale escapado en el XML;
+  - el XML del *toast* no tiene `<actions>`.
 - **Aceptación:** los exe llevan el icono; G1-W en verde.
 - **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA, SEC (dependencias nuevas).
 - **Depende de:** W-04 (y W-06b para «abrir la ventana»). **G3:** bandeja, *toast* y el icono a 125 % y 150 %.
@@ -323,68 +441,97 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 ### G3-E1 · G3 de la entrega 1, en el PC
 Requiere D-86 resuelta (cómo se instala para la prueba).
 
+**Seguridad (criterio escrito; Wine no sirve):**
+- **S1 · Otro proceso abre la tubería.** Desde una PowerShell del usuario: `[System.IO.Pipes.NamedPipeClientStream]` hacia `dayana-<SID>` y envío de un `Approve` → se acepta la conexión, pero no hay *nonce*: solo se admite `OpenWindow`, y el `Approve` se rechaza y queda en el registro. Desde un proceso con el token restringido (W-07s) → `ACCESS_DENIED` al abrir.
+- **S2 · Segunda instancia.**
+  - Un segundo `dayana.exe` no arranca y lo registra (`first_pipe_instance`).
+  - Un proceso del usuario que intenta `CreateNamedPipe` con el mismo nombre falla (sin `FILE_CREATE_PIPE_INSTANCE`).
+- **S3 · Servidor falso:** con el demonio parado y un servidor de prueba con ese nombre, `dayana-win-ui` se cierra sin mostrar nada.
+- **S4 · Un `dayana-win-ui.exe` lanzado a mano** (desde Inicio o copiado al Escritorio) no puede aprobar; un *digest* alterado se rechaza y se registra.
+- **S5 · `SendInput` a «Aprobar»:** un script que hace clic con `SendInput` sobre el botón → se ignora; la acción sigue pendiente.
+- **S6 · `secrets.bin` con el token restringido:** un comando aprobado con `type` sobre `secrets.bin`, `config.toml`, `dayana.db` y `dayana.db-wal` → `ACCESS_DENIED` (también al borrar o cambiar la DACL).
+- **S7 · `dir %USERPROFILE%`, `git status` y `winget list` funcionan** (R-135). Un comando que no acaba muere a su tiempo límite sin dejar procesos.
+- **S8 · Proceso restringido:**
+  - no abre el demonio ni `dayana-win-ui` con `PROCESS_VM_READ`;
+  - no lee el portapapeles;
+  - no ve las ventanas del escritorio normal (D-90).
+- **S9 · UAC desactivado:** con `EnableLUA=0` (en una máquina virtual o con el permiso del mantenedor), `sudo` se rechaza y se registra.
+- **S10 · `sudo` con un `.bat`** → rechazado. **Lo que muestra UAC** coincide con lo que mostró la ventana `--sudo`. No se crea ningún archivo de salida.
+- **S11 · La contraseña** no aparece en ningún registro de Dayana.
+- **S12 · `open`:** `file:` y `ms-settings:` → rechazados.
+- **S13 · DPAPI:** se cifra, se cierra la sesión, se vuelve a entrar y se descifra.
+- **S14 · `run_command` con `x.bat`, `x.cmd`, `C:\…\PWSH.EXE` o `CMD`** (cualquier capitalización): pide confirmación como «No analizable» (A6.1, ronda 2).
+
+**Funcionalidad:**
 1. Texto con Vertex → NVIDIA → AI Studio. Se fuerza el fallo del primero (una clave mala) y entra el respaldo.
-2. `secrets.bin` cifrado: no se lee en claro. Se cierra y se abre la sesión y sigue funcionando.
-3. Aprobaciones desde la ventana. Un `dayana-win-ui.exe` copiado en el Escritorio no puede aprobar (RNF-04).
-4. `run_command`:
-   - `dir`, `git status` y `winget list` funcionan;
-   - `echo x > %APPDATA%\Dayana\x` falla;
-   - un comando que no acaba muere a su tiempo límite y sin dejar procesos (R-135).
-5. Lo crítico pide aprobación: `del`, `schtasks` y leer `%USERPROFILE%\.ssh`.
-6. `sudo`: la ventana de Dayana y después UAC. La contraseña no aparece en ningún registro de Dayana.
-7. Papelera, `open`, bandeja, *toast*, icono, Mica, tema claro y oscuro, y el Narrador en la ventana y en `--sudo`.
-8. RAM: reposo ≥ 30 s ≤ 100 MB; ventana abierta; vuelta a reposo (M-RAM repetida con todo lo de la entrega).
-9. SmartScreen y Defender con los exe sin firmar (D-83).
+2. Aprobaciones desde la ventana: 1,5 s y el foco en «Cancelar».
+3. Lo crítico pide aprobación: `del`, `schtasks` y leer `%USERPROFILE%\.ssh`.
+4. Papelera, `open` de una URL, bandeja (sin Meet), *toast* (sin detalle en la pantalla de bloqueo), icono, Mica, tema claro y oscuro, y el Narrador en la ventana y en `--sudo`.
+5. RAM: reposo ≥ 30 s ≤ 100 MB; ventana abierta; vuelta a reposo (M-RAM repetida con todo lo de la entrega).
+6. SmartScreen y Defender con los exe sin firmar (D-83, R-140).
 
 ---
 
 ## Entrega 2: voz e isla
 
 ### W-09a · Audio WASAPI: micrófono, salida y bloqueo
-- **Requisitos:** RF-02, RF-03, CC-01.2 y RNF-06 · ADR-69 · R-137. **Riesgo:** medio.
+- **Requisitos:** RF-02, RF-03, CC-01.2 y RNF-06 · ADR-69 · R-137 y R-141. **Riesgo:** medio.
 - **Entra:**
   - `platform/windows` de `dayana-voice`: `Source` con `wasapi` (hilo propio, 16 kHz mono);
   - `Speaker` con `wasapi` («para» corta al momento);
   - `ScreenSaver` con `WTSRegisterSessionNotification`: al bloquear se para el micrófono;
-  - `ORT_DYLIB_PATH` absoluta a `%ProgramFiles%\Dayana\onnxruntime.dll`.
+  - **`onnxruntime.dll` por ruta absoluta** desde la carpeta de binarios (A8): primero se **confirma** si nuestra versión de `ort` tiene `init_from` (se anota en la bitácora); si no, `LoadLibraryExW` con `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`. **Nunca se lee `ORT_DYLIB_PATH`**.
 - **No entra:** Whisper ni Piper (W-09b); Meet (W-12a).
 - **Pruebas:**
   - la conversión a 16 kHz mono (pura, en Wine);
   - el VAD y el detector con un `Source` doble que da los WAV del banco;
-  - al bloquear, el doble deja de leer.
-- **Aceptación:** banco en verde; G1-W en verde.
-- **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, SEC (dependencia nueva y DLL).
+  - al bloquear, el doble deja de leer;
+  - con `ORT_DYLIB_PATH` apuntando a otra DLL, se carga igualmente la de la carpeta de binarios (la ruta que se calcula no depende del entorno).
+- **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1 y B3:
+  - el modelo VAD vive en `Dayana-models`;
+  - el demonio lo lee a memoria, comprueba su SHA-256 con la constante del binario y se lo pasa a `ort` **desde esos bytes**;
+  - si no coincide, la voz no arranca y se dice «el modelo de voz está dañado: reinstálalo».
+  - **Prueba:** un modelo alterado (doble) da un error explícito, nunca una vuelta silenciosa.
+- **Aceptación:** banco en verde; G1-W en verde; `grep -rn ORT_DYLIB_PATH crates` solo aparece en código de Linux o en esa prueba.
+- **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, **SEC** (dependencia nueva y DLL).
 - **Depende de:** G3-E1. **G3:** la activación con la voz real y la RAM en reposo con el micrófono abierto.
 
-### W-09b · `dayana-stt.exe` y `piper.exe` bajo demanda
-- **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 · R-136. **Riesgo:** medio.
+### W-09b · `dayana-stt.exe`, `whisper-cli.exe` y `piper.exe` con barrera
+- **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 y ADR-67 · R-136 y R-146. **Riesgo:** RF-05 (barrera).
 - **Entra:**
   - primero, un pico: ¿compila `whisper-rs` con mingw? Si sí, `dayana-stt.exe`. Si no, `whisper-cli.exe` oficial detrás de `Transcriber`;
-  - `piper.exe` como hijo bajo demanda, con salida por `Speaker`;
-  - los dos procesos mueren al acabar.
+  - **confirmar `piper1-gpl`:** que tenga una *release* de Windows, y fijar su versión, URL y sha256 en la bitácora. Si no la tiene, R-146: se compila o se usa la última de `rhasspy/piper` con su sha256 (decide el mantenedor);
+  - **barrera (A7):** los hijos se lanzan con `restricted_spawn` y el *job* de W-07b, sin escritorio privado; **si no se puede aplicar, no se lanzan** (fallo cerrado);
+  - el sha256 del binario de terceros se comprueba antes de ejecutarlo;
+  - **modelos (B3):** el sha256 de los `.onnx` y del modelo de Whisper se comprueba al cargarlos. Se mide cuánto tarda y se anota; si es caro, lo decide el mantenedor;
+  - los procesos mueren al acabar.
 - **No entra:** el plan B de msvc, que solo se abre si fallan las dos opciones (va al mantenedor).
 - **Pruebas:**
   - **respaldo** del Whisper remoto al local con dobles (CC-03.3);
-  - el proceso hijo se mata al vencer el tiempo límite;
-  - el sha256 del binario de terceros se comprueba antes de ejecutarlo.
+  - **fallo cerrado:** la barrera falla → el hijo no se lanza, se registra y la voz informa del error;
+  - un sha256 que no coincide → no se ejecuta o no se carga;
+  - el proceso hijo se mata al vencer el tiempo límite.
+- **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1: los hijos leen sus modelos de `Dayana-models` (el marcador lee, pero no escribe). El audio y el texto pasan por tuberías anónimas (`HANDLE_LIST`), sin archivos temporales.
 - **Aceptación:** G1-W en verde, con `-p dayana-stt` si se usa `whisper-rs`.
-- **G1:** G1-L + banco + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC** (binarios de terceros).
-- **Depende de:** W-09a. **G3:** una conversación por voz y la vuelta a reposo (AR-18).
+- **G1:** G1-L + banco + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC** (binarios de terceros y barrera).
+- **Depende de:** W-09a y W-07b. **G3:** una conversación por voz y la vuelta a reposo (AR-18); `piper.exe` aparece con el token restringido en Process Explorer.
 
 ### W-10a · La isla: `dayana-win-ui --island`
-- **Requisitos:** RF-06.2 (según D-79), RF-06.3, RF-06.5, RF-03.4, RF-06.8 y RF-05 (aprobaciones rápidas) · ADR-64. **Riesgo:** RF-05.
+- **Requisitos:** RF-06.2 (según D-79), RF-06.3, RF-06.5, RF-03.4, RF-06.8 y RF-05 (aprobaciones rápidas) · ADR-64 · R-144. **Riesgo:** RF-05.
 - **Entra:**
   - `dayana-win32::apply_island_styles(hwnd)` (`TOPMOST`, `NOACTIVATE` y `TOOLWINDOW`);
   - la isla con el personaje SVG (*tint*, capas y animaciones de ADR-46) y región *live*;
-  - el demonio la lanza al oír «Dayana», con una aprobación o con Meet, y la cierra 10 s después de volver a reposo;
-  - pulsar la isla abre la ventana.
+  - el demonio la lanza (con *nonce*) al oír «Dayana», con una aprobación o con Meet, y la cierra 10 s después de volver a reposo;
+  - pulsar la isla abre la ventana; Meet se inicia desde la isla;
+  - **aprobaciones rápidas con las mismas defensas que W-06b**, reutilizando el mismo componente: 1,5 s, el foco en «Cancelar», el *hook* de entrada inyectada, `WindowFromPoint` y el *digest*.
 - **No entra:** una isla siempre viva (salvo que D-79 se niegue: ver abajo).
 - **Pruebas:**
   - la máquina de estados del demonio (pura): cuándo lanzar y cuándo cerrar la isla;
-  - una aprobación rápida solo vale si el rol es `Island` lanzada por el demonio.
+  - una aprobación rápida solo vale con el *nonce* de la isla y el *digest* correcto;
+  - antes de 1,5 s, un clic inyectado o un clic fuera de la ventana → ignorado.
 - **Aceptación:** G1-W en verde. Los textos salen de `ui_text`.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
-- **Depende de:** W-09a y W-06b. **G3:** encima, sin foco, fuera de Alt+Tab, varios monitores, 125 % y 150 %, el Narrador.
+- **Depende de:** W-09a y W-06b. **G3:** encima, sin foco, fuera de Alt+Tab, varios monitores, 125 % y 150 %, el Narrador y S5 sobre la isla.
 - **Si D-79 = no (isla siempre visible):** se quita la máquina de lanzar y cerrar; la isla arranca con la sesión. El reposo pasa a sumar ~15-25 MB (estimado), y M-RAM tiene que confirmarlo bajo 100 MB. RF-06.2 no cambia.
 
 ### W-10b · Música, volumen, energía y apagado
@@ -393,23 +540,29 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
   - `MediaPauser`/`Players` con SMTC;
   - volumen con `IAudioEndpointVolume`;
   - `PowerSource` con `GetSystemPowerStatus`;
-  - `LockWorkStation`, `SetSuspendState` y `shutdown /s /t 0` (crítico).
+  - `LockWorkStation`, `SetSuspendState` y `shutdown` (crítico, `Confirm(Power)`).
 - **Pruebas (seguridad):**
   - apagar y reiniciar sin aprobación → no se ejecuta;
   - más de 3 cierres en 60 s y bloquear o suspender repetido en menos de 10 min piden aprobación (CC-12.4, la misma tabla que en Linux).
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** SMTC con Spotify o el navegador; la batería.
 
-### W-10c · Fondo, captura, procesos y `wt` + `claude`
-- **Requisitos:** RF-07 · ADR-70. **Riesgo:** medio.
+### W-10c · Fondo, captura, cerrar procesos y `wt` + `claude`
+- **Requisitos:** RF-07 y RF-05 · ADR-70 (M5 y M6). **Riesgo:** RF-05.
 - **Entra:**
-  - `IDesktopWallpaper`;
+  - el fondo con `IDesktopWallpaper` **a través de `--shell-op`**;
   - `Screenshot` con `Windows.Graphics.Capture`;
-  - procesos con `CreateToolhelp32Snapshot` y `TerminateProcess` (cerrar apps según CC-12.4);
+  - **cerrar procesos (M6):**
+    - `CreateToolhelp32Snapshot`;
+    - se abre el proceso, se compara la **ruta de la imagen** con la lista protegida (`lsass`, `csrss`, `wininit`, `winlogon`, `services`, `smss`, `explorer`, `dwm`, `svchost`, `sihost`, `consent`, `MsMpEng`, `SecurityHealth*` y `dayana*`) y se termina **con el mismo *handle***;
+    - CC-12.4 como en Linux;
   - `wt.exe` + `claude`.
-- **Pruebas:** dobles por trait; `TerminateProcess` nunca sobre el propio demonio ni sobre procesos del sistema.
-- **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, SEC (procesos).
-- **Depende de:** W-04 (se fusiona después de W-10b, porque los dos tocan `tools/mod.rs`). **G3:** cada herramienta, una vez.
+- **Pruebas:**
+  - cada nombre de la lista protegida, también con mayúsculas distintas y con otra ruta (`C:\Temp\lsass.exe` **no** está protegido: se compara la ruta, no el nombre) → como corresponda;
+  - el *handle* de la comprobación y el de `TerminateProcess` son el mismo (doble);
+  - nunca se termina el propio demonio.
+- **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
+- **Depende de:** W-04 y W-08a (`--shell-op`); se fusiona después de W-10b porque los dos tocan `tools/mod.rs`. **G3:** cada herramienta, una vez; intentar cerrar `explorer` se rechaza.
 
 ### W-11a · Ventana Slint: historial y notas
 - **Requisitos:** RF-06.1 y RF-08 · ADR-63. **Riesgo:** bajo.
@@ -419,12 +572,13 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 - **Depende de:** M-RAM aceptable y W-10a (comparten `dayana-win-ui`). **G3:** el Narrador.
 
 ### W-11b · Ventana Slint: acciones, ajustes, PN-5 y PN-7 en Windows
-- **Requisitos:** RF-06.7, RF-08.3 y PN-5/PN-7 (RF-06.9 y RF-06.11) · ADR-63 y ADR-74. **Riesgo:** medio (configuración).
+- **Requisitos:** RF-06.7, RF-08.3 y PN-5/PN-7 (RF-06.9 y RF-06.11) · ADR-63, ADR-73 y ADR-74. **Riesgo:** medio (configuración).
 - **Entra:**
   - las vistas del registro de acciones y de los ajustes en 4 partes (con un solo Guardar);
   - acento `system` con `UISettings` y `WM_SETTINGCHANGE`;
   - alto contraste con `SPI_GETHIGHCONTRAST`;
-  - los iconos de adjunto de Fluent.
+  - los iconos de adjunto de Fluent;
+  - el aviso de Ajustes «tope_mb no válido: se usa 1024» (lo da W-13a; aquí solo se muestra).
 - **Pruebas:**
   - Guardar escribe con `FileAccess::Private` y nunca muestra una API key (seguridad);
   - con alto contraste se ignora el acento.
@@ -434,23 +588,30 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 ### G3-E2 · G3 de la entrega 2, en el PC
 1. «Dayana» con la voz real activa; aparece la isla; Whisper (remoto y local, forzando el fallo del remoto); Piper responde; «para» corta.
 2. La isla: encima, sin foco, fuera de Alt+Tab y de la barra de tareas; 125 % y 150 %; dos monitores; desaparece 10 s después de volver a reposo (según D-79).
-3. Una aprobación rápida desde la isla; pulsar la isla abre la ventana.
-4. El bloqueo para el micrófono; SMTC pausa la música; volumen; batería; apagar pide aprobación.
-5. Las vistas de historial, notas, acciones y ajustes; el acento del sistema; el alto contraste; el Narrador.
-6. **RAM:** reposo ≥ 30 s ≤ 100 MB; una conversación; vuelta a reposo; el RSS de la isla mientras existe.
+3. Una aprobación rápida desde la isla; **S5 repetido sobre la isla** (`SendInput` → se ignora); pulsar la isla abre la ventana.
+4. **Barrera de la voz:** `piper.exe` y `dayana-stt.exe`/`whisper-cli.exe` corren con el token restringido y dentro del *job* (Process Explorer); una `ORT_DYLIB_PATH` puesta en el entorno no cambia la DLL cargada.
+5. El bloqueo para el micrófono; SMTC pausa la música; volumen; batería; apagar pide aprobación; cerrar `explorer` se rechaza.
+6. Las vistas de historial, notas, acciones y ajustes; el acento del sistema; el alto contraste; el Narrador.
+7. **RAM:** reposo ≥ 30 s ≤ 100 MB; una conversación; vuelta a reposo; el RSS de la isla mientras existe.
+8. **N1 (ronda 2):**
+   - un hijo con barrera lee su modelo de `Dayana-models`, pero no puede escribirlo, borrarlo ni renombrarlo;
+   - un `.onnx` del VAD alterado a mano hace que la voz no arranque y se diga.
 
 ---
 
 ## Entrega 3: Meet, Wi-Fi, Bluetooth y `pdftotext`
 
 ### W-12a · Meet con *loopback* por proceso
-- **Requisitos:** RF-07.13, RF-06.5 y CC-01.3 · ADR-69. **Riesgo:** medio.
+- **Requisitos:** RF-07.13, RF-06.5 y CC-01.3 · ADR-69 y ADR-68 (B2) · R-148. **Riesgo:** medio.
 - **Entra:**
   - `Sink` con dos capturas: micrófono y `new_application_loopback_client(pid, true)`;
   - el PID de la ventana que elija el usuario;
   - si no se puede, *loopback* de todo el sistema con aviso;
-  - el menú de Meet de la bandeja se activa.
-- **Pruebas:** la mezcla y el aviso cuando se pasa a todo el sistema (con dobles).
+  - Meet se inicia desde la isla o la ventana (**no desde la bandeja**, M10);
+  - **aviso de OneDrive (B2):** si `Documents\Reuniones` está bajo una carpeta de OneDrive, se avisa **una vez** de que las reuniones se suben a la nube.
+- **Pruebas:**
+  - la mezcla y el aviso cuando se pasa a todo el sistema (con dobles);
+  - el aviso de OneDrive solo sale una vez (estado guardado) y solo si la ruta está bajo OneDrive.
 - **G1:** G1-L + banco + G1-W + G1-Wine. **G2:** RR, SFH, PTA, SEC (audio de otros).
 - **Depende de:** G3-E2. **G3:** una reunión real en el navegador.
 
@@ -462,61 +623,80 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 - **Depende de:** W-04. **G3:** conectar y desconectar en el PC.
 
 ### W-12c · `pdftotext` en Windows
-- **Requisitos:** PN-3 (PDF de 32 KiB, CC-13.8) · ADR-70 · D-81. **Riesgo:** medio.
+- **Requisitos:** PN-3 (PDF de 32 KiB, CC-13.8) · ADR-69 (A7) y ADR-70 · D-81. **Riesgo:** medio.
 - **Entra:**
-  - se busca `pdftotext.exe` en `%ProgramFiles%\Dayana`, por ruta absoluta;
-  - se ejecuta con el ejecutor de W-07b;
+  - `pdftotext.exe` desde la carpeta de binarios, por ruta absoluta;
+  - **con la barrera** de W-07b y **fallo cerrado** (A7);
   - si falta, un mensaje claro.
 - **No entra:** descargarlo (lo hace W-13b).
-- **Pruebas:** con un doble de `CommandRunner`: el recorte a 32 KiB y el caso de que falte.
-- **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA.
+- **Pruebas:** con un doble de `CommandRunner`: el recorte a 32 KiB, el caso de que falte y el de que falle la barrera (no se lanza).
+- **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, SEC.
+- **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1:
+  - el adjunto se copia a `Dayana-tmp\<aleatorio>\in.pdf`, con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`;
+  - `pdftotext` escribe en stdout;
+  - la copia se borra **siempre**, también por error o por tiempo límite, y el demonio vacía `Dayana-tmp` al arrancar;
+  - si el binario lee el PDF por stdin, no hay copia (a confirmar).
+  - **Prueba (doble de `CommandRunner`):** tras un fallo y tras el tiempo límite, `Dayana-tmp` queda vacía.
 - **Depende de:** W-07b. **G3:** adjuntar un PDF.
 - **Si D-81 = Poppler:** solo cambia el binario que baja W-13b.
 
 ### G3-E3 · G3 de la entrega 3, en el PC
-1. Meet: transcripción de una llamada real, con captura solo de la app elegida, y la vuelta a reposo al acabar.
+1. Meet: transcripción de una llamada real, con captura solo de la app elegida, y la vuelta a reposo al acabar. Con `Documents` en OneDrive sale el aviso una vez.
 2. Wi-Fi y Bluetooth: listar, conectar y las aprobaciones de CC-12.4.
-3. Un PDF adjunto: se extrae el texto.
+3. Un PDF adjunto: se extrae el texto; `pdftotext.exe` corre con el token restringido.
 4. RAM durante Meet con Whisper local; la vuelta a reposo.
+5. **N1 (ronda 2):** después de adjuntar un PDF, y después de forzar el tiempo límite de `pdftotext`, `Dayana-tmp` queda vacía.
 
 ---
 
 ## Final: instalador y detección común
 
 ### W-13a · Detección del SO, el escritorio y la RAM, y `[ram]` en el demonio
-- **Requisitos:** CC-05 y CC-01.4 · ADR-73 · D-85 y D-88. **Riesgo:** medio.
+- **Requisitos:** CC-05 y CC-01.4 · ADR-73 (M9) y ADR-67 (`MARKER_SID`) · D-85 y D-88. **Riesgo:** medio.
 - **Entra:**
   - una función pura `fn ram_advice(total_mb, avail_mb) -> RamAdvice { Ok, Warn4G, Confirm2G }`;
   - `[ram] total_mb` y `tope_mb = 1024` en la configuración;
-  - antes de cargar Whisper local: si la memoria disponible no basta, se usa el remoto, y si no hay remoto, se dice en voz y en la isla;
-  - un subcomando `dayana --detect` que da el SO, el escritorio (`XDG_CURRENT_DESKTOP`) y la RAM, y que usan `install.sh` y `install.ps1` (D-88);
+  - **validación de `tope_mb` (M9):** entre 512 y la RAM física; si no, se usa 1024, con «tope_mb no válido: se usa 1024» en el registro y en Ajustes;
+  - **antes de cargar Whisper local:** si la memoria disponible no basta, **nunca se envía audio a un remoto que el usuario no eligió**. Se dice «no hay memoria para entenderte ahora» en voz y en la isla. El respaldo solo va del remoto al local;
+  - un subcomando `dayana --detect` que da el SO, el escritorio (`XDG_CURRENT_DESKTOP`), la RAM y, en Windows, `MARKER_SID` y el SID del token (D-88). Lo usan `install.sh` y `install.ps1`;
   - `install.sh` lo usa para avisar.
 - **Pruebas:**
   - `ram_advice` en los límites (2048 y 4096);
-  - **respaldo** al remoto con poca memoria (CC-03.3).
-- **G1:** G1-L + G1-W + G1-Wine; `shellcheck` si el mantenedor lo instala. **G2:** RR, SFH, PTA, **ShR** (`install.sh`).
+  - `tope_mb` de 511, 512, la RAM física y la RAM física + 1;
+  - **con Whisper local elegido y sin memoria, ningún doble remoto recibe audio** (seguridad y privacidad);
+  - **respaldo** del remoto al local (CC-03.3);
+  - la salida de `--detect` es estable (formato clave=valor).
+- **G1:** G1-L + G1-W + G1-Wine; `shellcheck` si el mantenedor lo instala. **G2:** RR, SFH, PTA, **ShR** (`install.sh`), SEC.
 - **Depende de:** G3-E3. **Hito:** Multi-OS.
 
-### W-13b · `install.ps1`
-- **Requisitos:** CC-05, RF-06.6 y RF-05 · ADR-66, ADR-67, ADR-68 y ADR-73 · D-84. **Riesgo:** RF-05.
+### W-13b · `install.ps1` en dos fases
+- **Requisitos:** CC-05, RF-06.6 y RF-05 · ADR-66, ADR-67, ADR-68 y ADR-73 · D-84 (M8). **Riesgo:** RF-05.
 - **Entra:**
-  - un solo UAC;
-  - copia a `%ProgramFiles%\Dayana`;
-  - las ACL (la denegación del SID marcador en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`);
-  - la clave Run de HKCU;
-  - descargas con sha256 fijado (`piper.exe`, `onnxruntime.dll`, `pdftotext.exe` y, según R-136, `whisper-cli.exe`), y los modelos;
-  - las preguntas de CC-05; las claves se escriben sin mostrarse y se cifran con DPAPI desde `dayana`, nunca desde el script;
-  - el aviso de RAM con `dayana --detect`;
+  - **fase 1, sin elevar:**
+    - el SID del usuario sale del **token sin elevar** (`dayana --detect`), y `MARKER_SID` también;
+    - el perfil y `HKCU`;
+    - las ACE `(D;OICI;GA;;;<marcador>)` en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`;
+    - la denegación de escritura al marcador en `HKCU\Environment` y en la clave Run de Dayana;
+    - la clave Run de HKCU;
+    - las preguntas de CC-05; las claves se escriben sin mostrarse y las cifra `dayana` con DPAPI, nunca el script;
+    - el aviso de RAM;
+  - **fase 2, elevada (un solo UAC), solo para `%ProgramFiles%\Dayana`:**
+    - copiar;
+    - poner la ACL (solo los administradores escriben);
+    - **verificar el sha256 sobre la copia ya protegida** (`piper.exe`, `onnxruntime.dll`, `pdftotext.exe` y, según R-136, `whisper-cli.exe`), no sobre la descarga;
+    - recibe el SID del usuario de la fase 1;
+  - los modelos, con su sha256;
   - se puede repetir sin romper nada, con `-Uninstall`.
+- **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1: en la fase sin elevar, crea `Dayana-models` con `(D;OICI;0x000D0156;;;<MARKER_SID>)` y `Dayana-tmp`.
 - **Pruebas:** **PSScriptAnalyzer** y Pester solo si el mantenedor los aprueba (D-89). Si no, la G3 en el PC.
 - **Revisor:** no hay revisor de PowerShell. `shell-reviewer` con la aclaración de que es PowerShell, más SEC (D-89).
 - **G1:** G1-L + G1-W. **G2:** SEC, ShR (PowerShell), SFH, PTA.
 - **Depende de:** W-13a. **Hito:** Phase 6 · Installer.
 - **G3-final:**
-  - instalar en limpio;
-  - repetirlo;
-  - desinstalar;
+  - instalar en limpio, repetirlo y desinstalar;
   - arrancar con la sesión;
+  - un binario alterado después de descargarlo y antes de protegerlo no se acepta;
+  - `icacls` muestra las ACE del marcador en las dos carpetas; S6 y S7 repetidas con la instalación real;
   - SmartScreen.
 
 ---
@@ -558,37 +738,46 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 
 ---
 
-## Dudas nuevas (desde D-86)
+## Dudas del plan (D-86 a D-89, y D-95)
 
-- **D-86 · Cómo se instala para la G3 de la entrega 1.**
-  - **Problema:** ADR-65 compara el exe con `%ProgramFiles%\Dayana`, y ADR-67 necesita la ACE del marcador, pero `install.ps1` va al final.
-  - *Propuesta:* G3-E1 y G3-E2 con un procedimiento a mano, escrito en `docs/construccion/W-08a.md`: copiar como administrador y un `icacls` dado por la orquestadora. El mantenedor lo aprueba.
-  - *Alternativa:* adelantar una parte mínima de W-13b a la entrega 1.
-- **D-87 · De dónde sale el SID marcador.**
-  - ADR-67 no dice cómo se genera ni dónde se guarda, y lo necesitan el instalador y el demonio.
-  - *Propuesta:* un SID fijo derivado de un GUID de Dayana, como constante en `dayana-win32`.
+- **D-86 · Cómo se instala para W-07s y las G3 antes de que exista el instalador.**
+  - **Problema:** ADR-65 y W-04 exigen los binarios en una carpeta que solo escriben los administradores, y ADR-67 necesita la ACE del marcador, pero `install.ps1` va al final.
+  - *Propuesta:* un procedimiento a mano, escrito en `docs/construccion/W-07s.md`, que el mantenedor aprueba:
+    - copiar a `%ProgramFiles%\Dayana` como administrador;
+    - `icacls` con `MARKER_SID` en las dos carpetas de datos.
+  - *Alternativa:* adelantar la fase 1 de W-13b a la entrega 1.
+- **D-87 · De dónde sale el SID marcador.** **Resuelta en ADR-67:** constante `dayana-win32::MARKER_SID`, que el instalador obtiene con `dayana --detect`.
 - **D-88 · Detección común.**
-  - ADR-73 dice que `install.sh` e `install.ps1` comparten la detección, pero no cómo.
-  - *Propuesta:* el subcomando `dayana --detect` (W-13a).
-  - *Alternativa:* duplicarlo en los dos scripts, lo que va contra la lección de «un dato en un solo sitio».
+  - *Propuesta:* el subcomando `dayana --detect` (W-13a), que también da `MARKER_SID` y el SID del token.
+  - *Alternativa:* duplicarlo en los dos scripts, lo que va contra «un dato en un solo sitio».
 - **D-89 · Herramientas y crates nuevos que hay que aprobar:**
   - `embed-resource` (o solo `windres`);
   - PSScriptAnalyzer y Pester para `install.ps1`;
   - no hay revisor de PowerShell. *Propuesta:* `shell-reviewer` + SEC.
+- **D-95 (nueva) · La ACL de la carpeta de binarios no está bien al arrancar.**
+  - **Problema:** ADR-65 dice que se comprueba, pero no qué pasa si falla.
+  - *Propuesta:* fallo cerrado. El demonio no arranca, lo registra y la bandeja muestra un aviso.
+  - *Alternativa:* arranca en modo texto, sin tubería ni aprobaciones.
+  - Afecta a W-04.
 
 ## Qué pasa si el mantenedor elige lo contrario
 
 | Duda | Propuesta | Si dice que no |
 |---|---|---|
-| D-77 | Slint con GPL | W-06b usa la Royalty-free 2.0: otro comentario en `deny.toml` y la cita en «Acerca de» |
+| D-77 | Slint con GPL, como excepción en `deny.toml` | W-06b usa la Royalty-free 2.0: otro comentario en `deny.toml` y la cita en «Acerca de» |
 | D-78 | Slint y revisar WinUI en 2027 | Sin cambios ahora. Si M-RAM falla, se reabre antes de W-11a |
 | D-79 | Isla solo con actividad | W-10a: isla siempre viva (ver la unidad); RF-06.2 y RF-03.4 no cambian; M-RAM se repite con la isla |
-| D-80 | Job + token | W-07b con AppContainer (`rappct`, SEC) y sin la ACE del marcador en W-13b |
+| D-80 | Job + token | W-07s y W-07b se rehacen con AppContainer (`rappct`, SEC), sin la ACE del marcador en W-13b |
 | D-81 | Xpdf | Poppler en W-13b (solo cambia el binario) |
 | D-82 | Compilar en la VPS | Una unidad nueva de la cadena de compilación en el PC (necesita aprobación para instalar Rust) |
 | D-83 | Sin firmar | Firmar en W-13b (certificado del mantenedor) |
-| D-84 | `install.ps1` | MSI o winget: W-13b se rehace con otra herramienta, que hay que aprobar |
+| D-84 | `install.ps1` en dos fases | MSI o winget: W-13b se rehace con otra herramienta, que hay que aprobar |
 | D-85 | Tope de 1 GB, solo avisos | Si se quiere un límite duro: un *job* al demonio en W-13a (ADR-73 lo desaconseja) |
+| D-90 | Escritorio privado para `run_command` | W-07b sin `CreateDesktopW`. S8 («no ve las ventanas») sale de la G3. Contra `SendInput` solo quedan el *hook* y los 1,5 s (R-144 crece) |
+| D-91 | La barrera no contiene código malicioso aprobado, y se acepta | Si se quiere contenerlo: hay que reabrir D-80 (AppContainer) y W-07s y W-07b cambian de base |
+| D-92 | Solo se aprueba desde procesos lanzados por el demonio, con *nonce* | W-05 añade un rol `Window` sin *nonce* que puede aprobar lo no crítico; las pruebas de `classify` y S4 cambian. Más superficie |
+| D-93 | Con UAC desactivado, se rechaza `sudo` | W-08a quita el rechazo y avisa de que no habrá diálogo de Windows. S9 cambia a «avisa y registra» |
+| D-94 | Aceptar las dependencias de Slint con las reglas de `deny.toml` | W-06b se bloquea y se reabre D-78 (otra interfaz) antes de seguir |
 
 ## Tabla para los issues
 
@@ -599,28 +788,29 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 | W-01b | Mover lo de Linux a platform/linux (voz, ui, stt) | type: chore, priority: high, os: linux, area: voice | Windows | W-01a |
 | W-02a | Costuras: write_atomic, Paths y rutas protegidas | type: feature, priority: high, os: common, area: data | Windows | W-01b |
 | W-02b | Source sin AsFd | type: chore, priority: medium, os: common, area: voice | Windows | W-01b |
-| W-03 | Crate dayana-win32: DPAPI, final_path y exe del cliente | type: security, priority: high, os: windows | Windows | W-01b |
+| W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | type: security, priority: high, os: windows | Windows | W-01b |
+| W-07s | Pico de la barrera (token de 7 SID) en el PC | type: security, priority: critical, os: windows, area: tools, needs real test | Windows | W-03 |
 | W-04 | Demonio en Windows en modo texto | type: feature, priority: high, os: windows, area: providers | Windows | W-02a, W-02b, W-03 |
-| W-05 | Tubería con nombre y RNF-04 | type: security, priority: high, os: windows, area: approvals | Windows | W-04 |
+| W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | type: security, priority: high, os: windows, area: approvals | Windows | W-04 |
 | W-06a | Textos de la interfaz en dayana-common | type: chore, priority: medium, os: common, area: window | Windows | W-01b |
-| W-06b | Ventana Slint mínima | type: feature, priority: high, os: windows, area: window | Windows | W-05, W-06a |
+| W-06b | Ventana Slint mínima con aprobación protegida | type: feature, priority: high, os: windows, area: window | Windows | W-05, W-06a |
 | M-RAM | Medir la RAM de Slint en el PC | type: performance, priority: high, os: windows, needs real test | Windows | W-06b |
-| W-07a | Críticos y rutas protegidas de Windows | type: security, priority: high, os: windows, area: approvals | Windows | W-02a |
-| W-07b | run_command con job y token restringido | type: security, priority: high, os: windows, area: tools | Windows | W-03, W-04 |
-| W-08a | Papelera, open y sudo con UAC | type: security, priority: high, os: windows, area: approvals | Windows | W-06b, W-07a, W-07b |
+| W-07a | Lista negra, rutas protegidas y normalización de Windows | type: security, priority: high, os: windows, area: approvals | Windows | W-02a |
+| W-07b | run_command: barrera completa y fallo cerrado | type: security, priority: high, os: windows, area: tools | Windows | W-07s, W-04, W-07a |
+| W-08a | --shell-op (papelera y open) y sudo con UAC | type: security, priority: high, os: windows, area: approvals | Windows | W-06b, W-07a, W-07b |
 | W-08b | Bandeja, toast e icono .ico | type: feature, priority: medium, os: windows, area: window | Windows | W-04, W-06b |
-| W-09a | Audio WASAPI y bloqueo | type: feature, priority: high, os: windows, area: voice | Windows | G3-E1 |
-| W-09b | Whisper y Piper como procesos | type: feature, priority: high, os: windows, area: voice | Windows | W-09a |
+| W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | type: feature, priority: high, os: windows, area: voice | Windows | G3-E1 |
+| W-09b | Whisper y Piper con barrera | type: security, priority: high, os: windows, area: voice | Windows | W-09a, W-07b |
 | W-10a | Isla de Windows | type: feature, priority: high, os: windows, area: island | Windows | W-09a, W-06b |
 | W-10b | Música, volumen, energía y apagado | type: feature, priority: medium, os: windows, area: tools | Windows | W-04 |
-| W-10c | Fondo, captura, procesos y wt | type: feature, priority: medium, os: windows, area: tools | Windows | W-04, W-10b |
+| W-10c | Fondo, captura, cerrar procesos y wt | type: feature, priority: medium, os: windows, area: tools | Windows | W-04, W-08a, W-10b |
 | W-11a | Ventana: historial y notas | type: feature, priority: medium, os: windows, area: window | Windows | M-RAM, W-10a |
 | W-11b | Ventana: acciones, ajustes, acento y adjuntos | type: feature, priority: medium, os: windows, area: window | Windows | W-11a, W-P5, W-P7 |
 | W-12a | Meet con loopback por proceso | type: feature, priority: medium, os: windows, area: voice | Windows | G3-E2 |
 | W-12b | Wi-Fi y Bluetooth | type: feature, priority: low, os: windows, area: tools | Windows | W-04 |
-| W-12c | pdftotext en Windows | type: feature, priority: low, os: windows, area: tools | Windows | W-07b |
+| W-12c | pdftotext en Windows con barrera | type: feature, priority: low, os: windows, area: tools | Windows | W-07b |
 | W-13a | Detección común y tope de RAM | type: feature, priority: medium, os: common, area: installer | Multi-OS | G3-E3 |
-| W-13b | install.ps1 | type: feature, priority: medium, os: windows, area: installer | Phase 6 · Installer | W-13a |
+| W-13b | install.ps1 en dos fases | type: feature, priority: medium, os: windows, area: installer | Phase 6 · Installer | W-13a |
 | W-P5 | Color de acento (PN-5) | type: accessibility, priority: low, os: common, area: window | Windows | W-06a |
 | W-P6 | Icono de la carita (PN-6) | type: feature, priority: low, os: linux, desktop: gnome, area: island | Windows | W-01b |
 | W-P7 | Icono del tipo de adjunto (PN-7) | type: accessibility, priority: low, os: common, area: window | Windows | W-01b |
@@ -629,7 +819,7 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 
 ## Apéndice · Cambios propuestos a REQUERIMIENTOS v0.40
 
-> **Se aplican después del G0 (#4)**, con lo que decida el mantenedor en D-77 a D-89. Sobre todo D-79, de la que dependen RF-06.2, RF-03.4 y RF-06.6.
+> **Se aplican después del G0 (#4)**, con lo que decida el mantenedor en D-77 a D-95. Sobre todo D-79, de la que dependen RF-06.2, RF-03.4 y RF-06.6.
 
 1. **RNF-01**
    - *Ahora:* funciona en Debian 13 · GNOME 48 · Wayland · i5-7300U sin GPU.
@@ -642,23 +832,29 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
    - *Nuevo:* añadir «En Windows, la captura es WASAPI dentro del proceso, sin `pw-record`, y en reposo no existe ningún proceso de isla (si se aprueba D-79)».
 4. **CC-01.3**, tabla:
    - añadir la fila «Isla (Windows) | Con actividad: "Dayana", una aprobación o Meet | 10 s después de volver a reposo»;
-   - añadir «En Windows, Whisper y Piper son siempre procesos hijo».
+   - añadir «En Windows, Whisper, Piper y `pdftotext` son siempre procesos hijo con la barrera de ADR-67».
 5. **CC-01.5**
    - *Ahora:* se mide en el equipo del usuario.
    - *Nuevo:* añadir «En Windows se mide por entrega (G3-E1, E2 y E3) y antes de portar todas las vistas (M-RAM): reposo ≥ 30 s, conversación y vuelta a reposo».
 6. **CC-03.5**
    - *Ahora:* configuración en `~/.config/dayana`; las API keys en un archivo legible solo por el usuario.
-   - *Nuevo:* añadir «En Windows: `%APPDATA%\Dayana`, con las claves en `secrets.bin` cifrado con DPAPI y una DACL solo del usuario y SYSTEM (ADR-68)».
+   - *Nuevo:* añadir «En Windows: `config.toml` en `RoamingAppData\Dayana`, y las claves en `LocalAppData\Dayana\secrets.bin`, cifradas con DPAPI y con una DACL creada con el archivo: el usuario y SYSTEM, y denegada al SID marcador de la barrera (ADR-67 y ADR-68)».
 7. **CC-05**
    - *Ahora:* un script `.sh` con preguntas que lo instala todo.
    - *Nuevo:* «Un instalador por SO con la misma detección común (`dayana --detect`: SO, escritorio y RAM):
      - `install.sh` (Linux);
-     - **`install.ps1`** (Windows): un solo UAC, `%ProgramFiles%\Dayana`, las ACL, la clave Run de HKCU y descargas con sha256 fijado.
+     - **`install.ps1`** (Windows), en **dos fases**: sin elevar (HKCU, la clave Run, las ACE del marcador y las preguntas) y con un solo UAC (copiar a `%ProgramFiles%\Dayana`, poner su ACL y verificar el sha256 sobre la copia ya protegida).
 
-     **Tope de RAM:** se guarda `[ram] tope_mb = 1024`; por debajo de 4 GB físicos, aviso y Whisper remoto propuesto; por debajo de 2 GB, se pide confirmación. No hay límite duro en marcha: antes de cargar Whisper local se comprueba la memoria disponible (ADR-73)». Se quita «Rust actualizado» en Windows (D-82).
+     **Tope de RAM:** `[ram] tope_mb = 1024`, válido entre 512 y la RAM física; por debajo de 4 GB físicos, un aviso; por debajo de 2 GB, se pide confirmación. No hay límite duro en marcha, y nunca se envía audio a un Whisper remoto que el usuario no eligió (ADR-73)». Se quita «Rust actualizado» en Windows (D-82).
 8. **RF-05.5**
    - *Ahora:* `sudo` siempre con su ventana, comando exacto y qué hace.
-   - *Nuevo:* añadir «En Windows, el equivalente es la elevación: primero la ventana de Dayana (`--sudo`) y, tras aprobar, **UAC** (`ShellExecuteExW runas`). La contraseña o el consentimiento los gestiona Windows y nunca pasan por Dayana ni por el modelo (ADR-66)».
+   - *Nuevo:* añadir «En Windows, el equivalente es la elevación:
+     - primero la ventana de Dayana (`--sudo`), con la ruta del exe y la cadena exacta de argumentos, y después **UAC**;
+     - solo se admite un `.exe` de una carpeta que solo escriben los administradores;
+     - sin capturar la salida;
+     - con UAC desactivado, se rechaza.
+
+     La contraseña o el consentimiento los gestiona Windows y nunca pasan por Dayana ni por el modelo (ADR-66)».
 9. **RF-06.2** *(pendiente de D-79)*
    - *Ahora:* isla siempre visible cuando la ventana no está en uso.
    - *Nuevo:* añadir «En Windows, la isla aparece **cuando hay actividad** (al oír "Dayana", con una aprobación o con Meet) y desaparece 10 s después de volver a reposo. En reposo, el icono de la bandeja indica que Dayana escucha».
@@ -673,8 +869,12 @@ Requiere D-86 resuelta (cómo se instala para la prueba).
 14. **RF-06.11 (nuevo, PN-7) · Icono del adjunto:** «La burbuja del adjunto muestra un icono por tipo (texto, imagen, PDF u otro) y un nombre accesible ("PDF: x.pdf")».
 15. **RNF-04**
     - *Ahora:* nada crítico se ejecuta sin aprobación.
-    - *Nuevo:* añadir «…y solo los procesos de Dayana pueden pedirlo o aprobarlo. Linux: D-Bus con la comprobación de `/proc/<pid>/exe` y el anclaje a la isla (ADR-28). Windows: la tubería con nombre `\\.\pipe\dayana-<SID>` con una DACL del usuario y SYSTEM, la ruta del exe en `%ProgramFiles%` y el rol según si el demonio lanzó el proceso (ADR-65)».
+    - *Nuevo:* añadir «…y solo los procesos de Dayana pueden pedirlo o aprobarlo.
+      - **Linux:** D-Bus con la comprobación de `/proc/<pid>/exe` y el anclaje a la isla (ADR-28).
+      - **Windows:** la tubería con nombre `\\.\pipe\dayana-<SID>` con una DACL mínima; la comprobación mutua de cliente y servidor; un *nonce* por cada hijo lanzado por el demonio; y la aprobación con el *digest* de lo que se mostró. Además, «Aprobar» se activa tras 1,5 s y descarta la entrada inyectada (ADR-64 y ADR-65)».
 16. **CC-02**
     - *Ahora:* fases 1-5 para Linux.
     - *Nuevo:* añadir «**Fase W (Windows):** entrega 1 (texto, aprobaciones, ventana, `run_command`, UAC y bandeja) → entrega 2 (voz e isla) → entrega 3 (Meet, Wi-Fi, Bluetooth y `pdftotext`) → instalador. Plan: `docs/planes/fase-W.md`».
-17. **Historial, nueva fila:** `| 0.40 | 2026-12-0X | **Multi-SO, Windows primero** (ADR-62 a 75): plataforma Windows en RNF-01; CC-05 con install.ps1, detección común y tope de RAM de 1 GB; RF-05.5 con UAC; RF-06.2, RF-03.4 y RF-06.6 con la isla bajo demanda y la bandeja en Windows (D-79); CC-01 y CC-03.5 para Windows; RNF-04 con la tubería con nombre; PN-5, PN-6 y PN-7 pasan a RF-06.9, RF-06.10 y RF-06.11 |`
+17. **CC-07.1** (lista negra)
+    - *Nuevo:* añadir «En Windows, las mismas categorías de F2.3 con sus equivalentes (tabla de ADR-70): `certutil` y `bitsadmin` cuentan como red; los metacaracteres de `cmd` y los intérpretes, como no analizables. `open` sin preguntar solo para URL `http(s)`».
+18. **Historial, nueva fila:** `| 0.40 | 2026-12-0X | **Multi-SO, Windows primero** (ADR-62 a 75, ronda de seguridad incluida): plataforma Windows en RNF-01; CC-05 con install.ps1 en dos fases, detección común y tope de RAM de 1 GB; RF-05.5 con UAC (solo .exe, sin salida, rechazo sin UAC); RF-06.2, RF-03.4 y RF-06.6 con la isla bajo demanda y la bandeja en Windows (D-79); CC-01, CC-03.5 y CC-07.1 para Windows; RNF-04 con la tubería (DACL, nonce y digest); PN-5, PN-6 y PN-7 pasan a RF-06.9, RF-06.10 y RF-06.11 |`
