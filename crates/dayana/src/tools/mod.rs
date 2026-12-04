@@ -24,6 +24,9 @@ pub mod process;
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};
 
+#[cfg(windows)]
+pub use crate::platform::windows::tools::{media, net, system};
+
 /// Claude Code en Windows: todavía no existe, así que `resolve` falla cerrado (RF-05).
 #[cfg(windows)]
 pub(crate) mod claude_code {
