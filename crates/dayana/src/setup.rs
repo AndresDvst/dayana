@@ -1,14 +1,15 @@
 //! W-13b-1 (CC-05, RF-01, RF-02.1): `dayana --set-key <proveedor>` y `dayana --init-config`, las dos
 //! órdenes que usa `install.ps1`. Se atienden antes del registro (`tracing`) y de cualquier ruta del
 //! usuario, para que una clave no pueda acabar en un log. Los datos entran por stdin, nunca por argv.
-//!
-//! Estado RED: solo la forma (tipos y firmas). Las funciones con `todo!()` las escribe la GREEN.
 
 use std::ffi::OsString;
 use std::io::Read;
 
-use dayana_common::config::{ProviderConfig, ProviderKind, SttChoice};
+use dayana_common::config::{
+    ConfigDraft, ProviderConfig, ProviderKind, SttChoice, VoiceConfig, check_vertex_chars,
+};
 use dayana_common::paths::Paths;
+use dayana_common::secrets::{SaveKeyError, is_valid_key, save_key};
 
 pub use crate::daemon::UsageError;
 
@@ -41,7 +42,7 @@ pub enum InputError {
     NotUtf8,
     #[error("sobra una segunda línea")]
     ExtraLine,
-    #[error("la clave tiene caracteres no válidos")]
+    #[error("la clave tiene caracteres que no se admiten")]
     InvalidKey,
     #[error("línea {line}{}: no válida", field.map(|f| format!(" ({f})")).unwrap_or_default())]
     Line {
@@ -68,7 +69,11 @@ pub enum SetupError {
 impl SetupError {
     /// Uso, administrador y E/S: 2; `config.toml` existente: 3; entrada no válida: 4.
     pub fn exit_code(&self) -> u8 {
-        todo!("W-13b-1 GREEN")
+        match self {
+            SetupError::Usage(_) | SetupError::Elevated | SetupError::Io(_) => EXIT_USAGE,
+            SetupError::ConfigExists => EXIT_CONFIG_EXISTS,
+            SetupError::Input(_) => EXIT_BAD_INPUT,
+        }
     }
 }
 
@@ -83,41 +88,244 @@ pub struct InitConfig {
 
 /// `None` si el primer argumento no es de estas órdenes (sigue el camino normal). `Some(Err)` si
 /// lo es pero la forma no es exactamente `--set-key <proveedor>` o `--init-config`.
-pub fn parse_args(_args: &[OsString]) -> Option<Result<SetupCommand, UsageError>> {
-    todo!("W-13b-1 GREEN")
+pub fn parse_args(args: &[OsString]) -> Option<Result<SetupCommand, UsageError>> {
+    let first = args.first()?;
+    if first == "--set-key" {
+        return Some(match args {
+            // Un nombre que no es un proveedor (una clave pegada por error, por ejemplo) es uso mal formado.
+            [_, name] => name
+                .to_str()
+                .and_then(ProviderKind::from_name)
+                .map(SetupCommand::SetKey)
+                .ok_or(UsageError),
+            _ => Err(UsageError),
+        });
+    }
+    if first == "--init-config" {
+        return Some(if args.len() == 1 {
+            Ok(SetupCommand::InitConfig)
+        } else {
+            Err(UsageError)
+        });
+    }
+    None
 }
 
 /// Lee como mucho [`MAX_INPUT_BYTES`]; un byte más es `InputError::TooLarge`.
-pub fn read_limited(_input: impl Read) -> Result<Vec<u8>, SetupError> {
-    todo!("W-13b-1 GREEN")
+pub fn read_limited(input: impl Read) -> Result<Vec<u8>, SetupError> {
+    let mut buf = Vec::new();
+    // `take` con un byte de más: así se distingue «justo en el límite» de «se pasa».
+    input
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| SetupError::Io(format!("no se pudo leer la entrada: {e}")))?;
+    if buf.len() > MAX_INPUT_BYTES {
+        return Err(InputError::TooLarge.into());
+    }
+    Ok(buf)
+}
+
+/// Windows PowerShell 5.1 puede escribir un BOM UTF-8 al redirigir stdin.
+fn strip_bom(input: &[u8]) -> &[u8] {
+    input.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(input)
 }
 
 /// La clave de `--set-key`: se quita UN salto final (`\n` o `\r\n`) y lo que queda es una sola línea
 /// que pasa `secrets::is_valid_key`.
-pub fn parse_key(_input: &[u8]) -> Result<String, InputError> {
-    todo!("W-13b-1 GREEN")
+pub fn parse_key(input: &[u8]) -> Result<String, InputError> {
+    let text = std::str::from_utf8(strip_bom(input)).map_err(|_| InputError::NotUtf8)?;
+    let key = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if key.is_empty() {
+        Err(InputError::Empty)
+    } else if key.contains('\n') {
+        Err(InputError::ExtraLine)
+    } else if !is_valid_key(key) {
+        Err(InputError::InvalidKey)
+    } else {
+        Ok(key.to_owned())
+    }
+}
+
+/// Los modelos ya nombrados en Vertex, NVIDIA, etc. caben en `[A-Za-z0-9._\-:/@]`; nada que un
+/// literal TOML `'…'` o un URL tengan que escapar.
+fn is_model(model: &str) -> bool {
+    (1..=200).contains(&model.len())
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:/@".contains(&b))
+}
+
+fn stt_from_name(name: &str) -> Option<SttChoice> {
+    [
+        SttChoice::Groq,
+        SttChoice::Local,
+        SttChoice::Nvidia,
+        SttChoice::OpenRouter,
+    ]
+    .into_iter()
+    .find(|s| s.name() == name)
 }
 
 /// El `clave=valor` de `--init-config` (ver `docs/planes/fase-W.md`, W-13b).
-pub fn parse_init(_input: &[u8]) -> Result<InitConfig, InputError> {
-    todo!("W-13b-1 GREEN")
+pub fn parse_init(input: &[u8]) -> Result<InitConfig, InputError> {
+    let text = std::str::from_utf8(strip_bom(input)).map_err(|_| InputError::NotUtf8)?;
+    let total = text.lines().count().max(1);
+    let at = |line: usize, field: Option<&'static str>| InputError::Line { line, field };
+    let mut providers: Vec<ProviderConfig> = Vec::new();
+    let mut project: Option<(usize, &str)> = None;
+    let mut location: Option<(usize, &str)> = None;
+    let mut stt = None;
+    let mut ram = None;
+    let mut seen = false;
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        if raw.is_empty() {
+            continue;
+        }
+        seen = true;
+        // Nada de comentarios: una línea sin `=` no es válida. El mensaje no repite la línea.
+        let (key, value) = raw.split_once('=').ok_or_else(|| at(line, None))?;
+        match key {
+            "provider" => {
+                let (kind, model) = value
+                    .split_once(' ')
+                    .and_then(|(k, m)| Some((ProviderKind::from_name(k)?, m)))
+                    .filter(|(kind, model)| {
+                        providers.len() < 3
+                            && is_model(model)
+                            && providers.iter().all(|p| p.kind != *kind)
+                    })
+                    .ok_or_else(|| at(line, Some("provider")))?;
+                providers.push(ProviderConfig {
+                    kind,
+                    model: model.to_owned(),
+                    images: false,
+                    project: None,
+                    location: None,
+                });
+            }
+            "vertex_project" | "vertex_location" => {
+                let (slot, field, signs) = if key == "vertex_project" {
+                    (&mut project, "vertex_project", ".:-")
+                } else {
+                    (&mut location, "vertex_location", "-")
+                };
+                if slot.is_some() || check_vertex_chars(0, field, value, signs).is_err() {
+                    return Err(at(line, Some(field)));
+                }
+                *slot = Some((line, value));
+            }
+            "stt" => {
+                if stt.is_some() {
+                    return Err(at(line, Some("stt")));
+                }
+                stt = Some(stt_from_name(value).ok_or_else(|| at(line, Some("stt")))?);
+            }
+            "ram_total_mb" => {
+                // Solo cifras: `u64::from_str` admitiría un `+`.
+                let mb = value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| value.parse::<u64>().ok())
+                    .flatten()
+                    .filter(|mb| *mb > 0)
+                    .filter(|_| ram.is_none())
+                    .ok_or_else(|| at(line, Some("ram_total_mb")))?;
+                ram = Some(mb);
+            }
+            // Desconocida: no se dice cuál, para no repetir lo que se pegó.
+            _ => return Err(at(line, None)),
+        }
+    }
+    if !seen {
+        return Err(InputError::Empty);
+    }
+    if providers.len() != 3 {
+        return Err(at(total, Some("provider")));
+    }
+    let stt = stt.ok_or_else(|| at(total, Some("stt")))?;
+    match providers
+        .iter_mut()
+        .find(|p| p.kind == ProviderKind::Vertex)
+    {
+        Some(vertex) => {
+            let (Some((_, project)), Some((_, location))) = (project, location) else {
+                let field = if project.is_none() {
+                    "vertex_project"
+                } else {
+                    "vertex_location"
+                };
+                return Err(at(total, Some(field)));
+            };
+            vertex.project = Some(project.to_owned());
+            vertex.location = Some(location.to_owned());
+        }
+        None => {
+            if let Some((line, field)) = project
+                .map(|(l, _)| (l, "vertex_project"))
+                .or(location.map(|(l, _)| (l, "vertex_location")))
+            {
+                return Err(at(line, Some(field)));
+            }
+        }
+    }
+    Ok(InitConfig {
+        providers,
+        stt,
+        ram_total_mb: ram,
+    })
 }
 
 /// `--set-key`: con `elevated` no lee ni escribe nada. Guarda con `secrets::save_key` en
 /// `paths.secrets_file`, sin imprimir nada.
 pub fn set_key(
-    _paths: &Paths,
-    _kind: ProviderKind,
-    _stdin: impl Read,
-    _elevated: bool,
+    paths: &Paths,
+    kind: ProviderKind,
+    stdin: impl Read,
+    elevated: bool,
 ) -> Result<(), SetupError> {
-    todo!("W-13b-1 GREEN")
+    if elevated {
+        return Err(SetupError::Elevated);
+    }
+    let key = parse_key(&read_limited(stdin)?)?;
+    // shortcut: `Written::dir_synced` no se mira; un corte de luz justo ahora devolvería la clave de antes y el instalador la vuelve a pedir.
+    save_key(&paths.secrets_file, kind, &key)
+        .map(|_| ())
+        .map_err(|e| match e {
+            SaveKeyError::BadKey => InputError::InvalidKey.into(),
+            // Ninguna variante lleva la clave.
+            other => SetupError::Io(other.to_string()),
+        })
 }
 
 /// `--init-config`: si `paths.config_file` existe (lo que sea), `ConfigExists` sin leer stdin. No toca
 /// el archivo de secretos.
-pub fn init_config(_paths: &Paths, _stdin: impl Read) -> Result<(), SetupError> {
-    todo!("W-13b-1 GREEN")
+pub fn init_config(paths: &Paths, stdin: impl Read) -> Result<(), SetupError> {
+    // `symlink_metadata`: un enlace roto también cuenta, y no se sigue.
+    match std::fs::symlink_metadata(&paths.config_file) {
+        Ok(_) => return Err(SetupError::ConfigExists),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(SetupError::Io(format!("no se pudo mirar config.toml: {e}"))),
+    }
+    let init = parse_init(&read_limited(stdin)?)?;
+    let mut voice = VoiceConfig::default();
+    voice.stt = init.stt;
+    // shortcut: entre mirar y guardar otro proceso podría crear `config.toml`; `save` lo pasaría a `.bak`. El instalador es el único que lo llama, una vez.
+    ConfigDraft {
+        providers: &init.providers,
+        voice: &voice,
+        alerts: None,
+        apps_off: None,
+        island_position: None,
+        accent: None,
+        ram_total_mb: init.ram_total_mb,
+    }
+    .save(&paths.config_file)
+    .map(|_| ())
+    .map_err(|e| SetupError::Io(e.to_string()))
 }
 
 #[cfg(test)]

@@ -617,8 +617,9 @@ fn init_config_writes_a_config_that_parses_back_as_asked() {
     assert_eq!(config.voice().stt, SttChoice::Local);
     assert_eq!(config.ram().total_mb, Some(16000));
     assert_eq!(config.ram().tope_mb, dayana_common::ram::DEFAULT_TOPE_MB);
-    // Solo lo pedido: nada de secciones ni umbrales explícitos.
-    for absent in ["[alerts]", "[apps]", "[ui]", "wake_threshold"] {
+    // Solo lo pedido: nada de secciones ni umbrales explícitos. `[alerts]` no está en la lista porque
+    // `render_full` la escribe siempre, con sus valores por defecto (ADR-30).
+    for absent in ["[apps]", "[ui]", "wake_threshold"] {
         assert!(!text.contains(absent), "{absent} en:\n{text}");
     }
 }
@@ -702,4 +703,28 @@ fn init_config_does_not_read_or_write_the_secrets_file() {
         std::fs::read(&paths.secrets_file).expect("leer"),
         b"esto no es un archivo de secretos"
     );
+}
+
+// ---------------------------------------------------------------- BOM de Windows PowerShell 5.1
+
+#[test]
+fn set_key_ignores_a_leading_utf8_bom() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let input = [&b"\xEF\xBB\xBF"[..], b"fake-key-0123456789\r\n"].concat();
+    set_key(&paths, ProviderKind::Vertex, &input[..], false).expect("con BOM");
+    let secrets = Secrets::load(&paths.secrets_file).expect("cargar");
+    assert_eq!(
+        secrets.get(ProviderKind::Vertex).map(|k| k.expose()),
+        Some(KEY)
+    );
+}
+
+#[test]
+fn init_config_ignores_a_leading_utf8_bom() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let input = [&b"\xEF\xBB\xBF"[..], GOOD.as_bytes()].concat();
+    init_config(&paths, &input[..]).expect("con BOM");
+    assert!(paths.config_file.exists());
 }
