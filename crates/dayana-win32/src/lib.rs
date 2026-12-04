@@ -58,6 +58,14 @@ use windows_sys::Win32::System::Threading::{
     ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
+mod bt;
+mod radio;
+mod wlan;
+
+pub use bt::{BtDevice, bt_connect, bt_devices, bt_disconnect};
+pub use radio::{RadioKind, radio_set, radio_state};
+pub use wlan::{WifiNetwork, wifi_connect, wifi_list};
+
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
 /// Las tres subautoridades se eligieron al azar una sola vez; no se cambian nunca.
 pub const MARKER_SID: &str = "S-1-5-21-3258657775-2065002515-2093347753-1000";
