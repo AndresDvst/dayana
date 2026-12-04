@@ -10,9 +10,9 @@
 
 use crate::exec::ToolOutput;
 use crate::policy::Authorized;
+use crate::tools::validate::clean_field;
 use crate::tools::{Action, CANCELLED, DesktopAction, done};
 use dayana_common::db::Outcome;
-use dayana_common::{is_unsafe_char, truncate_chars};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -38,8 +38,6 @@ const CHOOSE_WAIT: Duration = Duration::from_secs(3);
 const MAX_PLAYERS: usize = 8;
 /// Plazo de cada orden (`Play`, `Pause`, `Next`, `Previous`).
 const ORDER_WAIT: Duration = Duration::from_secs(3);
-/// Caracteres que se guardan de cada campo ajeno; si hay más, se añade «…».
-const MAX_FIELD: usize = 200;
 
 pub(crate) const NO_PLAYER: &str = "no hay ningún reproductor con música sonando ni en pausa";
 const NO_ANSWER: &str = "hay reproductores abiertos que no contestaron";
@@ -710,16 +708,6 @@ pub(crate) fn label(bus_name: &str) -> String {
     clean_field(short)
 }
 
-/// Texto ajeno listo para el modelo: lo de `is_unsafe_char` pasa a U+FFFD y se corta a 200
-/// caracteres (no bytes), con «…».
-pub(crate) fn clean_field(s: &str) -> String {
-    truncate_chars(
-        s.chars()
-            .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c }),
-        MAX_FIELD,
-    )
-}
-
 /// «Suena en chromium: "título" — artista1, artista2». `label` llega ya saneado por [`label`];
 /// título y artistas se sanean aquí, y los artistas juntos cuentan como un solo campo, para que una
 /// lista enorme no llegue entera al modelo.
@@ -750,6 +738,7 @@ pub(crate) fn status_text(
 #[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 mod tests {
     use super::*;
+    use crate::tools::validate::MAX_FIELD;
     use zbus::Variant as Value;
 
     const P: &str = "org.mpris.MediaPlayer2.";
@@ -1033,21 +1022,6 @@ mod tests {
     #[test]
     fn label_is_cleaned_of_control_chars() {
         assert_eq!(label("org.mpris.MediaPlayer2.vl\u{1b}c"), "vl\u{FFFD}c");
-    }
-
-    // ---- clean_field ----
-
-    #[test]
-    fn clean_field_replaces_unsafe_chars() {
-        assert_eq!(clean_field("\u{202E}x\u{1b}y"), "\u{FFFD}x\u{FFFD}y");
-    }
-
-    #[test]
-    fn clean_field_truncates_by_chars_not_bytes() {
-        let ok = "ñ".repeat(200);
-        assert_eq!(clean_field(&ok), ok);
-        let long = "ñ".repeat(201);
-        assert_eq!(clean_field(&long), format!("{}…", "ñ".repeat(200)));
     }
 
     // ---- status_text ----

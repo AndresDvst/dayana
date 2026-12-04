@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F3-U01d: `Fallback` (remoto → local con enfriamientos), `LocalTranscriber` con un ayudante

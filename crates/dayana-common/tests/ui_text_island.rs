@@ -9,17 +9,12 @@ use dayana_common::ui_text::{
     model_label, one_line, provider_label, provider_line, sidebar_state_label, state_color,
     state_view, strip_controls, strip_unsafe, voice_hint_visible,
 };
-use std::path::PathBuf;
 
 const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
 const UI_TEXT_RS: &str = include_str!("../src/ui_text.rs");
 
-/// Las líneas de un .tsv de la isla (sin comentarios), partidas por el tabulador (copia del lector de dayana-ui).
-fn cases(name: &str) -> Vec<Vec<String>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extension/dayana@andresdvst.github.io/tests")
-        .join(name);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+/// Las líneas de un .tsv de la isla (sin comentarios), partidas por el tabulador (copia del lector de dayana-ui). Los `.tsv` entran con `include_str!`: así corre también donde el repo no está (el PC).
+fn cases(text: &str) -> Vec<Vec<String>> {
     text.lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.split('\t').map(str::to_owned).collect())
@@ -106,7 +101,9 @@ fn unknown_states_are_labelled_unknown_without_leaking_the_value() {
 /// Solo la columna del personaje: la del punto depende del CSS de la ventana y se queda en dayana-ui.
 #[test]
 fn state_colors_match_the_island() {
-    let all = cases("state_color_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/state_color_cases.tsv"
+    ));
     assert_eq!(all.len(), WireState::ALL.len() + 2, "los 9, «-» y «bogus»");
     for c in &all {
         assert!(STATE_COLORS.contains(&c[1].as_str()), "{c:?}");
@@ -117,7 +114,9 @@ fn state_colors_match_the_island() {
 
 #[test]
 fn character_layers_match_the_island_poses() {
-    let all = cases("pose_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/pose_cases.tsv"
+    ));
     assert_eq!(all.len(), 10, "los 9 estados y sin conexión");
     for c in &all {
         let state = (c[0] != "-").then_some(c[0].as_str());
@@ -179,7 +178,9 @@ fn provider_labels_and_field_max_match_the_island() {
 
 #[test]
 fn provider_line_matches_the_island_cases_without_model() {
-    let all = cases("provider_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/provider_cases.tsv"
+    ));
     assert!(all.len() >= 10, "{all:?}");
     for c in all {
         let parsed: Option<Vec<(String, String, String)>> = match c[0].as_str() {
@@ -211,7 +212,9 @@ fn hints_match_the_island_texts() {
 
 #[test]
 fn voice_hint_matches_the_island_cases() {
-    let all = cases("voice_hint_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/voice_hint_cases.tsv"
+    ));
     assert!(all.len() >= 30, "{}", all.len());
     for c in &all {
         assert_eq!(c.len(), 5, "{c:?}");
@@ -232,7 +235,9 @@ fn voice_hint_matches_the_island_cases() {
 
 #[test]
 fn heard_state_matches_the_island_cases() {
-    let all = cases("heard_state_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/heard_state_cases.tsv"
+    ));
     assert!(!all.is_empty());
     for c in &all {
         assert_eq!(c.len(), 3, "{c:?}");
@@ -245,7 +250,9 @@ fn heard_state_matches_the_island_cases() {
 
 #[test]
 fn alerts_view_matches_the_island_cases() {
-    let all = cases("alerts_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/alerts_cases.tsv"
+    ));
     assert_eq!(all.len(), 20, "los mismos casos que exige model.test.js");
     for c in all {
         let rows = c[0].as_str();
@@ -296,7 +303,9 @@ fn alerts_view_matches_the_island_cases() {
 #[test]
 fn strip_unsafe_matches_the_island_unsafe_chars() {
     let cp = |t: &str| u32::from_str_radix(t.trim_start_matches("U+"), 16).expect("U+XXXX");
-    let all = cases("unsafe_char_cases.tsv");
+    let all = cases(include_str!(
+        "../../../extension/dayana@andresdvst.github.io/tests/unsafe_char_cases.tsv"
+    ));
     assert!(all.len() >= 25, "{}", all.len());
     let mut visited = 0_u32;
     for c in all {

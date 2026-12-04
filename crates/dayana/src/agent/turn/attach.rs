@@ -4,6 +4,7 @@
 use dayana_common::db::{Approval, Db, NewAction, Outcome};
 use dayana_common::{ATTACH_CLOSE, ATTACH_OPEN, sanitize_line};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -12,7 +13,9 @@ use crate::agent::Part;
 use crate::agent::session::Session;
 use crate::exec::CommandRunner;
 use crate::providers::Router;
-use crate::tools::fs::{Attached, PdfError, extract, read_attachment};
+use crate::tools::fs::{Attached, read_attachment};
+#[cfg(target_os = "linux")]
+use crate::tools::fs::{PdfError, extract};
 
 /// Lo más largo de una ruta en el marco, el texto fijo de `Confirm`, la transcripción y `actions`.
 const PATH_MAX_CHARS: usize = 200;
@@ -135,6 +138,7 @@ pub(super) async fn read<'a, R: CommandRunner>(
                 now,
             })
         }
+        #[cfg(target_os = "linux")]
         Attached::Pdf { fd, real } => {
             let started = Instant::now();
             let result = extract(tools.executor.runner(), fd, &real, cancel).await;
@@ -251,6 +255,7 @@ fn file_name(path: &str) -> String {
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
+#[cfg(target_os = "linux")]
 /// Milisegundos desde `started`; satura en `i64::MAX`, que no llega con un plazo de 15 s.
 fn millis(started: Instant) -> i64 {
     i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)

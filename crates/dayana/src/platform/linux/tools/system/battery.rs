@@ -2,7 +2,7 @@
 
 use super::{BATTERY_FAILED, MAX_BATTERIES, NO_BATTERY, POWER_SUPPLY};
 use crate::exec::ToolOutput;
-use crate::tools::media::clean_field;
+use crate::tools::validate::clean_field;
 use crate::tools::{self, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use std::ffi::OsString;

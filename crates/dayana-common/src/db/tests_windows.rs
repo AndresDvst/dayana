@@ -48,7 +48,32 @@ fn a_directory_is_rejected_as_insecure() {
     let path = path_in(&dir);
     std::fs::create_dir(&path).expect("preparar");
     let r = Db::open(&path);
-    assert!(matches!(r, Err(DbError::InsecureFile { .. })), "{r:?}");
+    assert!(
+        matches!(&r, Err(DbError::InsecureFile { reason, .. }) if reason == "es un directorio"),
+        "{r:?}"
+    );
+    // `open_existing` no abre el archivo, pero da el mismo motivo.
+    let r = Db::open_existing(&path);
+    assert!(
+        matches!(&r, Err(DbError::InsecureFile { reason, .. }) if reason == "es un directorio"),
+        "{r:?}"
+    );
+}
+
+/// #69: `CreateFile` sobre una carpeta da acceso denegado en Windows real, pero Wine la abre. El creador
+/// de la prueba hace lo que Windows (devuelve `PermissionDenied`): el tipo se tiene que mirar antes.
+#[test]
+fn a_directory_is_rejected_before_trying_to_create_it() {
+    let dir = TempDir::new().expect("tmp");
+    let path = path_in(&dir);
+    std::fs::create_dir(&path).expect("preparar");
+    let r = prepare_file_with(&path, |_, _| {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    });
+    assert!(
+        matches!(&r, Err(DbError::InsecureFile { reason, .. }) if reason == "es un directorio"),
+        "{r:?}"
+    );
 }
 
 #[test]

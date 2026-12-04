@@ -217,6 +217,16 @@ fn prepare_file(path: &Path) -> Result<(), DbError> {
 /// `-wal` y `-shm` heredan la DACL de la carpeta de datos, que se protege en W-04b/W-04c (ADR-67).
 #[cfg(windows)]
 fn prepare_file(path: &Path) -> Result<(), DbError> {
+    prepare_file_with(path, dayana_win32::create_private_file_named)
+}
+
+/// [`prepare_file`] con el creador dado (las pruebas pasan dobles, porque Wine no reproduce lo que
+/// hace `CreateFile` sobre una carpeta en Windows real).
+#[cfg(windows)]
+fn prepare_file_with(
+    path: &Path,
+    create: impl FnOnce(&Path, &str) -> std::io::Result<(std::fs::File, std::path::PathBuf)>,
+) -> Result<(), DbError> {
     let io = |source| DbError::Io {
         path: path.to_path_buf(),
         source,
@@ -230,7 +240,14 @@ fn prepare_file(path: &Path) -> Result<(), DbError> {
             "la ruta no tiene carpeta o el nombre no es UTF-8",
         )));
     };
-    match dayana_win32::create_private_file_named(dir, name) {
+    // `CreateFile` sobre una carpeta da acceso denegado (sin BACKUP_SEMANTICS): el tipo se mira antes
+    // de abrir, con el mismo motivo que en `open_existing`. Si no existe, se crea como siempre.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return check_private_file(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    match create(dir, name) {
         Ok((file, _)) => {
             drop(file);
             Ok(())
@@ -306,9 +323,9 @@ fn user_version(conn: &Connection) -> Result<i64, DbError> {
     }
 }
 
-// `tests` usa modos de Unix (`chmod`); en Windows, `tests_windows`.
+// `tests` corre en todas partes (lo de modos y enlaces va con `cfg(unix)` dentro); `tests_windows`, solo en Windows.
 // clippy solo reconoce `cfg(test)` a secas para `allow-*-in-tests`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
 #[cfg(all(test, windows))]

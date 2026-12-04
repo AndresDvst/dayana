@@ -303,6 +303,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - **W-04c bloquea la entrega 1:** W-04a no lee la ACL de un `dayana.db` o un `secrets.bin` que ya existan (D-95). W-04c la comprueba al arrancar y, si da escritura a otro, falla cerrado.
   - **La carpeta de datos se crea con la DACL de ADR-67**, porque `-wal` y `-shm` de SQLite heredan la DACL de la carpeta. Se comprueba en la G3-E1.
 - **De W-09a, parte 1 (RR y SEC, 2026-12-04):** cuando W-04c quite el fallo cerrado de `dayana_voice::check_library`, en **el mismo cambio** entra la comprobación de la ACL de la carpeta del ejecutable y de la DLL (que no la pueda escribir quien no sea administrador).
+- **Token elevado (orquestadora, 2026-12-04), paridad con `refuse_root` de Linux:** si el proceso corre con un token elevado (`TokenElevation`), el demonio no arranca: falla cerrado, sale con 2 y dice «Dayana no se ejecuta como administrador». Así la barrera nunca se construye sobre un token de administrador. Las pruebas del exe en el PC van con la tarea `/IT`, en la sesión normal, no por SSH, porque SSH da un token elevado a los administradores.
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
@@ -676,7 +677,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas:** los modelos de las vistas (puros) con datos de prueba de SQLite.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA.
 - **Depende de:** M-RAM aceptable y W-10a (comparten `dayana-win-ui`). **G3:** el Narrador.
-- **De W-04a (2026-12-04):** `tests/localtime.rs::local_times_in_three_zones` se ignora en Windows, porque `TZ` con nombres IANA es de glibc. Esta unidad, o la de recordatorios que use la hora local en Windows, añade su prueba equivalente con la zona de Windows.
+- **De W-04a (2026-12-04):** `tests/localtime.rs::local_times_in_three_zones` y, desde el #66, `db::tests::reminders_follow_the_time_zone_of_the_process` (la hora local de los recordatorios, `localtime` de SQLite) se ignoran en Windows, porque `TZ` con nombres IANA es de glibc. Esta unidad, o la de recordatorios que use la hora local en Windows, añade su prueba equivalente con la zona de Windows.
 
 ### W-11b · Ventana Slint: acciones, ajustes, PN-5, PN-7 y el selector de PN-8
 - **Requisitos:** RF-06.7, RF-08.3 y PN-5/PN-7/PN-8 (RF-06.9, RF-06.11 y RF-06.12) · ADR-63, ADR-73, ADR-74 y ADR-76. **Riesgo:** medio (configuración).

@@ -6,7 +6,7 @@ use crate::policy::blacklist::{SYSTEM_PATH, find_program};
 use crate::policy::risk::PolicyEnv;
 use crate::tools::command::{clean_env, utf8};
 use crate::tools::done;
-use crate::tools::media::clean_field;
+use crate::tools::validate::clean_field;
 use dayana_common::db::Outcome;
 use std::env::VarError;
 use std::path::PathBuf;

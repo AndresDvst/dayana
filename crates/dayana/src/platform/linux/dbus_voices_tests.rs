@@ -840,8 +840,8 @@ fn models_are_prepared_after_taking_the_bus_name() {
     // descarga viva del primero.
     let main = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
-        .join("main.rs");
-    let text = std::fs::read_to_string(&main).expect("leer main.rs");
+        .join("main_linux.rs");
+    let text = std::fs::read_to_string(&main).expect("leer main_linux.rs");
     let line_of = |needle: &str| {
         let hits: Vec<usize> = text
             .lines()

@@ -616,6 +616,7 @@ fn line(content: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn env() -> PolicyEnv {
@@ -646,6 +647,7 @@ mod tests {
         assert_eq!(system_dirs(), dirs);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_homonimo_fuera_de_system_path_no_se_resuelve() {
         // PT M1: el mismo programa vale en un directorio inyectado, pero no fuera de `SYSTEM_PATH`.

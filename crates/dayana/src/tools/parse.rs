@@ -4,7 +4,11 @@ use super::actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction, ToolError,
 };
-use super::{Action, UNKNOWN_TOOL, claude_code, desktop, drive, fs, mail};
+use super::validate::{
+    MAX_APP_NAME, is_app_name, is_clipboard_text, is_folder_name, is_query, is_session_id,
+    normalize_url,
+};
+use super::{Action, UNKNOWN_TOOL, drive, fs, mail};
 use crate::policy::risk::PolicyEnv;
 use dayana_common::is_control_or_bidi;
 use serde_json::Value;
@@ -225,7 +229,7 @@ impl Args<'_> {
         if text.starts_with(['/', '~']) {
             return self.path(key).map(FolderRef::Path);
         }
-        if claude_code::is_folder_name(&text) {
+        if is_folder_name(&text) {
             Ok(FolderRef::Name(text))
         } else {
             Err(self.wrong(key, "una ruta absoluta o el nombre de una carpeta"))
@@ -312,12 +316,11 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
         },
         // La forma normalizada es lo que ve la ventana y lo que se abre (E3).
         "open_url" => DesktopAction::OpenUrl {
-            url: desktop::normalize_url(&a.ident("url")?)
-                .map_err(|expected| a.wrong("url", expected))?,
+            url: normalize_url(&a.ident("url")?).map_err(|expected| a.wrong("url", expected))?,
         },
         "web_search" | "youtube" => {
             let query = a.ident("query")?;
-            if !desktop::is_query(&query) {
+            if !is_query(&query) {
                 return Err(a.wrong(
                     "query",
                     "un texto sin caracteres de control ni bidi, de 500 caracteres o menos",
@@ -337,7 +340,7 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
         // Solo se busca entre los `.desktop`; nunca llega a un argv (E12).
         "open_app" => {
             let name = a.ident("name")?;
-            if !desktop::is_app_name(&name) {
+            if !is_app_name(&name) {
                 return Err(a.wrong("name", "un texto sin caracteres de control ni bidi"));
             }
             DesktopAction::OpenApp { name }
@@ -346,10 +349,10 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
         // siquiera cabría en una cadena de D-Bus.
         "close_app" => {
             let name = a.ident("name")?;
-            if !desktop::is_app_name(&name) {
+            if !is_app_name(&name) {
                 return Err(a.wrong("name", "un texto sin caracteres de control ni bidi"));
             }
-            if name.chars().count() > desktop::MAX_APP_NAME {
+            if name.chars().count() > MAX_APP_NAME {
                 return Err(a.wrong("name", "un nombre de app de 100 caracteres como mucho"));
             }
             DesktopAction::CloseApp { name }
@@ -358,7 +361,7 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
         "clipboard_read" => DesktopAction::ClipboardRead,
         "clipboard_write" => {
             let content = a.text("content")?;
-            if !desktop::is_clipboard_text(&content) {
+            if !is_clipboard_text(&content) {
                 return Err(a.wrong(
                     "content",
                     "un texto no vacío, sin \\0 y de 64 KiB como mucho",
@@ -417,7 +420,7 @@ fn claude_action(a: &Args, action: &str) -> Result<ClaudeAction, ToolError> {
         "resume" => {
             let folder = a.folder("folder")?;
             let session_id = a.ident("session_id")?;
-            if !claude_code::is_session_id(&session_id) {
+            if !is_session_id(&session_id) {
                 return Err(a.wrong("session_id", "un identificador de sesión (UUID)"));
             }
             ClaudeAction::Resume { folder, session_id }
