@@ -272,7 +272,7 @@ struct PipeSetup {
 /// tiene el nombre o algún paso falla, el demonio no arranca.
 fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
     let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
-    let name = format!(r"\\.\pipe\dayana-{sid}");
+    let name = dayana_common::pipe::pipe_name(&sid);
     let pool = dayana_win32::create_pipe_pool(&name, MAX_CONNECTIONS).map_err(StartError::Pipe)?;
     // Imagen esperada del cliente Y exe que se lanza: la interfaz, no el demonio (ADR-65). La carpeta se
     // resuelve como la ve el sistema (ADR-68); el exe no tiene que existir para que el demonio arranque.

@@ -106,6 +106,19 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     })
 }
 
+/// Los argumentos del hijo: `--window --nonce-handle <n> --server-pid <p>` (D3, W-06b C). El PID del
+/// demonio no es secreto (un lanzador falso no tiene el *nonce*): la ventana lo compara con el del
+/// servidor de la tubería ANTES de darle el *nonce*.
+fn window_args(read_handle: usize, server_pid: u32) -> Vec<OsString> {
+    vec![
+        OsString::from("--window"),
+        OsString::from("--nonce-handle"),
+        OsString::from(read_handle.to_string()),
+        OsString::from("--server-pid"),
+        OsString::from(server_pid.to_string()),
+    ]
+}
+
 /// Lanza `dayana-win-ui --window` con su *nonce* (ADR-65, M11) y no deja más de una ventana viva.
 pub struct WindowLauncher {
     ui_exe: PathBuf,
@@ -142,11 +155,7 @@ impl WindowLauncher {
             }
         }
         let (read, mut write) = nonce_pipe()?;
-        let args = [
-            OsString::from("--window"),
-            OsString::from("--nonce-handle"),
-            OsString::from((read.as_raw_handle() as usize).to_string()),
-        ];
+        let args = window_args(read.as_raw_handle() as usize, std::process::id());
         let child = spawn_child(&self.ui_exe, &args, &[read.as_handle()])?;
         drop(read);
         let (pid, born) = (child.pid, child.creation_time);
@@ -347,6 +356,25 @@ mod tests {
         // Otra imagen (la del demonio en vez de la de la interfaz, por ejemplo): se rechaza.
         let other = WindowLauncher::new(dir.path().join("dayana-win-ui.exe"));
         assert!(!client_info(&transport.pipe, other.ui_exe()).exe_ok);
+    }
+
+    /// D3 (W-06b C): la ventana recibe el PID del demonio, para comprobar al servidor antes de darle el
+    /// *nonce*. El orden y la forma son los que entiende `parse_args` de `dayana-win-ui`.
+    #[test]
+    fn the_child_gets_the_handle_and_the_daemons_own_pid() {
+        let me = std::process::id();
+        let args = window_args(1234, me);
+        let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            [
+                "--window",
+                "--nonce-handle",
+                "1234",
+                "--server-pid",
+                &me.to_string()
+            ]
+        );
     }
 
     #[tokio::test]

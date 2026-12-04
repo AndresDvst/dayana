@@ -1,19 +1,27 @@
 //! W-06b (tanda A), M1 y D-92: el análisis de los argumentos de `dayana-win-ui`.
 //!
 //! Contrato: `dayana_win_ui::{parse_args, supported, Mode, UsageError}`.
-//! - `parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, UsageError>`, sin el
-//!   nombre del programa.
+//! - `parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, UsageError>`, sin el
+//!   nombre del programa. W-06b C: `Args { mode, launch: Option<LaunchArgs> }` y
+//!   `LaunchArgs { handle: NonZeroU64, server_pid: NonZeroU32 }`; `launch` solo existe con
+//!   `--window --nonce-handle <n> --server-pid <p>` (lo que lanza el demonio, D3).
 //! - `enum Mode { Window, Sudo { id: NonZeroU64 }, Island, ShellOp }` con `Debug + Clone + PartialEq`.
 //! - `UsageError` con `Debug`.
 //! - `supported(&Mode) -> Result<(), UsageError>`: en W-06b solo `Window` (falla cerrado).
 
-use std::ffi::OsString;
-use std::num::NonZeroU64;
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
-use dayana_win_ui::{Mode, UsageError, parse_args, supported};
+use std::ffi::OsString;
+use std::num::{NonZeroU32, NonZeroU64};
+
+use dayana_win_ui::{Args, LaunchArgs, Mode, UsageError, parse_args, supported};
+
+fn parse_full(args: &[&str]) -> Result<Args, UsageError> {
+    parse_args(args.iter().map(OsString::from))
+}
 
 fn parse(args: &[&str]) -> Result<Mode, UsageError> {
-    parse_args(args.iter().map(OsString::from))
+    parse_full(args).map(|a| a.mode)
 }
 
 #[allow(clippy::expect_used)] // en pruebas, un id inválido es un error del test
@@ -142,4 +150,166 @@ fn only_window_is_supported_in_w06b() {
     assert!(supported(&sudo(1)).is_err());
     assert!(supported(&Mode::Island).is_err());
     assert!(supported(&Mode::ShellOp).is_err());
+}
+
+// ---- W-06b (tanda C), D3: `--window --nonce-handle <n> --server-pid <p>` ----
+
+#[allow(clippy::expect_used)] // en pruebas, un valor inválido es un error del test
+fn launch(handle: u64, pid: u32) -> Option<LaunchArgs> {
+    Some(LaunchArgs {
+        handle: NonZeroU64::new(handle).expect("handle de prueba distinto de cero"),
+        server_pid: NonZeroU32::new(pid).expect("pid de prueba distinto de cero"),
+    })
+}
+
+#[test]
+fn window_launched_by_the_daemon_carries_the_handle_and_the_server_pid() {
+    let args = parse_full(&["--window", "--nonce-handle", "1234", "--server-pid", "4242"])
+        .expect("lo que lanza el demonio");
+    assert_eq!(args.mode, Mode::Window);
+    assert_eq!(args.launch, launch(1234, 4242));
+
+    // Los límites: el mayor handle y el mayor PID.
+    let args = parse_full(&[
+        "--window",
+        "--nonce-handle",
+        "18446744073709551615",
+        "--server-pid",
+        "4294967295",
+    ])
+    .expect("los máximos");
+    assert_eq!(args.launch, launch(u64::MAX, u32::MAX));
+}
+
+#[test]
+fn a_bare_window_is_still_the_start_menu_launch_without_a_launch() {
+    // Desde Inicio no hay demonio que lance: ni handle ni PID.
+    let args = parse_full(&["--window"]).expect("Inicio");
+    assert_eq!(args.mode, Mode::Window);
+    assert_eq!(args.launch, None);
+    // Los demás modos tampoco llevan `launch`.
+    for (flag, mode) in [("--island", Mode::Island), ("--shell-op", Mode::ShellOp)] {
+        let args = parse_full(&[flag]).expect(flag);
+        assert_eq!((args.mode, args.launch), (mode, None));
+    }
+    let args = parse_full(&["--sudo", "5"]).expect("--sudo 5");
+    assert_eq!((args.mode, args.launch), (sudo(5), None));
+}
+
+#[test]
+fn a_bad_handle_or_pid_is_an_error() {
+    let bad_values: &[&str] = &[
+        "", "0", "+5", "-5", " 5", "5 ", "abc", "0x10", // Dígitos que no son ASCII.
+        "٣", "５",
+    ];
+    for v in bad_values {
+        assert_usage_error(&["--window", "--nonce-handle", v, "--server-pid", "4242"]);
+        assert_usage_error(&["--window", "--nonce-handle", "1234", "--server-pid", v]);
+    }
+    // Desbordados: el handle no cabe en u64 y el PID no cabe en u32.
+    assert_usage_error(&[
+        "--window",
+        "--nonce-handle",
+        "18446744073709551616",
+        "--server-pid",
+        "4242",
+    ]);
+    assert_usage_error(&[
+        "--window",
+        "--nonce-handle",
+        "1234",
+        "--server-pid",
+        "4294967296",
+    ]);
+}
+
+#[test]
+fn a_launch_needs_both_values_and_each_only_once() {
+    let bad: &[&[&str]] = &[
+        &["--window", "--nonce-handle", "1234"],
+        &["--window", "--server-pid", "4242"],
+        &["--window", "--nonce-handle"],
+        &["--window", "--nonce-handle", "1234", "--server-pid"],
+        &["--nonce-handle", "1234", "--server-pid", "4242"],
+        &[
+            "--window",
+            "--nonce-handle",
+            "1",
+            "--nonce-handle",
+            "2",
+            "--server-pid",
+            "4242",
+        ],
+        &[
+            "--window",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4",
+            "--server-pid",
+            "5",
+        ],
+        &[
+            "--window",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+            "extra",
+        ],
+        &["--window", "--nonce-handle=1234", "--server-pid=4242"],
+    ];
+    for args in bad {
+        assert_usage_error(args);
+    }
+}
+
+#[test]
+fn a_launch_cannot_be_mixed_with_another_mode() {
+    let bad: &[&[&str]] = &[
+        &[
+            "--window",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+            "--island",
+        ],
+        &[
+            "--window",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+            "--shell-op",
+        ],
+        &[
+            "--window",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+            "--sudo",
+            "5",
+        ],
+        &["--island", "--nonce-handle", "1234", "--server-pid", "4242"],
+        &[
+            "--shell-op",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+        ],
+        &[
+            "--sudo",
+            "5",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+        ],
+    ];
+    for args in bad {
+        assert_usage_error(args);
+    }
 }
