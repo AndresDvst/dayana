@@ -41,8 +41,6 @@
 | #7 PN-7 | Icono del tipo de archivo en la burbuja del adjunto | baja | — | ⬜ E3 |
 | #23 PN-8 | Elegir en Ajustes la posición de la isla (arriba, derecha, abajo o izquierda) | media | — | ⬜ E4 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
-| #8 AR-24 | No se puede adjuntar un PDF desde la ventana | alta | — | 🔄 E2 |
-| #9 AR-25 | Los puntos de «escribiendo» no se mueven: error en el CSS | media | — | 🔄 E2 |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | — | 🔄 E2 |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
 | #12 AR-18 | Medir si la RAM vuelve a reposo tras hablar | media | Medirlo cuando haya Linux | ⬜ |
@@ -50,7 +48,6 @@
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
 | #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | — | ⏸ fusionado (4cac41b); falta el contacto |
-| #21 | Quitar los datos personales de los archivos del repositorio | media | — | 🔄 E3 |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 | | | |
 | #54 F6-G0 | Aprobar el plan del instalador de Linux y la duda D-F6-1 | media | Aprobar el plan | ⏸ |
 | #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⏸ espera el G0 (#54) |
