@@ -302,6 +302,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **De W-04a (SEC y E1, 2026-12-04; detalle en el #31):**
   - **W-04c bloquea la entrega 1:** W-04a no lee la ACL de un `dayana.db` o un `secrets.bin` que ya existan (D-95). W-04c la comprueba al arrancar y, si da escritura a otro, falla cerrado.
   - **La carpeta de datos se crea con la DACL de ADR-67**, porque `-wal` y `-shm` de SQLite heredan la DACL de la carpeta. Se comprueba en la G3-E1.
+- **De W-09a, parte 1 (RR y SEC, 2026-12-04):** cuando W-04c quite el fallo cerrado de `dayana_voice::check_library`, en **el mismo cambio** entra la comprobación de la ACL de la carpeta del ejecutable y de la DLL (que no la pueda escribir quien no sea administrador).
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).

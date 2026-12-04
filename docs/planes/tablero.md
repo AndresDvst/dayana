@@ -32,8 +32,9 @@
 | #51 W-13a | Detección común y tope de RAM | media | — | ⬜ E4 |
 | #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 |
 | #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | 🔄 E4 |
-| #65 | La ventana y la isla sanean distinto los caracteres invisibles | baja | — | 🔄 E3 (decidido: manda Rust) |
-| #66 | Pruebas de dayana-common que no corren en Windows por estar enteras tras cfg(unix) | media | — | ⬜ |
+| #65 | La ventana y la isla sanean distinto los caracteres invisibles | baja | — | 🔄 fusionada en local; G1 de `main` en curso |
+| #66 | Pruebas de dayana-common que no corren en Windows por estar enteras tras cfg(unix) | media | — | 🔄 E3 |
+| #67 | La tarjeta de aprobación no deja ver que se quitó un carácter invisible | baja | — | ⬜ E3 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
