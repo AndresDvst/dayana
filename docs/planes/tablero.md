@@ -10,8 +10,8 @@
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #31 W-04c | Demonio de Windows en modo texto (`dayana --text`; lo crítico se deniega) | alta | — | 🔄 E1 |
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
-| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 E4 (tandas A y B1 hechas; B2 en curso; entrega tras W-05) |
-| #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC) |
+| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main (dcf8fe9); C tras W-05 (E4) |
+| #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
 | #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | 🔄 E2 (se fusiona; sus 2 ALTO pasan a W-07b) |
 | #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | 🔄 E2 (con dobles; arregla los 2 ALTO de W-07a) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
