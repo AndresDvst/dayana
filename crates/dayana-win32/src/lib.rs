@@ -13,7 +13,7 @@ mod pipe;
 pub mod window_style;
 
 pub use pipe::{
-    Child, create_pipe_server, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl, process_creation_time,
+    Child, create_pipe_pool, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl, process_creation_time,
     process_id, same_image, spawn_child,
 };
 

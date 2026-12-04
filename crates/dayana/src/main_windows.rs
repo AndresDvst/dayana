@@ -15,8 +15,8 @@ use dayana::daemon::{
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactedStderr;
-use dayana::pipe_server::NonceTable;
 use dayana::pipe_server::os::{Shared, WindowLauncher, serve_pipe as serve_connections};
+use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
 use dayana_common::db::Db;
@@ -209,17 +209,16 @@ async fn serve(
 
 /// Lo que necesita el modo `--pipe`, ya comprobado: la primera instancia de la tubería y las rutas.
 struct PipeSetup {
-    server: NamedPipeServer,
-    name: String,
+    pool: Vec<NamedPipeServer>,
     ui_exe: PathBuf,
 }
 
-/// Crea la primera instancia de `\\.\pipe\dayana-<SID>`. Si otro proceso ya tiene el nombre o no se
-/// puede aplicar la DACL, el demonio no arranca.
+/// Crea las `MAX_CONNECTIONS` instancias de `\\.\pipe\dayana-<SID>` y cierra su DACL. Si otro proceso ya
+/// tiene el nombre o algún paso falla, el demonio no arranca.
 fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
     let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
     let name = format!(r"\\.\pipe\dayana-{sid}");
-    let server = dayana_win32::create_pipe_server(&name, true).map_err(StartError::Pipe)?;
+    let pool = dayana_win32::create_pipe_pool(&name, MAX_CONNECTIONS).map_err(StartError::Pipe)?;
     // Imagen esperada del cliente Y exe que se lanza: la interfaz, no el demonio (ADR-65). La carpeta se
     // resuelve como la ve el sistema (ADR-68); el exe no tiene que existir para que el demonio arranque.
     let dir = exe
@@ -228,11 +227,7 @@ fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
     let ui_exe = dayana_win32::final_path(dir)
         .map_err(StartError::Exe)?
         .join("dayana-win-ui.exe");
-    Ok(PipeSetup {
-        server,
-        name,
-        ui_exe,
-    })
+    Ok(PipeSetup { pool, ui_exe })
 }
 
 /// El modo `--pipe`: acepta conexiones hasta que falla algo que lo impide. Entonces cierra el
@@ -252,7 +247,7 @@ async fn serve_pipe(
         slot: Arc::clone(slot),
         launcher: WindowLauncher::new(setup.ui_exe),
     });
-    let accepted = serve_connections(setup.server, &setup.name, shared).await;
+    let accepted = serve_connections(setup.pool, shared).await;
     // Sin aceptar no hay demonio: que el trabajador termine y `serve` salga con el error.
     shutdown.cancel();
     match accepted {

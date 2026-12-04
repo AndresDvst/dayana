@@ -5,9 +5,10 @@
 //! FIRMAS que la implementación tiene que ofrecer (todas `pub` en `dayana_win32`):
 //!   pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]>          // BCryptGenRandom
 //!   pub fn pipe_server_sddl(user_sid: &str) -> String                     // pura
-//!   pub fn create_pipe_server(name: &str, first: bool) -> io::Result<NamedPipeServer>
-//!       // DACL de `pipe_server_sddl(current_user_sid()?)`, `reject_remote_clients(true)` y, con `first`,
-//!       // `first_pipe_instance(true)`: si otro ya tiene ese nombre, `Err`.
+//!   pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeServer>>
+//!       // `count` instancias (>= 1), `reject_remote_clients(true)`; la primera con
+//!       // `first_pipe_instance(true)` (si otro ya tiene ese nombre, `Err`). Al volver, la DACL de la tubería
+//!       // es la de `pipe_server_sddl(current_user_sid()?)` y ninguna instancia más se puede crear (G2-A2).
 //!   pub fn pipe_dacl_sddl(server: &NamedPipeServer) -> io::Result<String> // `GetSecurityInfo` (DACL)
 //!   pub fn process_creation_time(process: impl AsHandle) -> io::Result<u64>   // `GetProcessTimes`
 //!   pub fn same_image(a: &Path, b: &Path) -> bool   // `CompareStringOrdinal(…, TRUE)`; NUL o vacío -> false
@@ -28,14 +29,20 @@ use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::time::Duration;
 
+use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::GetProcessId;
 
 use crate::{
-    MARKER_SID, create_pipe_server, current_user_sid, nonce_pipe, pipe_client_exe, pipe_dacl_sddl,
+    MARKER_SID, create_pipe_pool, current_user_sid, nonce_pipe, pipe_client_exe, pipe_dacl_sddl,
     pipe_server_sddl, process_creation_time, process_id, random_bytes, same_image, spawn_child,
 };
+
+/// Un conjunto de una sola instancia.
+fn one(name: &str) -> NamedPipeServer {
+    create_pipe_pool(name, 1).expect("servidor").remove(0)
+}
 
 fn pipe_name(tag: &str) -> String {
     format!(r"\\.\pipe\dayana-w05-{tag}-{}", std::process::id())
@@ -77,16 +84,29 @@ fn the_pipe_sddl_is_exactly_the_one_of_adr_65() {
 }
 
 #[tokio::test]
-#[ignore = "Wine 10 no aplica FILE_FLAG_FIRST_PIPE_INSTANCE (deja crear una segunda primera instancia); se comprueba en el PC (G3-E1, S1)"]
-async fn a_second_first_instance_with_the_same_name_does_not_start() {
+#[ignore = "Wine 10 no aplica FILE_FLAG_FIRST_PIPE_INSTANCE (deja crear una segunda primera instancia); se comprueba en el PC (#32, G2-A2)"]
+async fn a_second_pool_with_the_same_name_does_not_start() {
     let name = pipe_name("primera");
-    let _first = create_pipe_server(&name, true).expect("la primera instancia");
+    let _first = create_pipe_pool(&name, 2).expect("el primer conjunto");
     assert!(
-        create_pipe_server(&name, true).is_err(),
-        "con `first` y el nombre ya cogido no arranca"
+        create_pipe_pool(&name, 1).is_err(),
+        "con el nombre ya cogido, la primera instancia no arranca"
     );
-    // Sin `first`, sí es otra instancia: lo que falla arriba es la bandera, no el nombre.
-    assert!(create_pipe_server(&name, false).is_ok());
+}
+
+/// G2-A2: cerrada la DACL, ninguna instancia más se puede crear, ni siquiera el propio demonio: la
+/// máscara concedida no lleva `FILE_CREATE_PIPE_INSTANCE`. Por eso las instancias se crean todas antes.
+#[tokio::test]
+#[ignore = "Wine 10 no comprueba FILE_CREATE_PIPE_INSTANCE contra la DACL; se comprueba en el PC (#32, G2-A2)"]
+async fn once_sealed_nobody_can_create_another_instance() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let name = pipe_name("cerrada");
+    let _pool = create_pipe_pool(&name, 2).expect("conjunto");
+    let err = ServerOptions::new()
+        .first_pipe_instance(false)
+        .create(&name)
+        .expect_err("una instancia más con la DACL cerrada");
+    assert_eq!(err.raw_os_error(), Some(5), "ERROR_ACCESS_DENIED: {err}");
 }
 
 /// Quien se adelanta y ocupa el nombre (suplantación): el demonio no arranca.
@@ -96,14 +116,89 @@ async fn a_name_squatted_by_someone_else_stops_the_first_instance() {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = pipe_name("ocupada");
     let _squatter = ServerOptions::new().create(&name).expect("el impostor");
-    assert!(create_pipe_server(&name, true).is_err());
+    assert!(create_pipe_pool(&name, 1).is_err());
+}
+
+#[test]
+fn an_empty_pool_is_refused() {
+    let err = create_pipe_pool(&pipe_name("vacia"), 0).expect_err("0 instancias");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// Un cliente como el real (`std::fs`), con exactamente los derechos que concede la DACL.
+fn open_client(name: &str) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(0x0012_0083)
+        .open(name)
+}
+
+/// Con las 8 instancias ocupadas, el cliente número 9 recibe `ERROR_PIPE_BUSY` (lo pone el sistema).
+#[tokio::test]
+async fn the_ninth_client_gets_pipe_busy_with_eight_instances() {
+    let name = pipe_name("ocho");
+    let _pool = create_pipe_pool(&name, 8).expect("conjunto de 8");
+    let clients: Vec<File> = (0..8)
+        .map(|n| open_client(&name).unwrap_or_else(|e| panic!("el cliente {}: {e}", n + 1)))
+        .collect();
+    let err = open_client(&name).expect_err("el noveno");
+    assert_eq!(err.raw_os_error(), Some(231), "ERROR_PIPE_BUSY: {err}");
+    drop(clients);
+}
+
+/// Las instancias se reutilizan: tras `disconnect` y un nuevo `connect`, las 8 aceptan a otros 8 clientes,
+/// y el 9.º sigue recibiendo `ERROR_PIPE_BUSY`. (Una instancia desconectada no escucha hasta el `connect`.)
+#[tokio::test]
+async fn the_instances_are_reused_after_disconnect() {
+    let name = pipe_name("reuso");
+    let mut pool = create_pipe_pool(&name, 8).expect("conjunto de 8");
+    for round in 0..2 {
+        let accepting: Vec<_> = pool
+            .drain(..)
+            .map(|server| {
+                tokio::spawn(async move {
+                    server.connect().await.expect("connect");
+                    server
+                })
+            })
+            .collect();
+        // Que cada tarea llegue a su `connect` antes de abrir los clientes.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let clients: Vec<File> = (0..8)
+            .map(|n| {
+                open_client(&name)
+                    .unwrap_or_else(|e| panic!("ronda {round}, cliente {}: {e}", n + 1))
+            })
+            .collect();
+        let err = open_client(&name).expect_err("el noveno");
+        assert_eq!(err.raw_os_error(), Some(231), "ERROR_PIPE_BUSY: {err}");
+        for task in accepting {
+            pool.push(task.await.expect("la tarea de connect"));
+        }
+        drop(clients);
+        for server in &pool {
+            server.disconnect().expect("disconnect");
+        }
+    }
+}
+
+/// G2-A2: la DACL final es protegida (`SetSecurityInfo` con `PROTECTED_DACL_SECURITY_INFORMATION`).
+#[tokio::test]
+#[ignore = "Wine 10 no guarda el bit de DACL protegida con SetSecurityInfo; se comprueba en el PC (#32, G2-A2)"]
+async fn the_sealed_dacl_is_protected() {
+    let name = pipe_name("protegida");
+    let pool = create_pipe_pool(&name, 2).expect("conjunto");
+    let sddl = pipe_dacl_sddl(&pool[0]).expect("leer la DACL");
+    assert!(sddl.starts_with("D:P"), "DACL protegida: {sddl}");
 }
 
 #[tokio::test]
 async fn a_client_that_connects_is_seen_as_this_executable() {
     use std::os::windows::fs::OpenOptionsExt;
     let name = pipe_name("cliente");
-    let server = create_pipe_server(&name, true).expect("servidor");
+    let server = one(&name);
     // Exactamente los derechos que concede la DACL (A1): leer y escribir datos, atributos y esperar.
     let _client = std::fs::OpenOptions::new()
         .access_mode(0x0012_0083)
@@ -120,22 +215,31 @@ async fn a_client_that_connects_is_seen_as_this_executable() {
 #[tokio::test]
 async fn the_pipe_dacl_read_back_denies_the_marker_and_grants_only_the_user() {
     let name = pipe_name("dacl");
-    let server = create_pipe_server(&name, true).expect("servidor");
+    let pool = create_pipe_pool(&name, 3).expect("conjunto");
     let sid = current_user_sid().expect("SID");
-    let sddl = pipe_dacl_sddl(&server).expect("leer la DACL");
-    assert!(sddl.starts_with("D:P"), "DACL protegida: {sddl}");
-    // `GA` puede volver traducido a `FA` (FILE_ALL_ACCESS): lo que importa es la denegación del marcador.
-    assert!(
-        sddl.contains(&format!("(D;;GA;;;{MARKER_SID})"))
-            || sddl.contains(&format!("(D;;FA;;;{MARKER_SID})")),
-        "falta la denegación del marcador: {sddl}"
-    );
-    assert!(
-        sddl.contains(&format!("(A;;0x120083;;;{sid})")),
-        "falta la concesión exacta al usuario: {sddl}"
-    );
-    for other in [";;;SY)", ";;;BA)", ";;;WD)", ";;;BU)"] {
-        assert!(!sddl.contains(other), "{other}: {sddl}");
+    // La DACL es de la tubería: la ven igual la primera y la última instancia, ya cerrada (G2-A2).
+    for server in [&pool[0], &pool[2]] {
+        let sddl = pipe_dacl_sddl(server).expect("leer la DACL");
+        // `GA` puede volver traducido a `FA` (FILE_ALL_ACCESS): lo que importa es la denegación del marcador.
+        assert!(
+            sddl.contains(&format!("(D;;GA;;;{MARKER_SID})"))
+                || sddl.contains(&format!("(D;;FA;;;{MARKER_SID})")),
+            "falta la denegación del marcador: {sddl}"
+        );
+        assert!(
+            sddl.contains(&format!("(A;;0x120083;;;{sid})")),
+            "falta la concesión exacta al usuario: {sddl}"
+        );
+        // La DACL de arranque (todo al usuario, con `FILE_CREATE_PIPE_INSTANCE`) ya no está.
+        for boot in ["GA", "FA"] {
+            assert!(
+                !sddl.contains(&format!("(A;;{boot};;;{sid})")),
+                "sigue la DACL de arranque: {sddl}"
+            );
+        }
+        for other in [";;;SY)", ";;;BA)", ";;;WD)", ";;;BU)"] {
+            assert!(!sddl.contains(other), "{other}: {sddl}");
+        }
     }
 }
 

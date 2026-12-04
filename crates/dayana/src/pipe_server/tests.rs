@@ -22,8 +22,8 @@
 //! - `fn digest_matches(view: &ApprovalView, digest: &[u8; 32]) -> bool` (D1): en tiempo constante
 //!   contra `shown_digest(&approval_card(&ApprovalWire::from(view))?)`.
 //! - `const MAX_CONNECTIONS: usize = 8;` y `const IDLE_LIMIT: Duration = 300 s`.
-//! - `struct ConnLimit`: `ConnLimit::new(max: usize)` y `try_acquire(&self) -> Option<ConnPermit>`;
-//!   soltar el permiso libera la plaza.
+//! - (`ConnLimit` y `ConnPermit` se quitaron en #32 G2-A2: el límite de conexiones lo pone el sistema
+//!   con el conjunto fijo de `MAX_CONNECTIONS` instancias.)
 //! - `struct Ctx<'a> { pub nonces: &'a Mutex<NonceTable>, pub approvals: &'a Approvals,
 //!   pub requests: &'a mpsc::Sender<Request>, pub shutdown: &'a CancellationToken,
 //!   pub slot: &'a TurnSlot, pub open_window: &'a dyn Fn() -> io::Result<()> }` (`Mutex` de `std`).
@@ -77,8 +77,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Closed, ConnLimit, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable, Transport,
-    digest_matches, handle_connection,
+    ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable, Transport, digest_matches,
+    handle_connection,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, TurnSlot};
@@ -223,25 +223,13 @@ fn the_digest_covers_the_shown_unicode_text_not_the_raw_one() {
     assert!(!digest_matches(&view, &raw));
 }
 
-// ---- ConnLimit ----
+// ---- constantes ----
 
+/// El conjunto de instancias es el límite de conexiones (lo aplica el sistema: ERROR_PIPE_BUSY al 9.º).
 #[test]
-fn the_ninth_connection_is_refused_with_eight_open() {
+fn the_pool_size_and_the_idle_limit_are_the_documented_ones() {
     assert_eq!(MAX_CONNECTIONS, 8);
     assert_eq!(IDLE_LIMIT, Duration::from_secs(300));
-    let limit = ConnLimit::new(MAX_CONNECTIONS);
-    let mut open: Vec<_> = (0..MAX_CONNECTIONS)
-        .map(|n| {
-            limit
-                .try_acquire()
-                .unwrap_or_else(|| panic!("la {} cabe", n + 1))
-        })
-        .collect();
-    assert!(limit.try_acquire().is_none(), "la 9.ª se rechaza");
-    drop(open.pop());
-    let again = limit.try_acquire();
-    assert!(again.is_some(), "al cerrar una, hay plaza");
-    assert!(limit.try_acquire().is_none(), "y vuelve a estar llena");
 }
 
 // ---- el bucle de una conexión ----

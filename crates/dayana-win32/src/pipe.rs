@@ -13,8 +13,11 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
+use windows_sys::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    SECURITY_ATTRIBUTES,
+};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessId,
@@ -22,10 +25,11 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
     UpdateProcThreadAttribute,
 };
+use windows_sys::core::BOOL;
 
 use crate::{
     MARKER_SID, adopt_handle, build_command_line, current_user_sid, dacl_sddl, last_error,
-    sddl_to_descriptor, terminate_process, to_u32, to_wide, wait_process, with_terminate,
+    sddl_to_descriptor, terminate_process, to_u32, to_wide, wait_process, with_api, with_terminate,
 };
 
 /// SDDL de la tubería del demonio (ADR-65, A1): deniega al marcador y concede solo al usuario
@@ -36,12 +40,39 @@ pub fn pipe_server_sddl(user_sid: &str) -> String {
     format!("D:P(D;;GA;;;{MARKER_SID})(A;;0x00120083;;;{user_sid})(A;;;;;OW)")
 }
 
-/// Crea una instancia del servidor de la tubería `name` con la DACL de `pipe_server_sddl` del usuario
-/// actual, sin clientes remotos. Con `first`, falla si ya existe una instancia con ese nombre
-/// (`FILE_FLAG_FIRST_PIPE_INSTANCE`): así nadie se adelanta ocupando el nombre. Hay que llamarla dentro
-/// de un *runtime* de tokio.
-pub fn create_pipe_server(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    let sd = sddl_to_descriptor(&pipe_server_sddl(&current_user_sid()?))?;
+/// DACL provisional de la primera instancia: la de `pipe_server_sddl` más `FILE_CREATE_PIPE_INSTANCE`
+/// para el usuario (`GA`), para poder crear las demás instancias. Sigue denegando al marcador.
+fn pipe_boot_sddl(user_sid: &str) -> String {
+    format!("D:P(D;;GA;;;{MARKER_SID})(A;;GA;;;{user_sid})")
+}
+
+/// Crea `count` instancias del servidor de la tubería `name`, sin clientes remotos, y deja la tubería con
+/// la DACL exacta de `pipe_server_sddl` del usuario actual. Falla cerrado: si cualquier paso falla,
+/// devuelve `Err` y las instancias ya creadas se sueltan. Hay que llamarla dentro de un *runtime* de
+/// tokio.
+///
+/// Por qué un conjunto fijo y no una instancia nueva tras cada conexión: la DACL pertenece a la tubería,
+/// no a la instancia, y cada instancia adicional se comprueba contra ella. La de ADR-65 no da
+/// `FILE_CREATE_PIPE_INSTANCE` a nadie (ni al propio demonio: `(A;;;;;OW)` quita los derechos de
+/// dueño), así que con ella puesta ninguna instancia más se puede crear; en el PC, crear la siguiente
+/// tras la primera conexión da `ERROR_ACCESS_DENIED` (#32, G2-A2). Por eso se crean todas al arrancar,
+/// con una DACL de arranque que lo permite, y justo después se cierra la tubería con `SetSecurityInfo`
+/// sobre el *handle* de la primera, que se abrió con `WRITE_DAC` (el creador no se comprueba). Las
+/// instancias se reutilizan con `disconnect`, y el sistema da `ERROR_PIPE_BUSY` al cliente `count + 1`.
+///
+/// La primera lleva `FILE_FLAG_FIRST_PIPE_INSTANCE`: si otro proceso ya tiene el nombre, `Err` y no
+/// arranca (nadie se adelanta suplantando).
+// shortcut: ventana del arranque en la que el usuario puede crear instancias; la cubre el cliente de
+// W-06b comparando GetNamedPipeServerProcessId con el PID del demonio
+pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeServer>> {
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el conjunto de instancias de la tubería no puede estar vacío",
+        ));
+    }
+    let sid = current_user_sid()?;
+    let sd = sddl_to_descriptor(&pipe_boot_sddl(&sid))?;
     let mut attrs = SECURITY_ATTRIBUTES {
         nLength: to_u32(size_of::<SECURITY_ATTRIBUTES>())?,
         lpSecurityDescriptor: sd.0,
@@ -49,11 +80,62 @@ pub fn create_pipe_server(name: &str, first: bool) -> io::Result<NamedPipeServer
     };
     let mut options = ServerOptions::new();
     options
-        .first_pipe_instance(first)
-        .reject_remote_clients(true);
-    // SAFETY: `attrs` y el descriptor al que apunta (`sd`) viven durante la llamada; la DACL se aplica
-    // al crear, sin ventana en la que la tubería tenga otra.
-    unsafe { options.create_with_security_attributes_raw(name, (&raw mut attrs).cast::<c_void>()) }
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .write_dac(true);
+    // SAFETY: `attrs` y el descriptor al que apunta (`sd`) viven durante la llamada; la DACL de arranque
+    // se aplica al crear, sin ventana en la que la tubería tenga otra.
+    let first = unsafe {
+        options.create_with_security_attributes_raw(name, (&raw mut attrs).cast::<c_void>())
+    }?;
+    let mut pool = Vec::with_capacity(count);
+    pool.push(first);
+    let mut rest = ServerOptions::new();
+    rest.first_pipe_instance(false).reject_remote_clients(true);
+    for _ in 1..count {
+        // Sin atributos: el descriptor es el de la tubería, ya fijado por la primera.
+        pool.push(rest.create(name)?);
+    }
+    seal_pipe_dacl(&pool[0], &pipe_server_sddl(&sid))?;
+    Ok(pool)
+}
+
+/// Fija la DACL de la tubería (no de una instancia) con `SetSecurityInfo`, protegida. El *handle* tiene
+/// que tener `WRITE_DAC`.
+fn seal_pipe_dacl(server: &NamedPipeServer, sddl: &str) -> io::Result<()> {
+    let sd = sddl_to_descriptor(sddl)?;
+    let (mut present, mut defaulted): (BOOL, BOOL) = (0, 0);
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: `sd` es un descriptor válido y vivo; las tres salidas son válidas. `dacl` apunta dentro de
+    // `sd`, que no se libera hasta salir de esta función.
+    let ok = unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 {
+        return Err(last_error("GetSecurityDescriptorDacl"));
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(io::Error::other("el SDDL de la tubería no trae DACL"));
+    }
+    // SAFETY: el *handle* es de la primera instancia, viva y abierta con `WRITE_DAC`; `dacl` es la DACL
+    // de `sd`, viva durante la llamada; dueño, grupo y SACL son nulos porque no se piden.
+    let rc = unsafe {
+        SetSecurityInfo(
+            server.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        )
+    };
+    if rc != 0 {
+        // `SetSecurityInfo` devuelve el código de error; no usa `GetLastError`.
+        return Err(with_api(
+            "SetSecurityInfo",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    Ok(())
 }
 
 /// DACL de la tubería en SDDL, para comprobar en el PC que quedó como se pidió. Tokio abre el servidor

@@ -12,8 +12,7 @@ use std::time::Duration;
 
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_win32::{
-    Child, create_pipe_server, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
-    same_image, spawn_child,
+    Child, nonce_pipe, pipe_client_exe, process_creation_time, process_id, same_image, spawn_child,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -21,9 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    ClientInfo, Closed, ConnLimit, Ctx, MAX_CONNECTIONS, NonceTable, Transport, handle_connection,
-};
+use super::{ClientInfo, Ctx, NonceTable, Transport, handle_connection};
 use crate::daemon::{Request, TurnSlot, lock_recovering};
 use crate::policy::approval::Approvals;
 
@@ -40,6 +37,11 @@ impl PipeTransport {
             pipe,
             buf: Vec::new(),
         }
+    }
+
+    /// Devuelve la instancia (lo leído y no entregado se descarta) para desconectarla y reutilizarla.
+    pub fn into_inner(self) -> NamedPipeServer {
+        self.pipe
     }
 }
 
@@ -169,46 +171,59 @@ pub struct Shared {
     pub launcher: WindowLauncher,
 }
 
-/// Acepta conexiones hasta que falla algo que impide seguir aceptando (el único `Err`). `server` es la
-/// primera instancia (`first = true`); antes de atender cada cliente se crea la siguiente instancia.
-/// Con `MAX_CONNECTIONS` abiertas, la conexión nueva se suelta sin atenderla.
-pub async fn serve_pipe(
-    mut server: NamedPipeServer,
-    name: &str,
-    shared: Arc<Shared>,
-) -> io::Result<()> {
-    let limit = ConnLimit::new(MAX_CONNECTIONS);
-    let mut conns: JoinSet<Closed> = JoinSet::new();
-    loop {
-        server.connect().await?;
-        let connected = std::mem::replace(&mut server, create_pipe_server(name, false)?);
-        while let Some(done) = conns.try_join_next() {
-            if let Err(e) = done {
-                tracing::error!(error = %e, "tubería: una conexión terminó con pánico");
-            }
+/// Pausa tras un fallo de `connect`, para no girar en caliente si falla siempre.
+const CONNECT_RETRY: Duration = Duration::from_millis(100);
+
+/// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
+/// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
+/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Solo devuelve (con `Err`) cuando ya no
+/// queda ninguna instancia viva.
+pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::Result<()> {
+    let mut instances: JoinSet<()> = JoinSet::new();
+    for pipe in pool {
+        instances.spawn(serve_instance(pipe, Arc::clone(&shared)));
+    }
+    while let Some(done) = instances.join_next().await {
+        if let Err(e) = done {
+            tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
         }
-        let Some(permit) = limit.try_acquire() else {
-            tracing::warn!("tubería: demasiadas conexiones abiertas; se rechaza la nueva");
+    }
+    Err(io::Error::other(
+        "ya no queda ninguna instancia de la tubería",
+    ))
+}
+
+/// Una instancia: espera un cliente, lo atiende, la desconecta y vuelve a esperar. Termina solo si no
+/// se puede desconectar: sin recrearla, esa instancia se pierde y las demás siguen.
+async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
+    loop {
+        if let Err(e) = pipe.connect().await {
+            tracing::warn!(error = %e, "tubería: falló connect; se reintenta");
+            if let Err(e) = pipe.disconnect() {
+                tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
+                return;
+            }
+            tokio::time::sleep(CONNECT_RETRY).await;
             continue;
+        }
+        let info = client_info(&pipe, shared.launcher.ui_exe());
+        let mut transport = PipeTransport::new(pipe);
+        let open = || shared.launcher.open(&shared.nonces);
+        let ctx = Ctx {
+            nonces: &shared.nonces,
+            approvals: &shared.approvals,
+            requests: &shared.requests,
+            shutdown: &shared.shutdown,
+            slot: &shared.slot,
+            open_window: &open,
         };
-        let shared = Arc::clone(&shared);
-        conns.spawn(async move {
-            let info = client_info(&connected, shared.launcher.ui_exe());
-            let mut transport = PipeTransport::new(connected);
-            let open = || shared.launcher.open(&shared.nonces);
-            let ctx = Ctx {
-                nonces: &shared.nonces,
-                approvals: &shared.approvals,
-                requests: &shared.requests,
-                shutdown: &shared.shutdown,
-                slot: &shared.slot,
-                open_window: &open,
-            };
-            let closed = handle_connection(&mut transport, info, &ctx).await;
-            tracing::debug!(?closed, "tubería: conexión cerrada");
-            drop(permit);
-            closed
-        });
+        let closed = handle_connection(&mut transport, info, &ctx).await;
+        tracing::debug!(?closed, "tubería: conexión cerrada");
+        pipe = transport.into_inner();
+        if let Err(e) = pipe.disconnect() {
+            tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
+            return;
+        }
     }
 }
 
@@ -219,6 +234,8 @@ mod tests {
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
     use std::thread::JoinHandle;
+
+    use dayana_win32::create_pipe_pool;
 
     use super::*;
 
@@ -240,7 +257,7 @@ mod tests {
         script: impl FnOnce(File) -> T + Send + 'static,
     ) -> (PipeTransport, JoinHandle<T>) {
         let name = pipe_name(tag);
-        let server = create_pipe_server(&name, true).expect("servidor");
+        let server = create_pipe_pool(&name, 1).expect("servidor").remove(0);
         let client = std::thread::spawn(move || script(open_client(&name).expect("cliente")));
         server.connect().await.expect("conexión");
         (PipeTransport::new(server), client)

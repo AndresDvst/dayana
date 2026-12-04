@@ -6,8 +6,7 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
@@ -27,7 +26,8 @@ use crate::daemon::{self, Reply, Request, TurnSlot, lock_recovering};
 use crate::policy::approval::{ApprovalView, Approvals, ApprovedBy};
 use crate::policy::caller::{Method, allowed, approver};
 
-/// Conexiones abiertas a la vez como máximo; la 9.ª se rechaza.
+/// Instancias de la tubería, y con ellas las conexiones abiertas a la vez. Se crean todas al arrancar y
+/// el sistema da `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas.
 pub const MAX_CONNECTIONS: usize = 8;
 
 /// Sin mensajes durante este tiempo, la conexión se cierra (salvo la ventana y la isla).
@@ -100,42 +100,6 @@ pub fn digest_matches(view: &ApprovalView, digest: &[u8; 32]) -> bool {
         return false;
     };
     ct_eq(&shown_digest(&card), digest)
-}
-
-/// Cuenta las conexiones abiertas.
-#[derive(Debug)]
-pub struct ConnLimit {
-    max: usize,
-    open: Arc<AtomicUsize>,
-}
-
-/// Una plaza ocupada; soltarla la libera.
-#[derive(Debug)]
-#[must_use]
-pub struct ConnPermit(Arc<AtomicUsize>);
-
-impl ConnLimit {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            open: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    pub fn try_acquire(&self) -> Option<ConnPermit> {
-        let taken = self
-            .open
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < self.max).then_some(n + 1)
-            });
-        taken.is_ok().then(|| ConnPermit(Arc::clone(&self.open)))
-    }
-}
-
-impl Drop for ConnPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 /// Lo que comparte el demonio con cada conexión.
