@@ -259,6 +259,7 @@
 | AR-24 | 2026-12-04 | El diálogo «Adjuntar» abre con «Todo lo admitido», primer filtro con la unión de Texto, Imágenes y PDF (el portal de GNOME no deja cambiar de filtro); 2 pruebas; G2 sin CRÍTICO ni ALTO; `needs real test` [RF-06] (#8) | [AR-24.md](AR-24.md) |
 | AR-25 | 2026-12-04 | `@keyframes dayana-typing-blink` con fotogramas `0%`, `50%`, `100%` (GTK no admite `0%, 100%`); prueba `style_css.rs` sin analizador de GTK (`shortcut:`); G2 sin CRÍTICO ni ALTO; `needs real test` [RF-06] (#9) | [AR-25.md](AR-25.md) |
 | datos | 2026-12-04 | Sin datos personales ni de infraestructura en las pruebas y en `docs/` (#21): una dirección de correo real y su variante pasan a `example.com`; una ruta y un usuario de la carpeta personal, a genéricos; fuera los datos de acceso de la VPS y los ids de las sesiones de opencode; `gan-generator` y `doc-updater`, orquestados por E3; G1 ✅ (4 781 pruebas, `cargo deny` ✅) y G2 sin hallazgos (RR, SFH, PTA); falta auditar el historial | [datos.md](datos.md) |
+| W-02b | 2026-12-04 | El trait `Source` deja de exigir `AsFd` y gana `wait_readable(timeout)` obligatorio (contrato documentado; `poll_fd` para las fuentes con descriptor), usado por los bucles de voz y de Meet; abre el camino a la fuente WASAPI; 4 842 pruebas, 0 fallos; banco 227; RAM en reposo 12,5 MB; G2 (RR, SFH, PTA, TDA) con un ALTO y varios MEDIO arreglados; `needs real test` en Linux (CPU con micrófono real) [ADR-62] (#28) | [W-02b.md](W-02b.md) |
 
 ## Resumen de la fase 5
 

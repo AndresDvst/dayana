@@ -549,7 +549,7 @@ use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
 use crate::meet::queue::MeetQueue;
 use crate::meet::session::{MeetError, SessionDeps};
 use crate::meet::{self, MeetBranch, MeetLink, MeetState, MeetView, Wires};
-use crate::voice::capture::Source;
+use crate::voice::capture::{Source, poll_fd};
 use crate::voice::stt::fallback::Fallback;
 use crate::voice::stt::{Heard, SttError, Transcriber};
 
@@ -619,7 +619,11 @@ impl AsFd for Quiet {
     }
 }
 
-impl Source for Quiet {}
+impl Source for Quiet {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.0, timeout)
+    }
+}
 
 struct NoVoice;
 
