@@ -305,8 +305,13 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
 /// los primeros, devuelve la raíz; si es más corto y casa con su principio, devuelve la raíz truncada
 /// (un antepasado), para que la regla de `Access::Search` la vea. `each_path` pasa cada una por su
 /// `check`, y así cada regla aplica su propio acceso.
-// shortcut: la comparación es léxica, así que un enlace simbólico a una raíz protegida seguido de un comodín (`~/enlace/*`) no se ve; se mejorará resolviendo con `resolve` el prefijo sin comodines si aparece un caso.
+// shortcut: la comparación es léxica, así que un enlace simbólico a una raíz protegida seguido de un comodín (`~/enlace/*`) no se ve, y una raíz protegida que es un enlace simbólico (`~/.ssh` → `~/dotfiles/ssh`) no se compara por su destino; se mejorará resolviendo con `resolve` el prefijo sin comodines y las raíces si aparece un caso.
 pub(crate) fn glob_targets(pattern: &Path, env: &PolicyEnv) -> Vec<PathBuf> {
+    // Sin una carpeta personal absoluta no se sabe qué casa con qué: `/` es antepasado de todo y fuerza
+    // la comprobación del antepasado, así que el fallo es cerrado.
+    if !env.home.is_absolute() {
+        return vec![PathBuf::from("/")];
+    }
     let roots = CONFIRM_READ
         .iter()
         .chain(CONFIRM_WRITE.iter())
@@ -323,15 +328,24 @@ pub(crate) fn glob_targets(pattern: &Path, env: &PolicyEnv) -> Vec<PathBuf> {
         let root = lexical(&root);
         let comps = glob_components(&root);
         let n = pat.len().min(comps.len());
-        if !pat[..n]
-            .iter()
-            .zip(&comps[..n])
-            .all(|(p, c)| glob_bytes(p.as_encoded_bytes(), c.as_encoded_bytes()))
-        {
+        // Un componente `**` casa con 0 o más de la raíz: si el prefijo anterior casó, es la raíz entera.
+        let mut end = n;
+        let mut matched = true;
+        for (p, c) in pat[..n].iter().zip(&comps[..n]) {
+            if p.as_encoded_bytes() == b"**" {
+                end = comps.len();
+                break;
+            }
+            if !glob_bytes(p.as_encoded_bytes(), c.as_encoded_bytes()) {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
             continue;
         }
         // Patrón más corto: el antepasado de la raíz con su misma longitud; si no, la raíz.
-        let hit: PathBuf = comps[..n].iter().collect();
+        let hit: PathBuf = comps[..end].iter().collect();
         if !out.contains(&hit) {
             out.push(hit);
         }
@@ -347,33 +361,96 @@ fn glob_components(path: &Path) -> Vec<&OsStr> {
         .collect()
 }
 
-/// Un `[…]` cerrado en `pat[p]`: dónde sigue el patrón. Sin `]`, `None`: el `[` es literal, como en bash.
-fn class_end(pat: &[u8], p: usize) -> Option<usize> {
-    if pat.get(p) != Some(&b'[') {
-        return None;
-    }
-    pat[p + 1..]
-        .iter()
-        .position(|&b| b == b']')
-        .map(|i| p + i + 2)
+/// Un elemento del patrón que no es un byte literal ni `?`.
+enum Tok {
+    /// Casa con cero o más bytes; el patrón sigue en el índice.
+    Star(usize),
+    /// Casa con un solo byte; el patrón sigue en el índice.
+    One(usize),
+    /// Casa con ese byte, escapado con `\`; el patrón sigue en el índice.
+    Lit(u8, usize),
+    /// Casa con todo lo que queda del nombre (lo conservador cuando no se entiende el patrón).
+    Rest,
 }
 
-/// ¿Casa `name` con `pat`? `*` y `?` como en `bash`; un `[…]` cerrado casa con un solo byte, como `?`
-/// (lo conservador con su contenido: no se mira), y un `[` sin cierre es literal. Sobre bytes,
-/// iterativo y con un solo punto de retroceso: O(n·m), sin retroceso exponencial.
+/// El elemento de `pat[p]`, si no es un literal ni `?`.
+/// - `*` es `Star`. `{a,b}` y `{1..3}` también (como un `*`); un `{` sin cierre o anidado es `Rest`, y `{}` o
+///   `{x}`, sin coma ni `..`, son literales, como en bash (`find -exec cat {} \;`).
+/// - `\x` es el byte `x`, como bash al quitar las comillas (`.\ssh` es `.ssh`).
+/// - Un `[…]` simple casa con un byte. Pero, como en bash, un `]` justo tras `[`, `[!` o `[^` es un
+///   miembro, y `[:clase:]`, `[.x.]` y `[=x=]` llevan su propio `]`, y dentro de él una `\` escapa: en
+///   esos casos no se sigue la gramática y es `Rest`. Sin `]`, el `[` es literal.
+fn token(pat: &[u8], p: usize) -> Option<Tok> {
+    match pat.get(p)? {
+        b'*' => Some(Tok::Star(p + 1)),
+        b'\\' => pat.get(p + 1).map(|&c| Tok::Lit(c, p + 2)),
+        b'{' => match pat[p..].iter().position(|&b| b == b'}') {
+            None => Some(Tok::Rest),
+            Some(i) => {
+                let inner = &pat[p + 1..p + i];
+                if inner.contains(&b'{') {
+                    return Some(Tok::Rest);
+                }
+                (inner.contains(&b',') || inner.windows(2).any(|w| w == b".."))
+                    .then_some(Tok::Star(p + i + 1))
+            }
+        },
+        b'[' => {
+            let start = match pat.get(p + 1) {
+                Some(b'!' | b'^') => p + 2,
+                _ => p + 1,
+            };
+            if pat.get(start) == Some(&b']') {
+                return Some(Tok::Rest);
+            }
+            let close = start + pat[start..].iter().position(|&b| b == b']')?;
+            let inner = &pat[start..close];
+            let odd = inner.contains(&b'\\')
+                || inner
+                    .windows(2)
+                    .any(|w| w[0] == b'[' && matches!(w[1], b':' | b'.' | b'='));
+            Some(if odd { Tok::Rest } else { Tok::One(close + 1) })
+        }
+        _ => None,
+    }
+}
+
+/// ¿Casa `name` con `pat`? `*` y `?` como en `bash`; un `[…]` simple casa con un solo byte, como `?`
+/// (lo conservador con su contenido: no se mira), y un `[` sin cierre es literal. Las formas que no se
+/// siguen (`token`) casan con todo lo que queda, y un `}` sin su `{` en este componente (cerraba una
+/// llave abierta en otro, `{.config/dayana,x}/y`) casa con cualquier nombre. `*`, `?` y `[…]` casan
+/// también con nombres que empiezan por punto (sin seguir a `dotglob`), porque herramientas como
+/// `find -name` sí lo hacen: así `rm ~/*` da `Deny` por `near_config`, y se acepta, porque con
+/// `bash -f` ese comodín no se expande. Sobre bytes, iterativo y con un solo punto de retroceso:
+/// O(n·m), sin retroceso exponencial.
 pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
+    let count = |c: u8| pat.iter().filter(|&&b| b == c).count();
+    let first = |c: u8| pat.iter().position(|&b| b == c);
+    let stray_close =
+        count(b'}') > count(b'{') || first(b'}').is_some_and(|c| first(b'{').is_none_or(|o| c < o));
+    if stray_close {
+        return true;
+    }
     let (mut p, mut n) = (0, 0);
     // Dónde sigue el patrón tras el último `*` y desde qué byte del nombre se reintenta.
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
-        if pat.get(p) == Some(&b'*') {
-            p += 1;
-            star = Some((p, n));
-        } else if let Some(next) = class_end(pat, p) {
+        let next = match token(pat, p) {
+            Some(Tok::Rest) => return true,
+            Some(Tok::Star(next)) => {
+                p = next;
+                star = Some((p, n));
+                continue;
+            }
+            Some(Tok::One(next)) => Some(next),
+            Some(Tok::Lit(c, next)) => (c == name[n]).then_some(next),
+            None => pat
+                .get(p)
+                .is_some_and(|&c| c == b'?' || c == name[n])
+                .then_some(p + 1),
+        };
+        if let Some(next) = next {
             p = next;
-            n += 1;
-        } else if pat.get(p).is_some_and(|&c| c == b'?' || c == name[n]) {
-            p += 1;
             n += 1;
         } else if let Some((sp, sn)) = star {
             star = Some((sp, sn + 1));
@@ -383,8 +460,12 @@ pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
             return false;
         }
     }
-    while pat.get(p) == Some(&b'*') {
-        p += 1;
+    loop {
+        match token(pat, p) {
+            Some(Tok::Star(next)) => p = next,
+            Some(Tok::Rest) => return true,
+            _ => break,
+        }
     }
     p == pat.len()
 }
@@ -1692,6 +1773,86 @@ mod tests {
                     "{pat} / {name}"
                 );
             }
+        }
+
+        /// Como en bash: un `]` justo tras `[`, `[!` o `[^` es un miembro, y `[:clase:]`, `[.x.]` y
+        /// `[=x=]` llevan su propio `]`. Con eso (o con `\`) el conjunto se vuelve conservador: el
+        /// resto del componente casa con cualquier cosa. El conjunto simple sigue siendo un byte.
+        #[test]
+        fn glob_bytes_sigue_a_bash_con_los_conjuntos_raros() {
+            for (pat, name, want) in [
+                (".ss[[:alpha:]]", ".ssh", true),
+                (".s[]s]h", ".ssh", true),
+                ("[!]x]", "a", true),
+                ("[^]x]", "a", true),
+                ("a[[.x.]]c", "axc", true),
+                ("a[[=x=]]c", "axc", true),
+                ("a[b]c", "axc", true),
+                ("a[b]c", "axyc", false),
+                // Sin cierre, el `[` sigue siendo literal.
+                ("a[b", "axb", false),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        /// La barra invertida escapa como en bash; `{a,b}` es un `*`; un `{` sin cierre o un `}` suelto
+        /// casan con todo; `{}` y `{x}` (sin coma) son literales.
+        #[test]
+        fn glob_bytes_trata_la_barra_invertida_y_las_llaves_como_bash() {
+            for (pat, name, want) in [
+                (".\\ssh", ".ssh", true),
+                (".\\ssh", ".sh", false),
+                (".s\\sh*", ".sshx", true),
+                (".s\\sh*", "zzz", false),
+                ("s\\a\\b\\", "sab\\", true),
+                ("a\\*", "a*", true),
+                ("a\\*", "ab", false),
+                ("{dayana,x}", "dayana", true),
+                ("{dayana,x}", "otro", true),
+                ("{day,x}ana", "dayana", true),
+                ("{day,x}ana", "dayan", false),
+                ("{1..3}", "2", true),
+                ("{.ssh", "lo-que-sea", true),
+                ("id_rsa,x}", "id_rsa", true),
+                ("{a,{b,c}}", "zz", true),
+                ("{}", "{}", true),
+                ("{}", "x", false),
+                ("{x}", "x", false),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        #[test]
+        fn un_componente_doble_asterisco_casa_con_el_resto_de_la_raiz() {
+            assert!(
+                targets("/home/prueba/**/secrets.toml")
+                    .contains(Path::new("/home/prueba/.config/dayana/secrets.toml"))
+            );
+            assert!(targets("/home/prueba/**").contains(Path::new("/home/prueba/.ssh")));
+            // El prefijo anterior al `**` tiene que casar.
+            assert!(targets("/home/otro/**/secrets.toml").is_empty());
+        }
+
+        #[test]
+        fn con_una_home_no_absoluta_se_fuerza_la_comprobacion_del_antepasado() {
+            let env = PolicyEnv {
+                home: PathBuf::from("relativa"),
+                ..env()
+            };
+            assert_eq!(
+                glob_targets(Path::new("/x/*"), &env),
+                vec![PathBuf::from("/")]
+            );
         }
 
         #[test]

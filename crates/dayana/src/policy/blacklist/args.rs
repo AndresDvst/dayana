@@ -26,22 +26,22 @@ pub(super) fn each_path(args: &[String], env: &PolicyEnv, check: impl Fn(&Path) 
             if word != arg && (word == "~" || word.starts_with("~/")) {
                 risk = risk.worst(UNV);
             }
+            // Un comodín puede llegar a una ruta protegida que la ruta tal cual no nombra
+            // (`~/.config/day*/secrets.toml`): cada una pasa por la misma regla (#74).
+            let globbed = |path: &Path| {
+                let mut r = check(path);
+                if word.contains(['*', '?', '[', '{', '\\']) {
+                    for target in glob_targets(&lexical(path), env) {
+                        r = r.worst(check(&target));
+                    }
+                }
+                r
+            };
             risk = risk.worst(match file_uri(word) {
-                Some(Ok(path)) => check(&path),
+                Some(Ok(path)) => globbed(&path),
                 // `file://otra-máquina/…`: no se sabe qué archivo es.
                 Some(Err(())) => UNV,
-                None => {
-                    let path = expand(word, env);
-                    let mut r = check(&path);
-                    // Un comodín puede llegar a una ruta protegida que la ruta tal cual no nombra
-                    // (`~/.config/day*/secrets.toml`): cada una pasa por la misma regla (#74).
-                    if word.contains(['*', '?', '[']) {
-                        for target in glob_targets(&lexical(&path), env) {
-                            r = r.worst(check(&target));
-                        }
-                    }
-                    r
-                }
+                None => globbed(&expand(word, env)),
             });
         }
     }

@@ -5497,6 +5497,78 @@ fn un_comodin_en_una_ruta_no_se_salta_las_rutas_protegidas() {
     }
 }
 
+/// Ronda 1 de la G2 (#74): los conjuntos raros de bash (`[]x]`, `[[:clase:]]`), la barra invertida,
+/// `**`, las llaves y las URI `file:` con comodín tampoco se saltan lo protegido.
+#[cfg(target_os = "linux")]
+#[test]
+fn los_comodines_raros_de_bash_no_se_saltan_las_rutas_protegidas() {
+    let e = env(false);
+    for (cmd, want) in [
+        ("cat ~/.ss[[:alpha:]]/id_rsa", PROT),
+        ("cat ~/.s[]s]h/id_rsa", PROT),
+        ("cat ~/.config/d[[:lower:]]yana/secrets.toml", NEVER),
+        ("cat ~/.config/dayana/secrets.[]t]oml", NEVER),
+        ("cat ~/.config/dayana/secrets.[!]x]oml", NEVER),
+        ("cat ~/.\\ssh/id_rsa", PROT),
+        ("cat ~/.s\\sh*/x", PROT),
+        ("cat ~/**/secrets.toml", NEVER),
+        ("cat ~/.config/{dayana,x}/secrets.toml", NEVER),
+        ("cat ~/{.config/dayana,x}/secrets.toml", NEVER),
+        (
+            "gio cat 'file:///home/prueba/.config/day*/secrets.toml'",
+            NEVER,
+        ),
+        ("cat 'file:///home/prueba/.config/day*/secrets.toml'", NEVER),
+    ] {
+        let got = classify(&run(cmd), &e);
+        assert!(want.matches(got), "{cmd}: {got:?}");
+    }
+}
+
+/// Lo que da cada orden con un comodín en el sitio de la ruta, fijado como decisión (G2 de #74).
+#[cfg(target_os = "linux")]
+#[test]
+fn las_ordenes_con_comodin_sobre_lo_protegido_dan_lo_decidido() {
+    let e = env(false);
+    for (cmd, want) in [
+        ("rm -r ~/.config/*", Want::AnyDeny),
+        ("cp a ~/.config/day*/", Want::AnyDeny),
+        ("gio cat ~/.config/day*/secrets.toml", NEVER),
+        ("cat --x=~/.config/day*/secrets.toml", NEVER),
+        // La carpeta de Dayana, leída, pide confirmar (solo `secrets.toml` y gcloud son `Never`).
+        ("cat --x=~/.config/day*/x", PROT),
+        // `~/*` llega a `~/.ssh`: pregunta, aunque casi todo lo demás de `~` sea inocente.
+        ("cat ~/*", PROT),
+    ] {
+        let got = classify(&run(cmd), &e);
+        assert!(want.matches(got), "{cmd}: {got:?}");
+    }
+    // `touch ~/.bash*` llega a `~/.bashrc` (escritura protegida): nunca `Allow`.
+    // Es el mismo `Confirm` que da el nombre exacto (control).
+    let exact = classify(&run("touch ~/.bashrc"), &e);
+    assert_eq!(exact, PROTECTED, "touch ~/.bashrc");
+    assert_eq!(
+        classify(&run("touch ~/.bash*"), &e),
+        exact,
+        "touch ~/.bash*"
+    );
+    // `git add ~/.ssh/*` toca una carpeta protegida: nunca `Allow`.
+    let got = classify(&run("git add ~/.ssh/*"), &e);
+    assert_ne!(got, Risk::Allow, "git add ~/.ssh/*");
+    // Sin falsos positivos: `{}` de `find -exec`, un `\|` de `grep` y un guion de `sed` no son rutas.
+    for cmd in [
+        "find ~/notas -name x -exec cat {} ;",
+        "grep 'a\\|b' ~/notas/x.txt",
+        "ls ~/notas/{a,b}.txt",
+    ] {
+        let got = classify(&run(cmd), &e);
+        assert!(
+            !matches!(got, Risk::Deny(_)) && got != PROTECTED,
+            "{cmd}: {got:?}"
+        );
+    }
+}
+
 /// Con `XDG_CONFIG_HOME` fuera de la carpeta personal, el comodín llega a su `secrets.toml`.
 #[cfg(target_os = "linux")]
 #[test]
