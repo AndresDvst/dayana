@@ -35,7 +35,7 @@
     │hijo* ⛓    │hijo (siempre)  │hijo* (nonce)     │hijo* ⛓ (job + token restringido
  piper.exe     dayana-win-ui    dayana-win-ui       + escritorio privado)
  dayana-stt    --island (nonce) --window / --sudo   comando aprobado · pdftotext
- pdftotext      └──tubería──► Approve(id, nonce, digest)…
+ pdftotext      └──tubería──► Hello{nonce}; Approve(id, digest)…
                                  └──lee──► SQLite (WAL)
  ⛓ = barrera ADR-67      runas (UAC): .exe absoluto, fuera del job, sin salida
 ```
@@ -172,9 +172,9 @@
     4. **el *nonce* (M1):** al lanzar cada hijo, el demonio crea 32 bytes aleatorios (`BCryptGenRandom`) y se los pasa por una tubería anónima heredada **solo por ese *handle*** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, M11). El hijo lo envía en el primer mensaje. El *nonce* fija el rol (isla, ventana o `sudo <id>`) y es de un solo uso por conexión;
     5. sin *nonce* válido, el único método permitido es `OpenWindow` (ADR-64). **No existe un rol con PID desconocido que pueda aprobar (D-92).**
   - **Aprobar con *digest* (A1):**
-    - `Approve(id, nonce, digest)`, donde `digest = SHA-256(comando exacto ‖ 0x00 ‖ explicación)`, tal como lo mostró la interfaz;
+    - **(ajustado en W-05, 2026-12-04)** el *nonce* va **una vez**, en el primer mensaje de la conexión (`Hello{nonce}`), y queda atado a ella (el PID del cliente es el del hijo lanzado con ese *nonce*; un `Approve` sin `Hello` válido se rechaza). Después, `Approve(id, digest)`, con `digest = shown_digest(...)` = SHA-256(**título ‖ 0x00 ‖ detalle**), es decir, exactamente lo que mostró la tarjeta (W-06b);
     - el demonio lo compara con el de la acción pendiente, y si no coincide, la rechaza y lo registra;
-    - el SHA-256 se calcula con BCrypt (`windows`), sin crate nuevo;
+    - el SHA-256 es el de `dayana-common` (código propio y probado, el mismo del VAD), sin crate nuevo; el aleatorio del *nonce* sigue siendo `BCryptGenRandom`;
     - **solo en el transporte de Windows:** el contrato común y Linux no cambian. En Linux, la ventana `--sudo` y ADR-28 ya cubren ese riesgo.
   - **Límites del protocolo (M1):**
     - una línea de 1 MB como mucho;
@@ -220,6 +220,9 @@
 ---
 
 ## 5. La barrera de `run_command`
+- **`winget install` por esta vía (decisión del mantenedor, 2026-12-04):** con la barrera de ADR-67, `winget` no puede actualizar sus fuentes (0x80090305), y ningún SID extra lo arregla (#37). Como instalar ya es crítico (RF-05), **`winget install`/`upgrade`/`uninstall` se lanzan por UAC, fuera del *job***, con la misma ventana `--sudo` (programa, argumentos exactos y qué hace) y sin capturar la salida (solo el código).
+  - **El exe** es el `winget.exe` real del paquete `Microsoft.DesktopAppInstaller` en `%ProgramFiles%\WindowsApps\…`, una carpeta que solo escriben TrustedInstaller y los administradores. Nunca el alias de `%LOCALAPPDATA%\Microsoft\WindowsApps`, que puede escribir el usuario.
+  - **Lo de solo lectura** (`winget list`/`search`/`show`) sigue por `run_command` con la barrera; si falla porque no puede actualizar las fuentes, se dice así.
 
 ### ADR-67 · *Job object* + token restringido con marcador + escritorio privado; fallo cerrado
 

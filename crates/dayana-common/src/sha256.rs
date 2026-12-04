@@ -1,4 +1,5 @@
-//! SHA-256 propio, para verificar el modelo y para el PKCE de Calendar.
+//! SHA-256 propio, para verificar el modelo, el PKCE de Calendar y el *digest* de lo que muestra una
+//! aprobación (M10). Los vectores de FIPS 180-4 están en `tests/sha256.rs`.
 
 /// Constantes de ronda de SHA-256 (FIPS 180-4, §4.2.2).
 const K: [u32; 64] = [
@@ -13,7 +14,7 @@ const K: [u32; 64] = [
 ];
 
 /// sha256 en hexadecimal minúscula.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     sha256(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -75,66 +76,5 @@ fn sha256_block(h: &mut [u32; 8], block: &[u8; 64]) {
     }
     for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
         *x = x.wrapping_add(y);
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
-mod tests {
-    use super::*;
-    use crate::vad::MODEL_SHA256;
-    use crate::vad::testing::ABC_SHA;
-
-    #[test]
-    fn sha256_de_los_vectores_conocidos() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(sha256_hex(b"abc"), ABC_SHA);
-        // Dos bloques: el relleno cae en el segundo.
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-        assert_eq!(
-            sha256_hex(&vec![b'a'; 1_000_000]),
-            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
-        );
-    }
-
-    #[test]
-    fn sha256_en_los_bordes_del_relleno() {
-        // 55 cabe en un bloque con la longitud; 56 y 63 piden un 2.º bloque; 64 es un bloque exacto.
-        for (n, want) in [
-            (
-                55,
-                "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
-            ),
-            (
-                56,
-                "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
-            ),
-            (
-                63,
-                "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
-            ),
-            (
-                64,
-                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
-            ),
-        ] {
-            assert_eq!(sha256_hex(&vec![b'a'; n]), want, "{n} bytes");
-        }
-    }
-
-    #[test]
-    fn el_sha_fijado_es_hex_minuscula_de_64_caracteres() {
-        assert_eq!(MODEL_SHA256.len(), 64);
-        assert!(
-            MODEL_SHA256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        );
     }
 }

@@ -441,4 +441,56 @@ mod tests {
             Risk::Deny(APP_OFF)
         );
     }
+
+    /// RF-05 en cualquier plataforma (corre en Linux y en Wine): lo crítico se clasifica como tal. La
+    /// matriz completa vive en `tests/security.rs`, que es solo de Linux.
+    #[test]
+    fn lo_critico_se_clasifica_igual_en_todas_las_plataformas() {
+        use crate::tools::SystemAction;
+        let home = tempfile::tempdir().expect("tempdir de pruebas");
+        let env = PolicyEnv::for_tests(home.path(), 4242);
+        let file = home.path().join("a.txt");
+        let cases = [
+            (
+                Action::System(SystemAction::Poweroff),
+                Risk::Confirm(Reason::Power),
+            ),
+            (
+                Action::System(SystemAction::Reboot),
+                Risk::Confirm(Reason::Power),
+            ),
+            (
+                Action::System(SystemAction::Logout),
+                Risk::Confirm(Reason::Power),
+            ),
+            (
+                Action::Fs(FsAction::Trash { path: file.clone() }),
+                Risk::Confirm(Reason::Delete),
+            ),
+            (
+                Action::Fs(FsAction::write(file, "x")),
+                Risk::Confirm(Reason::WriteFile),
+            ),
+        ];
+        for (action, want) in cases {
+            assert_eq!(classify(&action, &env), want, "{action:?}");
+        }
+        // Los comandos se buscan en un PATH inyectado: en Windows real no existen `sudo`, `apt` ni `gh`.
+        let bin = tempfile::tempdir().expect("tempdir de pruebas");
+        for name in ["sudo", "ls", "apt", "gh"] {
+            std::fs::write(bin.path().join(name), b"").expect("crear programa falso");
+        }
+        let dirs = [bin.path().to_path_buf()];
+        for (cmd, want) in [
+            ("sudo ls", Reason::Sudo),
+            ("apt install x y", Reason::Install),
+            ("gh pr create", Reason::GitForge),
+        ] {
+            assert_eq!(
+                crate::policy::blacklist::classify_command_in(cmd, &env, &dirs),
+                Risk::Confirm(want),
+                "{cmd}"
+            );
+        }
+    }
 }

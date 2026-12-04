@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F2-U16: Wi-Fi (`nmcli`) y Bluetooth (`bluetoothctl`). Programas falsos en un `TempDir`, `FakeRunner`
 //! con la cola de salidas y salidas SINTÉTICAS (ver `fixtures/system/ORIGEN.md`); nunca se lanza

@@ -23,6 +23,12 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_Security_Cryptography",
     # CreateFileW (CREATE_NEW) y GetFinalPathNameByHandleW.
     "Win32_Storage_FileSystem",
+    # SHGetKnownFolderPath y las FOLDERID_* (carpetas conocidas sin variables de entorno, W-04c).
+    "Win32_UI_Shell",
+    # CoTaskMemFree: libera la ruta que devuelve SHGetKnownFolderPath.
+    "Win32_System_Com",
+    # SetDefaultDllDirectories y SetDllDirectoryW (búsqueda de DLL endurecida, M3).
+    "Win32_System_LibraryLoader",
     # CreateJobObjectW, SetInformationJobObject y AssignProcessToJobObject (barrera, W-07s).
     "Win32_System_JobObjects",
     # GetNamedPipeClientProcessId.
@@ -31,10 +37,20 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Power",
     # LockWorkStation y ExitWindowsEx con sus indicadores EWX_* (bloquear, apagar y reiniciar, W-10b).
     "Win32_System_Shutdown",
+    # GetModuleHandleW (módulo de los *hooks* de `input_guard`).
+    "Win32_System_LibraryLoader",
+    # DwmSetWindowAttribute (barra oscura y Mica) y DwmGetWindowAttribute (DWMWA_CLOAKED), `window_style`.
+    "Win32_Graphics_Dwm",
+    # ClientToScreen y MonitorFromWindow (`window_style`, W-06b; en windows-sys viven en el módulo Gdi).
+    "Win32_Graphics_Gdi",
     # GetSystemDirectoryW (`system_cmd_exe`).
     "Win32_System_SystemInformation",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
+    # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
+    "Win32_UI_Input_KeyboardAndMouse",
+    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # COM y WinRT (W-10b): `IAudioEndpointVolume` y SMTC no existen en `windows-sys`. 0.62 comparte
@@ -64,6 +80,4 @@ windows-future = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3"
-# Solo para las pruebas de la barrera (W-07s): CommandLineToArgvW.
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_UI_Shell"] }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "macros"] }

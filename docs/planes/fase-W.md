@@ -148,7 +148,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:** las existentes, más el banco.
 - **Aceptación:**
   - G1-M;
-  - el mismo número de pruebas, incluidas las 227 del banco (cifra de `main` el 2026-12-04);
+  - el mismo número de pruebas, incluidas las del banco (227 hasta W-06b; 225 desde W-06b, que llevó `sha256` a `dayana-common`);
   - `gjs` en verde.
 - **G1:** G1-L + banco + gjs + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-01a. **G3:** —. **Va sola.**
 - **Ajuste (E1, 2026-12-04):** `dayana-stt` no se toca: todo es de Linux, y su lado de Windows lo hace W-09b. En `dayana-ui` se pone el `cfg` sin mover archivos, porque la isla lee sus rutas.
@@ -177,7 +177,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Requisitos:** ADR-62 · CC-01. **Riesgo:** bajo.
 - **Entra:** se quita `AsFd` del límite del trait `Source`. La implementación de Linux lo sigue exigiendo por dentro.
 - **Pruebas:** un doble de `Source` sin descriptor de archivo que pasa por el bucle del detector.
-- **Aceptación:** banco con 227 pruebas o más (cifra de `main` el 2026-12-04); RSS en reposo sin cambios.
+- **Aceptación:** banco con todas sus pruebas (225 desde W-06b); RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
 - **También el `poll` de `meet/capture.rs`** (líneas 270-278 en `main` el 2026-12-04): espera sobre el fd de un `Source`, como `voice/capture/thread.rs`. Sale con el mismo cambio (E3, 2026-12-04).
 
@@ -281,6 +281,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Entra:**
   - `platform/windows` en `dayana`;
   - **al principio de cada `main`:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)` y `SetDllDirectoryW("")` (M3);
+  - **justo después, sin token elevado** (orquestadora, 2026-12-04; paridad con `refuse_root`): si `GetTokenInformation(TokenElevation)` dice que el proceso está elevado, o no se puede leer, el demonio no arranca. Sale con 2 y el mensaje «Dayana no se ejecuta como administrador.». Se prueba con un doble del token;
   - las carpetas conocidas **solo con `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), sin variables de entorno (A8);
   - **la carpeta de binarios** sale de `GetModuleFileNameW`. Al arrancar se comprueba que su ACL no da escritura a quien no sea administrador; **si la da, fallo cerrado**: el demonio no arranca, lo registra y la bandeja avisa (D-95);
   - `Secrets::load` con el DPAPI real sobre `LocalAppData\Dayana\secrets.bin` (B1), usando la costura de W-04a;
@@ -303,6 +304,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - **W-04c bloquea la entrega 1:** W-04a no lee la ACL de un `dayana.db` o un `secrets.bin` que ya existan (D-95). W-04c la comprueba al arrancar y, si da escritura a otro, falla cerrado.
   - **La carpeta de datos se crea con la DACL de ADR-67**, porque `-wal` y `-shm` de SQLite heredan la DACL de la carpeta. Se comprueba en la G3-E1.
 - **De W-09a, parte 1 (RR y SEC, 2026-12-04):** cuando W-04c quite el fallo cerrado de `dayana_voice::check_library`, en **el mismo cambio** entra la comprobación de la ACL de la carpeta del ejecutable y de la DLL (que no la pueda escribir quien no sea administrador).
+- **Token elevado (orquestadora, 2026-12-04), paridad con `refuse_root` de Linux:** si el proceso corre con un token elevado (`TokenElevation`), el demonio no arranca: falla cerrado, sale con 2 y dice «Dayana no se ejecuta como administrador». Así la barrera nunca se construye sobre un token de administrador. Las pruebas del exe en el PC van con la tarea `/IT`, en la sesión normal, no por SSH, porque SSH da un token elevado a los administradores.
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
@@ -340,6 +342,11 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Depende de:** W-04. **G3:** la seguridad de la tubería en G3-E1 (puntos S1 a S4).
 - **De W-03 (SEC, 2026-12-04):** la `D;;GA` del marcador en la DACL de la tubería se lee de vuelta en una prueba de Wine. Si no queda traducida, pasa a `FA`.
 - **De W-03 (E2, 2026-12-04):** `dayana_win32::final_path` devuelve una ruta, pero ADR-68 (M2) pide leer y escribir con el **mismo *handle*** de la normalización. Quien la use tiene que conservar ese *handle* y no volver a abrir por la ruta. Además, **las UNC se clasifican y se confirman ANTES de llamar a `final_path`**, porque abrir la ruta conecta por SMB y filtra NTLM.
+- **Ajustes (E1, aceptados por la orquestadora, 2026-12-04; ADR-65 corregido):**
+  - el *digest* es `shown_digest(approval_card(…))` = SHA-256(título ‖ 0x00 ‖ detalle), con el `sha256` de `dayana-common` (no BCrypt; no «comando ‖ explicación»);
+  - el *nonce* va **una vez** en `Hello{nonce}`, atado a la conexión (el PID del cliente es el PID lanzado con ese *nonce*); después, `Approve(id, digest)`. Hay una prueba de que un `Approve` sin `Hello` válido se rechaza;
+  - **el reparto:** el demonio (lanzar `--window` al recibir `OpenWindow`, `HANDLE_LIST`, la tabla de *nonce*s de un solo uso y el servidor) va en W-05; el cliente (leer el *nonce* heredado y `Hello`) va en la tanda C de W-06b (E4);
+  - la tabla de permisos (`Method`, `CallerClass`, `allowed`, `approver`) y `ApprovalId` pasan a `dayana-common`, con reexport; `PipeMsg` va con `serde_json`, que lo ve SEC; y hay un modo `--pipe`.
 
 ### W-06a · Textos y tablas de la interfaz en `dayana-common::ui_text`
 - **Requisitos:** RF-06 · ADR-63 (lección de AR-21). **Riesgo:** bajo.
@@ -454,6 +461,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **De la prueba real de W-07s (PC, 2026-12-04; detalle en el #30):**
   - **Primer paso de W-07b:** `winget list` falla **solo con la barrera**, con 0x80090305 (`SEC_E_SECPKG_NOT_FOUND`) al actualizar las fuentes; sin la barrera da 0. Se hace una variante de la sonda que acepte SID extra **solo para la prueba**, y la orquestadora la lanza en el PC (`/IT`) con INTERACTIVE (S-1-5-4), LOCAL (S-1-2-0) y lo que haga falta, hasta dar con el conjunto mínimo. **Nunca se quita la restricción** ni se añaden SID con privilegios (Administradores, SYSTEM). Si no hay conjunto que funcione, `winget` queda como «no se puede ejecutar con la barrera» y se avisa al usuario.
   - **`git` y los repositorios de `Administradores`** (creados desde una consola elevada): con el token restringido git da *dubious ownership*. Se documenta y el mensaje de error lo explica; no se añade el grupo de Administradores.
+- **Decisión del mantenedor (2026-12-04):** W-07a se fusiona con sus 2 ALTO pendientes, que se arreglan **aquí**: `-x:valor` se trata como `/x:valor` en `findstr`/`where`, y un comodín intermedio frente a las raíces de «nunca» da `Deny`. Además, `winget list`/`search` que fallen por no poder actualizar las fuentes lo dicen así, porque `install` va por UAC en W-08a.
 
 ### W-08a · `--shell-op` (papelera y `open`) y `sudo` con UAC
 - **Requisitos:** RF-05.5, RF-05 (borrar y abrir) y RF-08.3 · ADR-66 y ADR-70 · R-133 · D-93. **Riesgo:** RF-05.
@@ -486,6 +494,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** todas las pruebas con dobles; G1-W en verde.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
 - **Depende de:** W-06b, W-07a y W-07b. **G3:** S9 a S12 en G3-E1.
+- **`winget install`/`upgrade`/`uninstall` por UAC (decisión del mantenedor, 2026-12-04; ADR-66):** con la ventana `--sudo` y sin capturar la salida. El exe es el `winget.exe` real de `%ProgramFiles%\WindowsApps\Microsoft.DesktopAppInstaller_…`, no el alias del usuario. Hay pruebas de que el alias se rechaza y de que nada de esto se ejecuta sin aprobación. La prueba real va en el PC (G3-E1).
 
 ### W-08b · Bandeja, *toast* e icono .ico (PN-6 en Windows)
 - **Requisitos:** RF-08 (avisos) y PN-6 · ADR-64, ADR-70 y ADR-74. **Riesgo:** bajo.

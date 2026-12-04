@@ -7,19 +7,28 @@
 mod common;
 use common::policy_env::env_at;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use common::approve;
 use common::fake_runner::FakeRunner;
+#[cfg(target_os = "linux")]
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor};
-use dayana::policy::approval::{ApprovedBy, Decision};
+#[cfg(target_os = "linux")]
+use dayana::policy::approval::ApprovedBy;
+use dayana::policy::approval::Decision;
 use dayana::policy::authorize;
+#[cfg(target_os = "linux")]
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::SudoRequest;
 use dayana::policy::risk::PolicyEnv;
-use dayana::tools::command::{MAX_SUDO_SHOWN_CHARS, run_sudo_in, sudo_request, sudo_request_in};
+#[cfg(target_os = "linux")]
+use dayana::tools::command::sudo_request;
+use dayana::tools::command::{MAX_SUDO_SHOWN_CHARS, run_sudo_in, sudo_request_in};
 use dayana::tools::{Action, CommandLine};
 use dayana_common::db::Outcome;
 use tempfile::TempDir;
@@ -40,6 +49,7 @@ impl Bin {
         for name in names {
             let path = dir.path().join(name);
             std::fs::write(&path, "").expect("crea el programa falso");
+            #[cfg(unix)]
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("permisos");
         }
@@ -56,6 +66,7 @@ impl Bin {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -75,6 +86,7 @@ fn a_valid_apt_install_gives_the_absolute_path_the_packages_and_the_why() {
     assert_eq!(r.why(), "para el portapapeles");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn with_the_real_system_path_apt_get_resolves_to_usr_bin() {
     if !std::path::Path::new("/usr/bin/apt-get").exists() {
@@ -339,11 +351,13 @@ fn command(c: &str) -> Action {
     })
 }
 
+#[cfg(target_os = "linux")]
 /// Aprobada por la ventana `sudo` de verdad (`common::approve`, TD A1).
 fn approved_by_the_window() -> Option<Decision> {
     approve::approved(ApprovedBy::SudoWindow)
 }
 
+#[cfg(target_os = "linux")]
 fn exit(code: i32) -> CmdOutput {
     CmdOutput {
         exit_code: Some(code),
@@ -351,6 +365,7 @@ fn exit(code: i32) -> CmdOutput {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_runner_sees_exactly_pkexec_then_the_absolute_path_the_window_showed() {
     let fx = Fixture::new(INSTALL);
@@ -393,6 +408,7 @@ async fn the_runner_sees_exactly_pkexec_then_the_absolute_path_the_window_showed
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_child_gets_the_minimal_env_and_never_askpass_or_the_session_bus() {
     let fx = Fixture::new(INSTALL);
@@ -425,6 +441,7 @@ async fn the_child_gets_the_minimal_env_and_never_askpass_or_the_session_bus() {
     assert_eq!(calls[0].workdir, PathBuf::from("/home/prueba"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn exit_126_and_127_are_auth_cancelled_and_other_codes_are_not() {
     for (code, outcome) in [
@@ -450,6 +467,7 @@ async fn exit_126_and_127_are_auth_cancelled_and_other_codes_are_not() {
     }
 }
 
+#[cfg(target_os = "linux")]
 // M2: el aviso solo si el ejecutor dejó de esperarlo (`left_running`), no por cancelar sin más.
 #[tokio::test]
 async fn the_admin_warning_appears_only_when_the_command_was_left_running() {
@@ -485,6 +503,7 @@ async fn the_admin_warning_appears_only_when_the_command_was_left_running() {
     }
 }
 
+#[cfg(target_os = "linux")]
 // Cancelar un `pkexec` que sale con 126/127 por la señal sigue siendo `Cancelled`, no `auth_cancelada`.
 #[tokio::test]
 async fn a_cancelled_pkexec_exiting_126_is_not_an_auth_cancel() {
@@ -522,6 +541,7 @@ async fn nothing_runs(
     out.content
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn without_pkexec_in_the_fixed_dirs_nothing_runs() {
     // Falla cerrado: sin `pkexec` no hay manera de pedir la contraseña.
@@ -537,6 +557,7 @@ async fn without_pkexec_in_the_fixed_dirs_nothing_runs() {
     assert!(!content.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_approved_sudo_never_runs_through_executor_run_even_with_pkexec_at_hand() {
     // TD N1: sin la copia solo queda `run`, que no ejecuta un `sudo`, ni con `pkexec` y el
@@ -553,6 +574,7 @@ async fn an_approved_sudo_never_runs_through_executor_run_even_with_pkexec_at_ha
     assert!(runner.calls().is_empty(), "se lanzó {:?}", runner.argvs());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn executor_run_sudo_runs_what_the_window_showed_with_pkexec_from_its_dirs() {
     // El camino del turno: `run_sudo` con la copia busca en sus directorios, no en `SYSTEM_PATH`.
@@ -576,6 +598,7 @@ async fn executor_run_sudo_runs_what_the_window_showed_with_pkexec_from_its_dirs
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn if_the_argv_differs_from_what_the_window_showed_nothing_runs() {
     // La ventana mostró `install -y wl-clipboard`; lo aprobado ahora es otra cosa.

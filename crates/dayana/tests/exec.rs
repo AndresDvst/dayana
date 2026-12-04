@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F2-U03: ejecutor real con programas inocuos (hijos de la prueba) y `Executor::run` con `FakeRunner`.
 //! Cada prueba que lanza procesos los registra en una `Reaper`, que al soltarse mata por PID exacto

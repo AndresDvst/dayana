@@ -11,7 +11,7 @@
 use crate::exec::{CommandRunner, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::risk::PolicyEnv;
-use crate::tools::media::clean_field;
+use crate::tools::validate::clean_field;
 use crate::tools::{Action, SystemAction, done, net};
 use dayana_common::db::Outcome;
 use std::path::PathBuf;

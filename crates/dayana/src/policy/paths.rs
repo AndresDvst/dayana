@@ -458,6 +458,7 @@ mod tests {
     use super::Protection::{Confirm, Free, Never};
     use super::*;
     use dayana_common::paths::Paths;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -493,6 +494,7 @@ mod tests {
             protection(&self.h(rel), a, &self.env)
         }
 
+        #[cfg(target_os = "linux")]
         /// `{p}0 → {p}1 → … → {p}{n-1} → target`: resolver `{p}0` sigue `n` enlaces.
         fn chain(&self, p: &str, n: usize, target: &Path) {
             for i in 0..n {
@@ -705,6 +707,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn protected_roots_sigue_a_config_y_data_personalizados_fuera_de_config() {
         let home = Path::new("/casa-de-mentira/ana");
@@ -722,6 +725,7 @@ mod tests {
         assert!(roots.contains(Path::new("/otro/datos/dayana")));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn protected_roots_no_toca_el_disco_ni_resuelve_enlaces() {
         // La carpeta personal no existe: una versión que canonicalizara fallaría o cambiaría rutas.
@@ -837,6 +841,7 @@ mod tests {
         assert_eq!(protection(&f.h("a.txt"), Read, &relativa), Never);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn escribir_en_la_configuracion_de_dayana_es_never_y_leerla_sigue_en_confirm() {
         let f = fx();
@@ -875,6 +880,7 @@ mod tests {
         assert_eq!(f.prot(".config/otra/x", Write), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn escribir_en_la_config_dir_del_entorno_fuera_de_home_es_never() {
         let f = fx();
@@ -898,6 +904,7 @@ mod tests {
         assert_eq!(protection(&f.h(".config/dayana/x"), Write, &env), Never);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn escribir_en_la_configuracion_por_una_ruta_que_no_se_resuelve_es_never() {
         // SF-M1: un enlace en bucle da un error de E/S; mirada como texto, sigue siendo la configuración.
@@ -946,6 +953,7 @@ mod tests {
         assert_eq!(f.prot(".config/dayana/config.toml", Read), Confirm);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn todo_proc_pid_pide_confirmacion_y_los_archivos_de_primer_nivel_no() {
         let f = fx();
@@ -999,6 +1007,7 @@ mod tests {
         assert_eq!(p("/proc", Search), Confirm);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_enlace_hacia_proc_self_pide_confirmacion() {
         let f = fx();
@@ -1061,6 +1070,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_enlace_simbolico_a_ssh_pide_confirmacion() {
         // `config` y no `id_ed25519`, que ya pide confirmación por su nombre.
@@ -1075,6 +1085,7 @@ mod tests {
         assert_eq!(f.prot("clave", Read), Confirm);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_enlace_a_una_ruta_de_escritura_protegida_pide_confirmacion_al_escribir() {
         let f = fx();
@@ -1084,6 +1095,7 @@ mod tests {
         assert_eq!(f.prot("atajo/sudo", Read), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_enlace_a_secrets_toml_no_se_toca_nunca() {
         let f = fx();
@@ -1093,6 +1105,7 @@ mod tests {
         assert_eq!(f.prot("s", Write), Never);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_enlace_roto_hacia_una_ruta_protegida_cuenta_como_ella() {
         let f = fx();
@@ -1126,6 +1139,7 @@ mod tests {
         assert_eq!(f.prot(".ssh/../Documentos/a", Read), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn una_busqueda_sobre_un_antepasado_de_una_ruta_protegida_pide_confirmacion() {
         let f = fx();
@@ -1151,6 +1165,7 @@ mod tests {
         assert_eq!(protection(&f.env.home, Write, &f.env), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn la_busqueda_sobre_un_antepasado_se_resuelve_tras_un_enlace() {
         let f = fx();
@@ -1159,6 +1174,7 @@ mod tests {
         assert_eq!(f.prot("c", Search), Confirm);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_ciclo_o_una_cadena_de_mas_de_40_enlaces_falla_cerrado() {
         let f = fx();
@@ -1176,6 +1192,7 @@ mod tests {
         assert_eq!(f.prot("m0/a", Read), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn una_ruta_que_sigue_tras_un_archivo_falla_cerrado() {
         // `ENOTDIR` no es `NotFound`: no se sabe adónde llevaría.
@@ -1186,6 +1203,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_enlace_relativo_se_resuelve_desde_su_carpeta() {
         let f = fx();
@@ -1204,6 +1222,7 @@ mod tests {
         assert_eq!(f.prot("d/l/a", Read), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn los_puntos_punto_tras_un_enlace_caen_donde_cae_el_enlace() {
         let f = fx();
@@ -1218,6 +1237,7 @@ mod tests {
         assert_eq!(f.prot("enlace/../.ssh/id", Read), Free);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn una_raiz_protegida_que_es_un_enlace_protege_su_destino() {
         // Un gestor de dotfiles: `~/.ssh → ~/dotfiles/ssh`.
@@ -1235,6 +1255,7 @@ mod tests {
         assert_eq!(g.prot("Documentos/a.txt", Read), Confirm);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_hook_de_git_se_protege_tambien_a_traves_de_un_enlace() {
         let f = fx();
@@ -1254,6 +1275,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_env_se_protege_tambien_a_traves_de_un_enlace() {
         let f = fx();
@@ -1305,6 +1327,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// F2-U02b: una ruta que atraviesa un enlace mágico de `/proc/<pid>` y sigue con más componentes
     /// da `Never`, también la libre; sin resto, sigue en `Confirm`.
     #[test]
@@ -1354,6 +1377,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// F2-U02b: dentro de `/proc/<pid>`, lo que aún no existe puede ser un enlace mágico al ejecutarse
     /// (un proceso que nace, un descriptor del hijo): con resto da `Never`; sin resto, `Confirm`.
     #[test]
@@ -1387,6 +1411,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// F2-U02b: lo que no se puede mirar dentro de `/proc/<pid>` y sigue también da `Never`: los
     /// descriptores de `init` son de root y `lstat` da `EACCES`.
     #[test]
@@ -1407,6 +1432,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// F2-U02b: un descriptor abierto de una carpeta, con resto, da `Never`; también por `/dev/fd`,
     /// que enlaza a `/proc/self/fd`. Sin resto, `Confirm`.
     #[test]
@@ -1440,6 +1466,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// F2-U02b: un enlace del usuario hacia `/proc/self/root` o `/proc/self/cwd`, con resto, da `Never`.
     #[test]
     fn un_enlace_del_usuario_hacia_proc_self_root_o_cwd_da_never() {
@@ -1465,6 +1492,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// F2-U02b: si una raíz protegida pasa por un enlace mágico, no se sabe dónde está lo protegido
     /// y todo da `Confirm`; nunca `Free`.
     #[test]

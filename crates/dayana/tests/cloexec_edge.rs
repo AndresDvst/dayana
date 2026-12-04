@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 // En pruebas, un fallo de preparación debe abortar con mensaje.
 #![allow(clippy::expect_used)]
 //! F3-U00 (ADR-22): el borde del umbral del barrido de `CLOEXEC` de `spawn_own`. Un descriptor
