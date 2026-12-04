@@ -10,7 +10,6 @@
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | 🔄 E1 |
 | #28 W-02b | Source sin AsFd | media | — | 🔄 E3 |
-| #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | 🔄 E2 (entrega ya: trae main y LISTA) |
 | #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | — | 🔄 E2 (la prueba del PC, la orquestadora por SSH) |
 | #63 W-04a | dayana-common compila en Windows: Db, write_atomic, Secrets con DPAPI | alta | — | ⬜ E1 |
 | #64 W-04b | dayana compila en Windows: lo de Linux tras cfg con stubs que fallan cerrado | alta | — | ⬜ E1 |
