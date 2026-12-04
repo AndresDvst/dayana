@@ -64,7 +64,7 @@ windows-sys = { version = "0.61", default-features = false, features = [
     # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10), y el bucle de mensajes
     # de la bandeja (GetMessageW, PostThreadMessageW; `notify`, W-08b).
     "Win32_UI_WindowsAndMessaging",
-    # WTSQuerySessionInformationW (¿sesión bloqueada?, `notify`, W-08b).
+    # WTSQuerySessionInformationW, WTSRegisterSessionNotification y WTSFreeMemory (¿sesión bloqueada?: `notify`, W-08b, y el vigilante `session_lock`, W-09a 2b).
     "Win32_System_RemoteDesktop",
 ] }
 
