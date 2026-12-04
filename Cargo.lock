@@ -1085,6 +1085,7 @@ dependencies = [
  "dayana-win32",
  "raw-window-handle",
  "slint",
+ "tokio",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ use dayana_win_ui::{parse_args, supported};
 
 fn main() -> ExitCode {
     let mode = match parse_args(std::env::args_os().skip(1)) {
-        Ok(mode) => mode,
+        Ok(args) => args.mode,
         Err(e) => {
             eprintln!("dayana-win-ui: {e}");
             return ExitCode::from(2);

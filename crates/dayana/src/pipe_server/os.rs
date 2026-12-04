@@ -106,6 +106,15 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     })
 }
 
+/// Los argumentos del hijo: `--window --nonce-handle <n> --server-pid <p>` (D3, W-06b C). El PID del
+/// demonio no es secreto (un lanzador falso no tiene el *nonce*): la ventana lo compara con el del
+/// servidor de la tubería ANTES de darle el *nonce*.
+// RED: `open` pasa a usarla en la implementación (D3).
+#[allow(dead_code)]
+fn window_args(read_handle: usize, server_pid: u32) -> Vec<OsString> {
+    todo!("W-06b C, D3: argv del hijo ({read_handle}, {server_pid})")
+}
+
 /// Lanza `dayana-win-ui --window` con su *nonce* (ADR-65, M11) y no deja más de una ventana viva.
 pub struct WindowLauncher {
     ui_exe: PathBuf,
@@ -347,6 +356,25 @@ mod tests {
         // Otra imagen (la del demonio en vez de la de la interfaz, por ejemplo): se rechaza.
         let other = WindowLauncher::new(dir.path().join("dayana-win-ui.exe"));
         assert!(!client_info(&transport.pipe, other.ui_exe()).exe_ok);
+    }
+
+    /// D3 (W-06b C): la ventana recibe el PID del demonio, para comprobar al servidor antes de darle el
+    /// *nonce*. El orden y la forma son los que entiende `parse_args` de `dayana-win-ui`.
+    #[test]
+    fn the_child_gets_the_handle_and_the_daemons_own_pid() {
+        let me = std::process::id();
+        let args = window_args(1234, me);
+        let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            [
+                "--window",
+                "--nonce-handle",
+                "1234",
+                "--server-pid",
+                &me.to_string()
+            ]
+        );
     }
 
     #[tokio::test]

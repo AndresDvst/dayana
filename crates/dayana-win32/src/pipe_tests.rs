@@ -25,7 +25,7 @@
 use std::ffi::{OsString, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,7 +36,8 @@ use windows_sys::Win32::System::Threading::GetProcessId;
 
 use crate::{
     MARKER_SID, create_pipe_pool, current_user_sid, nonce_pipe, pipe_client_exe, pipe_dacl_sddl,
-    pipe_server_sddl, process_creation_time, process_id, random_bytes, same_image, spawn_child,
+    pipe_server_pid, pipe_server_sddl, process_creation_time, process_id, random_bytes,
+    read_inherited_nonce, same_image, spawn_child,
 };
 
 /// Un conjunto de una sola instancia.
@@ -413,4 +414,88 @@ fn process_id_is_the_one_of_the_handle_and_matches_what_spawn_child_reports() {
     let child = spawn_child(&exe, &args, &[]).expect("spawn_child");
     assert_eq!(process_id(&child.handle).expect("GetProcessId"), child.pid);
     assert_eq!(child.wait(Duration::from_secs(60)).expect("termina"), 0);
+}
+
+// ---- W-06b C (#34): pipe_server_pid y read_inherited_nonce ----
+//
+// FIRMAS que la implementación ofrece (todo el `unsafe` va en `lib.rs`, ADR-72):
+//   pub fn pipe_server_pid(pipe: &impl AsRawHandle) -> io::Result<u32>   // GetNamedPipeServerProcessId
+//   pub fn read_inherited_nonce(handle: usize) -> io::Result<[u8; 32]>
+//       // GetFileType == FILE_TYPE_PIPE, EXACTAMENTE 32 bytes hasta el final y cierra el handle (siempre)
+// Las dos siguen la documentación de Microsoft: `GetNamedPipeServerProcessId` no pide tamaños. Wine no
+// demuestra los casos límite (lección del 2026-12-04): se pasan en el PC con `--include-ignored`.
+
+#[tokio::test]
+#[ignore = "los casos límite de GetNamedPipeServerProcessId se comprueban en el PC (#34)"]
+async fn pipe_server_pid_is_the_real_server_pid_and_refuses_what_is_not_a_pipe() {
+    let name = pipe_name("pidserver");
+    let _server = one(&name);
+    let client = open_client(&name).expect("cliente");
+    // El servidor es este mismo proceso.
+    assert_eq!(pipe_server_pid(&client).expect("PID"), std::process::id());
+    // Un archivo corriente no es una tubería: error, no 0 ni pánico.
+    let file = File::open(std::env::current_exe().expect("current_exe")).expect("abrir el exe");
+    assert!(pipe_server_pid(&file).is_err());
+}
+
+const NONCE_CHILD_TEST: &str = "pipe_tests::child_probe_read_inherited_nonce";
+const NONCE_CHILD_MARK: &str = "w06bc-child-probe";
+
+/// El otro lado de `read_inherited_nonce_reads_the_nonce_in_a_real_child`: el binario de pruebas se
+/// relanza con este test, el marcador y el número del *handle*. Lanzado a secas no hace nada.
+#[test]
+fn child_probe_read_inherited_nonce() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == NONCE_CHILD_MARK) {
+        return;
+    }
+    let handle: usize = args
+        .iter()
+        .find_map(|a| a.parse().ok())
+        .expect("el número del handle");
+    let got = read_inherited_nonce(handle).expect("el hijo lee el nonce del handle heredado");
+    assert_eq!(got, CHILD_NONCE);
+}
+
+#[test]
+#[ignore = "la herencia estricta de handles se comprueba en el PC (#34)"]
+fn read_inherited_nonce_reads_the_nonce_in_a_real_child() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let (listed, mut write) = nonce_pipe().expect("nonce_pipe");
+    let args: Vec<OsString> = [
+        NONCE_CHILD_TEST,
+        "--exact",
+        NONCE_CHILD_MARK,
+        &(listed.as_raw_handle() as usize).to_string(),
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let child = spawn_child(&exe, &args, &[listed.as_handle()]).expect("spawn_child");
+    // El flujo real del demonio: suelta su lectura y escribe el nonce con el hijo ya lanzado.
+    drop(listed);
+    write.write_all(&CHILD_NONCE).expect("escribir el nonce");
+    drop(write);
+    let code = child
+        .wait(Duration::from_secs(60))
+        .expect("el hijo termina");
+    assert_eq!(code, 0, "el hijo no leyó el nonce (código {code})");
+}
+
+#[test]
+#[ignore = "los casos límite de los handles se comprueban en el PC (#34)"]
+fn read_inherited_nonce_refuses_what_is_not_exactly_a_nonce_pipe_without_panicking() {
+    // Una tubería con 31 y con 33 bytes: no es un nonce.
+    for len in [0usize, 31, 33] {
+        let (read, mut write) = nonce_pipe().expect("nonce_pipe");
+        write.write_all(&vec![0x5A; len]).expect("escribir");
+        drop(write);
+        let got = read_inherited_nonce(read.into_raw_handle() as usize);
+        assert!(got.is_err(), "{len} bytes no son un nonce");
+    }
+    // El handle es de un archivo corriente: no es una tubería. La función toma su posesión (lo cierra).
+    let file = File::open(std::env::current_exe().expect("current_exe")).expect("abrir el exe");
+    assert!(read_inherited_nonce(file.into_raw_handle() as usize).is_err());
+    // Un número que no es ningún handle.
+    assert!(read_inherited_nonce(usize::MAX).is_err());
 }

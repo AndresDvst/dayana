@@ -1309,6 +1309,25 @@ fn pipe_client_pid(server: &NamedPipeServer) -> io::Result<u32> {
     Ok(pid)
 }
 
+/// PID del servidor de una tubería abierta como cliente (`GetNamedPipeServerProcessId`, W-06b C). Error
+/// si la llamada falla, si el *handle* no es una tubería o si da 0: con 0 no hay servidor que comparar.
+/// La comprobación va ANTES de mandar el *nonce* (ADR-65); cubre el hueco del arranque de la DACL.
+pub fn pipe_server_pid(pipe: &impl AsRawHandle) -> io::Result<u32> {
+    todo!(
+        "W-06b C: GetNamedPipeServerProcessId ({:?})",
+        pipe.as_raw_handle()
+    )
+}
+
+/// Lee el *nonce* del *handle* heredado `handle` (el número que el demonio pasa en `--nonce-handle`,
+/// W-06b C, M11): comprueba `GetFileType == FILE_TYPE_PIPE`, lee EXACTAMENTE 32 bytes hasta el final de
+/// la tubería y cierra el *handle*. Toma posesión del *handle* siempre, también si falla; con más o
+/// menos de 32 bytes, un *handle* que no es una tubería o uno no válido, devuelve `Err` sin pánico.
+/// Bloquea hasta que el demonio escriba o cierre: quien llama pone el plazo.
+pub fn read_inherited_nonce(handle: usize) -> io::Result<[u8; 32]> {
+    todo!("W-06b C: leer el nonce del handle {handle}")
+}
+
 /// Proceso que está al otro lado de la tubería: su *handle* y la ruta de su exe.
 ///
 /// La ruta es la de `QueryFullProcessImageNameW`: forma Win32 (`C:\…`), sin normalizar. Quien la
