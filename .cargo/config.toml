@@ -1,0 +1,5 @@
+# Compilación cruzada a Windows desde Linux (ADR-75). Enlace estático del CRT y de libgcc:
+# así el .exe no necesita ningún DLL de mingw a su lado (M3).
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static-libgcc"]

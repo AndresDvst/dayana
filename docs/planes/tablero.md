@@ -8,8 +8,7 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #24 W-00 | Cadena de compilación de Windows en la VPS | alta | — | 🔄 E1 |
-| #25 W-01a | Mover lo de Linux a platform/linux (dayana) | alta | — | ⬜ E1 |
+| #25 W-01a | Mover lo de Linux a platform/linux (dayana) | alta | — | 🔄 E1 |
 | #26 W-01b | Mover lo de Linux a platform/linux (voz, ui, stt) | alta | — | ⬜ E1 |
 | #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | ⬜ E1 |
 | #28 W-02b | Source sin AsFd | media | — | ⬜ E3 |
@@ -50,7 +49,7 @@
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
-| #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | — | 🔄 E3 |
+| #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | — | ⏸ fusionado (4cac41b); falta el contacto |
 | #21 | Quitar los datos personales de los archivos del repositorio | media | — | 🔄 E3 |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 | | | |
 | #54 F6-G0 | Aprobar el plan del instalador de Linux y la duda D-F6-1 | media | Aprobar el plan | ⏸ |
@@ -62,5 +61,3 @@
 | #60 F6-U03b | install.sh: PipeWire, servicio, extensión de la isla y README | alta | — | ⏸ espera el G0 (#54) |
 | #61 F6-U04 | install.sh --uninstall | media | — | ⏸ espera el G0 (#54) |
 | #62 F6-cierre | Cierre de la fase 6 y G3 en el PC con Linux | media | — | ⏸ espera el G0 (#54) |
-| **MULTI-SO** | **Windows → Linux → macOS** | | | |
-| #17 | Documentos `PROGRESO-*.md` | media | — | 🔄 E3 |
