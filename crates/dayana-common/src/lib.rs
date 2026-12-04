@@ -1,6 +1,7 @@
 //! Código compartido por el demonio y la ventana: configuración, secretos, rutas, SQLite y tipos D-Bus.
 
 pub mod accent;
+pub mod callers;
 pub mod config;
 pub mod db;
 pub mod dbus_api;
