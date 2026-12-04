@@ -4767,7 +4767,7 @@ mod tests {
 
     // Solo en el PC: Wine no guarda estas cosas o no las devuelve (se lanzan con `--include-ignored`).
 
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetHandleInformation, LPARAM};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetHandleInformation};
     use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::JobObjects::{
@@ -4776,11 +4776,10 @@ mod tests {
     };
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
     use windows_sys::Win32::System::StationsAndDesktops::{
-        DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, EnumWindowStationsW, GetThreadDesktop,
-        OpenDesktopW, OpenInputDesktop, OpenWindowStationW,
+        DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, GetThreadDesktop, OpenDesktopW,
+        OpenInputDesktop, OpenWindowStationW,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::core::PCWSTR;
 
     /// `MAXIMUM_ALLOWED`: lo máximo que la DACL deje (`Win32_System_SystemServices` no está activada).
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -4863,65 +4862,83 @@ mod tests {
         assert_eq!(ui.UIRestrictionsClass, JOB_UI_RESTRICTIONS);
     }
 
-    /// Nombres de las estaciones de ventanas de la sesión.
-    fn station_names() -> Vec<String> {
-        unsafe extern "system" fn collect(name: PCWSTR, lparam: LPARAM) -> BOOL {
-            // SAFETY: `name` es una cadena terminada en NUL que da `EnumWindowStationsW` y vive durante el aviso.
-            let text = unsafe { read_wide_nul(name, 256) };
-            // SAFETY: `lparam` es el `*mut Vec<String>` que pasó `station_names` y sigue vivo.
-            let names = unsafe { &mut *(lparam as *mut Vec<String>) };
-            if let Ok(text) = text {
-                names.push(String::from_utf16_lossy(&text));
-            }
-            1
+    /// ¿Existe el escritorio `short` (UTF-16 con NUL) en `station`? `OpenDesktopW` mira la estación del
+    /// proceso, así que se cambia a ella bajo `spawn_lock` y se vuelve siempre. No se enumera
+    /// (`EnumDesktopsW` pide `WINSTA_ENUMDESKTOPS`, que la DACL de la estación del hijo no da).
+    fn desktop_exists_in(station: &RealStation, short: &[u16]) -> io::Result<bool> {
+        let _lock = spawn_lock();
+        let mut swap = StationSwap::to(station)?;
+        // SAFETY: `short` termina en NUL y vive durante la llamada.
+        let raw = unsafe { OpenDesktopW(short.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
+        let found = !raw.is_null();
+        if found {
+            // SAFETY: `raw` lo devolvió `OpenDesktopW` y nadie más lo cierra.
+            unsafe { CloseDesktop(raw) };
         }
-        let mut names: Vec<String> = Vec::new();
-        // SAFETY: `collect` cumple la firma y `names` vive durante la llamada, que es síncrona.
-        let ok = unsafe { EnumWindowStationsW(Some(collect), ptr::from_mut(&mut names) as LPARAM) };
-        assert_ne!(ok, 0, "EnumWindowStationsW: {}", io::Error::last_os_error());
-        names
+        swap.restore()?;
+        Ok(found)
     }
 
     #[test]
-    #[ignore = "enumerar las estaciones de ventanas solo da algo fiable en una sesión real de Windows (con SSH, la estación de servicio da acceso denegado); se comprueba en el PC (W-07b)"]
+    #[ignore = "el escritorio privado se comprueba cambiando de estación de ventanas, algo que solo da resultados fiables en una sesión real de Windows; se comprueba en el PC (W-07b)"]
     fn real_barrier_child_gets_a_private_desktop_closed_with_it() {
-        // La estación la nombra el sistema (`Service-0x…$`): no se mira su nombre sino el CONJUNTO de
-        // estaciones. Durante, el mismo y una más (que no es `WinSta0`); después, otra vez el de antes.
-        let sorted = || {
-            let mut names = station_names();
-            names.sort();
-            names
-        };
-        let before = sorted();
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
         let child = barrier_spawn(&spec).expect("barrier_spawn");
-        let during = sorted();
-        let added: Vec<&String> = during.iter().filter(|n| !before.contains(n)).collect();
-        assert_eq!(
-            added.len(),
-            1,
-            "una estación privada mientras vive: {before:?} -> {during:?}"
-        );
+
+        // La estación con nombre nulo toma el de la sesión de inicio (`Service-0x…$`) y se COMPARTE entre
+        // hijos: no se exige que sea nueva, solo que no sea `WinSta0`.
+        let station_name = user_object_name(child._station.raw as HANDLE).expect("UOI_NAME");
         assert!(
-            before.iter().all(|n| during.contains(n)),
-            "no desaparece ninguna: {before:?} -> {during:?}"
+            !station_name.eq_ignore_ascii_case("WinSta0"),
+            "la estación del hijo no puede ser WinSta0: {station_name:?}"
         );
+
+        // El escritorio es `dayana-…`, único del hijo, dentro de esa estación (`estación\escritorio`).
+        let full = &child._desktop.name;
+        let sep = full
+            .iter()
+            .position(|c| *c == u16::from(b'\\'))
+            .expect("estación\\escritorio");
+        let short: Vec<u16> = full[sep + 1..].to_vec();
+        assert_eq!(short.last(), Some(&0), "debía terminar en NUL");
+        let short_text = String::from_utf16_lossy(&short[..short.len() - 1]);
+        assert!(short_text.starts_with("dayana-"), "{short_text:?}");
+
+        // Un handle propio a la estación (el mismo acceso que pide el creador y que la DACL da al
+        // usuario): mantiene viva la estación aunque el hijo la suelte y deja mirar dentro.
+        let wide = to_wide(OsStr::new(&station_name)).expect("nombre");
+        // SAFETY: `wide` termina en NUL y vive durante la llamada.
+        let raw = unsafe { OpenWindowStationW(wide.as_ptr(), 0, STATION_CREATOR_ACCESS) };
         assert!(
-            !added[0].eq_ignore_ascii_case("WinSta0"),
-            "la estación nueva no puede ser WinSta0"
+            !raw.is_null(),
+            "OpenWindowStationW({station_name}): {}",
+            io::Error::last_os_error()
         );
+        // Se adopta ya: el `Drop` cierra el handle.
+        let mine = RealStation {
+            raw: raw as usize,
+            name: station_name,
+        };
+        assert!(
+            desktop_exists_in(&mine, &short).expect("mirar el escritorio"),
+            "el escritorio {short_text} debía existir mientras vive el hijo"
+        );
+
         drop(child);
-        // La estación se destruye cuando el último handle se cierra y los procesos mueren.
-        let mut after = sorted();
+        // El escritorio se destruye cuando se cierra el último handle y mueren los procesos.
+        let mut found = true;
         for _ in 0..50 {
-            if after == before {
+            found = desktop_exists_in(&mine, &short).expect("mirar el escritorio");
+            if !found {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
-            after = sorted();
         }
-        assert_eq!(after, before, "las estaciones debían volver a las de antes");
+        assert!(
+            !found,
+            "el escritorio {short_text} debía desaparecer con el hijo"
+        );
     }
 
     /// SDDL de la DACL del propio proceso.
@@ -5845,15 +5862,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, SEC A1); relanza un proceso limpio"]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, SEC A1); relanza un proceso limpio y cambia (y restaura) la DACL de WinSta0 y Default"]
     fn real_barrier_probe_winsta_escape_by_config() {
         if !clean_with_protect("tests::real_barrier_probe_winsta_escape_by_config") {
             return;
         }
+        // Sin la ACE del marcador en `WinSta0` el hijo la abre (A falla por diseño, ronda 5): se aplica
+        // como hace el demonio y se devuelve la DACL a como estaba, también con un pánico (la guarda).
+        let mut guard = match WindowDaclGuard::open() {
+            Ok(guard) => guard,
+            Err(e) => panic!("no se pudo abrir WinSta0 y Default con WRITE_DAC: {e}"),
+        };
         let mut failures = Vec::new();
+        let protected = protect_interactive_desktop();
+        eprintln!("protect_interactive_desktop: {protected:?}");
+        if let Err(e) = protected {
+            failures.push(format!("protect_interactive_desktop: {e}"));
+        }
+        // A se exige (0x0); B solo se imprime.
         table(&mut failures, "winsta_escape", 0, |c| {
             run_probe_in(c, "winsta_escape", "")
         });
+        let restored = guard.restore();
+        eprintln!("restaurar: {restored:?}");
+        if let Err(e) = restored {
+            failures.push(format!("no se pudo restaurar la DACL: {e}"));
+        }
         assert!(failures.is_empty(), "el hijo llegó a WinSta0: {failures:?}");
     }
 
