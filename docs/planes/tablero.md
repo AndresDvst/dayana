@@ -52,6 +52,15 @@
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
 | #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | — | 🔄 E3 |
 | #21 | Quitar los datos personales de los archivos del repositorio | media | — | 🔄 E3 |
+| **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 | | | |
+| #54 F6-G0 | Aprobar el plan del instalador de Linux y la duda D-F6-1 | media | Aprobar el plan | ⏸ |
+| #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⏸ espera el G0 (#54) |
+| #56 F6-U02a | install.sh: estructura, apt, compilación y binarios | alta | — | ⏸ espera el G0 (#54) |
+| #57 F6-U02b | install.sh: preguntas y secretos en 600 | alta | — | ⏸ espera el G0 (#54) |
+| #58 F6-U03a | install.sh: descargas con sha256 y Piper en `/opt` | alta | — | ⏸ espera el G0 (#54) |
+| #59 F6-U02c | install.sh: escritorio, GNOME 48 y RAM con `dayana --detect` | media | — | ⏸ espera el G0 (#54) |
+| #60 F6-U03b | install.sh: PipeWire, servicio, extensión de la isla y README | alta | — | ⏸ espera el G0 (#54) |
+| #61 F6-U04 | install.sh --uninstall | media | — | ⏸ espera el G0 (#54) |
+| #62 F6-cierre | Cierre de la fase 6 y G3 en el PC con Linux | media | — | ⏸ espera el G0 (#54) |
 | **MULTI-SO** | **Windows → Linux → macOS** | | | |
 | #17 | Documentos `PROGRESO-*.md` | media | — | 🔄 E3 |
-| #18 | Rehacer el plan del instalador para multi-SO | media | — | 🔄 E4 |
