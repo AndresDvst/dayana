@@ -4,13 +4,14 @@ Instalador básico de Dayana para Windows (W-08c, CC-05, ADR-67 y ADR-68).
 
 .DESCRIPTION
 Uso, desde la carpeta del paquete (la que genera scripts/build-windows.sh: install.ps1, dayana.exe,
-dayana-win-ui.exe y SHA256SUMS), en una PowerShell SIN elevar y de 64 bits:
+dayana-win-ui.exe, dayana.ico y SHA256SUMS), en una PowerShell SIN elevar y de 64 bits:
 
     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 [-Uninstall] [-WhatIf]
 
 Fase 1 (sin elevar): comprueba el UAC y el paquete, lee los SID y la RAM con "dayana.exe --detect", hace las
 preguntas de CC-05 (todas antes de cambiar nada, para que haya un solo UAC), crea y protege las carpetas de datos,
 pone las ACE del marcador en el registro y escribe la clave Run (si se quiere arrancar con la sesión).
+Tras la fase 2 registra el AUMID de los avisos (HKCU\Software\Classes\AppUserModelId): nombre e icono de los toasts.
 Fase 2 (elevada, un solo UAC): solo %ProgramFiles%\Dayana. Va como código en memoria (-EncodedCommand),
 nunca relanza este archivo, que está en una carpeta que el usuario puede escribir. Sus argumentos viajan
 en base64, así que el texto elevado no depende de nada que escriba quien descarga el paquete.
@@ -19,7 +20,7 @@ una por ejecución) y la configuración ("dayana.exe --init-config"); los datos 
 argv, archivos ni variables de entorno.
 
 -WhatIf no cambia nada, no pregunta nada ni pide la elevación; solo ejecuta "dayana.exe --detect" (lectura).
--Uninstall quita %ProgramFiles%\Dayana, la clave Run y nuestras ACE del registro; pregunta si se borran también
+-Uninstall quita %ProgramFiles%\Dayana, la clave Run, la clave del AUMID y nuestras ACE del registro; pregunta si se borran también
 los datos del usuario (CC-12.3, «no» por defecto) y nunca toca Documentos\Reuniones. Con Dayana en marcha se niega.
 
 Códigos de salida de la fase 2 (la fase 1 los traduce a mensajes):
@@ -46,6 +47,9 @@ $script:Access = [System.Security.AccessControl.AccessControlSections]::Access
 # WRITE_DAC (#78); sin máscara .NET la descartaría, y por eso el demonio y este script usan la misma.
 $PrivateDirSddl = 'D:P(D;OICI;FA;;;{0})(A;OICI;FA;;;{1})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+# Una sola fuente del AUMID de los avisos (igual que dayana::tray::AUMID; lo comprueba una prueba).
+$Aumid = 'io.github.andresdvst.Dayana'
+$AumidKey = "HKCU:\Software\Classes\AppUserModelId\$Aumid"
 $EnvironmentKey = 'HKCU:\Environment'
 $SidPattern = '^S-1-[0-9]+(-[0-9]+){1,14}\z'
 $MarkerPattern = '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z'
@@ -135,7 +139,7 @@ function Get-Sha256Hex {
 # Fase 2, elevada. Devuelve el código de salida (tabla en la cabecera). No usa nada del script.
 # Los argumentos llegan en base64 (UTF-8). Solo escribe en %ProgramFiles%\Dayana, nunca en rutas del usuario.
 function Invoke-Phase2 {
-    param([string]$ModeB64, [string]$PackageDirB64, [string]$DayanaShaB64, [string]$UiShaB64)
+    param([string]$ModeB64, [string]$PackageDirB64, [string]$DayanaShaB64, [string]$UiShaB64, [string]$IcoShaB64)
     $decode = { param([string]$Text) [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Text)) }
     $mode = ''
     $files = @()
@@ -146,8 +150,8 @@ function Invoke-Phase2 {
         $fail = 17
         $mode = & $decode $ModeB64
         $packageDir = & $decode $PackageDirB64
-        $files = @(@{ Name = 'dayana.exe'; Sha = (& $decode $DayanaShaB64) }, @{ Name = 'dayana-win-ui.exe'; Sha = (& $decode $UiShaB64) })
-        $shaOk = ($files[0].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[1].Sha -cmatch '^[0-9a-fA-F]{64}\z')
+        $files = @(@{ Name = 'dayana.exe'; Sha = (& $decode $DayanaShaB64) }, @{ Name = 'dayana-win-ui.exe'; Sha = (& $decode $UiShaB64) }, @{ Name = 'dayana.ico'; Sha = (& $decode $IcoShaB64) })
+        $shaOk = ($files[0].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[1].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[2].Sha -cmatch '^[0-9a-fA-F]{64}\z')
         if ((($mode -cne 'install') -and ($mode -cne 'uninstall')) -or -not $shaOk) { return 17 }
         if ($mode -ceq 'install') {
             # shortcut: solo rutas con letra de unidad (no UNC); mejorar en W-13b si hace falta instalar desde una red.
@@ -196,7 +200,7 @@ function Invoke-Phase2 {
             if ($hash -ine $f.Sha) { return 14 }
         }
         $fail = 15
-        # shortcut: si falla el segundo Move-Item queda el primer exe nuevo y el otro viejo; mejorar con W-13b.
+        # shortcut: si falla un Move-Item posterior al primero quedan archivos nuevos y viejos mezclados; mejorar con W-13b.
         foreach ($f in $files) {
             Move-Item -LiteralPath (Join-Path $dest ($f.Name + '.new')) -Destination (Join-Path $dest $f.Name) -Force
         }
@@ -315,7 +319,7 @@ function Read-Manifest {
             throw "SHA256SUMS tiene una línea que no es válida: '$line'"
         }
     }
-    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe') {
+    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico') {
         if (-not $hashes.ContainsKey($name)) { throw "SHA256SUMS no trae la entrada de $name." }
     }
     return $hashes
@@ -451,7 +455,7 @@ function Add-AclEntries {
 
 # Lanza la fase 2 con un solo UAC y devuelve su código de salida, o lanza un error si se cancela.
 function Invoke-ElevatedPhase {
-    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha)
+    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha)
     # Lo primero que hace el proceso elevado: que no se autocarguen módulos de carpetas del usuario.
     $text = "`$env:PSModulePath = Join-Path `$PSHOME 'Modules'`n`$ErrorActionPreference = 'Stop'`nSet-StrictMode -Version Latest`n"
     foreach ($name in 'Get-InstallDir', 'Test-Elevated', 'Test-IsLink', 'Get-FolderState', 'Get-DaclParts', 'ConvertTo-CanonicalAces', 'Get-Sha256Hex', 'Invoke-Phase2') {
@@ -461,7 +465,7 @@ function Invoke-ElevatedPhase {
     }
     # Todos los argumentos van en base64: el texto de la llamada solo lleva [A-Za-z0-9+/=].
     $text += '$r = @(Invoke-Phase2' + " -ModeB64 '$(ConvertTo-Base64 $Mode)'" + " -PackageDirB64 '$(ConvertTo-Base64 $PackageDir)'" +
-        " -DayanaShaB64 '$(ConvertTo-Base64 $DayanaSha)'" + " -UiShaB64 '$(ConvertTo-Base64 $UiSha)'" + ")`nexit ([int]`$r[-1])`n"
+        " -DayanaShaB64 '$(ConvertTo-Base64 $DayanaSha)'" + " -UiShaB64 '$(ConvertTo-Base64 $UiSha)'" + " -IcoShaB64 '$(ConvertTo-Base64 $IcoSha)'" + ")`nexit ([int]`$r[-1])`n"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
     # Medido en el PC: 24 304 caracteres de argumentos funcionan y 37 104 fallan (límite de la línea de órdenes de Windows).
     if ($encoded.Length -gt 30000) {
@@ -519,11 +523,11 @@ function Get-Phase2Detail {
 }
 
 function Invoke-Phase2OrReport {
-    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha)
+    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha)
     $target = Get-InstallDir
     $action = 'Pedir permiso de administrador (UAC) y ' + $(if ($Mode -eq 'install') { 'instalar' } else { 'desinstalar' })
     if (-not $script:Cmdlet.ShouldProcess($target, $action)) { return $false }
-    $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha
+    $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha -IcoSha $IcoSha
     if ($code -ne 0) { throw ('Falló la parte de administrador: ' + (Get-Phase2Message $code) + (Get-Phase2Detail $code)) }
     return $true
 }
@@ -800,7 +804,7 @@ function Remove-DataFolder {
 function Get-VerifiedPackage {
     $null = Get-InstallDir   # falla pronto si no es la PowerShell de 64 bits
     $package = $PSScriptRoot
-    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'SHA256SUMS') {
+    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'SHA256SUMS') {
         if (-not (Test-Path -LiteralPath (Join-Path $package $name) -PathType Leaf)) {
             throw "Falta $name en la carpeta del paquete ($package)."
         }
@@ -808,6 +812,7 @@ function Get-VerifiedPackage {
     $hashes = Read-Manifest (Join-Path $package 'SHA256SUMS')
     Assert-FileHash (Join-Path $package 'dayana.exe') $hashes['dayana.exe']
     Assert-FileHash (Join-Path $package 'dayana-win-ui.exe') $hashes['dayana-win-ui.exe']
+    Assert-FileHash (Join-Path $package 'dayana.ico') $hashes['dayana.ico']
     return [pscustomobject]@{ Dir = $package; Exe = (Join-Path $package 'dayana.exe'); Hashes = $hashes }
 }
 
@@ -843,7 +848,7 @@ function Install-Dayana {
     }
 
     Write-Host 'Program Files (pide permiso de administrador):'
-    $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe']
+    $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe'] $hashes['dayana.ico']
     if ($installed -or $WhatIfPreference) {
         $installedExe = Join-Path (Get-InstallDir) 'dayana.exe'
         $command = '"' + $installedExe + '"'
@@ -858,6 +863,13 @@ function Install-Dayana {
         } elseif ($script:Cmdlet.ShouldProcess("$RunKey\Dayana", "Escribir $command")) {
             Set-HkcuValue $RunKey 'Dayana' $command
             Write-Host '  Clave Run escrita.'
+        }
+        # El icono del aviso es el de la copia instalada, por eso el AUMID se registra solo tras la fase 2.
+        if ($script:Cmdlet.ShouldProcess($AumidKey, 'Registrar el AUMID de los avisos (nombre e icono)')) {
+            [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey((Get-HkcuSubKey $AumidKey)).Close()
+            Set-HkcuValue $AumidKey 'DisplayName' 'Dayana'
+            Set-HkcuValue $AumidKey 'IconUri' (Join-Path (Get-InstallDir) 'dayana.ico')
+            Write-Host '  AUMID de los avisos registrado.'
         }
         # Siempre con la copia instalada y verificada de Program Files, nunca con la del paquete.
         Write-Host 'Claves y configuración:'
@@ -887,13 +899,17 @@ function Uninstall-Dayana {
         $deleteData = Read-YesNo '¿Borrar también tus datos (configuración, claves, notas, modelos)?' $false
     }
     Write-Host 'Program Files (pide permiso de administrador):'
-    $removed = Invoke-Phase2OrReport 'uninstall' $PSScriptRoot ('0' * 64) ('0' * 64)
+    $removed = Invoke-Phase2OrReport 'uninstall' $PSScriptRoot ('0' * 64) ('0' * 64) ('0' * 64)
     if ($removed -or $WhatIfPreference) {
         if ($null -ne (Get-RegistryValue $RunKey 'Dayana')) {
             if ($script:Cmdlet.ShouldProcess("$RunKey\Dayana", 'Quitar el valor')) {
                 Set-HkcuValue $RunKey 'Dayana' -Remove
                 Write-Host '  Clave Run quitada.'
             }
+        }
+        if ((Test-HkcuKey $AumidKey) -and $script:Cmdlet.ShouldProcess($AumidKey, 'Borrar la clave del AUMID de los avisos')) {
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree((Get-HkcuSubKey $AumidKey), $false)
+            Write-Host '  Clave del AUMID quitada.'
         }
         Write-Host 'Registro:'
         foreach ($key in $EnvironmentKey, $RunKey) {
