@@ -842,6 +842,18 @@ Se instala con `install.ps1` de W-08c (D-86).
   - el nombre accesible: «Adjunto de texto: x.txt», «Imagen: …» y «PDF: …».
 - **Pruebas:** la tabla de MIME y extensiones (mayúsculas, sin extensión) y el nombre accesible.
 - **G1:** G1-L. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** Linux.
+- **Al construirla (E3, 2026-12-04), desvíos:**
+  - no se crea `AttachmentKind`: se reutiliza `AttachKind {File, Image, Pdf}`, que ya existía; `File` hace de «Text»;
+  - no hay `Other` ni MIME: la ventana solo tiene la ruta;
+  - `attach_kind(path)` pasa de `dayana-ui` a `dayana-common`;
+  - la burbuja reconoce la línea del adjunto con `parse_attach_line`, la inversa de `attach_line` (marcado con `shortcut:`).
+- **MEDIO de la G2 justificados:**
+  - **TDA, «Adjunto de texto» para `File`:** lo que llega a la burbuja como `File` es texto.
+    - El selector solo admite texto, imágenes y PDF (`FILE_FILTERS`), y la ventana no acepta arrastrar archivos.
+    - El demonio solo enmarca como texto el UTF-8 (`Attached::Text`).
+    - El «otro» de RF-06.11 no llega a la burbuja. Si algún día llega (arrastrar archivos, otros tipos), hace falta `Other`.
+  - **PTA, `attachment_row` sin prueba automática:** el proyecto no tiene pruebas de widgets GTK. Lo puro (icono, nombre accesible y separación de líneas) sí está probado. El icono y lo que lee Orca se comprueban en la G3 de Linux.
+  - **SFH, texto tecleado con el mismo prefijo:** sale con icono. Es solo estético, y está marcado con `shortcut:` en `window/turns.rs`.
 
 ### W-P8 · Posición de la isla (común y Linux)
 - **Requisitos:** PN-8 (RF-06.12) · ADR-76. **Riesgo:** bajo.

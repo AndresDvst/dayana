@@ -148,15 +148,56 @@ pub enum AttachKind {
     Pdf,
 }
 
-/// La línea de la burbuja del usuario para un adjunto, con el nombre saneado (una sola línea y sin
-/// texto raro). Nunca lleva el contenido ni la ruta.
-pub fn attach_line(kind: AttachKind, name: &str) -> String {
-    let label = match kind {
+/// El principio de la línea de la burbuja de cada clase de adjunto. Lo comparten `attach_line` y
+/// `parse_attach_line`, para que la lectura sea la inversa exacta de la escritura.
+fn attach_label(kind: AttachKind) -> &'static str {
+    match kind {
         AttachKind::File => "Archivo adjunto",
         AttachKind::Image => "Imagen adjunta",
         AttachKind::Pdf => "PDF adjunto",
+    }
+}
+
+/// La línea de la burbuja del usuario para un adjunto, con el nombre saneado (una sola línea y sin
+/// texto raro). Nunca lleva el contenido ni la ruta.
+pub fn attach_line(kind: AttachKind, name: &str) -> String {
+    format!("{}: {}", attach_label(kind), sanitize_line(name, 80))
+}
+
+/// El nombre accesible de un adjunto («Imagen: x.png»), con el nombre saneado como en
+/// [`attach_line`]. Lo lee el lector de pantalla en lugar de la línea visible (W-P7, RF-06.11).
+pub fn attach_a11y(kind: AttachKind, name: &str) -> String {
+    let label = match kind {
+        AttachKind::File => "Adjunto de texto",
+        AttachKind::Image => "Imagen",
+        AttachKind::Pdf => "PDF",
     };
     format!("{label}: {}", sanitize_line(name, 80))
+}
+
+/// La inversa de [`attach_line`]: la clase y el nombre de una línea entera con uno de los tres
+/// prefijos exactos; `None` para cualquier otra.
+pub fn parse_attach_line(line: &str) -> Option<(AttachKind, String)> {
+    [AttachKind::File, AttachKind::Image, AttachKind::Pdf]
+        .into_iter()
+        .find_map(|kind| {
+            let name = line.strip_prefix(attach_label(kind))?.strip_prefix(": ")?;
+            // Sin nombre no es una línea de `attach_line`: saldría una fila sin nombre accesible.
+            (!name.is_empty()).then(|| (kind, name.to_owned()))
+        })
+}
+
+/// La clase de un archivo por su extensión (PN4c), solo para el chip y el icono de la burbuja: el
+/// demonio decide de verdad mirando el contenido. Imagen o PDF; texto si no.
+pub fn attach_kind(path: &std::path::Path) -> AttachKind {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif") => AttachKind::Image,
+        Some("pdf") => AttachKind::Pdf,
+        _ => AttachKind::File,
+    }
 }
 
 /// Reconoce la parte `text` de un adjunto (ADR-61 punto 5): su valor empieza por [`ATTACH_OPEN`] y
