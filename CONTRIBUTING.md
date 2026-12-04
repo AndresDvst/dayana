@@ -14,6 +14,8 @@ Gracias por querer ayudar. Antes de empezar, lee el [código de conducta](CODE_O
 
 Nada se trabaja sin issue. Busca uno existente o abre uno nuevo, y cita su número en el PR.
 
+Los números `#n` de los commits y documentos anteriores a la publicación son del repositorio original y no corresponden a los issues de este.
+
 Etiquetas (en inglés):
 - `type:` bug, feature, design, docs, security, performance, chore, accessibility;
 - `status:` todo, in progress, in review, waiting, blocked (una sola a la vez);

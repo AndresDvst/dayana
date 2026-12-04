@@ -5,12 +5,13 @@ Lista de comprobación. Se marca al ejecutar. **Nada de esto se hace sin el vist
 ## 0. Condiciones previas
 
 - [ ] Correo corporativo creado y puesto en `CODE_OF_CONDUCT.md` (#16).
-- [ ] `CLA.md` y `CLA.en.md` revisados (consulta legal recomendada).
+- [ ] `CLA.md` y `CLA.en.md` se publican tal cual (decidido por Andrés). La consulta legal no bloquea la publicación: ver §2.
 - [ ] README público aprobado (#99).
 - [ ] Enlaces de donaciones en `.github/FUNDING.yml` (o el archivo se queda comentado).
 - [ ] Ramas y worktrees en curso fusionados en `main`. `filter-repo` cambia todos los hashes: lo que quede fuera habrá que trasladarlo con `git format-patch` y `git am`.
-- [ ] Cambiar la URL `AndresDvst/Dayana-Agent` por `AndresDvst/dayana` en `NOTICE`, `README*.md`, `.github/ISSUE_TEMPLATE/config.yml`, `docs/en/install.md`, `docs/guia/instalar.md` y `docs/guia/problemas.md`. La de `NOTICE` es la atribución obligatoria: la aprueba Andrés. Comprobación: `git grep -n "Dayana-Agent" -- NOTICE README*.md .github docs/guia docs/en` sale vacío.
-- [ ] Decidir qué hacer con los `#n` (ver §3).
+- [x] Atribución de `NOTICE`, `README*.md` y `codigo-abierto.md`: `AndresDvst/dayana` (decidido por Andrés).
+- [ ] El día de publicar, cambiar las demás URL `AndresDvst/Dayana-Agent` en `.github/ISSUE_TEMPLATE/config.yml`, `docs/en/install.md`, `docs/guia/instalar.md` y `docs/guia/problemas.md` (incluida la carpeta `cd Dayana-Agent`). Comprobación: `git grep -n "Dayana-Agent" -- NOTICE README*.md .github docs/guia docs/en` sale vacío.
+- [x] Los `#n` de la historia se quedan, con nota en `CONTRIBUTING*.md` (decidido por Andrés).
 
 ## 1. Repetir la limpieza de la historia
 
@@ -35,7 +36,9 @@ Verificación (si algo no cumple, no se sube):
   git log --all -p --text --format='%B' | grep -nE '@(gmail|hotmail|outlook)\.com|/home/[a-z][a-z0-9_-]+|C:\\+Users\\+[A-Za-z]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|S-1-5-21-[0-9]|AIza[0-9A-Za-z_-]{30}|sk-[A-Za-z0-9_-]{20}|gh[pousr]_[A-Za-z0-9]{30}|desktop-[0-9a-z]{7}'
   ```
 - [ ] Nunca se versionaron: `git log --all --name-only --format= -- .privado CLAUDE.local.md '*secrets.toml' '.env*'` sale vacío.
-- [ ] `gitleaks`. **Falta instalarlo; necesita la aprobación de Andrés:** `sudo apt-get install gitleaks` (Debian 13, versión 8.16.0). Después, en el clon: `gitleaks detect --source . --redact -v`.
+- [ ] `gitleaks` (instalado, 8.16.0), **siempre con `--redact`**, en el proyecto y en el clon limpio:
+  `gitleaks detect --source . --log-opts=--all --redact --no-banner -r <informe.json> -f json`
+  El 2026-12-04 salen 9 hallazgos en cada uno, todos valores de prueba del ocultador de secretos (`gmail_text.rs`, `gmail_tests.rs`, `logging.rs`). Cualquier otro se revisa; si es real, se rota antes de publicar.
 - [ ] Segunda lectura de los documentos que describen el entorno propio (`docs/construccion/`, `docs/planes/`, `docs/guias/`, `.claude/agents/`): nombres de equipos, de nube y de cuentas.
 
 ## 2. Crear y ajustar el repositorio
@@ -55,6 +58,10 @@ Verificación (si algo no cumple, no se sube):
   - comprobar que `cla.yml` valida (sin error en la pestaña *Actions*) y corre en ese PR de prueba;
   - la acción solo lee los primeros 30 comentarios del PR: una firma posterior se anota a mano en el JSON o se abre un PR nuevo;
   - antes de fusionar un PR, mirar que quien lo abre cuadre con los autores de los commits: el CLA se fía de esos metadatos y no mira los `Co-authored-by`.
+
+**Antes de aceptar la primera contribución de fuera (bloquea ese PR, no la publicación):**
+
+- [ ] Consulta legal sobre el CLA (cesión a la futura empresa, idioma que prevalece, aportes hechos con IA). Hasta entonces no se fusiona ningún PR externo.
 
 **Al hacerlo público** (con el visto bueno final):
 
@@ -76,7 +83,7 @@ Reglas de limpieza:
 - Antes de crear nada, el lote completo se escribe en archivos, se le pasa la búsqueda de §1 y Andrés lo mira.
 - Guardar la tabla «número viejo → número nuevo» y actualizar el tablero y los `#n` de los documentos vivos.
 
-**Decisión pendiente (Andrés):** los `#n` de la historia antigua apuntarán en el repositorio nuevo a otros issues. Opciones: **(a, recomendada)** dejarlos y decir en `CONTRIBUTING` que los anteriores a la publicación son del repositorio original; (b) reescribirlos en los mensajes con `filter-repo`, que además no corrige los de los documentos.
+**Decidido por Andrés:** los `#n` de la historia se quedan; `CONTRIBUTING*.md` dice que son del repositorio original.
 
 ## 4. Archivar el repositorio privado
 

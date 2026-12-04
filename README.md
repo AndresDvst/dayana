@@ -95,4 +95,4 @@ Lee [`CONTRIBUTING.md`](CONTRIBUTING.md), el [código de conducta](CODE_OF_CONDU
 
 ## Licencia
 
-GPL-3.0-or-later, con la atribución del [`NOTICE`](NOTICE): «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/Dayana-Agent)». Texto completo en [`LICENSE`](LICENSE).
+GPL-3.0-or-later, con la atribución del [`NOTICE`](NOTICE): «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/dayana)». Texto completo en [`LICENSE`](LICENSE).
