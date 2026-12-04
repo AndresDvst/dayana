@@ -43,6 +43,10 @@ fn s(a: &str, b: &str) -> (String, String) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "el `TZ` con nombres IANA es de glibc; la hora local de Windows va aparte (no es de Wine)"
+)]
 fn local_times_in_three_zones() {
     let exe = std::env::current_exe().expect("exe");
     for zone in ["America/Bogota", "Europe/Madrid", "UTC"] {

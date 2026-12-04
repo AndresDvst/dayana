@@ -18,5 +18,9 @@ rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"
 # Solo el proxy cliente de D-Bus (dbus_api); mismo ejecutor tokio que el demonio.
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
 
+# W-04a: DPAPI y archivos privados con DACL (único crate con `unsafe`, ADR-72); solo en Windows.
+[target.'cfg(windows)'.dependencies]
+dayana-win32 = { path = "../dayana-win32" }
+
 [dev-dependencies]
 tempfile = "3"
