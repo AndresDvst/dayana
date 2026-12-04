@@ -136,7 +136,7 @@ pub(crate) async fn run(
         | SystemAction::WifiOff
         | SystemAction::BtList
         | SystemAction::BtConnect { .. }
-        | SystemAction::BtDisconnect { .. } => net::run(),
+        | SystemAction::BtDisconnect { .. } => net::run(os, action, cancel).await,
         // W-10c: procesos todavía no.
         SystemAction::ProcessList | SystemAction::ProcessKill { .. } => unavailable(),
     }

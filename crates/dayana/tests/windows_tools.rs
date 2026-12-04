@@ -1418,6 +1418,45 @@ async fn wifi_connect_never_claims_a_connection_that_did_not_show_up() {
     assert!((5..=12).contains(&reads), "{reads} lecturas");
 }
 
+/// Si no se puede leer la lista para confirmar, no se dice «conectado» ni se sigue intentando.
+#[tokio::test(start_paused = true)]
+async fn wifi_connect_says_it_could_not_check_when_the_confirmation_read_fails() {
+    let os = Arc::new(FakeOs {
+        wifi: Err(ErrorKind::PermissionDenied),
+        ..FakeOs::new()
+    });
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(connect("Casa"))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        out.content,
+        "Windows aceptó la petición, pero no se pudo comprobar si está conectado a Casa"
+    );
+    assert!(!out.content.contains(MARKER), "{}", out.content);
+    assert_eq!(os.calls(), vec!["wifi_connect(Casa)", "wifi_list"]);
+}
+
+/// La orden ya salió: cancelar mientras se confirma no puede decir «no se hizo».
+#[tokio::test(start_paused = true)]
+async fn wifi_connect_cancelled_while_confirming_says_it_may_have_landed() {
+    let os = Arc::new(FakeOs {
+        wifi: Ok(vec![net("Casa", 60, true, false)]),
+        ..FakeOs::new()
+    });
+    let ex = executor(&os);
+    let cancel = CancellationToken::new();
+    let auth = authorize(sys(connect("Casa")), &env_for(&ex), None).expect("Allow");
+    let (out, ()) = tokio::join!(ex.run(auth, &cancel), async {
+        // Entre la segunda y la tercera lectura (una por segundo).
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        cancel.cancel();
+    });
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, "cancelado; la orden pudo llegar a ejecutarse");
+    let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
+    assert_eq!(reads, 2, "{:?}", os.calls());
+}
+
 #[tokio::test]
 async fn wifi_on_and_off_set_the_wifi_radio_with_the_linux_texts() {
     for (action, set, said) in [
