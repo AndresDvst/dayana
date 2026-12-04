@@ -1035,6 +1035,7 @@ dependencies = [
  "dayana-win32",
  "rusqlite",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
@@ -1069,6 +1070,7 @@ name = "dayana-voice"
 version = "0.1.0"
 dependencies = [
  "dayana-common",
+ "dayana-win32",
  "hound",
  "ort",
  "rustix 1.1.6",
@@ -1091,6 +1093,8 @@ version = "0.1.0"
 dependencies = [
  "tempfile",
  "tokio",
+ "windows",
+ "windows-future",
  "windows-sys 0.61.2",
 ]
 

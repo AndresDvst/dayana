@@ -217,19 +217,55 @@ function Assert-NotElevated {
 }
 
 function Assert-UacEnabled {
-    $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-    $item = Get-ItemProperty -LiteralPath $policy -ErrorAction SilentlyContinue
+    # Con .NET, y no con Get-ItemProperty -ErrorAction SilentlyContinue: eso convertía un acceso denegado en «no existe».
+    $lua = $null
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System')
+    if ($null -ne $key) { try { $lua = $key.GetValue('EnableLUA') } finally { $key.Close() } }
     # Si el valor no existe, Windows trata el UAC como activo.
-    if (($null -ne $item) -and ($null -ne $item.PSObject.Properties['EnableLUA']) -and ($item.EnableLUA -eq 0)) {
+    if (($null -ne $lua) -and ($lua -eq 0)) {
         throw 'Dayana necesita el UAC activo: sin él no arranca con un token elevado y "sudo" se rechaza. Activa el control de cuentas de usuario y reinicia el equipo.'
     }
 }
 
+# Claves de HKCU ("HKCU:\subclave") siempre con .NET: en Windows PowerShell 5.1 Get-Acl -LiteralPath con el
+# proveedor HKCU: da una SDDL vacía o "la ruta no existe" (comprobado en el PC).
+function Get-HkcuSubKey {
+    param([string]$Path)
+    $prefix = 'HKCU:\'
+    if (-not $Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Solo se tocan claves de HKCU: $Path" }
+    return $Path.Substring($prefix.Length)
+}
+
+# Abre la clave con los derechos pedidos; $null si no existe (un acceso denegado lanza el error). Quien la abre la cierra.
+function Open-HkcuKey {
+    param([string]$Path, [string]$Rights = 'ReadKey', [string]$Check = 'ReadSubTree')
+    return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey((Get-HkcuSubKey $Path), [Microsoft.Win32.RegistryKeyPermissionCheck]$Check, [System.Security.AccessControl.RegistryRights]$Rights)
+}
+
+function Test-HkcuKey {
+    param([string]$Path)
+    $key = Open-HkcuKey $Path
+    if ($null -eq $key) { return $false }
+    $key.Close()
+    return $true
+}
+
+# $null si la clave o el valor no existen.
 function Get-RegistryValue {
     param([string]$Key, [string]$Name)
-    $item = Get-ItemProperty -LiteralPath $Key -ErrorAction SilentlyContinue
-    if (($null -ne $item) -and ($null -ne $item.PSObject.Properties[$Name])) { return $item.PSObject.Properties[$Name].Value }
-    return $null
+    $k = Open-HkcuKey $Key
+    if ($null -eq $k) { return $null }
+    try { return $k.GetValue($Name) } finally { $k.Close() }
+}
+
+# Escribe un valor de texto, o lo borra con -Remove (sin error si ya no estaba).
+function Set-HkcuValue {
+    param([string]$Path, [string]$Name, [string]$Value, [switch]$Remove)
+    $k = Open-HkcuKey $Path 'SetValue' 'ReadWriteSubTree'
+    if ($null -eq $k) { throw "No existe la clave $Path." }
+    try {
+        if ($Remove) { $k.DeleteValue($Name, $false) } else { $k.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String) }
+    } finally { $k.Close() }
 }
 
 function ConvertTo-Base64 {
@@ -317,9 +353,15 @@ function Initialize-DataFolder {
 }
 
 function Get-CurrentDacl {
-    param([string]$Path)
-    $acl = Get-Acl -LiteralPath $Path
-    return (Get-DaclParts $acl.GetSecurityDescriptorSddlForm($script:Access) $Path)
+    param([string]$Path, [switch]$Registry)
+    if ($Registry) {
+        $key = Open-HkcuKey $Path 'ReadPermissions'
+        if ($null -eq $key) { throw "No existe la clave $Path." }
+        try { $sddl = $key.GetAccessControl($script:Access).GetSecurityDescriptorSddlForm($script:Access) } finally { $key.Close() }
+    } else {
+        $sddl = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($script:Access)
+    }
+    return (Get-DaclParts $sddl $Path)
 }
 
 # Escribe solo la parte Access, con un objeto nuevo que no lleva dueño: Set-Acl escribiría también el
@@ -331,15 +373,12 @@ function Write-FolderDacl {
     [System.IO.Directory]::SetAccessControl($Path, $sec)
 }
 
-# Lo mismo para una clave de HKCU ("HKCU:\subclave"); solo pide READ_CONTROL y WRITE_DAC.
+# Lo mismo para una clave de HKCU; solo pide READ_CONTROL y WRITE_DAC.
 function Write-RegistryDacl {
     param([string]$Path, [string]$Sddl)
-    $prefix = 'HKCU:\'
-    if (-not $Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Solo se cambian permisos de claves de HKCU: $Path" }
     $sec = [System.Security.AccessControl.RegistrySecurity]::new()
     $sec.SetSecurityDescriptorSddlForm($Sddl, $script:Access)
-    $rights = [System.Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions'
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Path.Substring($prefix.Length), [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+    $key = Open-HkcuKey $Path 'ReadPermissions, ChangePermissions' 'ReadWriteSubTree'
     if ($null -eq $key) { throw "No se pudo abrir la clave $Path para cambiar sus permisos." }
     try { $key.SetAccessControl($sec) } finally { $key.Close() }
 }
@@ -367,7 +406,7 @@ function Set-PrivateDirAcl {
 function Add-AclEntries {
     param([string]$Path, [string[]]$Aces, [switch]$Registry)
     $want = @(ConvertTo-CanonicalAces -Aces $Aces -Registry:$Registry)
-    $now = Get-CurrentDacl $Path
+    $now = Get-CurrentDacl $Path -Registry:$Registry
     $explicit = @($now.Aces | Where-Object { (($_.Trim('()')) -split ';')[1] -notmatch 'ID' })
     $missing = @($want | Where-Object { $explicit -notcontains $_ })
     if ($missing.Count -eq 0) {
@@ -377,7 +416,7 @@ function Add-AclEntries {
     if (-not $script:Cmdlet.ShouldProcess($Path, "Añadir ACE del marcador: $($missing -join '')")) { return }
     $sddl = 'D:' + $now.Flags + ($missing -join '') + ($now.Aces -join '')
     if ($Registry) { Write-RegistryDacl $Path $sddl } else { Write-FolderDacl $Path $sddl }
-    $after = Get-CurrentDacl $Path
+    $after = Get-CurrentDacl $Path -Registry:$Registry
     $explicitAfter = @($after.Aces | Where-Object { (($_.Trim('()')) -split ';')[1] -notmatch 'ID' })
     foreach ($ace in $want) {
         if ($explicitAfter -notcontains $ace) {
@@ -497,11 +536,11 @@ function Install-Dayana {
 
     Write-Host 'Registro:'
     $keyAces = @(('(D;CI;0x000D0006;;;{0})' -f $sids.Marker), '(A;CI;RC;;;OW)')
-    if (-not (Test-Path -LiteralPath $RunKey) -and $script:Cmdlet.ShouldProcess($RunKey, 'Crear la clave')) {
-        New-Item -Path $RunKey | Out-Null
+    if (-not (Test-HkcuKey $RunKey) -and $script:Cmdlet.ShouldProcess($RunKey, 'Crear la clave')) {
+        [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey((Get-HkcuSubKey $RunKey)).Close()
     }
     foreach ($key in $EnvironmentKey, $RunKey) {
-        if (Test-Path -LiteralPath $key) { Add-AclEntries -Path $key -Aces $keyAces -Registry }
+        if (Test-HkcuKey $key) { Add-AclEntries -Path $key -Aces $keyAces -Registry }
     }
 
     Write-Host 'Program Files (pide permiso de administrador):'
@@ -511,7 +550,7 @@ function Install-Dayana {
         if ((Get-RegistryValue $RunKey 'Dayana') -ceq $command) {
             Write-Host '  La clave Run ya está.'
         } elseif ($script:Cmdlet.ShouldProcess("$RunKey\Dayana", "Escribir $command")) {
-            Set-ItemProperty -LiteralPath $RunKey -Name 'Dayana' -Value $command -Type String
+            Set-HkcuValue $RunKey 'Dayana' $command
             Write-Host '  Clave Run escrita.'
         }
     }
@@ -528,7 +567,7 @@ function Uninstall-Dayana {
     if ($removed -or $WhatIfPreference) {
         if ($null -ne (Get-RegistryValue $RunKey 'Dayana')) {
             if ($script:Cmdlet.ShouldProcess("$RunKey\Dayana", 'Quitar el valor')) {
-                Remove-ItemProperty -LiteralPath $RunKey -Name 'Dayana'
+                Set-HkcuValue $RunKey 'Dayana' -Remove
                 Write-Host '  Clave Run quitada.'
             }
         }

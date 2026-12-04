@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 use crate::mfcc::{HOP, Mfcc, MfccVec, N_MFCC, WINDOW, mfcc_all};
-use crate::vad::read_owned;
+use crate::vad::{current_owner, read_owned};
 
 /// Frecuencia de muestreo de la tubería de voz, en Hz (audio mono f32).
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -157,10 +157,9 @@ impl DtwDetector {
             )));
         }
         files.sort();
-        let owner = rustix::process::getuid().as_raw();
         let refs = files
             .iter()
-            .map(|p| load_reference(p, owner))
+            .map(|p| load_reference(p))
             .collect::<Result<Vec<_>, _>>()?;
         Self::new(refs, threshold)
     }
@@ -253,7 +252,9 @@ pub fn check_spec(spec: hound::WavSpec, duration: u32) -> Result<(), String> {
 }
 
 /// Lee, valida y recorta una referencia; da sus MFCC.
-fn load_reference(path: &Path, owner: u32) -> Result<Vec<MfccVec>, WakeError> {
+fn load_reference(path: &Path) -> Result<Vec<MfccVec>, WakeError> {
+    // Por archivo: en Windows el dueño es un SID (`String`), que no es `Copy`.
+    let owner = current_owner().map_err(WakeError::Reference)?;
     let bytes = read_owned(path, owner, MAX_REF_BYTES).map_err(WakeError::Reference)?;
     let name = path
         .file_name()
@@ -570,6 +571,7 @@ mod tests {
     use std::f64::consts::PI;
     use std::fs;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
@@ -765,7 +767,11 @@ mod tests {
         fn file(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
             let p = self.0.join(name);
             fs::write(&p, content).unwrap();
+            // En Windows no hay modo (los permisos son ACL, W-04c).
+            #[cfg(unix)]
             fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            #[cfg(not(unix))]
+            let _ = mode;
             p
         }
     }
@@ -917,6 +923,7 @@ mod tests {
         assert_load_err(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_falla_con_un_enlace_simbolico() {
         let d = TempDir::new("enlace");
@@ -926,6 +933,7 @@ mod tests {
         assert_load_err(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_falla_con_modo_0664() {
         let d = TempDir::new("modo");
@@ -933,11 +941,22 @@ mod tests {
         assert_load_err(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_referencia_invalida_impide_cargar_aunque_haya_otras_buenas() {
         let d = TempDir::new("mezcla");
         d.file("buena.wav", &good_wav(), 0o600);
         d.file("mala.wav", &good_wav(), 0o664);
+        assert_load_err(&d);
+    }
+
+    // En Windows no hay modo 0664: la referencia mala es un `.wav` corrupto.
+    #[cfg(windows)]
+    #[test]
+    fn una_referencia_invalida_impide_cargar_aunque_haya_otras_buenas_en_windows() {
+        let d = TempDir::new("mezcla-w");
+        d.file("buena.wav", &good_wav(), 0);
+        d.file("mala.wav", b"esto no es un wav", 0);
         assert_load_err(&d);
     }
 

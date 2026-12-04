@@ -13,6 +13,8 @@ pub mod google;
 pub mod logging;
 #[cfg(target_os = "linux")]
 pub mod meet;
+#[cfg(any(windows, test))]
+pub mod pipe_server;
 pub mod platform;
 pub mod policy;
 pub mod providers;
