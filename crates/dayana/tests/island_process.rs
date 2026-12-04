@@ -1,5 +1,6 @@
 #![cfg(windows)]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![allow(clippy::disallowed_methods)] // `tasklist` solo mira el PID: lectura, sin reaper ni efectos
 
 //! W-10a, tanda B1 (#43, RF-06.2, RF-05, ADR-65): la isla REAL de Windows, lanzada con `IslandSpawner`.
 //! Es el camino de producción que la G2 de la tanda A dejó sin probar; solo se ejecuta en el PC, con

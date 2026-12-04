@@ -929,6 +929,7 @@ pub fn save_config(
         apps_off: None,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
 }
@@ -948,6 +949,8 @@ pub struct ConfigDraft<'a> {
     /// Sin la clave, el acento es el de la plataforma ([`Accent::platform_default`]), y ese no se
     /// escribe.
     pub accent: Option<Accent>,
+    /// `[ram] total_mb` (dato informativo, W-13b): `None` conserva el del archivo; `Some(n)` lo escribe.
+    pub ram_total_mb: Option<u64>,
 }
 
 impl ConfigDraft<'_> {
@@ -1044,9 +1047,9 @@ impl ConfigDraft<'_> {
             (None, None, rescued) => rescued.as_ref().map_or_else(Default::default, |u| u.accent),
         };
         let mut text = render_full(providers, voice, &alerts, apps_off)?;
-        // `[ram]` se conserva como `[alerts]` (sin campo en el borrador) y solo se escribe si difiere
-        // de lo de por defecto.
-        let ram = match &previous_ok {
+        // `[ram]` se conserva como `[alerts]` salvo `total_mb`, que el borrador puede fijar; solo se
+        // escribe si difiere de lo de por defecto.
+        let mut ram = match &previous_ok {
             Some(config) => config.ram().clone(),
             None => kept_section(
                 exists,
@@ -1056,6 +1059,9 @@ impl ConfigDraft<'_> {
                 "se guarda con los valores de [ram] por defecto",
             ),
         };
+        if self.ram_total_mb.is_some() {
+            ram.total_mb = self.ram_total_mb;
+        }
         let mut ram_keys = String::new();
         if let Some(total) = ram.total_mb {
             ram_keys.push_str(&format!("total_mb = {total}\n"));
@@ -1205,7 +1211,9 @@ fn previous_config(path: &Path) -> Result<Previous, SaveConfigError> {
     }
 }
 
-fn check_vertex_chars(
+/// La regla de `project` y `location` de Vertex (van en la URL): minúsculas, cifras y `signs`, sin
+/// empezar por un signo. La comparte `dayana --init-config`.
+pub fn check_vertex_chars(
     index: usize,
     field: &'static str,
     value: &str,

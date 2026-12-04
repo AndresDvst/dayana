@@ -4,7 +4,7 @@ Dayana ejecuta comandos en el PC del usuario, así que los fallos de seguridad i
 
 ## Cómo avisar
 
-**En privado.** Usa «Report a vulnerability» en la pestaña Security del repositorio de GitHub. **Nunca** abras un issue público para un fallo de seguridad.
+**En privado.** Usa «Report a vulnerability» en la pestaña Security del repositorio de GitHub. Si no puedes, escribe a andresjcampos20@gmail.com (correo de contacto provisional). **Nunca** abras un issue público para un fallo de seguridad.
 
 Incluye:
 - qué falla y qué impacto tiene;
@@ -24,4 +24,4 @@ Es un proyecto de una persona: no se prometen plazos de respuesta. Se atiende lo
 
 ---
 
-**English:** report security flaws privately with GitHub's "Report a vulnerability" (Security tab), never in a public issue. Include impact, steps to reproduce, version or commit, OS and desktop, and logs without secrets. Of special interest: command execution, approvals (RF-05), secrets, D-Bus / IPC and the installer. This is a one-person project, so no response times are promised.
+**English:** report security flaws privately with GitHub's "Report a vulnerability" (Security tab), never in a public issue. If you cannot, email andresjcampos20@gmail.com (provisional contact address). Include impact, steps to reproduce, version or commit, OS and desktop, and logs without secrets. Of special interest: command execution, approvals (RF-05), secrets, D-Bus / IPC and the installer. This is a one-person project, so no response times are promised.

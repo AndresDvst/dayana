@@ -33,7 +33,7 @@ Las órdenes con `--send` son frases que escribes a Dayana. Las frases marcadas 
 Si no lo tienes, clona el repositorio. Necesitas acceso a tu cuenta de GitHub:
 
 ```
-git clone https://github.com/AndresDvst/Dayana-Agent.git "Proyecto Dayana"
+git clone https://github.com/AndresDvst/dayana.git "Proyecto Dayana"
 cd "Proyecto Dayana"
 ```
 

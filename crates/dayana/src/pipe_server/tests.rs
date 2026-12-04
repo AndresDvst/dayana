@@ -83,8 +83,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable, Transport, digest_matches,
-    handle_connection,
+    BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable,
+    Transport, WRITE_LIMIT, digest_matches, handle_connection, next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceState, combined};
@@ -1281,4 +1281,162 @@ fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
         .with_ansi(false)
         .finish();
     (log, tracing::subscriber::set_default(sub))
+}
+
+// -- #84: plazo de escritura --
+
+/// Un cliente que manda su `Hello` y después no lee: cada escritura del servidor tarda `write_delay`
+/// (`None`: no termina nunca). `writes_done` cuenta las que sí terminaron.
+struct SlowReader {
+    hello: Option<Vec<u8>>,
+    write_delay: Option<Duration>,
+    writes_done: Arc<AtomicUsize>,
+}
+
+impl Transport for SlowReader {
+    async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        match self.hello.take() {
+            Some(line) => Ok(Some(line)),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn write_line(&mut self, _line: &[u8]) -> io::Result<()> {
+        match self.write_delay {
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => std::future::pending().await,
+        }
+        self.writes_done.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Atiende una conexión de la ventana (no cierra por inactividad) con `conn`, con `limit` de tope.
+async fn serve_window(
+    env: &Env,
+    conn: &mut SlowReader,
+    limit: Duration,
+) -> Result<Closed, tokio::time::error::Elapsed> {
+    let open = || Ok(());
+    let ctx = Ctx {
+        nonces: &env.nonces,
+        approvals: &env.approvals,
+        requests: &env.tx,
+        shutdown: &env.shutdown,
+        slot: &env.slot,
+        state: &env.state_rx,
+        accent: ACCENT,
+        open_window: &open,
+    };
+    tokio::time::timeout(limit, handle_connection(conn, client(), &ctx)).await
+}
+
+fn slow_reader(env: &Env, write_delay: Option<Duration>) -> (SlowReader, Arc<AtomicUsize>) {
+    let mut hello = encode_line(&hello(env.issue(NonceRole::Window))).expect("codificar");
+    hello.pop();
+    let writes_done = Arc::new(AtomicUsize::new(0));
+    let conn = SlowReader {
+        hello: Some(hello),
+        write_delay,
+        writes_done: Arc::clone(&writes_done),
+    };
+    (conn, writes_done)
+}
+
+#[test]
+fn the_write_limit_is_ten_seconds() {
+    assert_eq!(WRITE_LIMIT, Duration::from_secs(10));
+}
+
+/// Un cliente que deja de leer no retiene su instancia para siempre: pasado `WRITE_LIMIT` se cierra.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_never_finishes_closes_the_connection_at_the_write_limit() {
+    let env = Env::new();
+    let (mut conn, writes_done) = slow_reader(&env, None);
+    let started = tokio::time::Instant::now();
+    let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
+    assert_eq!(
+        closed.ok(),
+        Some(Closed::Eof),
+        "la conexión seguía colgada de una escritura"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= WRITE_LIMIT && elapsed < WRITE_LIMIT + Duration::from_secs(1),
+        "cerró a los {elapsed:?}"
+    );
+    assert_eq!(writes_done.load(Ordering::SeqCst), 0);
+}
+
+/// Lo mismo con una escritura que sí acabaría, pero tarda más que el plazo.
+#[tokio::test(start_paused = true)]
+async fn a_write_slower_than_the_limit_closes_the_connection() {
+    let env = Env::new();
+    let (mut conn, writes_done) = slow_reader(&env, Some(WRITE_LIMIT + Duration::from_secs(2)));
+    let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(60)).await;
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    assert_eq!(writes_done.load(Ordering::SeqCst), 0, "se canceló a medias");
+}
+
+/// Un cliente lento pero dentro del plazo no se corta: la conexión sigue abierta (la ventana no cierra
+/// por inactividad) y su escritura terminó.
+#[tokio::test(start_paused = true)]
+async fn a_slow_write_within_the_limit_does_not_close_the_connection() {
+    let env = Env::new();
+    let (mut conn, writes_done) = slow_reader(&env, Some(WRITE_LIMIT - Duration::from_secs(1)));
+    let closed = serve_window(&env, &mut conn, Duration::from_secs(120)).await;
+    assert!(
+        closed.is_err(),
+        "se cerró una conexión que iba al día: {closed:?}"
+    );
+    // W-10a: la ventana recibe la Approval y, tras ella, el estado y el acento (ADR-64).
+    assert_eq!(writes_done.load(Ordering::SeqCst), 3);
+}
+
+/// El cierre por plazo deja UN `warn!` y nada del contenido (RF-08.3): sin el nonce ni el texto.
+#[tokio::test(start_paused = true)]
+async fn the_write_timeout_is_logged_as_a_warning_without_client_data() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let (mut conn, _) = slow_reader(&env, None);
+    let nonce_hex: String = nth_nonce(1).iter().map(|b| format!("{b:02x}")).collect();
+    let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    let text = log.text();
+    assert_eq!(text.matches("WARN").count(), 1, "el registro: {text}");
+    assert!(
+        !text.contains(&nonce_hex),
+        "el registro lleva el nonce: {text}"
+    );
+}
+
+// -- #84: pausa creciente de `connect` --
+
+#[test]
+fn the_backoff_starts_at_100_ms_doubles_and_stays_at_5_s() {
+    assert_eq!(BACKOFF_MIN, Duration::from_millis(100));
+    assert_eq!(BACKOFF_MAX, Duration::from_secs(5));
+    // Sin fallos previos (o tras un éxito, que vuelve a ZERO) la primera pausa es la mínima.
+    let mut pause = next_backoff(Duration::ZERO);
+    let mut seen = vec![pause];
+    for _ in 0..8 {
+        pause = next_backoff(pause);
+        seen.push(pause);
+    }
+    let ms: Vec<u128> = seen.iter().map(Duration::as_millis).collect();
+    assert_eq!(ms, [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000]);
+}
+
+#[test]
+fn the_backoff_never_exceeds_the_cap_even_from_a_huge_value() {
+    assert_eq!(next_backoff(BACKOFF_MAX), BACKOFF_MAX);
+    assert_eq!(next_backoff(Duration::from_secs(3600)), BACKOFF_MAX);
+    assert_eq!(next_backoff(Duration::MAX), BACKOFF_MAX);
+}
+
+#[test]
+fn only_the_first_failure_and_one_in_ten_are_logged() {
+    assert!(should_log_failure(1), "el primer fallo siempre se registra");
+    let logged: Vec<u32> = (1..=40).filter(|n| should_log_failure(*n)).collect();
+    assert_eq!(logged, [1, 10, 20, 30, 40]);
 }

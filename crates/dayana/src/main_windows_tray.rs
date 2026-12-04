@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dayana::alerts::AlertStore;
 use dayana::island::IslandCommand;
@@ -17,6 +18,10 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 /// ¿Los avisos están en silencio? Lo cambia la bandeja y lo lee la tarea de los *toasts*.
 pub(crate) type Muted = Arc<watch::Sender<bool>>;
+
+/// Plazo de cada aviso (`session_locked` + `show_toast`). Si WinRT se cuelga, la cola no puede
+/// quedarse parada para siempre: pasado el plazo se sigue con el siguiente.
+const TOAST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Id del recurso de icono que incrusta `build.rs`.
 const ICON_RESOURCE: u16 = 1;
@@ -149,21 +154,25 @@ pub(crate) async fn run_toasts(alerts: Arc<AlertStore>, muted: Muted, shutdown: 
         };
         for text in fresh {
             // `show_toast` espera a WinRT: fuera del hilo del runtime, que es de un solo hilo.
-            let shown = tokio::task::spawn_blocking(move || {
-                let locked = session_locked().unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "no se pudo saber si la sesión está bloqueada");
-                    true
-                });
+            // shortcut: al vencer el plazo el hilo bloqueado no se puede matar y queda ocupado hasta que
+            // WinRT vuelva; se revisa si se observa que se acumulan.
+            let task = tokio::task::spawn_blocking(move || {
+                // Si no se puede saber, `toast_text` lo trata como bloqueada (falla cerrado).
+                let locked = session_locked()
+                    .inspect_err(|e| {
+                        tracing::warn!(error = %e, "no se pudo saber si la sesión está bloqueada");
+                    })
+                    .ok();
                 show_toast(
                     tray::AUMID,
                     &tray::toast_xml(&tray::toast_text(locked, &text)),
                 )
-            })
-            .await;
-            match shown {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!(error = %e, "no se pudo mostrar el aviso"),
-                Err(e) => tracing::warn!(error = %e, "la tarea del aviso falló"),
+            });
+            match tokio::time::timeout(TOAST_TIMEOUT, task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => tracing::warn!(error = %e, "no se pudo mostrar el aviso"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "la tarea del aviso falló"),
+                Err(_) => tracing::warn!("el aviso no terminó a tiempo; se sigue con el siguiente"),
             }
         }
         tokio::select! {

@@ -1,0 +1,730 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+// En pruebas, un fallo de preparación debe abortar con mensaje.
+
+//! W-13b-1 (RED): la lógica de `--set-key` y `--init-config`, sin binario y sin carpetas reales
+//! (cada prueba usa su `tempfile`). Valen en Linux y en Windows (Wine).
+//!
+//! El contrato de los códigos: 2 uso/administrador/E/S, 3 `config.toml` ya existe, 4 entrada no
+//! válida. Ningún mensaje de error lleva un valor de la entrada.
+
+use std::ffi::OsString;
+use std::io::{self, Read};
+use std::path::Path;
+
+use dayana_common::config::{Config, ProviderKind, SttChoice};
+use dayana_common::paths::Paths;
+use dayana_common::secrets::Secrets;
+
+use super::*;
+
+const KEY: &str = "fake-key-0123456789";
+
+/// Un stdin que no debe leerse: pánico si alguien lo intenta.
+struct NeverRead;
+impl Read for NeverRead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("no debía leerse stdin");
+    }
+}
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+/// Rutas dentro de `dir`, con sus carpetas ya creadas (las crea el instalador, no estas órdenes).
+fn paths_in(dir: &Path) -> Paths {
+    #[cfg(unix)]
+    let paths = Paths::resolve(dir, None, None);
+    #[cfg(windows)]
+    let paths = Paths::resolve_windows(dir, &dir.join("roaming"), &dir.join("local"));
+    std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+    std::fs::create_dir_all(&paths.data_dir).expect("data_dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [&paths.config_dir, &paths.data_dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+    }
+    paths
+}
+
+fn code(e: &SetupError) -> u8 {
+    e.exit_code()
+}
+
+/// Cada archivo bajo `dir`, recursivo.
+fn files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read_dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- códigos y argumentos
+
+#[test]
+fn exit_codes_follow_the_contract() {
+    assert_eq!(EXIT_USAGE, crate::daemon::START_FAILED);
+    assert_eq!(code(&SetupError::Usage(UsageError)), 2);
+    assert_eq!(code(&SetupError::Elevated), 2);
+    assert_eq!(code(&SetupError::Io("x".into())), 2);
+    assert_eq!(code(&SetupError::ConfigExists), 3);
+    assert_eq!(code(&SetupError::Input(InputError::Empty)), 4);
+    assert_eq!(
+        code(&SetupError::Input(InputError::Line {
+            line: 1,
+            field: None
+        })),
+        4
+    );
+}
+
+#[test]
+fn set_key_accepts_each_of_the_seven_snake_case_names() {
+    for kind in ProviderKind::ALL {
+        let got = parse_args(&os(&["--set-key", kind.name()]));
+        assert_eq!(got, Some(Ok(SetupCommand::SetKey(kind))), "{}", kind.name());
+    }
+}
+
+#[test]
+fn init_config_takes_no_arguments() {
+    assert_eq!(
+        parse_args(&os(&["--init-config"])),
+        Some(Ok(SetupCommand::InitConfig))
+    );
+}
+
+#[test]
+fn any_other_shape_is_a_usage_error() {
+    for args in [
+        &["--set-key"][..],
+        &["--set-key", "vertex", "extra"],
+        &["--set-key", KEY],
+        &["--set-key", "VERTEX"],
+        &["--set-key", "ai-studio"],
+        &["--set-key", ""],
+        &["--init-config", "extra"],
+        &["--init-config", "--set-key", "vertex"],
+    ] {
+        assert_eq!(parse_args(&os(args)), Some(Err(UsageError)), "{args:?}");
+    }
+}
+
+#[test]
+fn other_commands_fall_through_to_the_daemon() {
+    for args in [&[][..], &["--text"], &["--detect"], &["--muted"], &["x"]] {
+        assert_eq!(parse_args(&os(args)), None, "{args:?}");
+    }
+}
+
+// ---------------------------------------------------------------- lectura de stdin
+
+#[test]
+fn read_limited_accepts_exactly_the_limit_and_rejects_one_more() {
+    let ok = vec![b'a'; MAX_INPUT_BYTES];
+    assert_eq!(read_limited(&ok[..]).expect("en el límite"), ok);
+    let big = vec![b'a'; MAX_INPUT_BYTES + 1];
+    let e = read_limited(&big[..]).expect_err("uno más");
+    assert!(matches!(e, SetupError::Input(InputError::TooLarge)), "{e}");
+    assert_eq!(code(&e), 4);
+    assert!(read_limited(&b""[..]).expect("vacío").is_empty());
+}
+
+// ---------------------------------------------------------------- parse_key
+
+#[test]
+fn parse_key_strips_exactly_one_trailing_newline() {
+    for input in [KEY, "fake-key-0123456789\n", "fake-key-0123456789\r\n"] {
+        assert_eq!(parse_key(input.as_bytes()).as_deref(), Ok(KEY), "{input:?}");
+    }
+}
+
+#[test]
+fn parse_key_rejects_empty_input() {
+    for input in ["", "\n", "\r\n"] {
+        assert_eq!(
+            parse_key(input.as_bytes()),
+            Err(InputError::Empty),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_key_rejects_a_second_line() {
+    for input in [
+        "fake-key-0123456789\n\n",
+        "fake-key-0123456789\r\n\r\n",
+        "fake-key-0123456789\nsegunda\n",
+        "primera\nfake-key-0123456789",
+    ] {
+        assert_eq!(
+            parse_key(input.as_bytes()),
+            Err(InputError::ExtraLine),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_key_rejects_characters_the_secrets_file_cannot_hold() {
+    for input in [
+        "bad key 123",
+        "bad\"key",
+        "bad'key",
+        "clave-ñ-123",
+        "bad\rkey",
+        "bad\tkey",
+    ] {
+        let e = parse_key(input.as_bytes()).expect_err(input);
+        assert_eq!(e, InputError::InvalidKey, "{input:?}");
+        // El mensaje no repite lo que se pegó.
+        assert!(!e.to_string().contains("bad"), "{e}");
+    }
+    assert_eq!(parse_key(&[0xff, 0xfe, b'a']), Err(InputError::NotUtf8));
+}
+
+// ---------------------------------------------------------------- parse_init
+
+const GOOD: &str = "provider=vertex deepseek-ai/deepseek-v4.1-flash-maas\n\
+provider=nvidia nvidia/nemotron-3.5-lightning-30b-a3b\n\
+provider=ai_studio gemini-3.6-flash\n\
+vertex_project=mi-proyecto\n\
+vertex_location=global\n\
+stt=local\n\
+ram_total_mb=16000\n";
+
+/// `GOOD` con los saltos que se pidan.
+fn good_without(prefix: &str) -> String {
+    GOOD.lines()
+        .filter(|l| !l.starts_with(prefix))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+fn init_err(text: &str) -> InputError {
+    parse_init(text.as_bytes()).expect_err(text)
+}
+
+#[test]
+fn parse_init_reads_the_full_example_in_priority_order() {
+    let got = parse_init(GOOD.as_bytes()).expect("válido");
+    let kinds: Vec<_> = got.providers.iter().map(|p| p.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ProviderKind::Vertex,
+            ProviderKind::Nvidia,
+            ProviderKind::AiStudio
+        ]
+    );
+    let models: Vec<_> = got.providers.iter().map(|p| p.model.as_str()).collect();
+    assert_eq!(
+        models,
+        [
+            "deepseek-ai/deepseek-v4.1-flash-maas",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "gemini-3.6-flash"
+        ]
+    );
+    assert_eq!(got.providers[0].project.as_deref(), Some("mi-proyecto"));
+    assert_eq!(got.providers[0].location.as_deref(), Some("global"));
+    assert_eq!(got.providers[1].project, None);
+    assert_eq!(got.providers[2].location, None);
+    assert_eq!(got.stt, SttChoice::Local);
+    assert_eq!(got.ram_total_mb, Some(16000));
+}
+
+#[test]
+fn parse_init_accepts_crlf_and_blank_lines() {
+    let crlf = GOOD.replace('\n', "\r\n");
+    assert_eq!(
+        parse_init(crlf.as_bytes()).expect("CRLF"),
+        parse_init(GOOD.as_bytes()).expect("LF")
+    );
+    let blanks = format!("\n{}\n\n", GOOD.replace('\n', "\n\n"));
+    assert_eq!(
+        parse_init(blanks.as_bytes()).expect("líneas vacías"),
+        parse_init(GOOD.as_bytes()).expect("LF")
+    );
+}
+
+#[test]
+fn parse_init_without_ram_has_none_and_every_stt_name_works() {
+    let text = good_without("ram_total_mb");
+    assert_eq!(
+        parse_init(text.as_bytes()).expect("sin ram").ram_total_mb,
+        None
+    );
+    for (name, stt) in [
+        ("local", SttChoice::Local),
+        ("groq", SttChoice::Groq),
+        ("nvidia", SttChoice::Nvidia),
+        ("openrouter", SttChoice::OpenRouter),
+    ] {
+        let text = GOOD.replace("stt=local", &format!("stt={name}"));
+        assert_eq!(parse_init(text.as_bytes()).expect(name).stt, stt, "{name}");
+    }
+}
+
+#[test]
+fn parse_init_without_vertex_needs_no_project_and_forbids_it() {
+    let no_vertex =
+        "provider=nvidia nvidia/m\nprovider=groq llama-3.3\nprovider=openai gpt-5\nstt=groq\n";
+    let got = parse_init(no_vertex.as_bytes()).expect("sin Vertex");
+    assert!(
+        got.providers
+            .iter()
+            .all(|p| p.project.is_none() && p.location.is_none())
+    );
+    for extra in ["vertex_project=mi-proyecto\n", "vertex_location=global\n"] {
+        assert!(matches!(
+            init_err(&format!("{no_vertex}{extra}")),
+            InputError::Line { .. }
+        ));
+    }
+}
+
+#[test]
+fn parse_init_with_vertex_requires_both_project_and_location() {
+    for missing in ["vertex_project", "vertex_location"] {
+        let e = init_err(&good_without(missing));
+        assert!(matches!(e, InputError::Line { .. }), "{missing}: {e}");
+    }
+}
+
+#[test]
+fn parse_init_checks_project_and_location_characters() {
+    // La misma regla que `Config::parse` (van en la URL de Vertex).
+    for (project, location) in [("my.co:proj-1", "us-central1"), ("a", "global")] {
+        let text = GOOD
+            .replace("mi-proyecto", project)
+            .replace("=global", &format!("={location}"));
+        parse_init(text.as_bytes()).expect(project);
+    }
+    for bad in [
+        "Mi-Proyecto",
+        "mi/proyecto",
+        "-mi",
+        ".mi",
+        "mi proyecto",
+        "mi\"p",
+        "",
+    ] {
+        let text = GOOD.replace("mi-proyecto", bad);
+        assert!(
+            matches!(init_err(&text), InputError::Line { .. }),
+            "project {bad:?}"
+        );
+    }
+    for bad in ["Global", "us_central1", "us.central", "-us", "us/x", ""] {
+        let text = GOOD.replace("=global", &format!("={bad}"));
+        assert!(
+            matches!(init_err(&text), InputError::Line { .. }),
+            "location {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_init_needs_exactly_three_distinct_known_providers() {
+    let two = "provider=nvidia a\nprovider=groq b\nstt=groq\n";
+    let four =
+        "provider=nvidia a\nprovider=groq b\nprovider=openai c\nprovider=anthropic d\nstt=groq\n";
+    let repeated = "provider=nvidia a\nprovider=nvidia b\nprovider=groq c\nstt=groq\n";
+    let unknown = "provider=nvidia a\nprovider=gemini b\nprovider=groq c\nstt=groq\n";
+    let no_model = "provider=nvidia\nprovider=groq b\nprovider=openai c\nstt=groq\n";
+    let two_words = "provider=nvidia a b\nprovider=groq b\nprovider=openai c\nstt=groq\n";
+    for text in [
+        "",
+        "\n",
+        "stt=groq\n",
+        two,
+        four,
+        repeated,
+        unknown,
+        no_model,
+        two_words,
+    ] {
+        let e = parse_init(text.as_bytes());
+        assert!(e.is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn parse_init_model_charset_and_length() {
+    let with = |model: &str| {
+        format!("provider=nvidia {model}\nprovider=groq b\nprovider=openai c\nstt=groq\n")
+    };
+    for ok in ["a", "A.b_c-d:e/f@1", &"m".repeat(200)] {
+        parse_init(with(ok).as_bytes()).expect(ok);
+    }
+    for bad in [
+        "m\"x",
+        "m'x",
+        "m]x",
+        "m[x",
+        "m\rx",
+        "m\tx",
+        "m$x",
+        "m`x",
+        "m\\x",
+        "mñx",
+        &"m".repeat(201),
+    ] {
+        assert!(
+            matches!(init_err(&with(bad)), InputError::Line { line: 1, .. }),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_init_rejects_bad_stt_and_bad_ram() {
+    for bad in ["whisper", "Local", "", "local local"] {
+        let e = init_err(&GOOD.replace("stt=local", &format!("stt={bad}")));
+        assert!(
+            matches!(
+                e,
+                InputError::Line {
+                    line: 6,
+                    field: Some("stt")
+                }
+            ),
+            "{bad:?}: {e:?}"
+        );
+    }
+    for bad in [
+        "0",
+        "-1",
+        "abc",
+        "1.5",
+        "",
+        "16 000",
+        "99999999999999999999999",
+    ] {
+        let e = init_err(&GOOD.replace("=16000", &format!("={bad}")));
+        assert!(
+            matches!(
+                e,
+                InputError::Line {
+                    line: 7,
+                    field: Some("ram_total_mb")
+                }
+            ),
+            "{bad:?}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_init_rejects_repeated_keys_except_provider() {
+    for key in [
+        "stt=groq",
+        "ram_total_mb=8000",
+        "vertex_project=otro",
+        "vertex_location=us-east1",
+    ] {
+        let e = init_err(&format!("{GOOD}{key}\n"));
+        assert!(
+            matches!(e, InputError::Line { line: 8, .. }),
+            "{key}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_init_rejects_unknown_keys_and_lines_without_equals_without_echoing_them() {
+    for text in [
+        format!("{GOOD}key={KEY}\n"),
+        format!("{GOOD}api_key={KEY}\n"),
+        format!("{GOOD}{KEY}\n"),
+        format!("{GOOD}{KEY}=\n"),
+        format!("{GOOD}=valor\n"),
+        format!("{GOOD}Stt=local\n"),
+    ] {
+        let e = init_err(&text);
+        assert!(matches!(e, InputError::Line { line: 8, .. }), "{e:?}");
+        let msg = e.to_string();
+        assert!(msg.contains("línea 8"), "{msg}");
+        assert!(!msg.contains(KEY) && !msg.contains("valor"), "{msg}");
+    }
+}
+
+#[test]
+fn parse_init_messages_name_the_line_and_the_key_but_never_the_value() {
+    let e = init_err(&GOOD.replace("stt=local", "stt=sk-secreto-0123"));
+    let msg = e.to_string();
+    assert!(msg.contains("línea 6") && msg.contains("stt"), "{msg}");
+    assert!(!msg.contains("sk-secreto"), "{msg}");
+    let e = init_err(&GOOD.replace("gemini-3.6-flash", "sk-secreto\"0123"));
+    let msg = e.to_string();
+    assert!(msg.contains("línea 3"), "{msg}");
+    assert!(!msg.contains("sk-secreto"), "{msg}");
+}
+
+#[test]
+fn parse_init_rejects_non_utf8() {
+    assert_eq!(parse_init(&[0xff, 0xfe, b'\n']), Err(InputError::NotUtf8));
+}
+
+// ---------------------------------------------------------------- set_key
+
+fn key_stdin(text: &str) -> &[u8] {
+    text.as_bytes()
+}
+
+#[test]
+fn set_key_saves_the_key_and_keeps_the_others() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    set_key(
+        &paths,
+        ProviderKind::Groq,
+        key_stdin("fake-groq-0123456789\n"),
+        false,
+    )
+    .expect("groq");
+    set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin("fake-key-0123456789\r\n"),
+        false,
+    )
+    .expect("vertex");
+    let secrets = Secrets::load(&paths.secrets_file).expect("cargar");
+    assert_eq!(
+        secrets.get(ProviderKind::Vertex).map(|k| k.expose()),
+        Some(KEY)
+    );
+    assert_eq!(
+        secrets.get(ProviderKind::Groq).map(|k| k.expose()),
+        Some("fake-groq-0123456789")
+    );
+    assert!(secrets.get(ProviderKind::Nvidia).is_none());
+}
+
+#[test]
+fn set_key_leaves_the_key_in_no_other_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin("fake-key-0123456789\n"),
+        false,
+    )
+    .expect("ok");
+    for file in files(dir.path()) {
+        let bytes = std::fs::read(&file).expect("leer");
+        let has_key = bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes());
+        // En Linux el único que la lleva en claro es `secrets.toml`; en Windows va cifrada con
+        // DPAPI y no debe verse en ningún archivo.
+        let allowed = cfg!(unix) && file == paths.secrets_file;
+        assert!(!has_key || allowed, "la clave está en {}", file.display());
+    }
+}
+
+#[test]
+fn set_key_with_bad_input_writes_nothing_and_exits_4() {
+    let too_big = "a".repeat(MAX_INPUT_BYTES);
+    for input in ["", "\n", "bad key\n", "una\ndos\n", &format!("{too_big}\n")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(dir.path());
+        let e = set_key(&paths, ProviderKind::Vertex, key_stdin(input), false)
+            .expect_err(&input[..input.len().min(10)]);
+        assert_eq!(code(&e), 4, "{e}");
+        assert!(!paths.secrets_file.exists());
+        assert!(!e.to_string().contains("bad key"));
+    }
+}
+
+#[test]
+fn set_key_when_elevated_refuses_without_reading_or_writing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let e = set_key(&paths, ProviderKind::Vertex, NeverRead, true).expect_err("elevado");
+    assert!(matches!(e, SetupError::Elevated), "{e}");
+    assert_eq!(code(&e), 2);
+    assert!(!paths.secrets_file.exists());
+}
+
+#[test]
+fn set_key_write_failure_exits_2_and_does_not_leak_the_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    // Una carpeta donde va el archivo de secretos: la carga o la escritura fallan.
+    std::fs::create_dir(&paths.secrets_file).expect("carpeta");
+    let e = set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin("fake-key-0123456789\n"),
+        false,
+    )
+    .expect_err("fallo de escritura");
+    assert_eq!(code(&e), 2, "{e}");
+    assert!(!e.to_string().contains(KEY), "{e}");
+    assert!(!format!("{e:?}").contains(KEY), "{e:?}");
+}
+
+// ---------------------------------------------------------------- init_config
+
+#[test]
+fn init_config_writes_a_config_that_parses_back_as_asked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    init_config(&paths, GOOD.as_bytes()).expect("ok");
+    let text = std::fs::read_to_string(&paths.config_file).expect("config.toml");
+    let config = Config::parse(&text).expect("válido");
+    let got: Vec<_> = config
+        .providers()
+        .iter()
+        .map(|p| {
+            (
+                p.kind,
+                p.model.as_str(),
+                p.project.as_deref(),
+                p.location.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                ProviderKind::Vertex,
+                "deepseek-ai/deepseek-v4.1-flash-maas",
+                Some("mi-proyecto"),
+                Some("global")
+            ),
+            (
+                ProviderKind::Nvidia,
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                None,
+                None
+            ),
+            (ProviderKind::AiStudio, "gemini-3.6-flash", None, None),
+        ]
+    );
+    assert_eq!(config.voice().stt, SttChoice::Local);
+    assert_eq!(config.ram().total_mb, Some(16000));
+    assert_eq!(config.ram().tope_mb, dayana_common::ram::DEFAULT_TOPE_MB);
+    // Solo lo pedido: nada de secciones ni umbrales explícitos. `[alerts]` no está en la lista porque
+    // `render_full` la escribe siempre, con sus valores por defecto (ADR-30).
+    for absent in ["[apps]", "[ui]", "wake_threshold"] {
+        assert!(!text.contains(absent), "{absent} en:\n{text}");
+    }
+}
+
+#[test]
+fn init_config_without_ram_leaves_it_unset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    init_config(&paths, good_without("ram_total_mb").as_bytes()).expect("ok");
+    let text = std::fs::read_to_string(&paths.config_file).expect("config.toml");
+    assert_eq!(Config::parse(&text).expect("válido").ram().total_mb, None);
+}
+
+#[test]
+fn init_config_with_an_existing_config_exits_3_without_reading_or_touching_it() {
+    let original = b"# lo mio\n[[providers]]\nkind = \"groq\"\nmodel = \"x\"\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    std::fs::write(&paths.config_file, original).expect("escribir");
+    let e = init_config(&paths, NeverRead).expect_err("existe");
+    assert!(matches!(e, SetupError::ConfigExists), "{e}");
+    assert_eq!(code(&e), 3);
+    assert_eq!(std::fs::read(&paths.config_file).expect("leer"), original);
+    // Ni `.bak` ni otros archivos nuevos.
+    assert_eq!(
+        files(&paths.config_dir),
+        std::slice::from_ref(&paths.config_file)
+    );
+}
+
+#[test]
+fn init_config_counts_a_directory_as_existing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    std::fs::create_dir(&paths.config_file).expect("carpeta");
+    let e = init_config(&paths, NeverRead).expect_err("existe");
+    assert_eq!(code(&e), 3, "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_config_counts_a_dangling_symlink_as_existing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    std::os::unix::fs::symlink(dir.path().join("no-existe"), &paths.config_file).expect("enlace");
+    let e = init_config(&paths, NeverRead).expect_err("existe");
+    assert_eq!(code(&e), 3, "{e}");
+    assert!(
+        !dir.path().join("no-existe").exists(),
+        "no debe seguir el enlace"
+    );
+}
+
+#[test]
+fn init_config_with_bad_input_exits_4_and_writes_nothing() {
+    let too_big = format!("{GOOD}# {}\n", "x".repeat(MAX_INPUT_BYTES));
+    for input in [
+        format!("{GOOD}api_key={KEY}\n"),
+        GOOD.replace("stt=local", "stt=nope"),
+        too_big,
+        String::new(),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(dir.path());
+        let e = init_config(&paths, input.as_bytes()).expect_err("entrada mala");
+        assert_eq!(code(&e), 4, "{e}");
+        assert!(!e.to_string().contains(KEY), "{e}");
+        assert!(!paths.config_file.exists());
+        assert!(files(dir.path()).is_empty(), "{:?}", files(dir.path()));
+    }
+}
+
+#[test]
+fn init_config_does_not_read_or_write_the_secrets_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    // Basura que `Secrets::load` rechazaría: si la orden lo abriera, fallaría o lo cambiaría.
+    std::fs::write(&paths.secrets_file, b"esto no es un archivo de secretos").expect("escribir");
+    init_config(&paths, GOOD.as_bytes()).expect("ok");
+    assert_eq!(
+        std::fs::read(&paths.secrets_file).expect("leer"),
+        b"esto no es un archivo de secretos"
+    );
+}
+
+// ---------------------------------------------------------------- BOM de Windows PowerShell 5.1
+
+#[test]
+fn set_key_ignores_a_leading_utf8_bom() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let input = [&b"\xEF\xBB\xBF"[..], b"fake-key-0123456789\r\n"].concat();
+    set_key(&paths, ProviderKind::Vertex, &input[..], false).expect("con BOM");
+    let secrets = Secrets::load(&paths.secrets_file).expect("cargar");
+    assert_eq!(
+        secrets.get(ProviderKind::Vertex).map(|k| k.expose()),
+        Some(KEY)
+    );
+}
+
+#[test]
+fn init_config_ignores_a_leading_utf8_bom() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let input = [&b"\xEF\xBB\xBF"[..], GOOD.as_bytes()].concat();
+    init_config(&paths, &input[..]).expect("con BOM");
+    assert!(paths.config_file.exists());
+}

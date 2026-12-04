@@ -46,6 +46,7 @@ fn save_with(
         apps_off: None,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
 }
@@ -561,6 +562,7 @@ fn draft_save(
         apps_off: apps,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
 }
@@ -745,6 +747,7 @@ fn draft_with_none_keeps_alerts_and_apps_of_the_file() {
         apps_off: None,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(&path)
     .expect("guarda");
