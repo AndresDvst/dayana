@@ -8,6 +8,10 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+pub mod audio;
+pub mod media;
+pub mod power;
+
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
