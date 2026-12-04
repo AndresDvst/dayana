@@ -31,6 +31,8 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_LibraryLoader",
     # CreateJobObjectW, SetInformationJobObject y AssignProcessToJobObject (barrera, W-07s).
     "Win32_System_JobObjects",
+    # CreateDesktopW, CloseDesktop y EnumDesktopsW (escritorio privado de la barrera, W-07b).
+    "Win32_System_StationsAndDesktops",
     # GetNamedPipeClientProcessId.
     "Win32_System_Pipes",
     # GetModuleHandleW (módulo de los *hooks* de `input_guard`).

@@ -53,6 +53,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
@@ -1694,6 +1697,229 @@ pub fn restricted_spawn(exe: &Path, args: &[OsString]) -> io::Result<RestrictedC
     })
 }
 
+// --- Barrera completa de `run_command` (W-07b, T1): job con límites, escritorio privado, tuberías,
+// entorno mínimo y DACL de proceso. RED: lo de abajo son stubs que devuelven `Err` o un valor vacío;
+// la lógica llega en GREEN. ---
+
+/// Memoria máxima del *job*: 512 MB (ADR-67).
+pub const JOB_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+
+/// Procesos activos como mucho en el *job* (ADR-67).
+pub const JOB_PROCESS_LIMIT: u32 = 32;
+
+/// `JOB_OBJECT_BASIC_UI_RESTRICTIONS` de la barrera: ocho límites, ni uno más ni uno menos.
+pub const JOB_UI_RESTRICTIONS: u32 = JOB_OBJECT_UILIMIT_HANDLES
+    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+    | JOB_OBJECT_UILIMIT_DESKTOP
+    | JOB_OBJECT_UILIMIT_EXITWINDOWS
+    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS;
+
+/// Qué se lanza con la barrera. Todo viene de quien llama (la política ya lo aprobó); aquí solo se valida.
+#[derive(Debug, Clone)]
+pub struct BarrierSpec {
+    /// Ruta absoluta del ejecutable (no `.bat` ni `.cmd`).
+    pub exe: PathBuf,
+    pub args: Vec<OsString>,
+    /// Variables extra, además del entorno mínimo. No pueden repetir (sin distinguir mayúsculas) ni
+    /// pisar una del entorno mínimo.
+    pub env: Vec<(OsString, OsString)>,
+    /// Carpeta de trabajo del hijo: absoluta.
+    pub cwd: PathBuf,
+}
+
+/// Bloque de entorno de `CreateProcess` (`CREATE_UNICODE_ENVIRONMENT`): `NOMBRE=valor\0` por variable,
+/// ordenadas sin distinguir mayúsculas, y un NUL más al final. `InvalidInput` si un nombre está vacío o
+/// lleva `=` o NUL, si un valor lleva NUL o si un nombre se repite sin distinguir mayúsculas.
+// RED: stub.
+#[allow(dead_code)]
+fn env_block(_vars: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
+    Err(io::Error::other("W-07b T1: env_block sin implementar"))
+}
+
+/// El entorno mínimo del hijo: solo el PATH del sistema (nunca el del usuario), `SystemRoot`,
+/// `NoDefaultCurrentDirectoryInExePath=1` (M11) y `TEMP` y `TMP`.
+// RED: stub.
+#[allow(dead_code)]
+fn system_env(_system32: &Path, _system_root: &Path, _temp: &Path) -> Vec<(OsString, OsString)> {
+    Vec::new()
+}
+
+/// Nombre del escritorio privado: `dayana-` y los 8 bytes al azar en 16 cifras hexadecimales minúsculas.
+// RED: stub.
+#[allow(dead_code)]
+fn desktop_name(_random: [u8; 8]) -> String {
+    String::new()
+}
+
+/// Añade a la DACL del propio proceso `(D;;GA;;;<MARKER_SID>)`, para que un hijo con el marcador no
+/// pueda abrir el proceso de Dayana (ADR-67). La llaman el demonio al arrancar y cada `dayana-win-ui`.
+/// Idempotente: no repite la ACE. Fallo cerrado: si no se puede, `Err` y quien llama no sigue.
+// RED: stub.
+pub fn protect_own_process() -> io::Result<()> {
+    Err(io::Error::other(
+        "W-07b T1: protect_own_process sin implementar",
+    ))
+}
+
+/// Los pasos nuevos de la barrera completa sobre los de `BarrierSys` (token, *job*, asignar, reanudar,
+/// terminar). Privado, igual que `BarrierSys`.
+#[allow(dead_code)]
+trait FullSys: BarrierSys {
+    type Desktop;
+    type Io;
+    /// El entorno mínimo: `system_env` con las rutas de este equipo.
+    fn base_env(&self) -> io::Result<Vec<(OsString, OsString)>>;
+    /// Memoria y número de procesos del *job* (`JOB_MEMORY_LIMIT`, `JOB_PROCESS_LIMIT`), sin perder
+    /// `KILL_ON_JOB_CLOSE`.
+    fn limit_job(&self, job: &Self::Job) -> io::Result<()>;
+    /// `JOB_UI_RESTRICTIONS`.
+    fn restrict_job_ui(&self, job: &Self::Job) -> io::Result<()>;
+    /// `CreateDesktopW` con `desktop_name` al azar.
+    fn create_desktop(&self) -> io::Result<Self::Desktop>;
+    /// Tuberías de stdout y stderr y el NUL de stdin.
+    fn create_io(&self) -> io::Result<Self::Io>;
+    /// Los 3 *handles* estándar del hijo, `[stdin, stdout, stderr]`, ya heredables.
+    fn std_handles(&self, io: &Self::Io) -> io::Result<[usize; 3]>;
+    /// `CreateProcessAsUserW` suspendido con `STARTUPINFOEXW`: `HANDLE_LIST` con SOLO `handles`,
+    /// `lpDesktop`, entorno, carpeta, `CREATE_NO_WINDOW` y `CREATE_UNICODE_ENVIRONMENT`.
+    fn create_suspended_full(
+        &self,
+        token: &Self::Token,
+        desktop: &Self::Desktop,
+        handles: [usize; 3],
+        launch: Launch<'_>,
+    ) -> io::Result<Self::Proc>;
+    /// Cierra en el padre los extremos de la tubería que ya tiene el hijo (si no, la lectura no acaba).
+    fn release_child_ends(&self, io: &mut Self::Io);
+}
+
+/// Lo que `create_suspended_full` necesita además del token, el escritorio y los *handles*.
+#[allow(dead_code)]
+struct Launch<'a> {
+    exe: &'a Path,
+    /// Línea de órdenes (`build_command_line`), terminada en NUL.
+    cmdline: &'a mut [u16],
+    /// `env_block`.
+    env: &'a [u16],
+    cwd: &'a Path,
+}
+
+/// Lo que deja `barrier_with`. El orden de los campos es el de cierre: primero el *job* (mata el
+/// árbol) y después el escritorio.
+#[allow(dead_code)]
+struct Launched<S: FullSys> {
+    job: S::Job,
+    desktop: S::Desktop,
+    process: S::Proc,
+    io: S::Io,
+}
+
+/// Orden fijo: se valida `spec` (sin tocar Win32) → `base_env` → token → *job* → `limit_job` →
+/// `restrict_job_ui` → escritorio → tuberías → `std_handles` → crear suspendido → `release_child_ends`
+/// → asignar → reanudar. Fallo cerrado: si falla un paso, no se reanuda nada; si el proceso ya existe,
+/// se termina; y todo lo creado se suelta.
+// RED: stub.
+#[allow(dead_code)]
+fn barrier_with<S: FullSys>(_sys: &S, _spec: &BarrierSpec) -> io::Result<Launched<S>> {
+    Err(io::Error::other("W-07b T1: barrier_with sin implementar"))
+}
+
+/// Un stub de `RealSys`.
+fn t1_todo<T>(what: &str) -> io::Result<T> {
+    Err(io::Error::other(format!(
+        "W-07b T1: {what} sin implementar"
+    )))
+}
+
+// RED: todo stub; `Desktop` e `Io` son `Infallible` hasta que GREEN los defina.
+impl FullSys for RealSys {
+    type Desktop = std::convert::Infallible;
+    type Io = std::convert::Infallible;
+    fn base_env(&self) -> io::Result<Vec<(OsString, OsString)>> {
+        t1_todo("base_env")
+    }
+    fn limit_job(&self, _job: &OwnedHandle) -> io::Result<()> {
+        t1_todo("limit_job")
+    }
+    fn restrict_job_ui(&self, _job: &OwnedHandle) -> io::Result<()> {
+        t1_todo("restrict_job_ui")
+    }
+    fn create_desktop(&self) -> io::Result<Self::Desktop> {
+        t1_todo("create_desktop")
+    }
+    fn create_io(&self) -> io::Result<Self::Io> {
+        t1_todo("create_io")
+    }
+    fn std_handles(&self, io: &Self::Io) -> io::Result<[usize; 3]> {
+        match *io {}
+    }
+    fn create_suspended_full(
+        &self,
+        _token: &OwnedHandle,
+        desktop: &Self::Desktop,
+        _handles: [usize; 3],
+        _launch: Launch<'_>,
+    ) -> io::Result<RealProc> {
+        match *desktop {}
+    }
+    fn release_child_ends(&self, io: &mut Self::Io) {
+        match *io {}
+    }
+}
+
+/// Proceso hijo lanzado con la barrera completa. Al soltarlo se cierra el *job* (`KILL_ON_JOB_CLOSE`
+/// mata el árbol) y después el escritorio: el orden de los campos es el de cierre.
+#[derive(Debug)]
+#[must_use = "al soltar el BarrierChild se mata el proceso y su árbol (KILL_ON_JOB_CLOSE)"]
+pub struct BarrierChild {
+    // RED: GREEN los usa en `wait` y `kill`.
+    #[allow(dead_code)]
+    job: OwnedHandle,
+    #[allow(dead_code)]
+    desktop: OwnedHandle,
+    #[allow(dead_code)]
+    process: OwnedHandle,
+    stdout: Option<File>,
+    stderr: Option<File>,
+}
+
+impl BarrierChild {
+    /// El extremo de lectura de stdout. Solo la primera vez; después `None`.
+    pub fn take_stdout(&mut self) -> Option<File> {
+        self.stdout.take()
+    }
+
+    /// El extremo de lectura de stderr. Solo la primera vez; después `None`.
+    pub fn take_stderr(&mut self) -> Option<File> {
+        self.stderr.take()
+    }
+
+    /// Como `RestrictedChild::wait`: espera como mucho `timeout` y da el código de salida; si vence,
+    /// `Err(TimedOut)`.
+    // RED: stub.
+    pub fn wait(&self, _timeout: Duration) -> io::Result<u32> {
+        t1_todo("BarrierChild::wait")
+    }
+
+    /// Mata el árbol entero con `TerminateJobObject`. Después, `wait` acaba enseguida.
+    // RED: stub.
+    pub fn kill(&self) -> io::Result<()> {
+        t1_todo("BarrierChild::kill")
+    }
+}
+
+/// Lanza `spec.exe` con la barrera completa (ADR-67): token restringido de 7 SID, *job* con límites de
+/// memoria, procesos e interfaz, escritorio privado, stdin cerrado, stdout y stderr por tuberías, solo
+/// esos 3 *handles* heredados, entorno mínimo y carpeta de trabajo propia. Fallo cerrado: ante cualquier
+/// error no se ejecuta nada y se devuelve `Err`.
+// RED: stub.
+pub fn barrier_spawn(_spec: &BarrierSpec) -> io::Result<BarrierChild> {
+    t1_todo("barrier_spawn")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2751,6 +2977,932 @@ mod tests {
         assert_eq!(
             waited, WAIT_OBJECT_0,
             "el proceso sigue vivo tras soltar el hijo"
+        );
+    }
+
+    // --- W-07b T1: la barrera completa ---
+
+    // Constantes y funciones puras.
+
+    #[test]
+    fn job_limits_are_the_ones_of_adr_67() {
+        assert_eq!(JOB_MEMORY_LIMIT, 536_870_912);
+        assert_eq!(JOB_PROCESS_LIMIT, 32);
+        // Los 8 límites de interfaz del plan: ocho bits distintos, ni uno más.
+        assert_eq!(JOB_UI_RESTRICTIONS, 0xFF);
+        assert_eq!(JOB_UI_RESTRICTIONS.count_ones(), 8);
+    }
+
+    fn os_pairs(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    }
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn env_block_empty_is_a_double_nul() {
+        assert_eq!(env_block(&[]).expect("bloque vacío"), [0, 0]);
+    }
+
+    #[test]
+    fn env_block_exact_format_is_name_equals_value_nul_and_a_final_nul() {
+        let block = env_block(&os_pairs(&[("Ab", "c d"), ("X", "")])).expect("bloque");
+        assert_eq!(block, utf16("Ab=c d\0X=\0\0"));
+        // Un valor con `=` y con Unicode se conserva tal cual.
+        let block = env_block(&os_pairs(&[("K", "a=b=c ñ😀")])).expect("bloque");
+        assert_eq!(block, utf16("K=a=b=c ñ😀\0\0"));
+    }
+
+    #[test]
+    fn env_block_sorts_by_name_ignoring_case() {
+        let block = env_block(&os_pairs(&[
+            ("zeta", "1"),
+            ("Alpha", "2"),
+            ("beta", "3"),
+            ("B2", "4"),
+        ]))
+        .expect("bloque");
+        assert_eq!(block, utf16("Alpha=2\0B2=4\0beta=3\0zeta=1\0\0"));
+        // El orden de entrada no cambia el resultado.
+        let reversed = env_block(&os_pairs(&[
+            ("B2", "4"),
+            ("beta", "3"),
+            ("Alpha", "2"),
+            ("zeta", "1"),
+        ]))
+        .expect("bloque");
+        assert_eq!(block, reversed);
+    }
+
+    #[test]
+    fn env_block_rejects_bad_names_values_and_duplicates() {
+        let bad: [(&str, Vec<(OsString, OsString)>); 6] = [
+            ("nombre vacío", os_pairs(&[("", "v")])),
+            ("`=` en el nombre", os_pairs(&[("A=B", "v")])),
+            ("NUL en el nombre", os_pairs(&[("A\0B", "v")])),
+            ("NUL en el valor", os_pairs(&[("A", "v\0w")])),
+            (
+                "repetido con otras mayúsculas",
+                os_pairs(&[("Path", "1"), ("PATH", "2")]),
+            ),
+            ("repetido tal cual", os_pairs(&[("A", "1"), ("A", "1")])),
+        ];
+        for (why, vars) in bad {
+            let err = env_block(&vars).expect_err(why);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{why}: {err}");
+        }
+    }
+
+    const SYS32: &str = r"C:\Windows\System32";
+    const ROOT: &str = r"C:\Windows";
+    const TEMP: &str = r"C:\Windows\Temp";
+
+    fn minimal_env() -> Vec<(OsString, OsString)> {
+        system_env(Path::new(SYS32), Path::new(ROOT), Path::new(TEMP))
+    }
+
+    fn env_value(env: &[(OsString, OsString)], name: &str) -> Option<String> {
+        env.iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn system_env_has_exactly_the_minimal_variables() {
+        let env = minimal_env();
+        let mut names: Vec<String> = env
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().to_ascii_uppercase())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "NODEFAULTCURRENTDIRECTORYINEXEPATH",
+                "PATH",
+                "SYSTEMROOT",
+                "TEMP",
+                "TMP"
+            ]
+        );
+        assert_eq!(
+            env_value(&env, "NoDefaultCurrentDirectoryInExePath").as_deref(),
+            Some("1")
+        );
+        assert_eq!(env_value(&env, "SystemRoot").as_deref(), Some(ROOT));
+        assert_eq!(env_value(&env, "TEMP").as_deref(), Some(TEMP));
+        assert_eq!(env_value(&env, "TMP").as_deref(), Some(TEMP));
+        // Y es un entorno válido para `env_block`.
+        env_block(&env).expect("bloque del entorno mínimo");
+    }
+
+    #[test]
+    fn system_env_path_is_only_system_folders_never_the_users() {
+        let env = minimal_env();
+        let path = env_value(&env, "PATH").expect("PATH");
+        let entries: Vec<&str> = path.split(';').filter(|e| !e.is_empty()).collect();
+        assert_eq!(entries.first().copied(), Some(SYS32), "System32 primero");
+        assert!(
+            entries.iter().all(|e| e.starts_with(ROOT)),
+            "solo carpetas del sistema: {path}"
+        );
+        // Tampoco aparece nada del padre.
+        if let Ok(parent_path) = std::env::var("PATH") {
+            assert_ne!(path, parent_path);
+        }
+    }
+
+    #[test]
+    fn desktop_name_is_dayana_dash_16_lowercase_hex_digits() {
+        assert_eq!(
+            desktop_name([0, 1, 2, 3, 4, 5, 6, 7]),
+            "dayana-0001020304050607"
+        );
+        assert_eq!(
+            desktop_name([0xAB, 0xCD, 0xEF, 0, 0xFF, 0x10, 0x20, 0x30]),
+            "dayana-abcdef00ff102030"
+        );
+        assert_ne!(desktop_name([0; 8]), desktop_name([1; 8]));
+    }
+
+    // Doble de la barrera completa: cuenta lo que queda vivo y en qué orden se suelta.
+
+    use std::rc::Rc;
+
+    type Names = Rc<RefCell<Vec<&'static str>>>;
+
+    /// Un objeto de Windows de mentira: está «vivo» desde que se crea hasta que se suelta.
+    struct Obj {
+        name: &'static str,
+        live: Names,
+        drops: Names,
+    }
+
+    impl Drop for Obj {
+        fn drop(&mut self) {
+            let mut live = self.live.borrow_mut();
+            if let Some(i) = live.iter().position(|n| *n == self.name) {
+                live.remove(i);
+            }
+            self.drops.borrow_mut().push(self.name);
+        }
+    }
+
+    struct FakeIo {
+        _read: Obj,
+        child_ends: Option<Obj>,
+    }
+
+    /// Lo que vio `create_suspended_full`.
+    #[derive(Default, Clone)]
+    struct Seen {
+        cmdline: String,
+        env: Vec<String>,
+        cwd: PathBuf,
+        handles: Vec<usize>,
+        desktop_alive: bool,
+    }
+
+    const STD_HANDLES: [usize; 3] = [101, 102, 103];
+
+    /// Los pasos de `barrier_with` que llaman a Win32, en orden.
+    const STEPS: [&str; 12] = [
+        "base_env",
+        "token",
+        "job",
+        "job_limits",
+        "job_ui",
+        "desktop",
+        "io",
+        "std_handles",
+        "create",
+        "release_child_ends",
+        "assign",
+        "resume",
+    ];
+
+    #[derive(Default)]
+    struct TrackSys {
+        fail_at: Option<&'static str>,
+        terminate_fails: bool,
+        log: RefCell<Vec<&'static str>>,
+        live: Names,
+        drops: Names,
+        seen: RefCell<Seen>,
+    }
+
+    impl TrackSys {
+        fn failing_at(step: &'static str) -> Self {
+            Self {
+                fail_at: Some(step),
+                ..Self::default()
+            }
+        }
+        fn step(&self, name: &'static str) -> io::Result<()> {
+            self.log.borrow_mut().push(name);
+            if self.fail_at == Some(name) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, name));
+            }
+            Ok(())
+        }
+        fn obj(&self, name: &'static str) -> Obj {
+            self.live.borrow_mut().push(name);
+            Obj {
+                name,
+                live: Rc::clone(&self.live),
+                drops: Rc::clone(&self.drops),
+            }
+        }
+        fn calls(&self) -> Vec<&'static str> {
+            self.log.borrow().clone()
+        }
+        fn live_sorted(&self) -> Vec<&'static str> {
+            let mut live = self.live.borrow().clone();
+            live.sort_unstable();
+            live
+        }
+    }
+
+    impl BarrierSys for TrackSys {
+        type Token = Obj;
+        type Job = Obj;
+        type Proc = Obj;
+        fn restricted_token(&self) -> io::Result<Obj> {
+            self.step("token")?;
+            Ok(self.obj("token"))
+        }
+        fn create_job(&self) -> io::Result<Obj> {
+            self.step("job")?;
+            Ok(self.obj("job"))
+        }
+        fn create_suspended(&self, _: &Obj, _: &Path, _: &mut [u16]) -> io::Result<Obj> {
+            // La barrera completa usa `create_suspended_full`; este camino es el de la sonda.
+            Err(io::Error::other("la barrera completa no usa este paso"))
+        }
+        fn assign(&self, _job: &Obj, _process: &Obj) -> io::Result<()> {
+            self.step("assign")
+        }
+        fn resume(&self, _process: &Obj) -> io::Result<()> {
+            self.step("resume")
+        }
+        fn terminate(&self, _process: &Obj) -> io::Result<()> {
+            self.log.borrow_mut().push("terminate");
+            if self.terminate_fails {
+                return Err(io::Error::other("terminate-boom"));
+            }
+            Ok(())
+        }
+    }
+
+    impl FullSys for TrackSys {
+        type Desktop = Obj;
+        type Io = FakeIo;
+        fn base_env(&self) -> io::Result<Vec<(OsString, OsString)>> {
+            self.step("base_env")?;
+            Ok(os_pairs(&[
+                ("PATH", SYS32),
+                ("SystemRoot", ROOT),
+                ("NoDefaultCurrentDirectoryInExePath", "1"),
+                ("TEMP", TEMP),
+                ("TMP", TEMP),
+            ]))
+        }
+        fn limit_job(&self, _job: &Obj) -> io::Result<()> {
+            self.step("job_limits")
+        }
+        fn restrict_job_ui(&self, _job: &Obj) -> io::Result<()> {
+            self.step("job_ui")
+        }
+        fn create_desktop(&self) -> io::Result<Obj> {
+            self.step("desktop")?;
+            Ok(self.obj("desktop"))
+        }
+        fn create_io(&self) -> io::Result<FakeIo> {
+            self.step("io")?;
+            Ok(FakeIo {
+                _read: self.obj("io_read"),
+                child_ends: Some(self.obj("io_child_ends")),
+            })
+        }
+        fn std_handles(&self, _io: &FakeIo) -> io::Result<[usize; 3]> {
+            self.step("std_handles")?;
+            Ok(STD_HANDLES)
+        }
+        fn create_suspended_full(
+            &self,
+            _token: &Obj,
+            _desktop: &Obj,
+            handles: [usize; 3],
+            launch: Launch<'_>,
+        ) -> io::Result<Obj> {
+            let env = launch
+                .env
+                .split(|c| *c == 0)
+                .map(String::from_utf16_lossy)
+                .collect();
+            *self.seen.borrow_mut() = Seen {
+                cmdline: String::from_utf16_lossy(launch.cmdline),
+                env,
+                cwd: launch.cwd.to_path_buf(),
+                handles: handles.to_vec(),
+                desktop_alive: self.live.borrow().contains(&"desktop"),
+            };
+            self.step("create")?;
+            Ok(self.obj("proc"))
+        }
+        fn release_child_ends(&self, io: &mut FakeIo) {
+            self.log.borrow_mut().push("release_child_ends");
+            io.child_ends = None;
+        }
+    }
+
+    fn good_spec() -> BarrierSpec {
+        BarrierSpec {
+            exe: PathBuf::from(r"C:\x\app.exe"),
+            args: vec![OsString::from("a b")],
+            env: os_pairs(&[("GIT_CONFIG_NOSYSTEM", "1")]),
+            cwd: PathBuf::from(r"C:\Users\x"),
+        }
+    }
+
+    #[test]
+    fn barrier_with_happy_path_runs_every_step_in_order() {
+        let sys = TrackSys::default();
+        let launched = barrier_with(&sys, &good_spec()).expect("debe lanzar");
+        assert_eq!(sys.calls(), STEPS);
+        // Vive lo que tiene que vivir: el token y los extremos del hijo ya se soltaron.
+        assert_eq!(
+            sys.live_sorted(),
+            ["desktop", "io_read", "job", "proc"],
+            "quedan vivos justo los objetos de `Launched`"
+        );
+        drop(launched);
+        assert!(sys.live.borrow().is_empty(), "{:?}", sys.live);
+    }
+
+    #[test]
+    fn barrier_with_passes_cmdline_cwd_env_and_exactly_the_three_std_handles() {
+        let sys = TrackSys::default();
+        let _launched = barrier_with(&sys, &good_spec()).expect("debe lanzar");
+        let seen = sys.seen.borrow().clone();
+        assert_eq!(seen.cmdline, "\"C:\\x\\app.exe\" \"a b\"\0");
+        assert_eq!(seen.cwd, PathBuf::from(r"C:\Users\x"));
+        // HANDLE_LIST: los 3 handles estándar del hijo, los que dio `std_handles`, y ninguno más.
+        assert_eq!(seen.handles, STD_HANDLES);
+        // Hay escritorio privado ya creado cuando se crea el proceso.
+        assert!(seen.desktop_alive);
+        // Entorno: el mínimo y lo de quien llama, ordenado y terminado con el NUL doble.
+        assert_eq!(
+            seen.env,
+            [
+                "GIT_CONFIG_NOSYSTEM=1",
+                "NoDefaultCurrentDirectoryInExePath=1",
+                &format!("PATH={SYS32}"),
+                &format!("SystemRoot={ROOT}"),
+                &format!("TEMP={TEMP}"),
+                &format!("TMP={TEMP}"),
+                "",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn barrier_with_failure_at_each_step_runs_nothing_and_leaks_nothing() {
+        let create = STEPS.iter().position(|s| *s == "create").expect("create");
+        for (i, step) in STEPS.iter().enumerate() {
+            if *step == "release_child_ends" {
+                // Cerrar los extremos no puede fallar: no devuelve `Result`.
+                continue;
+            }
+            let sys = TrackSys::failing_at(step);
+            let err = match barrier_with(&sys, &good_spec()) {
+                Ok(_) => panic!("{step}: debía fallar"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{step}: {err}");
+            assert!(err.to_string().contains(step), "{step}: {err}");
+            // Se llega hasta el paso que falla y no se sigue.
+            let mut expected: Vec<&str> = STEPS[..=i].to_vec();
+            // Si el proceso ya existía (suspendido), se termina; nunca se deja suelto.
+            if i > create {
+                expected.push("terminate");
+            }
+            // Los pasos que no se llegaron a dar no están: sobre todo `create` y `resume`.
+            assert_eq!(sys.calls(), expected, "{step}");
+            if i < create {
+                assert!(!sys.calls().contains(&"create"), "{step}: no hay proceso");
+            }
+            if *step != "resume" {
+                assert!(!sys.calls().contains(&"resume"), "{step}: nunca se reanuda");
+            }
+            // Ningún handle ni objeto se filtra.
+            assert!(sys.live.borrow().is_empty(), "{step}: {:?}", sys.live);
+        }
+    }
+
+    #[test]
+    fn barrier_with_terminate_failure_is_still_err_and_mentions_both() {
+        for step in ["assign", "resume"] {
+            let sys = TrackSys {
+                terminate_fails: true,
+                ..TrackSys::failing_at(step)
+            };
+            let err = match barrier_with(&sys, &good_spec()) {
+                Ok(_) => panic!("{step}: debía fallar"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{step}");
+            let text = err.to_string();
+            assert!(text.contains("terminate-boom"), "{step}: {text}");
+            assert!(text.contains(step), "{step}: {text}");
+            assert!(sys.live.borrow().is_empty(), "{step}: {:?}", sys.live);
+        }
+    }
+
+    #[test]
+    fn barrier_with_rejects_a_bad_spec_before_touching_anything() {
+        let cases: Vec<(&str, BarrierSpec)> = vec![
+            (
+                "exe relativo",
+                BarrierSpec {
+                    exe: PathBuf::from("app.exe"),
+                    ..good_spec()
+                },
+            ),
+            (
+                "script .bat",
+                BarrierSpec {
+                    exe: PathBuf::from(r"C:\x\run.bat"),
+                    ..good_spec()
+                },
+            ),
+            (
+                "NUL en un argumento",
+                BarrierSpec {
+                    args: vec![OsString::from("a\0b")],
+                    ..good_spec()
+                },
+            ),
+            (
+                "carpeta relativa",
+                BarrierSpec {
+                    cwd: PathBuf::from("relativa"),
+                    ..good_spec()
+                },
+            ),
+            (
+                "carpeta con NUL",
+                BarrierSpec {
+                    cwd: PathBuf::from("C:\\x\0y"),
+                    ..good_spec()
+                },
+            ),
+            (
+                "variable con `=` en el nombre",
+                BarrierSpec {
+                    env: os_pairs(&[("A=B", "1")]),
+                    ..good_spec()
+                },
+            ),
+            (
+                "variable repetida",
+                BarrierSpec {
+                    env: os_pairs(&[("X", "1"), ("x", "2")]),
+                    ..good_spec()
+                },
+            ),
+        ];
+        for (why, spec) in cases {
+            let sys = TrackSys::default();
+            let err = match barrier_with(&sys, &spec) {
+                Ok(_) => panic!("{why}: debía fallar"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{why}: {err}");
+            assert!(sys.calls().is_empty(), "{why}: {:?}", sys.calls());
+        }
+    }
+
+    #[test]
+    fn barrier_with_does_not_let_the_caller_override_the_minimal_environment() {
+        // Pisar PATH daría al hijo el PATH del usuario: fallo cerrado, y sin crear nada más.
+        let spec = BarrierSpec {
+            env: os_pairs(&[("path", r"C:\Users\x\bin")]),
+            ..good_spec()
+        };
+        let sys = TrackSys::default();
+        let err = match barrier_with(&sys, &spec) {
+            Ok(_) => panic!("debía fallar"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(sys.calls(), ["base_env"]);
+        assert!(sys.live.borrow().is_empty());
+    }
+
+    #[test]
+    fn launched_closes_the_job_before_the_desktop() {
+        let sys = TrackSys::default();
+        let launched = barrier_with(&sys, &good_spec()).expect("debe lanzar");
+        sys.drops.borrow_mut().clear();
+        drop(launched);
+        let order: Vec<&str> = sys
+            .drops
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|n| *n == "job" || *n == "desktop")
+            .collect();
+        assert_eq!(order, ["job", "desktop"]);
+    }
+
+    // Lo real, en Wine (si Wine no lo soporta, GREEN lo marca `#[ignore]` con el motivo).
+
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    /// Lee un extremo de tubería hasta el final en otro hilo; el resultado llega por el canal.
+    fn read_in_thread(mut file: File) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            // Un error de lectura se queda como texto vacío: la prueba que lo mire fallará por el contenido.
+            if file.read_to_end(&mut bytes).is_ok() {
+                // Si el receptor ya no está, nadie espera el texto.
+                tx.send(String::from_utf8_lossy(&bytes).into_owned()).ok();
+            }
+        });
+        rx
+    }
+
+    fn cmd_spec(cmd_args: &[&str], cwd: &Path) -> BarrierSpec {
+        let mut args = vec![OsString::from("/d"), OsString::from("/c")];
+        args.extend(cmd_args.iter().map(OsString::from));
+        BarrierSpec {
+            exe: cmd_exe(),
+            args,
+            env: os_pairs(&[("GIT_CONFIG_NOSYSTEM", "1")]),
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    /// Lanza, espera hasta 30 s y devuelve `(código, stdout, stderr)`.
+    fn run_to_end(cmd_args: &[&str]) -> (u32, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = barrier_spawn(&cmd_spec(cmd_args, dir.path())).expect("barrier_spawn");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        let err = read_in_thread(child.take_stderr().expect("stderr"));
+        let code = child.wait(Duration::from_secs(30)).expect("wait");
+        let limit = Duration::from_secs(10);
+        (
+            code,
+            out.recv_timeout(limit).expect("stdout hasta el final"),
+            err.recv_timeout(limit).expect("stderr hasta el final"),
+        )
+    }
+
+    #[test]
+    fn barrier_spawn_captures_stdout() {
+        let (code, out, err) = run_to_end(&["echo hola"]);
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "hola");
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn barrier_spawn_captures_stderr_apart_from_stdout() {
+        let (code, out, err) = run_to_end(&["echo mal 1>&2"]);
+        assert_eq!(code, 0);
+        assert_eq!(out, "");
+        assert_eq!(err.trim(), "mal");
+    }
+
+    #[test]
+    fn barrier_spawn_returns_the_exit_code() {
+        let (code, _, _) = run_to_end(&["exit 7"]);
+        assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn barrier_spawn_stdin_is_closed_so_a_read_does_not_hang() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = barrier_spawn(&cmd_spec(&["set /p x="], dir.path())).expect("barrier_spawn");
+        // Con stdin cerrado (NUL) `set /p` lee el final del archivo y acaba; no se cuelga.
+        child
+            .wait(Duration::from_secs(20))
+            .expect("el hijo debía acabar solo con stdin cerrado");
+    }
+
+    #[test]
+    fn barrier_spawn_child_gets_the_minimal_environment_and_the_given_cwd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = barrier_spawn(&cmd_spec(&["set"], dir.path())).expect("barrier_spawn");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        child.wait(Duration::from_secs(30)).expect("wait");
+        let set = out.recv_timeout(Duration::from_secs(10)).expect("salida");
+        let lines: Vec<&str> = set.lines().collect();
+        let value = |name: &str| {
+            lines.iter().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                k.eq_ignore_ascii_case(name).then_some(v)
+            })
+        };
+        assert_eq!(value("NoDefaultCurrentDirectoryInExePath"), Some("1"));
+        assert_eq!(value("GIT_CONFIG_NOSYSTEM"), Some("1"), "lo de quien llama");
+        assert!(value("SystemRoot").is_some(), "{set}");
+        // Nada del entorno del usuario: ni su perfil, ni sus datos, ni su PATH.
+        assert_eq!(value("USERPROFILE"), None, "{set}");
+        assert_eq!(value("APPDATA"), None, "{set}");
+        if let Ok(parent_path) = std::env::var("PATH") {
+            assert_ne!(value("PATH"), Some(parent_path.as_str()));
+        }
+        // La carpeta de trabajo es la pedida y no la del padre.
+        let (_, cd, _) = run_to_end_in(dir.path(), &["cd"]);
+        let name = dir.path().file_name().expect("nombre").to_string_lossy();
+        assert!(
+            cd.trim()
+                .to_ascii_lowercase()
+                .contains(&name.to_ascii_lowercase()),
+            "{cd}"
+        );
+    }
+
+    /// Como `run_to_end`, pero en la carpeta dada.
+    fn run_to_end_in(cwd: &Path, cmd_args: &[&str]) -> (u32, String, String) {
+        let mut child = barrier_spawn(&cmd_spec(cmd_args, cwd)).expect("barrier_spawn");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        let err = read_in_thread(child.take_stderr().expect("stderr"));
+        let code = child.wait(Duration::from_secs(30)).expect("wait");
+        let limit = Duration::from_secs(10);
+        (
+            code,
+            out.recv_timeout(limit).expect("stdout hasta el final"),
+            err.recv_timeout(limit).expect("stderr hasta el final"),
+        )
+    }
+
+    #[test]
+    fn barrier_spawn_rejects_a_bad_spec_without_running_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for exe in ["cmd.exe", r"C:\x\run.bat", r"C:\x\run.CMD"] {
+            let spec = BarrierSpec {
+                exe: PathBuf::from(exe),
+                ..cmd_spec(&["exit 0"], dir.path())
+            };
+            let err = barrier_spawn(&spec).expect_err(exe);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{exe}: {err}");
+        }
+    }
+
+    #[test]
+    fn barrier_child_wait_times_out_while_the_child_is_alive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
+        let child = barrier_spawn(&spec).expect("barrier_spawn");
+        let started = std::time::Instant::now();
+        let err = child
+            .wait(Duration::from_millis(300))
+            .expect_err("sigue vivo tras 300 ms");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Lanza un nieto (`cmd` dentro de `cmd`, que hace `ping` unos 30 s) y devuelve el hijo con el
+    /// lector de su stdout. El nieto hereda la tubería: solo hay fin de lectura si TODO el árbol muere.
+    fn spawn_tree(dir: &Path) -> (BarrierChild, mpsc::Receiver<String>) {
+        let spec = cmd_spec(&["cmd /d /c ping -n 30 127.0.0.1"], dir);
+        let mut child = barrier_spawn(&spec).expect("barrier_spawn");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        let err = child
+            .wait(Duration::from_millis(300))
+            .expect_err("sigue vivo tras 300 ms");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        (child, out)
+    }
+
+    #[test]
+    fn barrier_child_kill_ends_the_whole_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (child, out) = spawn_tree(dir.path());
+        child.kill().expect("kill");
+        child
+            .wait(Duration::from_secs(15))
+            .expect("tras kill, wait acaba enseguida");
+        // El fin de la tubería llega solo si el nieto murió también (`ping` tardaría 30 s).
+        out.recv_timeout(Duration::from_secs(10))
+            .expect("el árbol debía morir con kill()");
+    }
+
+    #[test]
+    fn dropping_a_barrier_child_ends_the_whole_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (child, out) = spawn_tree(dir.path());
+        drop(child);
+        out.recv_timeout(Duration::from_secs(10))
+            .expect("el árbol debía morir al soltar el hijo");
+    }
+
+    // Solo en el PC: Wine no guarda estas cosas o no las devuelve (se lanzan con `--include-ignored`).
+
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+    use windows_sys::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOBOBJECT_BASIC_UI_RESTRICTIONS, JobObjectBasicUIRestrictions,
+    };
+    use windows_sys::Win32::System::StationsAndDesktops::{EnumDesktopsW, GetProcessWindowStation};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::core::BOOL;
+
+    #[test]
+    #[ignore = "los límites del job se leen de vuelta con QueryInformationJobObject, que Wine 10 no rellena bien; se comprueba en el PC (W-07b)"]
+    fn real_barrier_job_has_the_memory_process_and_ui_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
+        let child = barrier_spawn(&spec).expect("barrier_spawn");
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let size =
+            to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).expect("u32");
+        // SAFETY: `job` es un handle de job con `JOB_OBJECT_QUERY`; `info` mide `size` bytes y vive
+        // durante la llamada; la longitud devuelta es opcional (nula).
+        let ok = unsafe {
+            QueryInformationJobObject(
+                child.job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_mut(&mut info).cast::<c_void>(),
+                size,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "QueryInformationJobObject: {}",
+            io::Error::last_os_error()
+        );
+        let flags = info.BasicLimitInformation.LimitFlags;
+        for (name, bit) in [
+            ("KILL_ON_JOB_CLOSE", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE),
+            ("JOB_MEMORY", JOB_OBJECT_LIMIT_JOB_MEMORY),
+            ("ACTIVE_PROCESS", JOB_OBJECT_LIMIT_ACTIVE_PROCESS),
+        ] {
+            assert_ne!(flags & bit, 0, "{name} no está puesto: {flags:#x}");
+        }
+        let breakaway = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        assert_eq!(flags & breakaway, 0, "{flags:#x}");
+        assert_eq!(info.JobMemoryLimit, JOB_MEMORY_LIMIT);
+        assert_eq!(
+            info.BasicLimitInformation.ActiveProcessLimit,
+            JOB_PROCESS_LIMIT
+        );
+
+        let mut ui = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+        let ui_size = to_u32(std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>()).expect("u32");
+        // SAFETY: igual que arriba, con `ui` en lugar de `info`.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                child.job.as_raw_handle(),
+                JobObjectBasicUIRestrictions,
+                ptr::from_mut(&mut ui).cast::<c_void>(),
+                ui_size,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "QueryInformationJobObject (UI): {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(ui.UIRestrictionsClass, JOB_UI_RESTRICTIONS);
+    }
+
+    /// Nombres de los escritorios de la estación de ventanas del proceso.
+    fn desktop_names() -> Vec<String> {
+        unsafe extern "system" fn collect(name: *const u16, lparam: LPARAM) -> BOOL {
+            // SAFETY: `name` es una cadena terminada en NUL que da `EnumDesktopsW` y vive durante el aviso.
+            let text = unsafe { read_wide_nul(name, 256) };
+            // SAFETY: `lparam` es el `*mut Vec<String>` que pasó `desktop_names` y sigue vivo.
+            let names = unsafe { &mut *(lparam as *mut Vec<String>) };
+            if let Ok(text) = text {
+                names.push(String::from_utf16_lossy(&text));
+            }
+            1
+        }
+        let mut names: Vec<String> = Vec::new();
+        // SAFETY: sin argumentos; devuelve la estación de ventanas del proceso (no hay que cerrarla).
+        let station = unsafe { GetProcessWindowStation() };
+        // SAFETY: `station` es un handle de estación válido; `collect` cumple la firma y `names` vive
+        // durante la llamada, que es síncrona.
+        let ok =
+            unsafe { EnumDesktopsW(station, Some(collect), ptr::from_mut(&mut names) as LPARAM) };
+        assert_ne!(ok, 0, "EnumDesktopsW: {}", io::Error::last_os_error());
+        names
+    }
+
+    #[test]
+    #[ignore = "enumerar los escritorios de la estación de ventanas solo da algo fiable en una sesión real de Windows; se comprueba en el PC (W-07b)"]
+    fn real_barrier_child_gets_a_private_desktop_closed_with_it() {
+        let ours = |names: &[String]| names.iter().filter(|n| n.starts_with("dayana-")).count();
+        assert_eq!(
+            ours(&desktop_names()),
+            0,
+            "no debía haber escritorios previos"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
+        let child = barrier_spawn(&spec).expect("barrier_spawn");
+        assert_eq!(
+            ours(&desktop_names()),
+            1,
+            "un escritorio privado mientras vive"
+        );
+        drop(child);
+        // El escritorio se destruye cuando el último handle se cierra y los procesos mueren.
+        let mut left = 1;
+        for _ in 0..50 {
+            left = ours(&desktop_names());
+            if left == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(left, 0, "el escritorio privado debía cerrarse con el hijo");
+    }
+
+    /// SDDL de la DACL del propio proceso.
+    fn own_process_dacl_sddl() -> String {
+        // SAFETY: sin argumentos; da el PID del proceso.
+        let pid = unsafe { GetCurrentProcessId() };
+        // SAFETY: abrir un proceso por PID con solo `READ_CONTROL`.
+        let raw = unsafe { OpenProcess(READ_CONTROL, 0, pid) };
+        let process = owned_handle(raw).expect("OpenProcess(READ_CONTROL)");
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `process` es un handle con `READ_CONTROL`; los punteros de salida son válidos y los no
+        // pedidos son nulos.
+        let rc = unsafe {
+            GetSecurityInfo(
+                process.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let sd = LocalMem(sd);
+        assert_eq!(rc, 0, "GetSecurityInfo: {rc}");
+        let mut text: *mut u16 = ptr::null_mut();
+        // SAFETY: `sd` es el descriptor que acaba de dar `GetSecurityInfo`; `text` es de salida.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd.0,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok, 0,
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW"
+        );
+        let text = LocalMem(text.cast::<c_void>());
+        // SAFETY: `text` es una cadena terminada en NUL que reservó Windows y vive mientras `text` exista.
+        let wide = unsafe { read_wide_nul(text.0.cast::<u16>(), MAX_SDDL_TEXT) }.expect("SDDL");
+        String::from_utf16(&wide).expect("utf16")
+    }
+
+    #[test]
+    #[ignore = "Wine 10 no guarda las DACL de los procesos; se comprueba en el PC (W-07b)"]
+    fn protect_own_process_denies_the_marker_sid_once_and_first() {
+        protect_own_process().expect("protect_own_process");
+        // Idempotente: la segunda llamada no repite la ACE.
+        protect_own_process().expect("protect_own_process (2)");
+        let sddl = own_process_dacl_sddl();
+        let needle = format!(";;;{MARKER_SID})");
+        assert_eq!(sddl.matches(&needle).count(), 1, "{sddl}");
+        // Es una ACE de denegar con acceso total (`GA` o su traducción), y va la primera (las `D` antes
+        // que las `A`, como pide el orden canónico).
+        let first_ace = sddl
+            .split_once('(')
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(ace, _)| ace)
+            .expect("alguna ACE");
+        assert!(first_ace.starts_with("D;"), "{sddl}");
+        assert!(first_ace.ends_with(MARKER_SID), "{sddl}");
+        assert!(
+            first_ace.contains(";GA;") || first_ace.contains(";0x1fffff;"),
+            "denegar todo: {sddl}"
         );
     }
 
