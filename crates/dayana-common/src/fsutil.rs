@@ -27,26 +27,50 @@ impl Written {
     }
 }
 
-/// Escribe `bytes` en `path` con `mode`, de golpe: o queda el archivo nuevo entero, o el de antes
-/// intacto. `before_rename` revisa el temporal ya escrito; si da error, no se reemplaza nada.
+/// Quién puede leer el archivo que se escribe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAccess {
+    /// Solo su dueño: secretos y datos del usuario.
+    Private,
+    /// Legible por otros; hoy no la usa ninguna llamada de producción.
+    Normal,
+}
+
+impl FileAccess {
+    #[cfg(unix)]
+    fn mode(self) -> u32 {
+        match self {
+            FileAccess::Private => 0o600,
+            FileAccess::Normal => 0o644,
+        }
+    }
+}
+
+/// Escribe `bytes` en `path` con el acceso `access`, de golpe: o queda el archivo nuevo entero, o el
+/// de antes intacto. `before_rename` revisa el temporal ya escrito; si da error, no se reemplaza nada.
 ///
 /// Un destino que existe y no es un archivo normal (un enlace, una carpeta…) se rechaza antes de
 /// tocar nada. El temporal es `.<nombre>.<pid>.tmp`, en la misma carpeta (el `rename` no cruza de
-/// sistema de archivos), creado con `create_new` y `mode`. Si algo falla, se borra.
+/// sistema de archivos), creado con `create_new` y el modo de `access`. Si algo falla, se borra.
 // shortcut: si el proceso muere entre crear el temporal y el rename, queda .<nombre>.<pid>.tmp en ~/.config/dayana; borrarlo al guardar si aparece alguno.
 pub fn write_atomic(
     path: &Path,
     bytes: &[u8],
-    mode: u32,
+    access: FileAccess,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Written> {
-    replace(path, mode, |file| file.write_all(bytes), before_rename)
+    replace(
+        path,
+        access.mode(),
+        |file| file.write_all(bytes),
+        before_rename,
+    )
 }
 
 /// Copia `from` en `path` como [`write_atomic`], sin leerlo entero en memoria (un `config.toml`
 /// ilegible puede ser grande). `from` tiene que ser un archivo normal.
 // shortcut: queda la carrera entre el `symlink_metadata` de quien llama y este `open`, como en `read_small_file`; O_NONBLOCK si algún día se usa libc.
-pub fn copy_atomic(from: &Path, path: &Path, mode: u32) -> io::Result<Written> {
+pub fn copy_atomic(from: &Path, path: &Path, access: FileAccess) -> io::Result<Written> {
     let mut source = File::open(from)?;
     if !source.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -56,7 +80,7 @@ pub fn copy_atomic(from: &Path, path: &Path, mode: u32) -> io::Result<Written> {
     }
     replace(
         path,
-        mode,
+        access.mode(),
         |file| io::copy(&mut source, file).map(|_| ()),
         |_| Ok(()),
     )
