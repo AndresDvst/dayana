@@ -8,19 +8,17 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main; C en marcha (E4) |
-| #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T1 en main (241/241 en el PC); T2 aprobada, trae main; T3 en GREEN (E2) |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T2-T4: en Wine fallaban 15 pruebas (la política no se cargaba en las pruebas); E2 lo arregla |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 partes 1 y 2a en main; 2b probada en el PC (34/34 y 8/8); E3 trae main tras el push y re-LISTA |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (pasos 0-0c hechos y 24/24 en el PC; el resto espera a W-07b) |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (pasos 0-0c hechos, 24/24 en el PC, y main traído; el resto espera a W-07b) |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 E3 (tanda A en RED; aprobar desde la isla con la opción (a); PN-8 pasa a W-10d) |
+| #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ E3 (sale de W-10a) |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
-| #46 W-11a | Ventana: historial y notas | media | — | ⏸ E1 (espera a M-RAM y W-10a) |
+| #46 W-11a | Ventana: historial y notas | media | — | ⏸ E1 (M-RAM ✅; espera a W-10a) |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
 | #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
-| #52 W-13b-1 | install.ps1: preguntas de CC-05, claves, aviso de RAM, AUMID y desinstalación completa | media | — | 🔄 E4 (W-08b ya en main: puede seguir con el AUMID) |
+| #52 W-13b-1 | install.ps1: preguntas de CC-05, claves, aviso de RAM, AUMID y desinstalación completa | media | — | 🔄 E4 (AUMID hecho; G2 en marcha; después la sonda de PS 5.1 en el PC) |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ E2 |
 | #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⬜ |
@@ -36,6 +34,8 @@
 | #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #91 | W-08b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ E1 (después del #84) |
 | #93 | W-13b-1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
+| #94 | W-06b tanda C: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
+| #95 | Prueba intermitente en Wine: the_real_ram_has_a_total_and_the_available_fits_in_it | baja | — | ⬜ |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
@@ -44,6 +44,9 @@
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
 | #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | Correo corporativo para el código de conducta | ⏸ fusionado (4cac41b); falta el contacto |
+| #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | Aprobar instalar `git-filter-repo`; el correo corporativo; el visto bueno final | 🔄 pasada 1 ✅ · historia limpiada ✅ · pasada 2 ✅ («se puede publicar») · falta el correo corporativo y tu visto bueno |
+| #98 | Documentación de uso y de contribución para el repositorio público (es + en) | alta | — | 🔄 opencode (primera tanda: guía de uso, instalar, privacidad, desarrollo; es + en) |
+| #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | Pasar los enlaces de redes y donaciones | ⬜ opencode |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 | | | |
 | #54 F6-G0 | Aprobar el plan del instalador de Linux y la duda D-F6-1 | media | Aprobar el plan | ⏸ |
 | #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⏸ espera el G0 (#54) |
