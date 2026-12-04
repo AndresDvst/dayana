@@ -1445,6 +1445,38 @@ for (const [name, raw, exp] of [
     assert(/^StartupNotify=true$/m.test(desktop), '.desktop: StartupNotify=true');
 }
 
+// W-P6 (PN-6, RF-06.10, ADR-74): el icono de la app es la carita, no un micrófono. Un solo origen,
+// data/icons/dayana.svg; la isla (ctrlAltTab) y el .desktop lo piden por nombre del tema, no por ruta.
+{
+    const root = [GLib.path_get_dirname(extDir), '..'];
+    const ICON = 'io.github.andresdvst.Dayana';
+    const svgPath = GLib.build_filenamev([...root, 'data', 'icons', 'dayana.svg']);
+    const svgExists = GLib.file_test(svgPath, GLib.FileTest.IS_REGULAR);
+    assert(svgExists, 'existe data/icons/dayana.svg');
+    if (svgExists) {
+        const svg = readText(svgPath);
+        assert(svg.includes('viewBox="10 12 80 80"'), 'dayana.svg: viewBox recentrado en el círculo (10 12 80 80)');
+        for (const n of [16, 32, 256]) {
+            try {
+                assertEq(GdkPixbuf.Pixbuf.new_from_file_at_size(svgPath, n, n).get_width(), n, `dayana.svg: carga a ${n} px`);
+            } catch (e) {
+                assert(false, `dayana.svg: no carga a ${n} px (${e.message})`);
+            }
+        }
+        // Mismos <path> que la carita de la isla, en el mismo orden: así las dos copias no se separan.
+        const paths = s => [...s.matchAll(/<path\b[^>]*>/g)].map(m => m[0]);
+        const avatar = readText(GLib.build_filenamev([extDir, 'character', 'avatar.svg']));
+        assert(paths(avatar).length === 3, 'character/avatar.svg: cuerpo y dos ojos');
+        assertEq(JSON.stringify(paths(svg)), JSON.stringify(paths(avatar)), 'dayana.svg: mismos <path> que character/avatar.svg');
+    }
+    const appIcon = srcOf['island.js'].match(/^const APP_ICON = '([^']+)';$/m)?.[1];
+    assertEq(appIcon, ICON, 'island.js: APP_ICON es el nombre del icono del tema');
+    assert(/addGroup\(this\._actor, 'Dayana', APP_ICON\)/.test(srcOf['island.js']), 'island.js: addGroup usa APP_ICON');
+    assert(!/addGroup\([^)]*audio-input-microphone-symbolic/.test(srcOf['island.js']), 'island.js: addGroup ya no usa el micrófono');
+    const desktop = readText(GLib.build_filenamev([...root, 'data', 'io.github.andresdvst.Dayana.Window.desktop']));
+    assertEq(desktop.match(/^Icon=(.*)$/m)?.[1], appIcon, '.desktop: Icon= es APP_ICON');
+}
+
 // MB-13 (RF-06.8, CC-11.2, ADR-46). Contrato de model.js (puro: sin import, azar ni reloj):
 //   Capas (13, lienzo 100x100, carpeta character/): arcL, arcR, body, blush, eyeL, eyeR, mouth, dot1, dot2,
 //   dot3, sparks, badge, z. Los arcos, puntos, destellos, insignia y «z» son `*-symbolic.svg` (St los recolorea
