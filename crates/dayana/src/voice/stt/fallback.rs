@@ -229,6 +229,7 @@ pub fn from_config(
         models_dir.join(voice.whisper_model()),
         threads,
         local_slot,
+        dayana_common::ram::read_ram,
     );
     Fallback::new(remote, Box::new(local))
 }

@@ -7,6 +7,8 @@
 //!
 //! F5-U08a, ADR-37 (nunca dos Whisper locales, CC-01.3). FIRMAS NUEVAS que fijan estas pruebas:
 //! - `LocalTranscriber::new(helper, model, threads, slot: Arc<tokio::sync::Semaphore>)`.
+//! - W-13a: `LocalTranscriber::new(.., slot, ram: fn() -> io::Result<RamInfo>)`, el lector de RAM
+//!   que las pruebas inyectan; y `SttError::NoMemory` (ver el final del archivo).
 //! - `from_config(voice, secrets, models_dir, helper, local_slot: Arc<Semaphore>) -> Fallback`.
 //!
 //! La ranura (1 permiso en producción) la comparten todos los `LocalTranscriber` del demonio.
@@ -36,6 +38,7 @@ use dayana::voice::stt::local::{
 use dayana::voice::stt::{Heard, SttError, Transcriber};
 use dayana::voice::voice_loop::TRANSCRIBE_WINDOW;
 use dayana_common::config::{DEFAULT_WHISPER_MODEL, SttChoice, VoiceConfig};
+use dayana_common::ram::{RamInfo, read_ram};
 use dayana_common::secrets::Secrets;
 use dayana_voice::stt_wire::{MAX_SAMPLES, Response, Status, write_response};
 use tempfile::TempDir;
@@ -570,7 +573,17 @@ impl Env {
 
     /// Un transcriptor que comparte la ranura `slot` con otros (ADR-37).
     fn transcriber_in(&self, script: &Path, slot: Arc<Semaphore>) -> LocalTranscriber {
-        LocalTranscriber::new(script.to_path_buf(), self.model(), 2, slot)
+        self.transcriber_with_ram(script, slot, plenty)
+    }
+
+    /// Como [`Env::transcriber_in`], con el lector de RAM que diga la prueba (W-13a).
+    fn transcriber_with_ram(
+        &self,
+        script: &Path,
+        slot: Arc<Semaphore>,
+        ram: fn() -> io::Result<RamInfo>,
+    ) -> LocalTranscriber {
+        LocalTranscriber::new(script.to_path_buf(), self.model(), 2, slot, ram)
     }
 
     /// Ayudante bueno: escribe «listo» y contesta con `resp` a cada petición; sale con el EOF.
@@ -591,6 +604,39 @@ impl Env {
     fn pid_file(&self) -> PathBuf {
         self.path("pid")
     }
+}
+
+/// W-13a: lectores de RAM falsos. `plenty` es lo normal; los demás, los bordes de las 500 MB.
+fn plenty() -> io::Result<RamInfo> {
+    Ok(RamInfo {
+        total_mb: 8192,
+        avail_mb: 4096,
+    })
+}
+
+fn avail_499() -> io::Result<RamInfo> {
+    Ok(RamInfo {
+        total_mb: 8192,
+        avail_mb: 499,
+    })
+}
+
+fn avail_500() -> io::Result<RamInfo> {
+    Ok(RamInfo {
+        total_mb: 8192,
+        avail_mb: 500,
+    })
+}
+
+fn avail_600() -> io::Result<RamInfo> {
+    Ok(RamInfo {
+        total_mb: 8192,
+        avail_mb: 600,
+    })
+}
+
+fn ram_unreadable() -> io::Result<RamInfo> {
+    Err(io::Error::other("sin /proc/meminfo"))
 }
 
 /// Cuelga sin leer stdin: el EOF no lo despierta, solo SIGKILL lo para. `exec` conserva el pid.
@@ -991,6 +1037,7 @@ async fn ranura_el_segundo_no_lanza_nada_mientras_el_primero_tenga_el_ayudante()
     assert_eq!(slot.available_permits(), 1);
 }
 
+// Requiere ≥ 500 MB disponibles en el equipo de pruebas (`read_ram` real, W-13a).
 #[tokio::test]
 async fn ranura_dos_fallback_de_from_config_con_el_mismo_semaforo_la_comparten() {
     let env = Env::new();
@@ -1571,6 +1618,7 @@ fn from_config_con_clave_tiene_remoto_sin_filtrar_la_clave() {
     }
 }
 
+// Requiere ≥ 500 MB disponibles en el equipo de pruebas (`read_ram` real, W-13a).
 #[tokio::test]
 async fn from_config_lanza_el_ayudante_con_models_dir_whisper_model_y_de_1_a_4_hilos() {
     let env = Env::new();
@@ -1613,6 +1661,7 @@ async fn from_config_lanza_el_ayudante_con_models_dir_whisper_model_y_de_1_a_4_h
     assert!((1..=4).contains(&threads), "hilos = {threads}");
 }
 
+// Requiere ≥ 500 MB disponibles en el equipo de pruebas (`read_ram` real, W-13a).
 #[tokio::test]
 async fn fallback_release_libera_el_ayudante_local() {
     let env = Env::new();
@@ -1678,8 +1727,13 @@ async fn real_diez_ciclos_devuelven_la_memoria_y_no_dejan_ayudantes() {
     };
     let before = vm_rss_kb();
     for ciclo in 0..10 {
-        let mut t =
-            LocalTranscriber::new(bin.clone(), model.clone(), 4, Arc::new(Semaphore::new(1)));
+        let mut t = LocalTranscriber::new(
+            bin.clone(),
+            model.clone(),
+            4,
+            Arc::new(Semaphore::new(1)),
+            read_ram,
+        );
         t.start().await.expect("start");
         // 1 s de ceros: lo que diga Whisper da igual, importa que responda (o dé `Empty`).
         let r = t
@@ -1698,6 +1752,172 @@ async fn real_diez_ciclos_devuelven_la_memoria_y_no_dejan_ayudantes() {
     );
     let bin_s = bin.to_str().expect("utf8");
     assert!(pids_with_arg(bin_s).is_empty(), "quedan ayudantes vivos");
+}
+
+// ====================================================================================
+// W-13a (ADR-73, CC-01.4, RF-02.1): Whisper local sin memoria
+// ====================================================================================
+//
+// CONTRATO que fijan estas pruebas:
+// - `SttError::NoMemory` (variante nueva, sin datos).
+// - `launch` lee la RAM ANTES de pedir la ranura y de lanzar el ayudante: con menos de
+//   `WHISPER_NEED_MB` (500) disponibles da `Err(NoMemory)` sin lanzar nada. Si el lector falla, sigue
+//   (y lo apunta con `warn!`): no saber la RAM no impide transcribir.
+// - El respaldo solo va del remoto al local: con el local sin memoria no hay nadie más a quien
+//   mandar el audio, y el error que sale es `NoMemory`.
+
+/// Un ayudante que deja una marca al arrancar: si la marca existe, se lanzó.
+fn marking(env: &Env) -> PathBuf {
+    env.script(
+        "stt-mark",
+        &format!("echo $$ > '{}'\n{}", env.path("lanzado").display(), {
+            let resp = env.file("mark.resp", &bytes_of(&ok_response("hola")));
+            env.good_body(&resp)
+        }),
+    )
+}
+
+#[tokio::test]
+async fn sin_memoria_el_local_da_no_memory_y_no_lanza_el_ayudante() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    let mut t = env.transcriber_with_ram(&marking(&env), slot.clone(), avail_499);
+    assert_eq!(go_local(&mut t).await, Err(SttError::NoMemory));
+    assert!(
+        !env.path("lanzado").exists(),
+        "no debía lanzar el ayudante sin memoria"
+    );
+    assert_eq!(slot.available_permits(), 1, "ni tomar la ranura");
+    // `start` (la precarga) también lo respeta.
+    assert_eq!(t.start().await, Err(SttError::NoMemory));
+    assert!(!env.path("lanzado").exists());
+}
+
+/// La RAM se mira antes de pedir la ranura: con otra transcripción dentro, el error es `NoMemory` al
+/// instante y no «ocupado» tras `READY_TIMEOUT`.
+#[tokio::test(start_paused = true)]
+async fn la_memoria_se_mira_antes_de_pedir_la_ranura() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(0));
+    let mut t = env.transcriber_with_ram(&marking(&env), slot, avail_499);
+    let before = Instant::now();
+    assert_eq!(go_local(&mut t).await, Err(SttError::NoMemory));
+    assert!(Instant::now() - before < READY_TIMEOUT);
+}
+
+#[tokio::test]
+async fn con_500_mb_disponibles_el_ayudante_si_se_lanza_y_con_499_no() {
+    let env = Env::new();
+    let mut t = env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), avail_500);
+    assert_eq!(go_local(&mut t).await.expect("transcribe").text, "hola");
+    assert!(env.path("lanzado").exists(), "con 500 MB sí se lanza");
+    t.release().await;
+}
+
+#[tokio::test]
+async fn con_memoria_de_sobra_600_mb_se_lanza_y_se_transcribe() {
+    let env = Env::new();
+    let mut t = env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), avail_600);
+    assert_eq!(go_local(&mut t).await.expect("transcribe").text, "hola");
+    assert!(env.path("lanzado").exists());
+    t.release().await;
+}
+
+#[tokio::test]
+async fn si_no_se_puede_leer_la_ram_se_lanza_igual_y_se_avisa_en_el_registro() {
+    let (log, _guard) = capture();
+    let env = Env::new();
+    let mut t =
+        env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), ram_unreadable);
+    assert_eq!(go_local(&mut t).await.expect("transcribe").text, "hola");
+    assert!(env.path("lanzado").exists());
+    assert!(
+        log.text().contains("no se pudo leer la RAM"),
+        "{}",
+        log.text()
+    );
+    t.release().await;
+}
+
+/// Seguridad y privacidad (ADR-73, CC-03.3): con Whisper local elegido (sin remoto) y sin memoria,
+/// el audio no sale a ninguna parte y el error es `NoMemory`. Con `local` elegido `from_config` no
+/// monta remoto aunque haya claves de todos.
+#[tokio::test]
+async fn con_el_local_elegido_y_sin_memoria_no_hay_remoto_ni_ayudante() {
+    let (_d, s) = secrets(
+        "groq = \"clave-de-prueba-1\"\nopenrouter = \"clave-de-prueba-2\"\nnvidia = \"clave-de-prueba-3\"\n",
+    );
+    let chosen = from_config(
+        &voice(SttChoice::Local),
+        &s,
+        Path::new("/m"),
+        PathBuf::from("/usr/bin/dayana-stt"),
+        Arc::new(Semaphore::new(1)),
+    );
+    assert!(
+        !chosen.has_remote(),
+        "con `local` no se monta ningún remoto"
+    );
+
+    let env = Env::new();
+    let local = env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), avail_499);
+    let mut f = Fallback::new(None, Box::new(local));
+    assert!(!f.has_remote());
+    assert_eq!(
+        f.transcribe(&AUDIO, &CancellationToken::new()).await,
+        Err(SttError::NoMemory)
+    );
+    assert_eq!(
+        f.local_only(&AUDIO, &CancellationToken::new()).await,
+        Err(SttError::NoMemory)
+    );
+    assert!(!env.path("lanzado").exists());
+}
+
+/// Con un remoto elegido que falla y el local sin memoria, sale `NoMemory` y el remoto no recibe el
+/// audio una segunda vez; la vía del «sí / no» (`local_only`) no lo llama nunca.
+#[tokio::test(start_paused = true)]
+async fn con_el_local_sin_memoria_el_audio_no_vuelve_al_remoto_ni_lo_toca_local_only() {
+    let env = Env::new();
+    let remote = FakeTranscriber::new(vec![Err(provider(ProviderError::Auth))]);
+    let spy = remote.spy();
+    let local = env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), avail_499);
+    let mut f = Fallback::new(Some(Box::new(remote)), Box::new(local));
+    assert_eq!(go(&mut f).await, Err(SttError::NoMemory));
+    assert_eq!(spy.calls(), 1, "el remoto lo intentó una vez y se enfrió");
+    // Segunda petición: el remoto está enfriado y el audio no vuelve a salir.
+    assert_eq!(go(&mut f).await, Err(SttError::NoMemory));
+    assert_eq!(spy.calls(), 1, "enfriado: el remoto no recibe la segunda");
+    for _ in 0..3 {
+        assert_eq!(
+            f.local_only(&AUDIO, &CancellationToken::new()).await,
+            Err(SttError::NoMemory)
+        );
+    }
+    assert_eq!(spy.calls(), 1, "local_only nunca llama al remoto");
+    assert!(!env.path("lanzado").exists());
+}
+
+/// Respaldo del remoto al local (CC-03.3), con el `LocalTranscriber` de verdad y memoria de sobra.
+/// (Las pruebas de arriba cubren los enfriamientos con un local falso.)
+// Sin `start_paused`: con un ayudante real, el reloj parado se adelantaría al `READY_TIMEOUT` mientras
+// el proceso arranca.
+#[tokio::test]
+async fn si_el_remoto_falla_responde_el_local_real_con_memoria() {
+    let env = Env::new();
+    let remote = FakeTranscriber::new(vec![Err(provider(ProviderError::Auth))]);
+    let spy = remote.spy();
+    let local = env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), avail_600);
+    let mut f = Fallback::new(Some(Box::new(remote)), Box::new(local));
+    // `audio()` y no `AUDIO`: el ayudante falso lee la petición completa (`REQ` bytes).
+    let heard = f
+        .transcribe(&audio(), &CancellationToken::new())
+        .await
+        .expect("debía responder");
+    assert_eq!(heard.text, "hola");
+    assert_eq!(spy.calls(), 1);
+    assert!(env.path("lanzado").exists(), "el local lanzó su ayudante");
+    f.release().await;
 }
 
 // ====================================================================================

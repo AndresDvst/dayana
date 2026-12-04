@@ -65,7 +65,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
     OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
@@ -493,8 +495,9 @@ fn open_own_token(access: u32) -> io::Result<OwnedHandle> {
     owned_handle(raw)
 }
 
-/// Lee una clase de `GetTokenInformation` en dos pasadas. El búfer es de `u64` para que quede alineado
-/// para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
+/// Lee una clase de `GetTokenInformation` en dos pasadas. Solo sirve para clases de tamaño variable:
+/// con las de tamaño fijo (p. ej. `TokenElevation`) Windows da ERROR_BAD_LENGTH en la primera.
+/// El búfer es de `u64` para que quede alineado para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
 fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     // Primera pasada: sin búfer; debe fallar con ERROR_INSUFFICIENT_BUFFER y dar el tamaño.
     let mut needed = 0u32;
@@ -804,12 +807,30 @@ pub fn harden_dll_search() -> io::Result<()> {
 /// `true` si el token del proceso está elevado (C8): Dayana no corre como administrador.
 pub fn is_elevated() -> io::Result<bool> {
     let token = open_own_token(TOKEN_QUERY)?;
-    const _: () = assert!(std::mem::align_of::<TOKEN_ELEVATION>() <= std::mem::align_of::<u64>());
-    let buf = token_info(&token, TokenElevation)?;
-    let elevation = buf.as_ptr().cast::<TOKEN_ELEVATION>();
-    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_ELEVATION` inicializado y
-    // alineado, y sigue vivo.
-    Ok(unsafe { (*elevation).TokenIsElevated } != 0)
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // Una sola llamada: `TokenElevation` es de tamaño fijo y la pasada de tamaño de `token_info` da
+    // ERROR_BAD_LENGTH en Windows real.
+    // SAFETY: `token` es un handle abierto con TOKEN_QUERY; `elevation` es un `TOKEN_ELEVATION` en la
+    // pila con su tamaño exacto y `returned` es válido; ambos viven durante la llamada.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            ptr::from_mut(&mut elevation).cast::<c_void>(),
+            to_u32(std::mem::size_of::<TOKEN_ELEVATION>())?,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetTokenInformation"));
+    }
+    if returned as usize != std::mem::size_of::<TOKEN_ELEVATION>() {
+        return Err(io::Error::other(
+            "GetTokenInformation(TokenElevation) devolvió un tamaño inesperado",
+        ));
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// SDDL de una carpeta privada (ADR-67): como `private_file_sddl`, pero heredable (`OICI`), para que
@@ -1267,6 +1288,19 @@ pub fn system_cmd_exe() -> io::Result<PathBuf> {
         )));
     }
     Ok(dir.join("cmd.exe"))
+}
+
+/// RAM física en bytes, `(total, disponible)`, por `GlobalMemoryStatusEx` (W-13a).
+pub fn memory_status() -> io::Result<(u64, u64)> {
+    // SAFETY: `MEMORYSTATUSEX` es una estructura de enteros; el valor cero es válido.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = to_u32(std::mem::size_of::<MEMORYSTATUSEX>())?;
+    // SAFETY: `status` es un `MEMORYSTATUSEX` con `dwLength` puesto y vive durante la llamada.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return Err(last_error("GlobalMemoryStatusEx"));
+    }
+    Ok((status.ullTotalPhys, status.ullAvailPhys))
 }
 
 /// Everyone, BUILTIN\Users, Authenticated Users y RESTRICTED (ADR-67): con ellos pasan las ACL normales.
@@ -2158,6 +2192,15 @@ mod tests {
         assert!(sid.starts_with("S-1-5-"), "{sid}");
         assert!(is_valid_sid(&sid));
         assert_ne!(sid, MARKER_SID);
+    }
+
+    // --- memoria (W-13a) ---
+
+    #[test]
+    fn memory_status_gives_a_total_and_an_available_that_fits_in_it() {
+        let (total, avail) = memory_status().expect("memoria");
+        assert!(total > 0, "total {total}");
+        assert!(avail <= total, "disponible {avail} > total {total}");
     }
 
     // --- tubería ---
