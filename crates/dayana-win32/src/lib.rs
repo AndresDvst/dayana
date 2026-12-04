@@ -41,8 +41,8 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACL, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    GetAce, GetLengthSid, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    GetAce, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE,
+    IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
     TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenLogonSid, TokenUser,
@@ -1538,9 +1538,12 @@ impl BarrierSys for RealSys {
     type Proc = RealProc;
 
     fn restricted_token(&self) -> io::Result<OwnedHandle> {
-        // Lo mínimo que pide `CreateRestrictedToken` sobre el token de origen.
-        let token = open_own_token(TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY)
-            .map_err(|e| with_api("OpenProcessToken", e))?;
+        // Lo mínimo que pide `CreateRestrictedToken` sobre el token de origen, más `ADJUST_DEFAULT`: en
+        // Wine el token nuevo tiene los mismos accesos que el de origen y hace falta para su DACL.
+        let token = open_own_token(
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+        )
+        .map_err(|e| with_api("OpenProcessToken", e))?;
         let user = current_user_sid().map_err(|e| with_api("SID del usuario", e))?;
         let logon = logon_sid(&token).map_err(|e| with_api("SID de inicio de sesión", e))?;
         let texts = restricting_sids(&user, &logon);
@@ -1585,7 +1588,13 @@ impl BarrierSys for RealSys {
         if ok == 0 {
             return Err(last_error("CreateRestrictedToken"));
         }
-        owned_handle(restricted).map_err(|e| with_api("CreateRestrictedToken", e))
+        let restricted =
+            owned_handle(restricted).map_err(|e| with_api("CreateRestrictedToken", e))?;
+        // El token nuevo hereda la DACL por defecto del proceso, que lleva la denegación al marcador
+        // (`protect_own_process`): con ella los objetos que el hijo crea al arrancar le niegan el acceso
+        // a sí mismo y `user32` muere con 0xC0000142. Se sustituye por una sin el marcador.
+        set_token_default_dacl(&restricted, &child_default_dacl_sddl(&user, &logon))?;
+        Ok(restricted)
     }
 
     fn create_job(&self) -> io::Result<OwnedHandle> {
@@ -2055,6 +2064,46 @@ fn protect_existing_threads() -> io::Result<()> {
     Ok(())
 }
 
+/// SDDL de la DACL por defecto del token del hijo: el usuario, SYSTEM y el SID de inicio de sesión, y
+/// NADA sobre el marcador (ver `restricted_token`). Función pura, para comprobarla sin Windows.
+fn child_default_dacl_sddl(user: &str, logon: &str) -> String {
+    format!("D:(A;;GA;;;{user})(A;;GA;;;SY)(A;;GA;;;{logon})")
+}
+
+/// Pone `sddl` como `TokenDefaultDacl` de `token` (con `TOKEN_ADJUST_DEFAULT`). Fallo cerrado.
+fn set_token_default_dacl(token: &OwnedHandle, sddl: &str) -> io::Result<()> {
+    let sd = sddl_to_descriptor(sddl)?;
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: `sd` es un descriptor válido que vive durante la llamada; los tres punteros de salida son
+    // válidos.
+    let ok = unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 {
+        return Err(last_error("GetSecurityDescriptorDacl"));
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(io::Error::other(
+            "el SDDL de la DACL por defecto no dio una DACL",
+        ));
+    }
+    let info = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
+    let size = to_u32(std::mem::size_of::<TOKEN_DEFAULT_DACL>())?;
+    // SAFETY: `token` es un handle de token con `TOKEN_ADJUST_DEFAULT`; `info` es un `TOKEN_DEFAULT_DACL`
+    // de `size` bytes con una ACL que vive en `sd` durante la llamada (Windows la copia).
+    let ok = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            ptr::from_ref(&info).cast::<c_void>(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("SetTokenInformation(TokenDefaultDacl del hijo)"));
+    }
+    Ok(())
+}
+
 /// Serializa `protect_own_process` (comprobar y poner la ACE no es atómico).
 static PROTECT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2382,12 +2431,13 @@ impl FullSys for RealSys {
     fn create_desktop(&self) -> io::Result<RealDesktop> {
         let name = desktop_name(random_bytes::<8>()?);
         let name = to_wide(OsStr::new(&name))?;
-        // Solo el usuario y el SID de inicio de sesión (que van en el token restringido) lo usan: el
-        // acceso del token restringido se comprueba contra sus SID restrictivos, que incluyen a los dos.
+        // El usuario y el SID de inicio de sesión (que van en el token restringido) lo usan: el acceso del
+        // token restringido se comprueba contra sus SID restrictivos, que incluyen a los dos. SYSTEM lo
+        // necesita para conectar el hilo del hijo a `user32` (si falta, 0xC0000142).
         let token = open_own_token(TOKEN_QUERY)?;
         let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
         let sd = sddl_to_descriptor(&format!(
-            "D:(A;;{DESKTOP_RIGHTS:#x};;;{user})(A;;{DESKTOP_RIGHTS:#x};;;{logon})"
+            "D:(A;;{DESKTOP_RIGHTS:#x};;;{user})(A;;{DESKTOP_RIGHTS:#x};;;SY)(A;;{DESKTOP_RIGHTS:#x};;;{logon})"
         ))?;
         let attrs = SECURITY_ATTRIBUTES {
             nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
@@ -2538,7 +2588,8 @@ impl BarrierChild {
     }
 
     /// Como `RestrictedChild::wait`: espera como mucho `timeout` y da el código de salida; si vence,
-    /// `Err(TimedOut)`.
+    /// `Err(TimedOut)`. El código `STATUS_DLL_INIT_FAILED` (0xC0000142) quiere decir que el hijo no pudo
+    /// iniciar dentro de la barrera (escritorio o token), no que el comando fallara.
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
         wait_process(&self.process, timeout)
     }
@@ -2554,6 +2605,10 @@ impl BarrierChild {
         Ok(())
     }
 }
+
+/// Código de salida de un hijo que no pudo iniciar `user32` u otra DLL dentro de la barrera (escritorio o
+/// token mal). Ver `BarrierChild::wait`.
+pub const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
 
 /// Serializa los lanzamientos de procesos del demonio en Windows (SEC M1, RR 2). Entre `create_io` y
 /// `release_child_ends`, el proceso tiene *handles* heredables (los extremos de las tuberías del hijo);
@@ -4420,6 +4475,7 @@ mod tests {
         GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, UOI_NAME,
     };
     use windows_sys::Win32::System::Threading::{THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN};
     use windows_sys::core::BOOL;
 
     #[test]
@@ -4563,6 +4619,11 @@ mod tests {
     #[test]
     #[ignore = "Wine 10 no guarda las DACL de los procesos y da una DACL por defecto nula al token (`protect_own_process` es Err); se comprueba en el PC (W-07b)"]
     fn protect_own_process_denies_the_marker_sid_once_and_first() {
+        if !in_clean_process() {
+            return assert_clean_run_passes(
+                "tests::protect_own_process_denies_the_marker_sid_once_and_first",
+            );
+        }
         protect_own_process().expect("protect_own_process");
         // Idempotente: la segunda llamada no repite la ACE.
         protect_own_process().expect("protect_own_process (2)");
@@ -4869,7 +4930,7 @@ mod tests {
             out.recv_timeout(limit).unwrap_or_default(),
             err.recv_timeout(limit).unwrap_or_default()
         );
-        eprintln!("sonda {mode}: código {code}\n{text}");
+        eprintln!("sonda {mode}: código {code} ({code:#x})\n{text}");
         // Sin esto, un filtro que no encontrara la prueba hija daría código 0 y la sonda «pasaría».
         assert!(
             text.contains("running 1 test"),
@@ -4891,6 +4952,163 @@ mod tests {
             info.nFileIndexHigh,
             info.nFileIndexLow,
         ))
+    }
+
+    /// Variable que marca un proceso de pruebas LIMPIO: lo lanzó `assert_clean_run_passes`.
+    const CLEAN_ENV: &str = "DAYANA_CLEAN_PROCESS";
+
+    fn in_clean_process() -> bool {
+        std::env::var_os(CLEAN_ENV).is_some()
+    }
+
+    /// `protect_own_process` cambia el estado de TODO el proceso (DACL del token, del proceso y de los
+    /// hilos), así que las pruebas que lo llaman no pueden depender del orden en que corren. Cada una
+    /// relanza esta misma prueba en un proceso NORMAL nuevo, sin barrera, y comprueba que pasó: el
+    /// cuerpo real corre allí, donde solo ha corrido lo que la propia prueba hace.
+    // Una prueba, no producción: el hijo es este mismo binario y se espera aquí mismo, sin registro en el `reaper`.
+    #[allow(clippy::disallowed_methods)]
+    fn assert_clean_run_passes(test: &str) {
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(CLEAN_ENV, "1")
+            .output()
+            .expect("lanzar el proceso limpio");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!("proceso limpio de {test}: {}\n{text}", output.status);
+        assert!(
+            text.contains("running 1 test"),
+            "la prueba no corrió en el proceso limpio: {text}"
+        );
+        assert!(
+            output.status.success(),
+            "falló en el proceso limpio (código {:#x?}): {text}",
+            output.status.code()
+        );
+    }
+
+    /// La `TokenDefaultDacl` del propio proceso NO nombra al marcador.
+    fn own_token_default_dacl_has_no_marker() -> bool {
+        let token = open_own_token(TOKEN_QUERY).expect("token");
+        let buf = token_info(&token, TokenDefaultDacl).expect("TokenDefaultDacl");
+        // SAFETY: `buf` lo rellenó `GetTokenInformation` con esa clase y está alineado; la ACL apunta
+        // dentro de `buf`, que sigue vivo.
+        let dacl = unsafe { (*buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+        let aces = read_aces(dacl).expect("leer").unwrap_or_default();
+        aces.iter().all(|a| a.sid != MARKER_SID)
+    }
+
+    /// Lanza la sonda `user32` y exige 0; el código del hijo sale en hexadecimal para leer 0xC0000142.
+    fn assert_user32_child_starts() {
+        let (code, text) = run_probe("user32", "");
+        assert_eq!(
+            code, 0,
+            "el hijo con user32 murió al arrancar: código {code:#x} (0xC0000142 = STATUS_DLL_INIT_FAILED): {text}"
+        );
+    }
+
+    // H2 / H1: (a) sin `protect_own_process` y (b) con ella. Si (a) pasa y (b) falla, es H2 (la DACL por
+    // defecto del token); si (a) también falla, es H1 (escritorio o estación) u otra cosa.
+    #[test]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, 0xC0000142); relanza un proceso limpio"]
+    fn real_barrier_user32_child_starts_before_protect() {
+        if !in_clean_process() {
+            return assert_clean_run_passes(
+                "tests::real_barrier_user32_child_starts_before_protect",
+            );
+        }
+        assert!(
+            own_token_default_dacl_has_no_marker(),
+            "el proceso limpio ya tenía el marcador en la DACL por defecto"
+        );
+        assert_user32_child_starts();
+    }
+
+    #[test]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, 0xC0000142); relanza un proceso limpio"]
+    fn real_barrier_user32_child_starts_after_protect() {
+        if !in_clean_process() {
+            return assert_clean_run_passes(
+                "tests::real_barrier_user32_child_starts_after_protect",
+            );
+        }
+        protect_own_process().expect("protect_own_process");
+        assert!(
+            !own_token_default_dacl_has_no_marker(),
+            "protect_own_process no puso el marcador: la prueba no probaría nada"
+        );
+        assert_user32_child_starts();
+    }
+
+    /// Un programa real con `user32`, como el demonio en producción (`protect_own_process` ya hecha).
+    #[test]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b); relanza un proceso limpio"]
+    fn real_barrier_runs_powershell() {
+        if !in_clean_process() {
+            return assert_clean_run_passes("tests::real_barrier_runs_powershell");
+        }
+        protect_own_process().expect("protect_own_process");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let spec = BarrierSpec {
+            exe: PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            args: ["-NoProfile", "-NonInteractive", "-Command", "exit 7"]
+                .map(OsString::from)
+                .to_vec(),
+            env: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+        };
+        let mut child = barrier_spawn(&spec).expect("barrier_spawn de powershell");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        let err = read_in_thread(child.take_stderr().expect("stderr"));
+        let code = child.wait(Duration::from_secs(60)).expect("wait");
+        child.kill().expect("kill");
+        let limit = Duration::from_secs(10);
+        let text = format!(
+            "{}{}",
+            out.recv_timeout(limit).unwrap_or_default(),
+            err.recv_timeout(limit).unwrap_or_default()
+        );
+        assert_eq!(
+            code, 7,
+            "powershell dio el código {code:#x} (0xC0000142 = STATUS_DLL_INIT_FAILED): {text}"
+        );
+    }
+
+    // H2: el token restringido NO hereda la denegación al marcador.
+    #[test]
+    fn child_default_dacl_sddl_has_the_three_sids_and_no_marker() {
+        let sddl = child_default_dacl_sddl("S-1-5-21-1-2-3-1001", "S-1-5-5-0-777");
+        assert_eq!(
+            sddl,
+            "D:(A;;GA;;;S-1-5-21-1-2-3-1001)(A;;GA;;;SY)(A;;GA;;;S-1-5-5-0-777)"
+        );
+        assert!(!sddl.contains(MARKER_SID));
+        assert!(!sddl.contains("(D;"));
+    }
+
+    #[test]
+    #[ignore = "Wine 10 no guarda la DACL por defecto del token; se comprueba en el PC con --include-ignored (W-07b)"]
+    fn real_restricted_token_default_dacl_has_no_marker_ace() {
+        // Aunque otra prueba ya hubiera protegido el proceso: `restricted_token` la sustituye.
+        let token = RealSys.restricted_token().expect("restricted_token");
+        let buf = token_info(&token, TokenDefaultDacl).expect("TokenDefaultDacl");
+        // SAFETY: `buf` lo rellenó `GetTokenInformation` con esa clase y está alineado; la ACL apunta
+        // dentro de `buf`, que sigue vivo.
+        let dacl = unsafe { (*buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+        let aces = read_aces(dacl).expect("leer").expect("DACL no nula");
+        assert!(aces.iter().all(|a| a.sid != MARKER_SID), "{aces:?}");
+        let user = current_user_sid().expect("usuario");
+        let logon = logon_sid(&open_own_token(TOKEN_QUERY).expect("token")).expect("logon");
+        for sid in [user.as_str(), "S-1-5-18", logon.as_str()] {
+            assert!(
+                aces.iter().any(|a| a.allow && a.sid == sid),
+                "falta la ACE A de {sid}: {aces:?}"
+            );
+        }
     }
 
     /// Sonda 1 (hija): el handle heredable de la padre NO existe aquí.
@@ -5009,6 +5227,15 @@ mod tests {
         }
     }
 
+    /// Sonda `user32` (hija): si el proceso llegó hasta aquí, `user32` ya inició; se toca una función
+    /// suya para que el enlazador no la descarte. Sale con 0.
+    fn probe_user32() -> i32 {
+        // SAFETY: `GetSystemMetrics` no tiene precondiciones.
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        eprintln!("user32 inició; SM_CXSCREEN = {width}");
+        PROBE_DENIED
+    }
+
     /// La prueba hija de las sondas: solo hace algo si `run_probe` la lanzó con `DAYANA_PROBE`; si no,
     /// pasa sin más. Termina con el código de la sonda: 0 denegado (lo esperado), 1 se pudo, 2 no se
     /// pudo comprobar, 3 modo desconocido.
@@ -5024,6 +5251,7 @@ mod tests {
             "desktop_name" => probe_desktop_name(),
             "desktop_escape" => probe_desktop_escape(),
             "thread" => probe_thread(&arg),
+            "user32" => probe_user32(),
             other => {
                 eprintln!("modo de sonda desconocido: {other:?}");
                 3
@@ -5092,6 +5320,11 @@ mod tests {
     #[test]
     #[ignore = "Wine 10 no guarda las DACL de los hilos y da una DACL por defecto nula al token (`protect_own_process` es Err); se comprueba en el PC con --include-ignored"]
     fn real_barrier_child_cannot_open_a_thread_of_the_protected_daemon() {
+        if !in_clean_process() {
+            return assert_clean_run_passes(
+                "tests::real_barrier_child_cannot_open_a_thread_of_the_protected_daemon",
+            );
+        }
         protect_own_process().expect("protect_own_process");
         let (code, text) = run_probe("thread", &current_thread_id().to_string());
         assert_eq!(code, 0, "el hijo abrió un hilo protegido: {text}");
@@ -5162,6 +5395,11 @@ mod tests {
     #[test]
     #[ignore = "Wine 10 da una DACL por defecto nula al token (`protect_own_process` es Err); se comprueba en el PC con --include-ignored"]
     fn protect_own_process_puts_the_marker_deny_first_in_the_token_default_dacl() {
+        if !in_clean_process() {
+            return assert_clean_run_passes(
+                "tests::protect_own_process_puts_the_marker_deny_first_in_the_token_default_dacl",
+            );
+        }
         protect_own_process().expect("protect_own_process");
         // Idempotente también en el token.
         protect_own_process().expect("protect_own_process (2)");
@@ -5183,6 +5421,11 @@ mod tests {
     #[test]
     #[ignore = "Wine 10 no guarda las DACL de los hilos y da una DACL por defecto nula al token (`protect_own_process` es Err); se comprueba en el PC con --include-ignored"]
     fn protect_own_process_protects_existing_and_new_threads() {
+        if !in_clean_process() {
+            return assert_clean_run_passes(
+                "tests::protect_own_process_protects_existing_and_new_threads",
+            );
+        }
         let (tx_tid, rx_tid) = mpsc::channel();
         let (tx_stop, rx_stop) = mpsc::channel::<()>();
         let existing = std::thread::spawn(move || {
