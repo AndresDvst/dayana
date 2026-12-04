@@ -183,6 +183,30 @@
     - `serde(deny_unknown_fields)` en todos los mensajes.
   - La función pura `classify` (`caller.rs:440`) se reutiliza con (ruta del exe, rol del *nonce*).
   - **Sustituto del anclaje a `org.gnome.Shell`:** ser hijo lanzado por el demonio (*handle*, hora de creación y *nonce*) más el exe en una carpeta que solo escriben los administradores.
+  - **Conjunto fijo de 8 instancias creadas al arrancar (ajustado en W-05, 2026-12-04).**
+    - Motivo, visto en el PC: con la DACL de arriba (sin `FILE_CREATE_PIPE_INSTANCE`, y con `(A;;;;;OW)` quitando los derechos implícitos del dueño), Windows real **deniega crear una 2.ª instancia también al propio demonio**. Wine no lo comprueba.
+    - Secuencia:
+      1. la primera instancia, con `FIRST_PIPE_INSTANCE`, `WRITE_DAC`, `reject_remote_clients` y una DACL de arranque `D:P(D;;GA;;;<marcador>)(A;;GA;;;<SID>)`;
+      2. las otras 7;
+      3. `SetSecurityInfo` (DACL | PROTECTED) con la DACL de este ADR.
+    - Si algo falla, el demonio no arranca. Las instancias se reutilizan con `disconnect` + `connect`, y el 9.º cliente recibe `ERROR_PIPE_BUSY`.
+    - La ventana del arranque (antes de la DACL final) la cubre el cliente de W-06b, que comprueba `GetNamedPipeServerProcessId`.
+    - Comprobado en el PC: 18/18 pruebas de `pipe_tests`, incluidas «tras el cierre nadie crea otra instancia» (error 5) y la DACL protegida `D:P`.
+  - **El *nonce* se emite después de lanzar el hijo (ajustado en W-05, 2026-12-04),** porque va atado a su PID y a su hora de creación. Orden:
+    1. `nonce_pipe()` da el extremo de lectura (heredable, solo en la `HANDLE_LIST`) y el de escritura;
+    2. `spawn_child`;
+    3. emitir el *nonce*;
+    4. escribirlo;
+    5. cerrar la escritura.
+
+    El hijo recibe `--window --nonce-handle <n>`. El *nonce* nunca va en argv.
+  - **Un solo hijo de ventana vivo (ajustado en W-05):** un `OpenWindow` con la ventana abierta no lanza otra. `shortcut:` hasta W-06b, no la trae al frente.
+  - **Imagen exigida al cliente (ajustado en W-05):** `final_path(carpeta del demonio)\dayana-win-ui.exe`, la misma ruta con la que se lanza (ADR-68).
+  - **Formato en el cable (para W-06b), JSON por línea:**
+    - del cliente: `{"hello":{"nonce":"<64 hex>"}}`, `"open_window"`, `{"id":N,"call":{"send_text":{"text":".."}}}`, `{"id":N,"call":{"approve":{"approval":3,"digest":"<64 hex>"}}}`, `{"id":N,"call":{"reject":{"approval":3}}}` y `{"id":N,"call":"cancel"}`;
+    - del servidor: `{"reply":{"id":N,"ok":true|false,"error":null|".."}}`, `{"prop":{"approval":null|{…}}}` y `{"message":{"role":"assistant"|"error","text":".."}}`;
+    - líneas de 1 MiB como mucho y campos desconocidos = error;
+    - el rol `"error"` lleva los fallos del turno, salvo `Cancelled`.
 - **Descartado:**
   - TCP en localhost (sin un PID fiable);
   - COM o RPC (demasiado `unsafe`);

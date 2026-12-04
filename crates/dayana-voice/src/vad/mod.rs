@@ -7,16 +7,17 @@
 //! `VadError`, nunca un pánico.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ort::session::Session;
 use ort::value::Tensor;
 
-use files::{check_library, read_model};
+use files::{LIBRARY_OWNER, check_library, read_model};
 use library::environment;
 use stream::{Stream, decide};
 
 /// Biblioteca de Debian (`libonnxruntime1.21`); ruta absoluta fija.
+#[cfg(unix)]
 pub const ORT_LIB: &str = "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21";
 /// Nombre del modelo de Silero dentro de `models_dir` (pieza fija del §0.2.13).
 pub const SILERO_MODEL: &str = "silero_vad.onnx";
@@ -35,6 +36,7 @@ const SPEECH_THRESHOLD: f32 = 0.5;
 /// Frecuencia que recibe Silero en su entrada `sr`.
 const SAMPLE_RATE: i64 = 16_000;
 /// Prefijo del nombre real de la biblioteca; lo que sigue es su versión (`…so.1.21.0`).
+#[cfg(unix)]
 const LIB_PREFIX: &str = "libonnxruntime.so.";
 
 /// Fallos del VAD. Los textos van en español y sin audio.
@@ -61,6 +63,8 @@ mod stream;
 mod testing;
 
 pub use dayana_common::sha256::sha256;
+pub(crate) use files::current_owner;
+#[cfg(unix)]
 pub use files::open_owned;
 pub(crate) use files::read_owned;
 
@@ -74,6 +78,23 @@ pub trait SpeechDetector: Send {
     /// Suelta lo caro (la sesión de ONNX Runtime) si el detector puede volver a cargarlo después;
     /// por defecto no hace nada.
     fn release(&mut self) {}
+}
+
+/// Ruta fija de la biblioteca de ONNX Runtime: `ORT_LIB` en Unix; en Windows, `onnxruntime.dll` junto
+/// al ejecutable, absoluta y sin leer ninguna variable de entorno (ADR-69).
+#[cfg(unix)]
+pub fn ort_lib_path() -> Result<PathBuf, VadError> {
+    Ok(PathBuf::from(ORT_LIB))
+}
+
+#[cfg(windows)]
+pub fn ort_lib_path() -> Result<PathBuf, VadError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| VadError::Library(format!("no se pudo ubicar el ejecutable: {e}")))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| VadError::Library("el ejecutable no está dentro de una carpeta".into()))?;
+    Ok(dir.join("onnxruntime.dll"))
 }
 
 /// Silero VAD: una sesión de ONNX Runtime de 1 hilo y el estado entre tramas.
@@ -94,11 +115,11 @@ impl fmt::Debug for Vad {
 }
 
 impl Vad {
-    /// Carga la biblioteca fija `ORT_LIB` y el modelo `model` (ver el orden en el encabezado del
+    /// Carga la biblioteca fija (`ort_lib_path`) y el modelo `model` (ver el orden en el encabezado del
     /// módulo), con el sha256 `MODEL_SHA256`, el dueño `root` para la biblioteca y el uid propio
     /// para el modelo.
     pub fn load(model: &Path) -> Result<Vad, VadError> {
-        Vad::load_with(Path::new(ORT_LIB), model, MODEL_SHA256)
+        Vad::load_with(&ort_lib_path()?, model, MODEL_SHA256)
     }
 
     /// Como `load` con otra biblioteca y otro sha256 esperado (solo para las pruebas). Misma
@@ -108,9 +129,9 @@ impl Vad {
         model: &Path,
         expected_sha256: &str,
     ) -> Result<Vad, VadError> {
-        check_library(ort_lib, 0)?;
-        let uid = rustix::process::getuid().as_raw();
-        let bytes = read_model(model, uid, expected_sha256, MODEL_MAX_BYTES)?;
+        check_library(ort_lib, LIBRARY_OWNER)?;
+        let owner = current_owner().map_err(VadError::Model)?;
+        let bytes = read_model(model, owner, expected_sha256, MODEL_MAX_BYTES)?;
         let env = environment(ort_lib)?;
         let opts = |e: ort::Error<_>| VadError::Library(format!("opciones de la sesión: {e}"));
         let session = Session::builder(&env)
@@ -176,7 +197,8 @@ impl SpeechDetector for Vad {
     }
 }
 
-#[cfg(test)]
+// Usa `/proc`, `ORT_LIB` y la biblioteca de Debian: solo Linux.
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
@@ -302,5 +324,66 @@ mod tests {
             grown_mb <= 50,
             "ONNX Runtime + Silero ocupan {grown_mb} MB (> 50): escalar"
         );
+    }
+}
+
+// ADR-69 (A8): la DLL va junto al ejecutable y no se lee ninguna variable de entorno.
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod windows_tests {
+    use super::*;
+
+    // Tiene que coincidir con la ruta de la prueba de abajo: el hijo la busca por este nombre.
+    const TEST_NAME: &str =
+        "vad::windows_tests::ort_lib_path_es_absoluta_y_esta_junto_al_ejecutable";
+
+    #[test]
+    fn ort_lib_path_es_absoluta_y_esta_junto_al_ejecutable() {
+        let path = ort_lib_path().unwrap();
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.file_name().unwrap(), "onnxruntime.dll");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(path.parent(), exe.parent());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // el hijo es el propio binario de pruebas, sin `reaper`
+    fn ort_lib_path_no_lee_ort_dylib_path() {
+        // Sin `set_var` (prohibido): se repite la prueba anterior en un proceso hijo con la variable
+        // puesta a otra carpeta; si la leyera, el hijo falla.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME])
+            .env("ORT_DYLIB_PATH", r"C:\otra\onnxruntime.dll")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // «1 passed» garantiza que el filtro eligió la prueba (con 0 pruebas el hijo saldría bien).
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn load_con_una_dll_sin_version_falla_antes_de_leer_el_modelo_y_sin_el_fallo_cerrado_fijo() {
+        // La DLL «x» pasa las ACL (es un temporal propio) pero no tiene recurso de versión: el error
+        // es de la biblioteca o de su versión, nunca `Model` (la biblioteca va primero) y nunca el
+        // texto del esqueleto que falla siempre.
+        let d = crate::vad::testing::TempDir::new("w-load");
+        let bad_model = d.file("m.onnx", b"abd", 0);
+        let lib = d.file("onnxruntime.dll", b"x", 0);
+        let abc = crate::vad::testing::ABC_SHA;
+        for r in [
+            Vad::load_with(&lib, &bad_model, abc),
+            // `Vad::load` busca `onnxruntime.dll` junto al binario de pruebas: no existe.
+            Vad::load(&bad_model),
+        ] {
+            let msg = match r {
+                Err(VadError::Library(msg) | VadError::Version(msg)) => msg,
+                other => panic!("debía ser Library o Version: {other:?}"),
+            };
+            assert!(!msg.contains("W-04c"), "{msg}");
+        }
     }
 }
