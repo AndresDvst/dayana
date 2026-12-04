@@ -1,5 +1,6 @@
 # Las capas de cada postura, compartidas por poseFor (la isla, model.test.js) y character_layers (la ventana,
-# tests/window_view.rs de dayana-ui): MB-17a. Una línea por estado: <estado><TAB><capas en el orden de
+# tests/window_view.rs de dayana-ui, y `character_layers_match_the_island_poses` de
+# dayana-common/tests/ui_text_island.rs): MB-17a. Una línea por estado: <estado><TAB><capas en el orden de
 # CHARACTER_LAYERS, separadas por un espacio>. «-» es sin conexión.
 idle	body.svg eye-l-open.svg eye-r-open.svg
 listening	arc-left-symbolic.svg arc-right-symbolic.svg body.svg eye-l-wide.svg eye-r-wide.svg

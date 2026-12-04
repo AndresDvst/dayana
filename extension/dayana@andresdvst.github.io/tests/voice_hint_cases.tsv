@@ -1,6 +1,8 @@
 # La pista de voz de la tarjeta, compartida por voiceHint (la isla, a11y.test.js) y voice_hint_visible
-# (la ventana, tests/window_view.rs de dayana-ui): MB-15. Una línea por caso:
-# <heard><TAB><meet><TAB><kind><TAB><voice_ok 1|0><TAB><visible 1|0>. «-» es null / None. `meet` es el primer campo de la
+# (la ventana, tests/window_view.rs de dayana-ui, y `voice_hint_matches_the_island_cases` de
+# dayana-common/tests/ui_text_island.rs): MB-15. Una línea por caso:
+# <heard><TAB><meet><TAB><kind><TAB><voice_ok 1|0><TAB><visible 1|0>. «-» es null / None. `meet` es el primer campo de
+# la
 # propiedad Meet (sxu): la isla lo prueba como [meet, 0, 0] y la ventana con MeetWire::parse. `kind` que
 # no sea normal ni sudo es CardKind::Unknown en la ventana.
 idle	off	normal	1	1

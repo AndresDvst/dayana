@@ -13,7 +13,7 @@ pub use dayana_common::ui_text::{VOICE_HINT, heard_state, voice_hint_visible};
 
 // La línea del adjunto vive en `dayana-common` porque `history.rs` la escribe en `ShownTurn.text`;
 // la ventana la usa igual para la burbuja provisional.
-pub use dayana_common::{AttachKind, attach_line};
+pub use dayana_common::{AttachKind, attach_a11y, attach_kind, attach_line, parse_attach_line};
 
 /// El texto de la tarjeta «Próxima reunión»; `None` (tarjeta oculta) si la propiedad no existe.
 /// `hhmm` es la hora de inicio ya en hora local. El título ya viene saneado por `Meeting::new` y
@@ -148,17 +148,36 @@ pub fn bubble_side(role: ShownRole) -> BubbleSide {
     }
 }
 
-/// La clase de un archivo por su extensión (PN4c), solo para el chip: el demonio decide de verdad
-/// mirando el contenido. Imagen o PDF; texto si no.
-pub fn attach_kind(path: &Path) -> AttachKind {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif") => AttachKind::Image,
-        Some("pdf") => AttachKind::Pdf,
-        _ => AttachKind::File,
+/// El icono simbólico de Adwaita de cada clase de adjunto (W-P7, RF-06.11).
+pub fn attach_icon(kind: AttachKind) -> &'static str {
+    match kind {
+        AttachKind::File => "text-x-generic-symbolic",
+        AttachKind::Image => "image-x-generic-symbolic",
+        AttachKind::Pdf => "x-office-document-symbolic",
     }
+}
+
+/// Separa, en orden, las líneas de adjunto de una burbuja del usuario del resto del texto, que
+/// vuelve unido con saltos de línea (W-P7, RF-06.11). Solo el usuario lleva iconos: en un turno de
+/// Dayana la línea es texto del modelo y se queda como está.
+pub fn bubble_attachments(role: ShownRole, text: &str) -> (Vec<(AttachKind, String)>, String) {
+    if role != ShownRole::User {
+        return (Vec::new(), text.to_owned());
+    }
+    let mut attachments = Vec::new();
+    let mut rest = Vec::new();
+    for line in text.split('\n') {
+        match parse_attach_line(line) {
+            Some(a) => attachments.push(a),
+            None => rest.push(line),
+        }
+    }
+    let rest = rest.join("\n");
+    // Los saltos que quedan arriba son los de la línea quitada; sin adjuntos el texto no se toca.
+    if attachments.is_empty() {
+        return (attachments, rest);
+    }
+    (attachments, rest.trim_start_matches('\n').to_owned())
 }
 
 /// El nombre del archivo, sin la ruta (la ruta entera si no tiene).

@@ -826,6 +826,13 @@ Se instala con `install.ps1` de W-08c (D-86).
   - el `.desktop` usa `dayana.svg`.
 - **Pruebas:** `gjs` (el icono existe y se carga) y la prueba de la API de St.
 - **G1:** G1-L + gjs. **G2:** GSR, SFH, PTA. **Depende de:** W-01b. **G3:** Linux.
+- **Al construirla (E3, 2026-12-04):**
+  - GNOME Shell 48 solo acepta en `addGroup` un **nombre del tema** (`ctrlAltTab.js:30-45` y `:178-183`), así que la isla y el `.desktop` usan `io.github.andresdvst.Dayana`;
+  - el origen es `data/icons/dayana.svg`, con los `<path>` de `character/avatar.svg`;
+  - lo instala en `hicolor` el instalador, F6-U03b (#60).
+- **MEDIO de la G2 (SFH), justificado:** hasta que el instalador copie el icono, Ctrl+Alt+Tab y el lanzador muestran un icono genérico, sin aviso; antes salía el micrófono.
+  - No se añade código: el instalador ya tiene ese paso como criterio (`fase-6.md`, F6-U03b, y el #60), y hoy Linux solo se instala a mano.
+  - La unidad lleva `needs real test`.
 
 ### W-P7 · Icono del tipo de adjunto (común y GTK)
 - **Requisitos:** PN-7 (RF-06.11) · ADR-74. **Riesgo:** bajo.
@@ -835,6 +842,18 @@ Se instala con `install.ps1` de W-08c (D-86).
   - el nombre accesible: «Adjunto de texto: x.txt», «Imagen: …» y «PDF: …».
 - **Pruebas:** la tabla de MIME y extensiones (mayúsculas, sin extensión) y el nombre accesible.
 - **G1:** G1-L. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** Linux.
+- **Al construirla (E3, 2026-12-04), desvíos:**
+  - no se crea `AttachmentKind`: se reutiliza `AttachKind {File, Image, Pdf}`, que ya existía; `File` hace de «Text»;
+  - no hay `Other` ni MIME: la ventana solo tiene la ruta;
+  - `attach_kind(path)` pasa de `dayana-ui` a `dayana-common`;
+  - la burbuja reconoce la línea del adjunto con `parse_attach_line`, la inversa de `attach_line` (marcado con `shortcut:`).
+- **MEDIO de la G2 justificados:**
+  - **TDA, «Adjunto de texto» para `File`:** lo que llega a la burbuja como `File` es texto.
+    - El selector solo admite texto, imágenes y PDF (`FILE_FILTERS`), y la ventana no acepta arrastrar archivos.
+    - El demonio solo enmarca como texto el UTF-8 (`Attached::Text`).
+    - El «otro» de RF-06.11 no llega a la burbuja. Si algún día llega (arrastrar archivos, otros tipos), hace falta `Other`.
+  - **PTA, `attachment_row` sin prueba automática:** el proyecto no tiene pruebas de widgets GTK. Lo puro (icono, nombre accesible y separación de líneas) sí está probado. El icono y lo que lee Orca se comprueban en la G3 de Linux.
+  - **SFH, texto tecleado con el mismo prefijo:** sale con icono. Es solo estético, y está marcado con `shortcut:` en `window/turns.rs`.
 
 ### W-P8 · Posición de la isla (común y Linux)
 - **Requisitos:** PN-8 (RF-06.12) · ADR-76. **Riesgo:** bajo.

@@ -549,8 +549,8 @@ export function entranceFor(pose) {
 
 // Emociones de un golpe: `layers` cambia solo esas capas sobre la postura del estado, que vuelve al terminar.
 const CHEER = {...eyes('arc'), mouth: 'mouth-smile.svg', blush: 'blush.svg'};
-// Una prueba de Rust (`dayana-ui/tests/window_view.rs`) lee estas claves y las compara con
-// `WireMood::ALL`: mantén `const MOODS = {`, una clave por línea con 4 espacios y el cierre `};`.
+// Una prueba de Rust (`the_island_moods_are_exactly_the_wire_moods`, en `dayana-ui/tests/window_view.rs`) lee estas
+// claves y las compara con `WireMood::ALL`: mantén `const MOODS = {`, una clave por línea con 4 espacios y el cierre `};`.
 // `ms`: lo que dura (ADR-46); después vuelve la postura del estado.
 const MOODS = {
     happy: {ms: 600, layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
