@@ -268,7 +268,7 @@ fn el_presupuesto_de_tokens_de_la_voz_cabe_en_2000() {
     );
 }
 
-/// MC-05: `gmail` suma listar (`query`) y leer (`id`) sin pasar de 120 caracteres de descripción.
+/// MC-05: `gmail` suma listar (`query`) y leer (`id`). La longitud la limita el presupuesto (AR-04).
 #[test]
 fn gmail_ofrece_enviar_listar_y_leer_con_query_e_id_como_texto() {
     let gmail = find_spec("gmail");
@@ -283,28 +283,19 @@ fn gmail_ofrece_enviar_listar_y_leer_con_query_e_id_como_texto() {
         assert_eq!(props(&gmail)[clave]["type"], "string", "{clave}");
     }
     assert!(
-        gmail.description.chars().count() <= 120,
-        "{}",
-        gmail.description
-    );
-    assert!(
-        gmail.description.contains("listar") && gmail.description.contains("leer"),
+        gmail.description.contains("list") && gmail.description.contains("read"),
         "{}",
         gmail.description
     );
 }
 
-/// MC-06: la descripción de `gmail` nombra responder y borrador sin pasar de 120 caracteres.
+/// MC-06: la descripción de `gmail` nombra responder y borrador. La longitud la limita el
+/// presupuesto (AR-04).
 #[test]
 fn gmail_nombra_responder_y_borrador_en_su_descripcion() {
     let gmail = find_spec("gmail");
     assert!(
-        gmail.description.contains("responder") && gmail.description.contains("borrador"),
-        "{}",
-        gmail.description
-    );
-    assert!(
-        gmail.description.chars().count() <= 120,
+        gmail.description.contains("reply") && gmail.description.contains("draft"),
         "{}",
         gmail.description
     );
@@ -582,10 +573,10 @@ fn cases() -> Vec<Case> {
         ),
         nt(
             "add",
-            json!({ "title": "t", "body": "b" }),
+            json!({ "title": "t" }),
             NoteAction::Add {
                 title: "t".into(),
-                body: "b".into(),
+                body: String::new(),
                 remind_at: None,
                 about_user: false,
             },
@@ -883,7 +874,11 @@ fn cada_accion_de_specs_se_analiza_con_sus_argumentos_minimos() {
 fn leidas(c: &Case) -> Vec<String> {
     let mut v = c.required();
     if c.tool == "notes" && c.action == Some("add") {
-        v.extend(["remind_at".to_string(), "about_user".to_string()]);
+        v.extend([
+            "body".to_string(),
+            "remind_at".to_string(),
+            "about_user".to_string(),
+        ]);
     }
     if c.tool == "gmail" && matches!(c.action, Some("send" | "draft")) {
         v.push("cc".to_string());
@@ -1233,7 +1228,6 @@ fn nunca_se_rellena_un_valor_por_defecto() {
             "claude_code",
             json!({ "action": "resume", "folder": "/srv/p" }),
         ),
-        ("notes", json!({ "action": "add", "title": "t" })),
         ("notes", json!({ "action": "add", "body": "b" })),
         (
             "calendar",
@@ -2036,6 +2030,152 @@ fn notes_add_with_text_in_query_says_title_and_body() {
     assert!(!msg.contains("comprar pan"), "{msg}");
 }
 
+// AR-04 (hipótesis 3): una nota con solo título es válida; `body` es opcional en `add`.
+#[test]
+fn notes_add_with_only_title_parses_with_empty_body() {
+    for args in [
+        json!({"action": "add", "title": "comprar pan"}),
+        json!({"action": "add", "title": "comprar pan", "body": null}),
+    ] {
+        assert_eq!(
+            parse("notes", &args),
+            Ok(Action::Notes(NoteAction::Add {
+                title: "comprar pan".into(),
+                body: String::new(),
+                remind_at: None,
+                about_user: false,
+            })),
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn notes_add_optional_body_keeps_other_validations() {
+    let msg = err_of("notes", &json!({"action": "add", "body": "solo cuerpo"}));
+    assert!(msg.contains("`title`"), "{msg}");
+    let msg = err_of(
+        "notes",
+        &json!({"action": "add", "title": "t", "body": "x".repeat(4001)}),
+    );
+    assert!(msg.contains("`body`"), "{msg}");
+    // `query` y `text` no valen para `add` (reject_unread).
+    for extra in ["query", "text"] {
+        let mut args = json!({"action": "add", "title": "t"});
+        args[extra] = json!("x");
+        assert!(parse("notes", &args).is_err(), "{args}");
+    }
+    // Un `body` vacío es válido y queda vacío.
+    assert_eq!(
+        parse("notes", &json!({"action": "add", "title": "t", "body": ""})),
+        Ok(Action::Notes(NoteAction::Add {
+            title: "t".into(),
+            body: String::new(),
+            remind_at: None,
+            about_user: false,
+        }))
+    );
+}
+
+// AR-04 (hipótesis 2): la descripción de `fs`, `notes` y `gmail` dice qué claves usa cada acción,
+// con el formato `<acciones>: <claves> · <acciones>: <claves>` y `?` en las opcionales.
+
+/// Las claves que la descripción de `tool` asigna a `action`, sin `?` y sin `action`.
+fn described_keys(tool: &str, action: &str) -> Option<BTreeSet<String>> {
+    described_raw(tool, action).map(|keys| {
+        keys.iter()
+            .map(|k| k.trim_end_matches('?').to_owned())
+            .collect()
+    })
+}
+
+/// Como [`described_keys`], pero con la marca `?` de las opcionales.
+fn described_raw(tool: &str, action: &str) -> Option<BTreeSet<String>> {
+    let desc = find_spec(tool).description;
+    desc.split(" · ").find_map(|group| {
+        // Un grupo sin «: » es una acción sin claves (`notes list`).
+        let (acts, keys) = group.split_once(": ").unwrap_or((group, ""));
+        // Puede haber una frase antes del primer grupo y otra después del último.
+        let acts = acts.rsplit(". ").next()?;
+        if !acts.split(", ").any(|a| a == action) {
+            return None;
+        }
+        let keys = keys.split(". ").next()?;
+        Some(
+            keys.split(", ")
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    })
+}
+
+/// Las claves que el analizador lee para la acción: se provoca `reject_unread` con una clave
+/// inventada y se lee la lista «Valen: …» del error.
+fn parser_keys(c: &Case) -> BTreeSet<String> {
+    let mut args = c.wire();
+    args["zz_probe"] = json!("x");
+    let msg = err_of(c.tool, &args);
+    let list = msg
+        .split("Valen: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{}: el error no trae «Valen: »: {msg}", c.label()));
+    list.split(", ")
+        .filter(|k| *k != "action")
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn flat_tool_descriptions_list_the_keys_each_action_reads() {
+    let flat: Vec<Case> = cases()
+        .into_iter()
+        .filter(|c| matches!(c.tool, "fs" | "notes" | "gmail"))
+        .collect();
+    assert!(!flat.is_empty(), "el filtro de cases() no dejó ningún caso");
+    for c in flat {
+        let action = c.action.expect("estas herramientas tienen action");
+        assert_eq!(
+            described_keys(c.tool, action).as_ref(),
+            Some(&parser_keys(&c)),
+            "{}: la descripción no coincide con lo que lee el analizador",
+            c.label()
+        );
+        // La marca `?`: quitar de los argumentos mínimos una clave opcional deja `Ok` y una
+        // obligatoria da `Err`. Además, toda clave sin `?` está en los mínimos, así que tampoco
+        // falta una `?` en una clave que el analizador no exige.
+        let raw = described_raw(c.tool, action).unwrap_or_default();
+        let minimal = c.required();
+        for key in &minimal {
+            let optional = raw.contains(&format!("{key}?"));
+            let mut args = c.wire();
+            if let Some(map) = args.as_object_mut() {
+                map.remove(key);
+            }
+            assert_eq!(
+                parse(c.tool, &args).is_ok(),
+                optional,
+                "{}: quitar `{key}` no cuadra con su marca en la descripción",
+                c.label()
+            );
+        }
+        for key in raw.iter().filter(|k| !k.ends_with('?')) {
+            assert!(
+                minimal.contains(key),
+                "{}: `{key}` va sin `?` pero no es obligatoria",
+                c.label()
+            );
+        }
+    }
+}
+
+#[test]
+fn fs_description_puts_content_and_not_query_in_the_write_group() {
+    let write = described_keys("fs", "write").expect("la descripción de fs nombra write");
+    assert!(write.contains("content"), "{write:?}");
+    assert!(!write.contains("query"), "{write:?}");
+}
+
 #[test]
 fn shown_keys_in_missing_error_are_sanitized_and_capped() {
     let key = format!("\u{202e}{}", "k".repeat(59));
@@ -2049,9 +2189,10 @@ fn shown_keys_in_missing_error_are_sanitized_and_capped() {
     assert!(msg.contains(&format!("{}…", "k".repeat(39))), "{msg}");
 }
 
-// AR-04b: las propiedades que DeepSeek confundía llevan una pista breve.
+// AR-04b: las propiedades que DeepSeek confundía salen en la descripción de su herramienta (AR-04,
+// claves por acción).
 #[test]
-fn ambiguous_props_have_a_description() {
+fn ambiguous_props_are_named_in_the_tool_description() {
     for (tool, prop) in [
         ("fs", "query"),
         ("fs", "content"),
@@ -2060,8 +2201,7 @@ fn ambiguous_props_have_a_description() {
         ("gmail", "subject"),
         ("gmail", "to"),
     ] {
-        let s = find_spec(tool);
-        let d = props(&s)[prop]["description"].as_str().unwrap_or("");
-        assert!(!d.is_empty(), "{tool}.{prop} sin description");
+        let d = find_spec(tool).description;
+        assert!(d.contains(prop), "{tool}.{prop} no sale en «{d}»");
     }
 }

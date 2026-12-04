@@ -123,7 +123,10 @@ pub fn specs_for(off: AppsOff) -> Vec<ToolSpec> {
 }
 
 /// Las 7 herramientas que se ofrecen al modelo (arquitectura §7).
-// Una `action` por herramienta en vez de una herramienta por acción: ahorra tokens (R-9).
+// Una `action` por herramienta en vez de una herramienta por acción: ahorra tokens (R-9). Como las
+// propiedades de todas las acciones van mezcladas, la descripción dice qué claves lee cada una
+// (`acciones: claves · …`, `?` en las opcionales; AR-04): DeepSeek mezclaba `query` con `content`.
+// shortcut: solo fs, notes y gmail llevan claves por acción (las de los fallos de la G3), extenderlo a las demás si la sonda u otra G3 muestra el mismo fallo
 pub fn specs() -> Vec<ToolSpec> {
     let text = json!({ "type": "string" });
     let int = json!({ "type": "integer" });
@@ -142,15 +145,15 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "fs",
-            "Archivos en path: buscar (query), leer, listar, mkdir, mover o copiar a dest, escribir content, papelera.",
+            "Archivos. search: path, query · read, list, mkdir, trash: path · move, copy: path, dest · write: path, content",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["search", "read", "list", "mkdir", "move", "copy", "write", "trash"]),
                     "path": text,
                     "dest": text,
-                    "query": { "type": "string", "description": "solo search" },
-                    "content": { "type": "string", "description": "texto de write" },
+                    "query": text,
+                    "content": text,
                 },
                 "required": ["action"],
             }),
@@ -209,13 +212,13 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "notes",
-            "Notas y recordatorios: añadir, listar o buscar (query).",
+            "Notas y recordatorios. add: title, body?, remind_at?, about_user? · list · search: query",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["add", "list", "search"]),
-                    "title": { "type": "string", "description": "obligatorio en add" },
-                    "body": { "type": "string", "description": "obligatorio en add" },
+                    "title": text,
+                    "body": text,
                     "remind_at": { "type": "string", "description": "Aviso, hora local AAAA-MM-DD HH:MM" },
                     "about_user": { "type": "boolean", "description": "Dato duradero sobre el usuario" },
                     "query": text,
@@ -238,14 +241,14 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "gmail",
-            "Gmail: enviar o borrador (to, cc, subject, body), listar (query), leer id o responder id con body.",
+            "Gmail. send, draft: to, cc?, subject, body · list: query? · read: id · reply: id, body",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["send", "list", "read", "reply", "draft"]),
                     "to": { "type": "array", "items": { "type": "string" }, "description": "lista de correos" },
                     "cc": { "type": "array", "items": { "type": "string" } },
-                    "subject": { "type": "string", "description": "obligatorio en send y draft" },
+                    "subject": text,
                     "body": text,
                     "query": text,
                     "id": text,
