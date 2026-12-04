@@ -33,6 +33,13 @@ slint = { version = "1.19.1", default-features = false, features = [
 ] }
 # Mismo crate que ya trae slint (0.6): hace falta el *trait* `HasWindowHandle` en el ámbito.
 raw-window-handle = { version = "0.6", default-features = false }
+# Cliente de la tubería con nombre (W-06b C, ADR-65): `ClientOptions` con SQOS. Ya está en el Cargo.lock
+# (lo usan dayana y dayana-win32); es una arista nueva del grafo de dayana-win-ui.
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "io-util", "time", "sync"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Servidor doble de las pruebas de la tubería (Wine): una tubería real de `dayana-win32` y un runtime.
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "io-util", "time"] }
 
 [lib]
 name = "dayana_win_ui"

@@ -118,9 +118,10 @@ pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeSer
     Ok(pool)
 }
 
-/// #84: desconecta una instancia para reutilizarla. `ERROR_PIPE_NOT_CONNECTED` (233) y
-/// `ERROR_PIPE_LISTENING` (536), la instancia no tenía cliente, cuentan como éxito: si no, una instancia
-/// en escucha se perdería por un fallo transitorio.
+/// #84: desconecta una instancia para reutilizarla. Sin cliente, Windows real da éxito sobre una
+/// instancia en escucha (visto en el PC); Wine da `ERROR_PIPE_LISTENING` (536) y una segunda desconexión
+/// da `ERROR_PIPE_NOT_CONNECTED` (233). Los dos cuentan como éxito: si no, una instancia en escucha se
+/// perdería por un fallo transitorio.
 pub fn disconnect_pipe(server: &NamedPipeServer) -> io::Result<()> {
     match server.disconnect() {
         Err(e)
