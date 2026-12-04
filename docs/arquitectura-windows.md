@@ -1,7 +1,7 @@
 # Dayana para Windows · arquitectura (W-ARQ, issue #2)
 
 **Fecha:** 2026-12-04 (ronda 1 de arreglos de SEC) · **Autor:** `architect` · **Estado:** propuesta para el G0 · **Base:** `docs/planes/version-windows.md`, `docs/arquitectura.md` §1-§5, §8, §10, §F2.3, ADR-01 a 61.
-**Numeración:** ADR-62 a ADR-75 · riesgos R-132 a R-150 · dudas D-77 a D-85 y D-90 a D-94 (D-86 a D-89 están en `fase-W.md`; D-87 se resuelve en ADR-67).
+**Numeración:** ADR-62 a ADR-75 · riesgos R-132 a R-152 · dudas D-77 a D-85 y D-90 a D-94 (D-86 a D-89 están en `fase-W.md`; D-87 se resuelve en ADR-67).
 **Cifras:** todas las cifras de RAM de Windows son **estimaciones** (anécdotas públicas más la analogía con lo medido en Linux). No hay ninguna medida en el PC.
 **Marca `[planner]`:** lo que el planner convierte en criterio de una unidad concreta.
 
@@ -229,6 +229,17 @@
     - en cada archivo que escribe `write_atomic(Private)`: `D:P(D;;GA;;;<marcador>)(A;;GA;;;<usuario>)(A;;GA;;;SY)`, puesta **al crear el archivo** con `SECURITY_ATTRIBUTES`, nunca después;
     - en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`: `(D;OICI;GA;;;<marcador>)`, que heredan `dayana.db`, `-wal`, `-shm` y los registros;
     - ese es el motivo: la ACE de la carpeta no se hereda a archivos con DACL protegida, y `SeChangeNotifyPrivilege` se salta la comprobación de recorrido.
+  - **Modelos: el marcador lee, pero no escribe (N1).**
+    - Los modelos van en una carpeta **hermana**, `LocalAppData\Dayana-models`, fuera de las dos carpetas denegadas. Así no heredan su ACE.
+    - Esa carpeta lleva `(D;OICI;0x000D0156;;;<marcador>)`, que niega **solo la escritura**: `FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`.
+    - Los hijos con barrera (ADR-69) leen sus modelos y no pueden cambiarlos. El usuario y el demonio siguen escribiendo en ella (las voces de Ajustes, ADR-45).
+    - Lo que se descarga hereda la ACE.
+    - La pone el instalador, en la fase sin elevar.
+  - **Entradas temporales de los hijos (N1):**
+    - `LocalAppData\Dayana-tmp\<aleatorio>\` es una carpeta hermana, también fuera de las denegadas;
+    - cada copia se crea con `CREATE_NEW` y `D:P(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`: el marcador solo puede leerla;
+    - **se borra al terminar el hijo**, también si falla o vence su tiempo;
+    - al arrancar, el demonio borra lo que quede de una ejecución anterior.
   - **Procesos de Dayana (A3):** el demonio y cada `dayana-win-ui` que lanza ponen su DACL de proceso (`SetSecurityInfo`) con `(D;;GA;;;<marcador>)`. El comando no puede leer la memoria del demonio ni inyectarse en la interfaz.
   - **Claves de registro (A8):** el marcador tiene denegada la escritura en `HKCU\Environment` y en la clave Run de Dayana. Es un refuerzo; lo pone el instalador.
   - **Job (A3):**
@@ -241,6 +252,7 @@
   - **Fallo cerrado (A2):** si falla crear el token, el *job*, la asignación, la DACL o el escritorio, **el comando no se ejecuta** y se registra el error. Vale para cada hijo con barrera (ADR-69).
 - **Qué protege, con honestidad (A3, D-91).** La barrera evita que **un hijo no malicioso**, por error o porque lo manipulan:
   - lea o escriba los secretos, la configuración o la base de datos;
+  - cambie los modelos que carga el demonio;
   - toque los procesos de Dayana;
   - apruebe con clics simulados;
   - use el portapapeles;
@@ -254,7 +266,8 @@
 - **Descartado:**
   - AppContainer o LPAC (rompe los comandos normales; D-80);
   - solo el *job* (no protege los datos);
-  - quitar la restricción si algo falla (R-135: se arregla la lista de SID).
+  - quitar la restricción si algo falla (R-135: se arregla la lista de SID);
+  - los modelos dentro de `%LOCALAPPDATA%\Dayana` (heredan la denegación total y los hijos no podrían leerlos).
 - **Consecuencias:**
   - todo va en `dayana-win32`;
   - las pruebas de seguridad son manuales en el PC (§17).
@@ -273,13 +286,15 @@
     - `ApiKey` y `Secrets::load` no cambian.
   - **Rutas (A8):** salen **siempre de `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), nunca de variables de entorno. Los binarios, de `GetModuleFileNameW`, comprobando la ACL.
 
-| Qué | Linux | Windows |
-|---|---|---|
-| `config.toml` | `~/.config/dayana/` | `RoamingAppData\Dayana\` |
-| `secrets.bin` | `~/.config/dayana/secrets.toml` | `LocalAppData\Dayana\` |
-| `dayana.db`, registros y modelos | `~/.local/share/dayana/` | `LocalAppData\Dayana\` |
-| binarios | `/opt/dayana/` (ADR-53) | `%ProgramFiles%\Dayana\` (solo administradores) |
-| reuniones | `~/Documentos/Reuniones` | `Documents\Reuniones`. Si está redirigido a OneDrive, se avisa una vez de que las reuniones se suben a la nube (B2) |
+| Qué | Linux | Windows | Marcador (ADR-67) |
+|---|---|---|---|
+| `config.toml` | `~/.config/dayana/` | `RoamingAppData\Dayana\` | todo denegado |
+| `secrets.bin` | `~/.config/dayana/secrets.toml` | `LocalAppData\Dayana\` | todo denegado |
+| `dayana.db` y registros | `~/.local/share/dayana/` | `LocalAppData\Dayana\` | todo denegado |
+| modelos (VAD, Whisper y voces de Piper) | `~/.local/share/dayana/models` | `LocalAppData\Dayana-models\` (N1) | lee; escritura denegada |
+| entradas temporales de los hijos | — | `LocalAppData\Dayana-tmp\<aleatorio>\` (N1) | solo lectura del archivo; se borra al terminar |
+| binarios | `/opt/dayana/` (ADR-53) | `%ProgramFiles%\Dayana\` (solo administradores) | lee y ejecuta |
+| reuniones | `~/Documentos/Reuniones` | `Documents\Reuniones`. Si está redirigido a OneDrive, se avisa una vez de que las reuniones se suben a la nube (B2) | — |
 
   - **`write_atomic(path, bytes, FileAccess)` (C1, M2):**
     - en Linux, `Private` = 0600, sin cambio;
@@ -289,13 +304,13 @@
     - **Confirmación incluso para leer:**
       - `%USERPROFILE%\` `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.git-credentials`, `.claude`, `.npmrc`, `.pypirc`, `_netrc`/`.netrc` y `.config\gh`;
       - `%APPDATA%\` `Dayana`, `GitHub CLI`, `glab-cli`, `Microsoft\{Credentials,Protect,Crypto,Vault}`, `Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt`, `Bitwarden`, `KeePass`, `Slack`, `discord` y `Microsoft\Teams`;
-      - `%LOCALAPPDATA%\` `Dayana`, `Microsoft\{Credentials,Vault}` y los perfiles de Google Chrome, Microsoft Edge, BraveSoftware, Vivaldi y Chromium (`User Data`). También `%APPDATA%\Mozilla\Firefox\Profiles` y `Opera Software`;
+      - `%LOCALAPPDATA%\` `Dayana`, `Dayana-tmp`, `Microsoft\{Credentials,Vault}` y los perfiles de Google Chrome, Microsoft Edge, BraveSoftware, Vivaldi y Chromium (`User Data`). También `%APPDATA%\Mozilla\Firefox\Profiles` y `Opera Software`;
       - en cualquier perfil: `Local State`, `Login Data` y `Cookies`;
       - `%ProgramData%\Microsoft\Crypto`;
       - `C:\Windows\System32\config` (con `RegBack`) y `NTUSER.DAT`;
       - los patrones `*.kdbx`, `*.pfx`, `*.p12`, `id_*` y `.env*`;
       - toda ruta UNC (`\\…`, fuga de NTLM).
-    - **Escritura que pide confirmación:** las carpetas Startup (del usuario y comunes), `profile.ps1` (los perfiles de PowerShell), `%ProgramFiles%\Dayana`, `HKCU\…\Run` y `HKCU\Environment`.
+    - **Escritura que pide confirmación:** las carpetas Startup (del usuario y comunes), `profile.ps1` (los perfiles de PowerShell), `%ProgramFiles%\Dayana`, `LocalAppData\Dayana-models`, `HKCU\…\Run` y `HKCU\Environment`.
     - **Lectura sobre rutas protegidas** con `type`, `dir /s`, `findstr /s` o `where /r`: se aplica la regla del antepasado de Linux (si el argumento es un antepasado de una ruta protegida y hay búsqueda recursiva, se pide confirmación).
   - **Normalización (M2):**
     - `\\?\` y `\\.\` se rechazan **en la entrada**;
@@ -323,10 +338,23 @@
   - **VAD y detector:** sin cambios. **`onnxruntime.dll`** se carga desde la carpeta de binarios **por ruta absoluta**:
     - con `ort::init_from(<ruta>)` si nuestra versión de `ort` lo tiene, *a confirmar*; si no, `LoadLibraryExW` con la ruta y `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`;
     - **nunca se lee `ORT_DYLIB_PATH`** (A8).
+  - **El modelo VAD se carga en el propio demonio (N1, B3 obligatorio):**
+    - está en `LocalAppData\Dayana-models` (ADR-67): el marcador no puede escribirlo, así que un hijo no puede dejar un ONNX manipulado para el demonio;
+    - además, el demonio lee el `.onnx` a memoria, calcula su **SHA-256** (BCrypt, `dayana-win32`) y lo compara con una constante del binario (el modelo tiene una versión fija). Después se lo pasa a `ort` desde esos bytes, no desde la ruta, para que no haya carrera entre comprobar y cargar;
+    - si no coincide, la voz no arranca y se dice «el modelo de voz está dañado: reinstálalo». No hay vuelta silenciosa;
+    - en Linux no cambia.
   - **Whisper local:** como en Linux (ADR-21), `dayana-stt.exe` es un hijo bajo demanda que muere al acabar. Si `whisper-rs` no compila con mingw (R-136), se usa `whisper-cli.exe` con el sha256 fijado.
   - **Piper:** el binario de Windows de **`piper1-gpl`**, el sucesor del repositorio archivado `rhasspy/piper` (M12). La versión, la URL de la *release* y el sha256 se fijan en el instalador. **A confirmar:** que haya una *release* de Windows, y en ese caso el sha256 se calcula sobre ella y se apunta en `deny`/el instalador. La salida, por `Speaker` (WASAPI), y «para» corta al momento.
-  - **Barrera (A7):** `dayana-stt.exe`, `whisper-cli.exe`, `piper.exe` y `pdftotext.exe` se lanzan con la barrera de ADR-67 (job, token restringido y marcador). **Si no se puede aplicar, no se lanzan.** Les basta con leer los modelos y escribir en una tubería anónima; no necesitan el escritorio privado.
-  - **Modelos (B3):** los `.onnx` y los de Whisper están en `LocalAppData`, donde el usuario puede escribir, y los leen analizadores nativos. Riesgo bajo: se comprueba su sha256 al cargarlos, si es barato. `[planner]`
+  - **Barrera (A7):**
+    - `dayana-stt.exe`, `whisper-cli.exe`, `piper.exe` y `pdftotext.exe` se lanzan con la barrera de ADR-67 (job, token restringido y marcador). **Si no se puede aplicar, no se lanzan.**
+    - Leen sus modelos de `Dayana-models` (solo lectura para el marcador). El audio y el texto entran y salen por tuberías anónimas heredadas (`HANDLE_LIST`). No necesitan el escritorio privado.
+  - **Entrada de `pdftotext` (N1):**
+    - el demonio abre el adjunto con las reglas de ADR-68 (*handle* único y rutas protegidas) y lo copia a `LocalAppData\Dayana-tmp\<aleatorio>\in.pdf`, con la DACL de solo lectura para el marcador (ADR-67);
+    - `pdftotext` escribe el texto en stdout (`-`);
+    - la copia se borra al terminar, también si falla o vence el tiempo;
+    - pasar el PDF por stdin evitaría la copia, si el binario elegido (Xpdf o Poppler) lo admite: **a confirmar** en la unidad. Si lo admite, se usa stdin y no hay copia;
+    - Whisper no necesita copia: recibe el audio por la tubería.
+  - **Otros modelos (B3):** los de Whisper y las voces de Piper solo los leen los hijos con barrera, así que comprobar su sha256 es opcional `[planner]`. El del VAD es obligatorio (arriba).
   - **Meet:**
     - el micrófono, más `new_application_loopback_client(pid, true)` para la app que elija el usuario (Windows 10 20348 o posterior; LTSC 2024 cumple);
     - si no se puede, *loopback* de todo el sistema, avisando al usuario;
@@ -335,7 +363,8 @@
   - **Bloqueo:** `WTSRegisterSessionNotification`. Al bloquear se para el micrófono.
 - **Descartado:**
   - `cpal` (sobra);
-  - Whisper dentro del demonio (no devuelve la memoria).
+  - Whisper dentro del demonio (no devuelve la memoria);
+  - dar al marcador acceso de lectura a `%LOCALAPPDATA%\Dayana` (abriría la base de datos y los registros).
 
 ---
 
@@ -344,27 +373,32 @@
 ### ADR-70 · Entregas, la lista negra en Windows y `open`
 
 **Lista negra (CC-07.1, la decisión de siempre).** Se llevan a Windows **las mismas categorías de §F2.3**, con las mismas reglas:
-- se compara el nombre escrito y el nombre de la imagen canonicalizada;
-- una tubería toma el peor riesgo de sus tramos.
+- una tubería toma el peor riesgo de sus tramos;
+- **comparación del programa (A6.1):** se compara el nombre escrito y el de la imagen canonicalizada, **sin extensión y sin distinguir mayúsculas**, tanto si llega como nombre (`pwsh`, `PWSH.EXE`) como si llega como ruta (`C:\…\pwsh.exe`). Primero se comparan los nombres y después se aplica la regla de la ruta;
+- **solo un `.exe` puede ser «seguro por omisión» (A6.1):**
+  - `CreateProcessW` pasa `.bat`, `.cmd`, `.com` y `.pif` a `cmd.exe`, que los analiza a su manera (BatchBadBut);
+  - por eso, como programa de `run_command`, **todo lo que no sea `.exe` es «No analizable»**: scripts, accesos directos o sin extensión resuelta;
+  - **y un programa dado por ruta, o con una extensión de script, nunca es seguro por omisión**.
 
 | Categoría (F2.3) | Windows | Riesgo |
 |---|---|---|
-| No analizable | metacaracteres de `cmd`: `& \| < > ^ % ! ( ) "` y saltos de línea; programa dado por ruta; intérpretes y envoltorios: `cmd`, `powershell`, `pwsh` (cualquier `-c`, `-Command`, `-File`, `-enc`, `iex`), `wscript`, `cscript`, `mshta`, `rundll32`, `regsvr32`, `regasm`, `installutil`, `msbuild`, `python*`, `node`, `wsl`, `bash`, `forfiles`, `pcalua` | `Confirm(UnverifiedCommand)` |
+| No analizable | metacaracteres de `cmd`: `& \| < > ^ % ! ( ) "` y saltos de línea; programa dado por ruta; programa que no sea `.exe` (`.bat .cmd .com .pif .ps1 .vbs .js` y demás); intérpretes y envoltorios: `cmd`, `powershell`, `powershell_ise`, `pwsh` (cualquier `-c`, `-Command`, `-File`, `-enc`, `iex`), `wscript`, `cscript`, `mshta`, `rundll32`, `regsvr32`, `regasm`, `installutil`, `msbuild`, `python*`, `py`, `perl`, `ruby`, `php`, `java`, `dotnet`, `node`, `deno`, `bun`, `go`, `make`, `sh`, `bash`, `wsl`, `forfiles`, `pcalua`; `git -c` y los alias de git; LOLBins: `cmstp`, `mofcomp`, `odbcconf`, `infdefaultinstall`, `syncappvpublishingserver`, `hh` | `Confirm(UnverifiedCommand)` |
 | Lanzadores fuera del árbol | `start`, `explorer`, `at`, `wt`, `runas` | `Confirm(UnverifiedCommand)` |
 | Red | `curl`, `wget`, `certutil`, `bitsadmin` (igual que `curl` en Linux), más `ssh`, `scp` y `ftp` | `Confirm(UnverifiedCommand)` |
-| Ajustes del sistema y persistencia | `reg`, `schtasks`, `sc`, `net`, `netsh`, `wmic`, `wevtutil`, `vssadmin`, `cipher`, `bcdedit`, `icacls`, `takeown`, `psexec`, `Set-ExecutionPolicy` | `Confirm(UnverifiedCommand)` |
+| Ajustes del sistema y persistencia | `reg`, `schtasks`, `sc`, `net`, `netsh`, `wmic`, `wevtutil`, `vssadmin`, `cipher`, `bcdedit`, `icacls`, `takeown`, `psexec`, `Set-ExecutionPolicy`, `setx`, `mklink`, `attrib`, `fsutil`, `diskpart`, `dism`, `pnputil`, `mountvol`, `cmdkey`, `esentutl` | `Confirm(UnverifiedCommand)` |
 | Escalar privilegios | `runas`, `psexec -s` → flujo de ADR-66 | `Confirm(Sudo)` |
-| Instalar | `winget`, `choco`, `msiexec`, `Add-AppxPackage` (salvo `list`, `show` y `search`) | `Confirm(Install)` |
+| Instalar | `winget`, `choco`, `msiexec`, `Add-AppxPackage`, `npm`/`npx`/`pnpm`/`yarn`, `pip`, `cargo` (salvo `list`, `show` y `search`). En `npm` y `cargo`, lo que no sea instalar es `UnverifiedCommand`, porque ejecuta código, igual que en Linux | `Confirm(Install)` |
+| Escribir archivos | `copy`, `xcopy`, `robocopy`, `move`, `ren`, `replace`, `expand`, `extrac32`, `makecab` | `Confirm(WriteFile)` |
 | Borrar | `del`, `erase`, `rd`, `rmdir`, `format`, `Remove-Item`; git destructivo como en Linux | `Confirm(Delete)` |
 | Energía | `shutdown`, `logoff` | `Confirm(Power)` |
 
 - **Ejecución:**
-  - los programas externos van por `CreateProcessW` directo, con la ruta absoluta resuelta en el PATH del sistema, **no a través de `cmd`**;
+  - los programas externos van por `CreateProcessW` directo, **solo `.exe`**, con la ruta absoluta resuelta en el PATH del sistema, **no a través de `cmd`**;
   - las órdenes internas (`dir`, `type`, `echo`, `where`) usan `cmd.exe /d /c` con la ruta de `GetSystemDirectoryW`, nunca `%COMSPEC%` ni el PATH. Antes, los metacaracteres ya habrán dado «no analizable».
 - **`ShellExecuteExW("open")` es una forma de ejecutar (A6):**
   - sin preguntar, solo una URL `http(s)://` validada, de 256 caracteres como mucho;
   - se rechazan `file:`, `ms-*:`, `search-ms:` y UNC;
-  - abrir un archivo con extensión ejecutable (`.exe .bat .cmd .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación.
+  - abrir un archivo con extensión ejecutable (`.exe .bat .cmd .com .pif .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación.
 - **Hijo corto (M5):**
   - `IFileOperation` (papelera), `ShellExecuteExW` e `IDesktopWallpaper` se ejecutan en un hijo bajo demanda (`dayana-win-ui --shell-op`), no en el demonio. Así las extensiones de shell de terceros no se cargan en el demonio ni le suman RAM;
   - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza. Borrar es mandar a la papelera.
@@ -546,6 +580,8 @@
 | R-148 | Reuniones en una carpeta de OneDrive | aviso (B2) |
 | R-149 | Las bibliotecas de importación precompiladas de `windows-rs` | versión fijada en `Cargo.lock` |
 | R-150 | Una DACL de archivo puesta después de crearlo deja una ventana de carrera | siempre en `SECURITY_ATTRIBUTES` (C1) |
+| R-151 | Una copia temporal de un adjunto queda en `Dayana-tmp` si el demonio muere | se borra al terminar el hijo y, al arrancar, lo que quede; la carpeta es una ruta protegida (ADR-68) |
+| R-152 | Un proceso no restringido del usuario cambia un modelo de `Dayana-models` | VAD: sha256 obligatorio en el demonio (ADR-69). Whisper y Piper: los cargan hijos con barrera, así que el daño queda contenido; sha256 opcional |
 
 ---
 
@@ -594,6 +630,11 @@ sudo apt install mingw-w64 wine64
 
 **Seguridad, con su criterio escrito** (M4; Wine no sirve para esto):
 - **ADR-67/68 (C1):** un proceso con el token restringido y el marcador **no abre** `secrets.bin`, `config.toml`, `dayana.db` ni `-wal` (lectura, escritura, borrado o `WRITE_DAC`: `ACCESS_DENIED`). En cambio, `cmd /c dir %USERPROFILE%`, `git status` y `winget list` funcionan (R-135).
+- **ADR-67/69 (N1):**
+  - `dayana-stt`, `piper` y `pdftotext` con la barrera **leen** su modelo o su entrada en `Dayana-models` y `Dayana-tmp`;
+  - el mismo proceso **no puede** escribir, borrar, renombrar ni cambiar la DACL de un modelo (`ACCESS_DENIED`);
+  - tras terminar, también por tiempo límite, `Dayana-tmp` queda vacía;
+  - un `.onnx` del VAD alterado a mano hace que la voz no arranque y se diga.
 - **ADR-67 (A3):**
   - ese proceso no abre el demonio ni `dayana-win-ui` con `PROCESS_VM_READ`;
   - no abre la tubería;
@@ -609,6 +650,7 @@ sudo apt install mingw-w64 wine64
   - lo que llega a UAC coincide con lo que mostró la ventana;
   - no se crea ningún archivo de salida;
   - con UAC desactivado, `sudo` se rechaza.
+- **ADR-70 (A6.1):** `run_command` con `x.bat`, `x.cmd`, `C:\…\PWSH.EXE` o `cmd` (con cualquier capitalización) pide confirmación como «No analizable». En Wine, también como prueba de unidad de la lógica.
 - **ADR-64 (M10):** un clic con `SendInput` sobre «Aprobar» se ignora.
 - **DPAPI:** cifrar, cerrar la sesión y descifrar.
 
