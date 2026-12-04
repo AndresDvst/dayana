@@ -45,9 +45,8 @@
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
-| #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | Correo corporativo para el código de conducta | ⏸ fusionado (4cac41b); falta el contacto |
-| #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | Aprobar instalar `git-filter-repo`; el correo corporativo; el visto bueno final | 🔄 pasada 1 ✅ · historia limpiada ✅ · pasada 2 ✅ («se puede publicar») · falta el correo corporativo y tu visto bueno |
-| #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | Pasar los enlaces de redes y donaciones | ⬜ opencode |
+| #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | El visto bueno final | 🔄 README, donaciones, redes, CLA y contacto ✅ · falta tu visto bueno; después, limpieza de planes internos, filter-repo y gitleaks, el repositorio nuevo y los ajustes |
+| #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | — | ✅ en main (falta solo la URL del instalador y las capturas reales) |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 y **aprobado en el G0 (#54)** | | | |
 | #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
 | #56 F6-U02a | install.sh: estructura, apt, compilación y binarios | alta | — | ⬜ (G0 ✅; tras Windows o cuando quede una empleada libre) |
