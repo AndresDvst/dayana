@@ -178,7 +178,11 @@ async fn serve(
     let db = Db::open(&paths.db_file)?;
     // Antes del trabajador: si la tubería no se puede crear, no arranca nada más.
     let pipe = match mode {
-        DaemonMode::Pipe => Some(open_pipe(exe)?),
+        // shortcut: --text no limpia Dayana-tmp porque no tiene candado de instancia única; si algún día lo tiene, limpiar ahí también.
+        DaemonMode::Pipe => Some(daemon::open_then_clear(
+            || open_pipe(exe),
+            || clear_leftovers(paths.tmp_dir.as_deref()),
+        )?),
         _ => None,
     };
     let router = loaded.router();
@@ -259,6 +263,16 @@ async fn serve(
             }
             signal.map_err(StartError::Signals)
         }
+    }
+}
+
+/// Restos de una ejecución anterior (ADR-67, R-151). Es higiene, no protección: si falla, se arranca igual.
+/// Sin rutas en el registro: pueden llevar datos personales.
+fn clear_leftovers(tmp: Option<&Path>) {
+    let Some(tmp) = tmp else { return };
+    match daemon::clear_tmp(tmp) {
+        Ok(n) => tracing::debug!(entradas = n, "Dayana-tmp limpia"),
+        Err(e) => tracing::warn!(kind = ?e.kind(), "no se pudo limpiar la carpeta temporal"),
     }
 }
 

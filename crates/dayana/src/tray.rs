@@ -78,9 +78,15 @@ pub fn toast_xml(text: &str) -> String {
 }
 
 /// El texto del *toast*: con la sesión bloqueada, solo «Dayana tiene un aviso», sin nada del aviso.
+/// `locked` es `None` si no se pudo saber: cuenta como bloqueada (falla cerrado, ADR-64).
 #[must_use]
-pub fn toast_text(locked: bool, alert_text: &str) -> String {
-    if locked { LOCKED_TEXT } else { alert_text }.to_owned()
+pub fn toast_text(locked: Option<bool>, alert_text: &str) -> String {
+    if locked == Some(false) {
+        alert_text
+    } else {
+        LOCKED_TEXT
+    }
+    .to_owned()
 }
 
 /// Qué avisos toca mostrar y el último id ya tratado. Muestra una vez cada aviso con `id > last_shown`
@@ -237,7 +243,16 @@ mod tests {
     #[test]
     fn locked_session_hides_the_alert_text() {
         let secret = "Recordatorio: llamar al banco, clave 1234";
-        let shown = toast_text(true, secret);
+        let shown = toast_text(Some(true), secret);
+        assert_eq!(shown, "Dayana tiene un aviso");
+        assert!(!shown.contains("banco"));
+    }
+
+    /// Si `session_locked` falla, no se sabe si está bloqueada: cuenta como bloqueada.
+    #[test]
+    fn unknown_lock_state_hides_the_alert_text() {
+        let secret = "Recordatorio: llamar al banco, clave 1234";
+        let shown = toast_text(None, secret);
         assert_eq!(shown, "Dayana tiene un aviso");
         assert!(!shown.contains("banco"));
     }
@@ -245,7 +260,7 @@ mod tests {
     #[test]
     fn unlocked_session_shows_the_alert_text() {
         assert_eq!(
-            toast_text(false, "Batería baja: 10 %"),
+            toast_text(Some(false), "Batería baja: 10 %"),
             "Batería baja: 10 %"
         );
     }
