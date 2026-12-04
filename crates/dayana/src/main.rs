@@ -349,7 +349,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     .with_voices(
         Arc::new(Voices::new(paths.models_dir.clone(), Options::production())),
         voice_config.piper_voice().to_owned(),
-    );
+    )
+    .with_island_position(loaded.island_position());
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -848,6 +849,15 @@ mod tests {
         );
         assert!(!production.contains(concat!("Approvals::", "new")));
         assert!(production.contains("Approvals::from_clock()"));
+    }
+
+    /// W-P8: sin esta línea la isla iría siempre arriba, aunque `[ui] island_position` diga otra cosa.
+    #[test]
+    fn the_daemon_publishes_the_configured_island_position() {
+        assert!(
+            include_str!("main.rs").contains(".with_island_position(loaded.island_position())"),
+            "main.rs debe pasar la posición cargada a Service: sin ello la isla iría siempre arriba"
+        );
     }
 
     #[test]
