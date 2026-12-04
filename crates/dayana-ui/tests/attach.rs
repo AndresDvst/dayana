@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dayana_common::db::{Channel, Db};
+use dayana_common::db::{Channel, Db, ShownRole};
 use dayana_common::{ATTACH_CLOSE, ATTACH_OPEN};
 use dayana_ui::{
     AttachKind, FILE_FILTERS, attach_icon, attach_kind, attach_line, attach_name,
@@ -427,7 +427,7 @@ fn bubble_attachments_without_attachments_returns_the_text_as_it_was() {
         "Archivo adjunto sin dos puntos",
     ] {
         assert_eq!(
-            bubble_attachments(text),
+            bubble_attachments(ShownRole::User, text),
             (vec![], text.to_owned()),
             "{text:?}"
         );
@@ -438,7 +438,7 @@ fn bubble_attachments_without_attachments_returns_the_text_as_it_was() {
 fn bubble_attachments_splits_one_attachment_from_the_text() {
     let text = format!("{}\nmira esto", attach_line(AttachKind::Image, "foto.png"));
     assert_eq!(
-        bubble_attachments(&text),
+        bubble_attachments(ShownRole::User, &text),
         (
             vec![(AttachKind::Image, "foto.png".to_owned())],
             "mira esto".to_owned()
@@ -446,7 +446,7 @@ fn bubble_attachments_splits_one_attachment_from_the_text() {
     );
     // Solo el adjunto: no queda texto.
     assert_eq!(
-        bubble_attachments(&attach_line(AttachKind::Pdf, "doc.pdf")),
+        bubble_attachments(ShownRole::User, &attach_line(AttachKind::Pdf, "doc.pdf")),
         (vec![(AttachKind::Pdf, "doc.pdf".to_owned())], String::new())
     );
 }
@@ -460,7 +460,7 @@ fn bubble_attachments_keeps_the_order_of_several_attachments() {
         attach_line(AttachKind::Image, "c.png"),
     );
     assert_eq!(
-        bubble_attachments(&text),
+        bubble_attachments(ShownRole::User, &text),
         (
             vec![
                 (AttachKind::Pdf, "b.pdf".to_owned()),
@@ -476,10 +476,67 @@ fn bubble_attachments_keeps_the_order_of_several_attachments() {
 fn bubble_attachments_takes_the_attachment_lines_out_of_the_middle_too() {
     let text = format!("antes\n{}\ndespués", attach_line(AttachKind::File, "a.txt"));
     assert_eq!(
-        bubble_attachments(&text),
+        bubble_attachments(ShownRole::User, &text),
         (
             vec![(AttachKind::File, "a.txt".to_owned())],
             "antes\ndespués".to_owned()
+        )
+    );
+}
+
+/// Solo el usuario lleva iconos: la línea de adjunto en un turno de Dayana es texto del modelo.
+#[test]
+fn bubble_attachments_leaves_an_assistant_turn_untouched() {
+    let text = format!("{}\nhecho", attach_line(AttachKind::File, "x"));
+    assert_eq!(
+        bubble_attachments(ShownRole::Assistant, &text),
+        (vec![], text.clone())
+    );
+}
+
+#[test]
+fn bubble_attachments_of_a_user_turn_keeps_the_order_and_the_rest_of_the_text() {
+    let text = format!(
+        "{}\n{}\nhola  \n\nadiós \n",
+        attach_line(AttachKind::Pdf, "b.pdf"),
+        attach_line(AttachKind::Image, "a.png"),
+    );
+    assert_eq!(
+        bubble_attachments(ShownRole::User, &text),
+        (
+            vec![
+                (AttachKind::Pdf, "b.pdf".to_owned()),
+                (AttachKind::Image, "a.png".to_owned()),
+            ],
+            "hola  \n\nadiós \n".to_owned()
+        )
+    );
+}
+
+/// Los saltos de línea que quedan arriba al quitar la línea del adjunto no pintan una línea en
+/// blanco; los del medio y los del final se quedan.
+#[test]
+fn bubble_attachments_drops_only_the_leading_newlines_left_by_the_attachment() {
+    let text = format!(
+        "{}\n\ntexto\n\nfin\n",
+        attach_line(AttachKind::File, "a.txt")
+    );
+    assert_eq!(
+        bubble_attachments(ShownRole::User, &text).1,
+        "texto\n\nfin\n"
+    );
+}
+
+/// Como lo escribe `history.rs`: la línea del adjunto y el texto tecleado detrás, unidos con «\n».
+#[test]
+fn bubble_attachments_splits_a_user_turn_built_like_history_does() {
+    let typed = "mira esto";
+    let text = format!("{}\n{typed}", attach_line(AttachKind::Image, "foto.png"));
+    assert_eq!(
+        bubble_attachments(ShownRole::User, &text),
+        (
+            vec![(AttachKind::Image, "foto.png".to_owned())],
+            typed.to_owned()
         )
     );
 }

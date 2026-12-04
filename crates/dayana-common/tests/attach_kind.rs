@@ -117,6 +117,7 @@ fn parse_attach_line_rejects_what_is_not_a_whole_attach_line() {
         " Imagen adjunta: x.png",      // un espacio antes
         "archivo adjunto: x.txt",      // el prefijo es exacto, con mayúscula inicial
         "Hola",
+        "PDF adjunto: ", // con el espacio pero sin nombre: el productor nunca la escribe
     ] {
         assert_eq!(parse_attach_line(line), None, "{line:?}");
     }
