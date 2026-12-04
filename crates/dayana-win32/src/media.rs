@@ -79,8 +79,20 @@ fn describe(session: &Session, deadline: Instant) -> io::Result<MediaSession> {
     })
 }
 
+/// Regla del `app_id` de una sesión: ni vacío ni con NUL. La comparten `media_sessions` y `media_send`.
+pub(crate) fn check_app_id(app_id: &str) -> io::Result<()> {
+    if app_id.is_empty() || app_id.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el app_id de la sesión de música está vacío o tiene un NUL",
+        ));
+    }
+    Ok(())
+}
+
 /// Sesiones de música abiertas. Sin SMTC (Wine) es un `Err` limpio. Una sesión rota se salta; si fallan
-/// todas, se devuelve el último error y no una lista vacía engañosa. El plazo (2 s) es de toda la llamada.
+/// todas, se devuelve el último error y no una lista vacía engañosa. Las sesiones con un `app_id` que
+/// `media_send` rechazaría (vacío o con NUL) se descartan sin más: no cuentan como rotas ni dan error. El plazo (2 s) es de toda la llamada.
 /// Bloqueante: llamar desde `spawn_blocking`.
 pub fn media_sessions() -> io::Result<Vec<MediaSession>> {
     let deadline = Instant::now() + ASYNC_TIMEOUT;
@@ -92,7 +104,9 @@ pub fn media_sessions() -> io::Result<Vec<MediaSession>> {
     let mut last_err = None;
     for session in sessions {
         match describe(&session, deadline) {
-            Ok(described) => found.push(described),
+            Ok(described) if check_app_id(&described.app_id).is_ok() => found.push(described),
+            // Un `app_id` que `media_send` rechazaría no se ofrece; no es una sesión rota.
+            Ok(_) => {}
             Err(err) => last_err = Some(err),
         }
     }
@@ -107,12 +121,7 @@ pub fn media_sessions() -> io::Result<Vec<MediaSession>> {
 /// salta; si no se encuentra la buscada y alguna falló al leerse, manda ese error (podía ser ella). El plazo
 /// (2 s) es de toda la llamada. Bloqueante: llamar desde `spawn_blocking`.
 pub fn media_send(app_id: &str, order: MediaOrder) -> io::Result<bool> {
-    if app_id.is_empty() || app_id.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "el app_id de la sesión de música está vacío o tiene un NUL",
-        ));
-    }
+    check_app_id(app_id)?;
     let deadline = Instant::now() + ASYNC_TIMEOUT;
     let _com = ComGuard::init()?;
     let sessions = manager(deadline)?
@@ -159,6 +168,15 @@ mod tests {
         for other in [0, 1, 2, 6, 100, -1, i32::MAX, i32::MIN] {
             assert_eq!(media_status_from(other), MediaStatus::Other, "{other}");
         }
+    }
+
+    #[test]
+    fn check_app_id_accepts_only_non_empty_without_nul() {
+        for bad in ["", "\0", "Spotify\0.exe"] {
+            let err = check_app_id(bad).expect_err("app_id no válido");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(check_app_id("Spotify.exe").is_ok());
     }
 
     #[test]
