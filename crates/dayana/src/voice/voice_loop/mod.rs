@@ -120,20 +120,7 @@ impl fmt::Debug for Dictation {
     }
 }
 
-/// Por qué un dictado no dio texto (PN4b).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DictateError {
-    /// No se pudo abrir: la voz no está en reposo, hay Meet, una aprobación o ya se dicta.
-    Busy,
-    /// Algo lo cortó (`Cancel`, bloqueo, Meet, silencio, «Dayana», micrófono, aprobación).
-    Cancelled,
-    /// No se oyó voz en el plazo o el Whisper no sacó texto.
-    NothingHeard,
-    /// No hay voz: no arrancó, se paró o su controlador ya no está.
-    Unavailable,
-    /// El Whisper falló o no respondió a tiempo.
-    Failed,
-}
+pub use crate::daemon::DictateError;
 
 /// Lo que se publica de la voz (para la isla, F4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

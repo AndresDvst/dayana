@@ -1,0 +1,190 @@
+//! Demonio de Windows en modo texto (W-04c, `dayana --text`): lee líneas de la consola y contesta por
+//! ella. Sin D-Bus, voz, Meet ni avisos. Lo crítico se deniega siempre (`Approvals::rejecting`): no hay
+//! canal de aprobación hasta W-05. Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede
+//! comprobar, no arranca y sale con `START_FAILED`.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use dayana::agent::{Conversation, ToolCtx};
+use dayana::daemon::{
+    self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState,
+};
+use dayana::exec::{Executor, RealRunner};
+use dayana::logging::RedactedStderr;
+use dayana::policy::approval::Approvals;
+use dayana::policy::caller::SudoSlot;
+use dayana_common::db::Db;
+use dayana_common::paths::Paths;
+use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+const TEXT_ONLY: &str =
+    "En Windows, por ahora, el demonio solo funciona en modo texto: `dayana --text`.";
+
+/// Un fallo anterior al registro: solo stderr, sin identificadores internos.
+fn fail(e: &dyn std::fmt::Display) -> ExitCode {
+    eprintln!("dayana: {e}");
+    ExitCode::from(daemon::START_FAILED)
+}
+
+pub(crate) fn main() -> ExitCode {
+    // Lo primero (M3, R-141): ninguna DLL se carga de fuera de System32 y de la carpeta del exe.
+    if let Err(e) = dayana_win32::harden_dll_search() {
+        return fail(&format!("no se pudo endurecer la búsqueda de DLL: {e}"));
+    }
+    // Antes de tocar ninguna carpeta (C8).
+    if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
+        return fail(&e);
+    }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if !matches!(daemon::parse_daemon_args(&args), Ok(DaemonMode::Text)) {
+        eprintln!("{TEXT_ONLY}");
+        return ExitCode::from(daemon::START_FAILED);
+    }
+    let (paths, exe, loaded) = match prepare() {
+        Ok(ready) => ready,
+        // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
+        Err(e) => return fail(&e),
+    };
+    // Después de cargar los secretos: el filtro necesita conocer las claves (ninguna si fallaron).
+    let keys: Vec<String> = loaded
+        .secrets()
+        .keys()
+        .map(|k| k.expose().to_owned())
+        .collect();
+    if let Err(e) = daemon::init_logging(keys.clone()) {
+        return fail(&format!("no se pudo iniciar el registro: {e}"));
+    }
+    // El gancho por defecto escribe en stderr sin filtro; así el pánico pasa por el registro.
+    std::panic::set_hook(Box::new(|info| tracing::error!(panico = %info, "pánico")));
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "no se pudo iniciar tokio");
+            return ExitCode::from(daemon::START_FAILED);
+        }
+    };
+    let served = runtime.block_on(serve(&paths, &loaded, &exe, keys));
+    // El hilo que lee la consola puede seguir esperando una línea; soltar el runtime esperaría sin
+    // plazo a que se escriba una.
+    runtime.shutdown_background();
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "Dayana termina con error");
+            ExitCode::from(e.exit_code())
+        }
+    }
+}
+
+/// Lo que se comprueba antes de que exista el registro, en este orden (C5): carpetas conocidas,
+/// carpetas privadas, D-95 y la carga de los archivos.
+fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
+    let folder = |f| {
+        known_folder(f).map_err(|source| StartError::Dir {
+            path: PathBuf::from(format!("{f:?}")),
+            source,
+        })
+    };
+    // La carpeta de documentos no se usa todavía: la necesitan las notas de W-10.
+    let paths = Paths::resolve_windows(
+        &folder(KnownFolder::Profile)?,
+        &folder(KnownFolder::RoamingAppData)?,
+        &folder(KnownFolder::LocalAppData)?,
+    );
+    for dir in [&paths.data_dir, &paths.config_dir] {
+        create_private_dir(dir).map_err(|source| StartError::Dir {
+            path: dir.clone(),
+            source,
+        })?;
+    }
+    let exe = std::env::current_exe().map_err(StartError::Exe)?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| StartError::Exe(std::io::Error::other("el ejecutable no tiene carpeta")))?;
+    daemon::check_startup_acls(exe_dir, &paths, check_not_writable_by_others)?;
+    // Arranque degradado (ADR-36): una configuración rota no impide servir.
+    let loaded = daemon::load_degraded(&paths);
+    Ok((paths, exe, loaded))
+}
+
+async fn serve(
+    paths: &Paths,
+    loaded: &Loaded,
+    exe: &Path,
+    keys: Vec<String>,
+) -> Result<(), StartError> {
+    let db = Db::open(&paths.db_file)?;
+    let router = loaded.router();
+    // Stderr con las claves ocultas, también para lo que no es del registro.
+    let (mut out, mut err) = (std::io::stdout(), RedactedStderr::new(keys));
+    let console = |e: std::io::Error| {
+        tracing::error!(error = %e, "falló la entrada o la salida de la consola");
+        StartError::Stopped("falló la consola")
+    };
+    // Quien usa `--text` debe saber por qué no hay proveedores o apps (arranque degradado, ADR-36).
+    for warning in loaded.warnings() {
+        daemon::write_console(&mut err, &format!("Aviso al arrancar: {warning}"))
+            .map_err(console)?;
+    }
+    let approvals = Approvals::rejecting();
+    let sudo = SudoSlot::new(Arc::clone(&approvals));
+    let executor = Executor::new(RealRunner);
+    let state = watch::Sender::new(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: exe,
+        home: &paths.home,
+        config_dir: &paths.config_dir,
+        data_dir: &paths.data_dir,
+        // Solo lo usa código de Linux (la política de procesos por uid); aquí no significa nada.
+        uid: 0,
+        daemon_pid: std::process::id(),
+        state: &state,
+        apps_off: loaded.apps_off(),
+    };
+    // Sin nadie que lea las emociones: `send_mood` las descarta con un aviso de DEBUG.
+    let (mood, _) = mpsc::channel(daemon::MOOD_CAP);
+    let mut worker = pin!(daemon::run_worker(
+        rx,
+        &db,
+        &router,
+        Conversation::new(),
+        &tools,
+        &slot,
+        &shutdown,
+        mood,
+    ));
+    let serving = async {
+        // `StdinLock` no es `Send`: el hilo de lectura necesita un lector que sí lo sea.
+        let input = std::io::BufReader::new(std::io::stdin());
+        let served = daemon::serve_text(input, &mut out, &mut err, &tx, &shutdown).await;
+        // Sin emisores el trabajador termina: es lo que cierra al llegar al EOF.
+        drop(tx);
+        served
+    };
+    let work = async { tokio::join!(worker.as_mut(), serving).1 };
+    tokio::select! {
+        served = work => served.map_err(console),
+        signal = tokio::signal::ctrl_c() => {
+            // Como SIGTERM en Linux: el turno en curso acaba cancelado, con su marcador.
+            if !daemon::drain_worker(&shutdown, worker.as_mut(), SHUTDOWN_GRACE).await {
+                tracing::warn!(plazo_s = SHUTDOWN_GRACE.as_secs(), "el turno no se cerró a tiempo");
+            }
+            signal.map_err(StartError::Signals)
+        }
+    }
+}

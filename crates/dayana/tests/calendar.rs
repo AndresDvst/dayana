@@ -70,21 +70,27 @@ use std::path::Path;
 
 use common::policy_env::env_at;
 use dayana::calendar::{Event, Reply, When, format_events, should_alert, zone_from_link};
+#[cfg(target_os = "linux")]
 use dayana::calendar_login::{auth_url, parse_client_json, parse_redirect, pkce};
 use dayana::policy::authorize;
 use dayana::policy::risk::{Risk, classify};
 use dayana::tools::{Action, CalendarAction};
+#[cfg(target_os = "linux")]
 use dayana_voice::vad::sha256;
+#[cfg(target_os = "linux")]
 use reqwest::Url;
 use serde_json::json;
+#[cfg(target_os = "linux")]
 use std::fmt::{Debug, Display};
 
+#[cfg(target_os = "linux")]
 fn shown<E: Display + Debug>(e: &E) -> String {
     format!("{e} | {e:?}")
 }
 
 // ---------------------------------------------------------------- sha256 pública
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sha256_is_public_and_matches_the_known_vectors() {
     let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -100,12 +106,14 @@ fn sha256_is_public_and_matches_the_known_vectors() {
 
 // ---------------------------------------------------------------- pkce
 
+#[cfg(target_os = "linux")]
 /// RFC 7636, apéndice B: los 32 octetos del ejemplo y su verifier y challenge.
 const RFC_OCTETS: [u8; 32] = [
     116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77,
     105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
 ];
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pkce_matches_the_rfc_7636_vector() {
     let (verifier, challenge) = pkce(&RFC_OCTETS);
@@ -113,6 +121,7 @@ fn pkce_matches_the_rfc_7636_vector() {
     assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pkce_output_is_url_safe_unpadded_and_in_the_rfc_length_range() {
     for random in [[0u8; 32], [0xff; 32]] {
@@ -133,8 +142,10 @@ fn pkce_output_is_url_safe_unpadded_and_in_the_rfc_length_range() {
 
 // ---------------------------------------------------------------- auth_url
 
+#[cfg(target_os = "linux")]
 const SCOPE: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
 
+#[cfg(target_os = "linux")]
 #[test]
 fn auth_url_has_exactly_the_expected_parameters() {
     let url = auth_url(
@@ -175,6 +186,7 @@ fn auth_url_has_exactly_the_expected_parameters() {
     assert_eq!(pairs.len(), 9, "ni un parámetro más: {pairs:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn auth_url_asks_for_one_scope_and_never_cloud_platform() {
     let url = auth_url("id", 1, "s", "c");
@@ -192,10 +204,12 @@ fn auth_url_asks_for_one_scope_and_never_cloud_platform() {
 
 // ---------------------------------------------------------------- parse_redirect
 
+#[cfg(target_os = "linux")]
 fn get_request(query: &str) -> Vec<u8> {
     format!("GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nUser-Agent: x\r\n\r\n").into_bytes()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_returns_the_decoded_code() {
     let r = parse_redirect(
@@ -205,6 +219,7 @@ fn parse_redirect_returns_the_decoded_code() {
     assert_eq!(r.expect("válida"), "4/0AFAKE-code_1");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_accepts_a_request_of_exactly_8_kib_and_rejects_9() {
     // Un parámetro de relleno al final de la query, como mandaría un navegador raro.
@@ -224,6 +239,7 @@ fn parse_redirect_accepts_a_request_of_exactly_8_kib_and_rejects_9() {
     assert!(!text.contains("CODE1") && !text.contains("ST4TE"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_rejects_a_wrong_state_without_showing_either_state() {
     let e = parse_redirect(
@@ -239,6 +255,7 @@ fn parse_redirect_rejects_a_wrong_state_without_showing_either_state() {
     assert!(parse_redirect(&get_request("code=SECRETCODE"), "ST4TE").is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_reports_the_google_error_field_only() {
     let e = parse_redirect(
@@ -251,6 +268,7 @@ fn parse_redirect_reports_the_google_error_field_only() {
     assert!(!text.contains("SECRETDESC"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_rejects_repeated_parameters() {
     for q in [
@@ -265,6 +283,7 @@ fn parse_redirect_rejects_repeated_parameters() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_without_code_is_an_error() {
     assert!(parse_redirect(&get_request("state=ST4TE"), "ST4TE").is_err());
@@ -272,6 +291,7 @@ fn parse_redirect_without_code_is_an_error() {
     assert!(parse_redirect(b"GET /favicon.ico HTTP/1.1\r\n\r\n", "ST4TE").is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_redirect_only_accepts_get() {
     let post = b"POST /?state=ST4TE&code=CODE1 HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
@@ -285,8 +305,10 @@ fn parse_redirect_only_accepts_get() {
 
 // ---------------------------------------------------------------- parse_client_json
 
+#[cfg(target_os = "linux")]
 const GOOD_JSON: &str = r#"{"installed":{"client_id":"123-abc.apps.googleusercontent.com","project_id":"p","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","client_secret":"GOCSPX-fake_secret","redirect_uris":["http://localhost"]}}"#;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_client_json_reads_the_installed_client() {
     let (id, secret) = parse_client_json(GOOD_JSON.as_bytes()).expect("válido");
@@ -294,6 +316,7 @@ fn parse_client_json_reads_the_installed_client() {
     assert_eq!(secret.expose(), "GOCSPX-fake_secret");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_client_json_rejects_what_is_not_an_installed_client_without_the_values() {
     let web = GOOD_JSON.replace("\"installed\"", "\"web\"");

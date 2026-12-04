@@ -22,9 +22,12 @@
 
 use std::collections::VecDeque;
 use std::fs;
+#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use dayana_common::db::Outcome;
@@ -45,7 +48,9 @@ use crate::google::{GoogleApp, GoogleAuth};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Risk, classify};
 use crate::policy::{Authorized, authorize};
-use crate::tools::fs::{PrepareError, prepare};
+use crate::tools::fs::PrepareError;
+#[cfg(target_os = "linux")]
+use crate::tools::fs::prepare;
 use crate::tools::{Action, DriveAction, DriveId};
 
 const ID: &str = "123-abc.apps.googleusercontent.com";
@@ -56,9 +61,11 @@ const TOKEN_B: &str = "FAKE-ACCESS-B";
 const CAL: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
 const GMAIL: &str = "https://www.googleapis.com/auth/gmail.send";
 const DRIVE: &str = "https://www.googleapis.com/auth/drive";
+#[cfg(target_os = "linux")]
 const MIB: usize = 1024 * 1024;
 
 const INIT: &str = "/upload/drive/v3/files";
+#[cfg(target_os = "linux")]
 const SESSION: &str = "/upload/session/abc";
 const FILES: &str = "/drive/v3/files";
 const FILE_ID: &str = "1aB_c-D";
@@ -104,6 +111,8 @@ impl Seen {
 }
 
 /// Cómo contesta el servidor.
+// shortcut: `Cut` y `Hold` solo los construyen las pruebas de subida y bajada de Linux; quitar el `allow` al portarlas.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug)]
 enum Mode {
     /// Cabecera con `content-length`, cuerpo y cierre.
@@ -311,12 +320,14 @@ fn token(access: &str, scope: &str) -> Step {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn init_ok(location: &str) -> Step {
     let mut r = reply(200, b"");
     r.headers.push(("location".to_owned(), location.to_owned()));
     step("POST", INIT, r)
 }
 
+#[cfg(target_os = "linux")]
 fn put_ok(id: &str, name: &str) -> Step {
     step(
         "PUT",
@@ -328,10 +339,12 @@ fn put_ok(id: &str, name: &str) -> Step {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn put_with(r: Reply) -> Step {
     step("PUT", SESSION, r)
 }
 
+#[cfg(target_os = "linux")]
 fn mode(status: u16, m: Mode) -> Reply {
     Reply {
         mode: m,
@@ -372,6 +385,7 @@ impl Home {
         p
     }
 
+    #[cfg(target_os = "linux")]
     /// Lo que hace `gate`: preparar y luego autorizar con la aprobación.
     fn upload(&self, path: &Path) -> Authorized {
         let raw = Action::Drive(DriveAction::Upload {
@@ -383,6 +397,7 @@ impl Home {
         authorize(ready, &self.env, granted()).expect("aprobada")
     }
 
+    #[cfg(target_os = "linux")]
     fn download(&self, id: &str, path: &Path) -> Authorized {
         let action = Action::Drive(DriveAction::Download {
             id: DriveId::try_from(id).expect("id válido"),
@@ -549,6 +564,7 @@ async fn sin_cliente_de_drive_dice_como_conectarlo_y_no_sale_nada() {
 
 // ================================================================ upload
 
+#[cfg(target_os = "linux")]
 /// Un servidor listo para una subida entera con éxito.
 async fn upload_server(name: &str) -> Server {
     let name = name.to_owned();
@@ -562,6 +578,7 @@ async fn upload_server(name: &str) -> Server {
     .await
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn subir_hace_un_post_con_el_nombre_y_un_put_con_los_bytes_exactos() {
     let h = home();
@@ -596,6 +613,7 @@ async fn subir_hace_un_post_con_el_nombre_y_un_put_con_los_bytes_exactos() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// V-6: nunca se sigue otro origen ni otra ruta; el PUT no se hace y el bearer no sale.
 #[tokio::test]
 async fn una_location_ajena_se_rechaza_sin_hacer_el_put() {
@@ -647,6 +665,7 @@ async fn una_location_ajena_se_rechaza_sin_hacer_el_put() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn si_el_archivo_cambia_de_tamano_tras_aprobar_no_se_sube_nada() {
     let h = home();
@@ -666,6 +685,7 @@ async fn si_el_archivo_cambia_de_tamano_tras_aprobar_no_se_sube_nada() {
     assert!(s.on("POST", INIT).is_empty() && s.on("PUT", SESSION).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn si_otro_archivo_del_mismo_tamano_ocupa_su_sitio_tampoco_se_sube() {
     let h = home();
@@ -685,6 +705,7 @@ async fn si_otro_archivo_del_mismo_tamano_ocupa_su_sitio_tampoco_se_sube() {
     assert!(s.on("POST", INIT).is_empty() && s.on("PUT", SESSION).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sin_plan_no_se_sube_nada() {
     let h = home();
@@ -701,6 +722,7 @@ async fn sin_plan_no_se_sube_nada() {
     assert_eq!(s.total(), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_5xx_o_un_corte_durante_el_put_dicen_que_no_se_sabe_y_no_se_reintentan() {
     let h = home();
@@ -727,6 +749,7 @@ async fn un_5xx_o_un_corte_durante_el_put_dicen_que_no_se_sabe_y_no_se_reintenta
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn un_plazo_agotado_durante_el_put_dice_que_no_se_sabe() {
     let h = home();
@@ -745,6 +768,7 @@ async fn un_plazo_agotado_durante_el_put_dice_que_no_se_sabe() {
     assert_eq!(s.on("PUT", SESSION).len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_401_en_el_put_se_reintenta_una_vez_con_un_token_nuevo() {
     let h = home();
@@ -770,6 +794,7 @@ async fn un_401_en_el_put_se_reintenta_una_vez_con_un_token_nuevo() {
     assert_eq!(puts[1].body, b"contenido");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn si_el_post_inicial_falla_no_salio_nada_y_no_hay_put() {
     let h = home();
@@ -794,6 +819,7 @@ async fn si_el_post_inicial_falla_no_salio_nada_y_no_hay_put() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_put_que_acaba_bien_con_un_id_raro_dice_que_no_se_sabe_y_no_lo_repite() {
     let h = home();
@@ -818,6 +844,7 @@ async fn un_put_que_acaba_bien_con_un_id_raro_dice_que_no_se_sabe_y_no_lo_repite
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn solo_se_aceptan_200_y_201_en_el_put() {
     let h = home();
@@ -839,6 +866,7 @@ async fn solo_se_aceptan_200_y_201_en_el_put() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelar_a_mitad_del_put_dice_que_no_se_sabe_y_antes_de_empezar_no_sale_nada() {
     let h = home();
@@ -902,10 +930,12 @@ fn el_motivo_y_el_prefijo_del_registro_son_los_fijos() {
 
 // ================================================================ download
 
+#[cfg(target_os = "linux")]
 fn media(r: Reply) -> Step {
     step("GET", &format!("{FILES}/{FILE_ID}"), r)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bajar_crea_el_archivo_con_modo_0600_y_los_bytes_exactos() {
     let h = home();
@@ -929,6 +959,7 @@ async fn bajar_crea_el_archivo_con_modo_0600_y_los_bytes_exactos() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_destino_que_ya_existe_da_error_sin_tocarlo() {
     let h = home();
@@ -940,6 +971,7 @@ async fn un_destino_que_ya_existe_da_error_sin_tocarlo() {
     assert_eq!(fs::read(&dest).expect("leer"), b"viejo");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mas_de_100_mib_declarados_se_rechazan_antes_de_crear_el_archivo() {
     let h = home();
@@ -962,6 +994,7 @@ async fn mas_de_100_mib_declarados_se_rechazan_antes_de_crear_el_archivo() {
     // 100 MiB justos sí caben: se llega a crear el archivo (aquí el servidor se queda a medias).
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sin_content_length_y_pasados_100_mib_se_borra_ese_archivo() {
     let h = home();
@@ -983,6 +1016,7 @@ async fn sin_content_length_y_pasados_100_mib_se_borra_ese_archivo() {
     assert!(!dest.exists(), "el archivo a medias se borró");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelar_a_mitad_de_la_bajada_borra_el_archivo() {
     let h = home();
@@ -1019,6 +1053,7 @@ async fn cancelar_a_mitad_de_la_bajada_borra_el_archivo() {
     assert!(!dest.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_403_file_not_downloadable_da_el_texto_fijo_y_no_deja_archivo() {
     let h = home();
@@ -1033,6 +1068,7 @@ async fn un_403_file_not_downloadable_da_el_texto_fijo_y_no_deja_archivo() {
     assert!(!dest.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn otros_errores_de_la_bajada_no_dejan_archivo_ni_repiten_el_cuerpo_de_google() {
     let h = home();
@@ -1137,6 +1173,7 @@ async fn un_token_sin_scope_o_revocado_no_ofrece_nada() {
 
 // ================================================================ G2 de MC-03
 
+#[cfg(target_os = "linux")]
 /// PT-A1: aprobada con `enl` como carpeta normal; antes de bajar, `enl` pasa a ser un enlace a la
 /// configuración de Dayana. Se reclasifica la carpeta real: no se crea nada y ni se pide el archivo.
 #[tokio::test]
@@ -1154,6 +1191,7 @@ async fn bajar_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_cr
     assert_eq!(s.total(), 0, "el destino se mira antes de pedir nada");
 }
 
+#[cfg(target_os = "linux")]
 /// PT-A1: preparada con `enl` como carpeta normal; luego `enl` lleva a la configuración de Dayana.
 /// Lo que hay detrás es el MISMO archivo (un enlace duro, con su `(dev, ino, tamaño, mtime, ctime)`
 /// intacto): solo la reclasificación con `Read` de la ruta real lo para, y antes de comparar el sello,
@@ -1201,6 +1239,7 @@ async fn subir_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_su
     assert_eq!(s.total(), 0, "ni el token");
 }
 
+#[cfg(target_os = "linux")]
 /// PT-A1 (M-2): un destino protegido POR NOMBRE (`.env`) en una carpeta libre. Aprobado para esa
 /// ruta, se crea. Si tras aprobar su carpeta pasa a ser otra (libre también), el nombre sigue siendo
 /// protegido pero la ruta real ya no es la aprobada: no se crea nada ni se pide el archivo.
@@ -1225,6 +1264,7 @@ async fn bajar_a_un_destino_protegido_por_nombre_solo_vale_en_la_ruta_aprobada()
     assert_eq!(s.total(), 0);
 }
 
+#[cfg(target_os = "linux")]
 /// PT-A1: el plan guarda la ruta real y `read_upload` la compara. Mover la carpeta y repuntar el
 /// enlace conserva `(dev, ino, tamaño, mtime, ctime)` del archivo, pero no su ruta real.
 #[tokio::test]
@@ -1263,6 +1303,7 @@ async fn si_la_ruta_real_cambia_aunque_sea_el_mismo_archivo_no_se_sube() {
     assert_eq!(s.total(), 0);
 }
 
+#[cfg(target_os = "linux")]
 /// SEC-M2: un cambio en sitio del mismo tamaño, con el `mtime` devuelto a su valor, se ve por `ctime`.
 #[tokio::test]
 async fn un_cambio_en_sitio_del_mismo_tamano_tampoco_se_sube() {
@@ -1291,6 +1332,7 @@ async fn un_cambio_en_sitio_del_mismo_tamano_tampoco_se_sube() {
     assert_eq!(s.total(), 0);
 }
 
+#[cfg(target_os = "linux")]
 /// PT-M3: con el cliente de producción (sin seguir redirecciones), un 307 del PUT hacia otro servidor
 /// no se sigue: ni los bytes ni el *bearer* salen hacia allí.
 #[tokio::test]
@@ -1369,6 +1411,7 @@ fn sin_conexion_al_put_no_es_no_se_sabe_y_un_corte_o_un_5xx_si() {
     );
 }
 
+#[cfg(target_os = "linux")]
 /// PT-B2: cancelada antes de empezar, la bajada no pide nada ni crea el archivo.
 #[tokio::test]
 async fn cancelar_antes_de_bajar_no_pide_nada_ni_crea_el_archivo() {
@@ -1384,6 +1427,7 @@ async fn cancelar_antes_de_bajar_no_pide_nada_ni_crea_el_archivo() {
     assert!(!dest.exists());
 }
 
+#[cfg(target_os = "linux")]
 /// SF-B1: `alt=media` da 200; otro 2xx no se sabe qué trae y no deja archivo.
 #[tokio::test]
 async fn bajar_solo_acepta_200() {
@@ -1721,6 +1765,7 @@ async fn un_404_dice_que_no_existe_o_no_tienes_acceso_y_no_pregunta() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn otros_fallos_al_preparar_no_preguntan_ni_repiten_el_cuerpo_de_google_ni_se_reintentan() {
     let h = home();
@@ -1791,6 +1836,7 @@ async fn sin_red_no_se_pregunta() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelar_mientras_se_prepara_corta_sin_cambiar_nada() {
     let h = home();
@@ -2024,6 +2070,7 @@ async fn solo_el_401_se_reintenta_en_renombrar_la_papelera_y_compartir() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Un corte o un 5xx después de enviar: quizá se aplicó. Sin reintento y con el prefijo común.
 #[tokio::test]
 async fn un_corte_o_un_5xx_dicen_que_no_se_sabe_si_se_aplico_y_no_se_reintentan() {
@@ -2071,6 +2118,7 @@ async fn un_corte_o_un_5xx_dicen_que_no_se_sabe_si_se_aplico_y_no_se_reintentan(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn un_plazo_agotado_dice_que_no_se_sabe_si_se_aplico() {
     let h = home();
@@ -2151,6 +2199,7 @@ async fn un_4xx_claro_no_dice_que_no_se_sabe_y_no_repite_el_cuerpo_de_google() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelar_a_mitad_dice_que_no_se_sabe_y_antes_de_empezar_no_sale_nada() {
     let h = home();
@@ -2212,6 +2261,7 @@ fn el_prefijo_y_el_motivo_de_lo_que_pudo_aplicarse_son_fijos_y_distintos_de_la_s
 
 // ---------------------------------------------------------------- bajar con plan
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bajar_con_plan_baja_igual_los_bytes_y_no_hace_otra_consulta_de_cambio() {
     let h = home();
@@ -2404,6 +2454,7 @@ async fn sin_el_plan_de_su_archivo_la_papelera_y_compartir_no_se_ejecutan() {
 // ================================================================ MC-07: Drive completo (RF-07.17)
 
 const GDOC: &str = "application/vnd.google-apps.document";
+#[cfg(target_os = "linux")]
 const EXPORT_PATH: &str = "/drive/v3/files/1aB_c-D/export";
 
 fn meta_as(mime: &str, parents: Option<Value>, owner: &str) -> Step {
@@ -2418,19 +2469,23 @@ fn meta_as(mime: &str, parents: Option<Value>, owner: &str) -> Step {
     meta_step(body)
 }
 
+#[cfg(target_os = "linux")]
 fn export_step(r: Reply) -> Step {
     step("GET", EXPORT_PATH, r)
 }
 
+#[cfg(target_os = "linux")]
 fn exports(s: &Server) -> Vec<Seen> {
     s.on("GET", EXPORT_PATH)
 }
 
+#[cfg(target_os = "linux")]
 /// Una bajada de `FILE_ID` por el camino de `gate`: preparar, aprobar y ejecutar.
 async fn download_run(s: &Server, h: &Home, dest: &Path) -> ToolOutput {
     approved_run(&s.executor(), h, h.act(args_of("download", dest))).await
 }
 
+#[cfg(target_os = "linux")]
 fn dest_dir(h: &Home) -> PathBuf {
     fs::create_dir_all(h.h("Descargas")).expect("carpeta");
     h.h("Descargas/x.pdf")
@@ -2532,6 +2587,7 @@ fn el_texto_de_no_se_puede_bajar_ya_no_promete_exportar_mas_adelante() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_documento_de_google_se_exporta_a_pdf_y_se_guarda_con_modo_0600() {
     let h = home();
@@ -2581,6 +2637,7 @@ async fn un_documento_de_google_se_exporta_a_pdf_y_se_guarda_con_modo_0600() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Carpetas, formularios, atajos y sitios no se exportan: ni `export` ni `alt=media`, y el texto es
 /// el fijo.
 #[tokio::test]
@@ -2605,6 +2662,7 @@ async fn lo_que_google_no_exporta_da_el_texto_fijo_sin_pedir_nada_mas() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn un_403_de_tamano_al_exportar_da_un_texto_fijo_de_10_mb_y_no_deja_archivo() {
     let h = home();
@@ -2631,6 +2689,7 @@ async fn un_403_de_tamano_al_exportar_da_un_texto_fijo_de_10_mb_y_no_deja_archiv
     assert_eq!(exports(&s).len(), 1, "sin reintento");
 }
 
+#[cfg(target_os = "linux")]
 /// El tope de la exportación es de 10 MiB; el de una bajada normal sigue siendo el de 100 MiB.
 #[tokio::test]
 async fn el_tope_de_10_mib_es_solo_de_la_exportacion() {
@@ -2686,6 +2745,7 @@ async fn el_tope_de_10_mib_es_solo_de_la_exportacion() {
     assert_eq!(fs::metadata(&dest).expect("meta").len(), (11 * MIB) as u64);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn una_exportacion_declarada_de_mas_de_10_mib_se_rechaza_antes_de_crear_el_archivo() {
     let h = home();
@@ -2708,6 +2768,7 @@ async fn una_exportacion_declarada_de_mas_de_10_mib_se_rechaza_antes_de_crear_el
     assert!(!dest.exists(), "no se creó nada");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn exportar_a_un_destino_que_ya_existe_da_error_sin_tocarlo_ni_pedir_el_pdf() {
     let h = home();
@@ -3024,6 +3085,7 @@ async fn mover_con_la_conversacion_limpia_se_ejecuta_leyendo_antes_las_carpetas(
 
 // ---------------------------------------------------------------- subir a una carpeta
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn subir_con_folder_id_lleva_la_carpeta_en_parents_del_post() {
     let h = home();
@@ -3050,6 +3112,7 @@ async fn subir_con_folder_id_lleva_la_carpeta_en_parents_del_post() {
 
 // ---------------------------------------------------------------- `move` libre: fallos al leer
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mover_libre_cancelado_mientras_lee_no_aplica_nada() {
     let h = home();
@@ -3074,6 +3137,7 @@ async fn mover_libre_cancelado_mientras_lee_no_aplica_nada() {
     assert!(mutating(&s).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 /// Al leer origen o destino nada ha salido: un error claro, nunca «no se sabe si se aplicó».
 #[tokio::test]
 async fn mover_libre_con_un_fallo_al_leer_es_un_error_sin_no_se_sabe_ni_cuerpo_de_google() {
@@ -3268,6 +3332,7 @@ async fn mover_a_root_es_mi_unidad_sin_consultar_la_raiz() {
 
 // ---------------------------------------------------------------- subir a una carpeta
 
+#[cfg(target_os = "linux")]
 fn upload_to(h: &Home, f: &Path, folder: &str) -> Action {
     let raw = Action::Drive(DriveAction::Upload {
         path: f.to_path_buf(),
@@ -3277,6 +3342,7 @@ fn upload_to(h: &Home, f: &Path, folder: &str) -> Action {
     prepare(raw, &h.env).expect("preparar el archivo")
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn la_aprobacion_de_subir_a_una_carpeta_enseña_su_nombre_y_dueno_y_root_es_mi_unidad() {
     let h = home();
@@ -3332,6 +3398,7 @@ async fn la_aprobacion_de_subir_a_una_carpeta_enseña_su_nombre_y_dueno_y_root_e
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn subir_a_root_manda_parents_root_y_a_una_carpeta_que_no_existe_da_su_texto() {
     let h = home();
@@ -3406,6 +3473,7 @@ async fn el_dueno_se_corta_en_40_caracteres_con_puntos_y_se_cae_al_correo() {
 
 // ---------------------------------------------------------------- topes de la exportación
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn una_exportacion_de_10_mib_declarados_justos_se_guarda() {
     let h = home();
@@ -3428,6 +3496,7 @@ async fn una_exportacion_de_10_mib_declarados_justos_se_guarda() {
     assert_eq!(fs::metadata(&dest).expect("meta").len(), (10 * MIB) as u64);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelar_a_mitad_de_una_exportacion_borra_el_archivo() {
     let h = home();
@@ -3473,6 +3542,7 @@ async fn cancelar_a_mitad_de_una_exportacion_borra_el_archivo() {
     assert_eq!(exports(&s).len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 /// 100 MiB declarados justos no se rechazan antes de crear el archivo (el tope es «más de»).
 #[tokio::test]
 async fn una_bajada_de_100_mib_declarados_justos_no_se_rechaza_por_tamano() {

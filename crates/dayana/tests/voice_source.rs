@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! M10 (RF-02, RF-03, CC-01): la voz graba de la fuente `dayana_microfono_limpio` si PipeWire la

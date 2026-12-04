@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 // En pruebas, un fallo de preparación debe abortar con mensaje.
 #![allow(clippy::expect_used)]
 // Limpieza en `Drop` y en el generador de huérfanos: un fallo al matar o recoger no cambia el resultado.

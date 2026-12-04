@@ -19,11 +19,13 @@ use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::redact::hide_secrets;
 use crate::tools::command::utf8;
 use crate::tools::fs::REOPEN;
-use crate::tools::media::clean_field;
 use crate::tools::system::{UNCONFIRMED, check, in_scope, launcher_env, prepare, spec, var_of};
+use crate::tools::validate::{
+    MAX_APP_NAME, clean_field, is_app_name, is_clipboard_text, is_query, normalize_url,
+};
 use crate::tools::{Action, CANCELLED, DesktopAction, Halted, blocking, done};
 use dayana_common::db::Outcome;
-use dayana_common::{is_control_or_bidi, is_unsafe_char};
+use dayana_common::is_unsafe_char;
 use rustix::fs::{FileType, Mode, fstat};
 use rustix::io::Errno;
 use std::collections::HashSet;
@@ -42,18 +44,10 @@ pub use screenshot::{
     ScreenshotPortal, check_capture, portal_path, read_capture, remove_capture,
 };
 
-/// Caracteres de una URL como mucho (E3).
-const MAX_URL: usize = 2_048;
-/// Caracteres de una consulta de `web_search` como mucho (E3b).
-const MAX_QUERY: usize = 500;
-/// Bytes de `content` de `clipboard_write` como mucho (E9).
-const MAX_CLIPBOARD: usize = 64 * 1024;
 /// Bytes que se leen de cada `.desktop` (E11).
 const MAX_DESKTOP_FILE: u64 = 64 * 1024;
 /// Aplicaciones que lista `list_apps` (E11).
 const MAX_APPS: usize = 100;
-/// Caracteres de un nombre de aplicación (E11).
-pub(crate) const MAX_APP_NAME: usize = 100;
 /// Candidatos que se enseñan cuando un nombre de aplicación es ambiguo (E11).
 const MAX_CANDIDATES: usize = 5;
 /// Entradas que se miran por carpeta de aplicaciones; lo que pase cuenta como no leído.
@@ -150,33 +144,6 @@ struct Entry {
     generic: String,
 }
 
-/// Sin control ni bidi, que engañan en la ventana de aprobación o parten el argv.
-fn is_plain(text: &str) -> bool {
-    !text.chars().any(is_control_or_bidi)
-}
-
-/// Valida y normaliza una URL (E3): solo `http` y `https`, con host, sin usuario ni contraseña,
-/// sin control ni bidi y de [`MAX_URL`] caracteres como mucho. Devuelve `Url::as_str()`, que es lo
-/// que enseña la ventana y lo que se abre. `Err` lleva lo que se esperaba, para el modelo.
-pub(crate) fn normalize_url(raw: &str) -> Result<String, &'static str> {
-    const EXPECTED: &str =
-        "una dirección http o https sin usuario ni contraseña, de 2048 caracteres o menos";
-    if raw.chars().count() > MAX_URL || !is_plain(raw) {
-        return Err(EXPECTED);
-    }
-    let url = reqwest::Url::parse(raw).map_err(|_| EXPECTED)?;
-    let plain = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some_and(|h| !h.is_empty())
-        && url.username().is_empty()
-        && url.password().is_none();
-    let text = url.as_str();
-    if plain && text.chars().count() <= MAX_URL {
-        Ok(text.to_owned())
-    } else {
-        Err(EXPECTED)
-    }
-}
-
 /// La URL de búsqueda de Google (CC-09.3) con `query` codificada. `query` ya está validada.
 ///
 /// No pasa por [`normalize_url`]: la construye Dayana, y una consulta de 500 caracteres que no son
@@ -186,24 +153,6 @@ fn search_url(query: &str) -> String {
     let mut url = reqwest::Url::parse(GOOGLE_SEARCH).expect("GOOGLE_SEARCH es una URL válida");
     url.query_pairs_mut().append_pair("q", query);
     url.into()
-}
-
-/// ¿Vale como consulta de `web_search` (E3b)? No vacía, sin control ni bidi y de [`MAX_QUERY`]
-/// caracteres como mucho.
-pub(crate) fn is_query(query: &str) -> bool {
-    !query.trim().is_empty() && query.chars().count() <= MAX_QUERY && is_plain(query)
-}
-
-/// ¿Vale como nombre de `open_app` (E12)? No vacío y sin control ni bidi: solo se busca, nunca va a
-/// un argv.
-pub(crate) fn is_app_name(name: &str) -> bool {
-    !name.trim().is_empty() && is_plain(name)
-}
-
-/// ¿Vale como texto de `clipboard_write` (E9)? No vacío, sin `\0` y de [`MAX_CLIPBOARD`] bytes como
-/// mucho.
-pub(crate) fn is_clipboard_text(content: &str) -> bool {
-    !content.is_empty() && content.len() <= MAX_CLIPBOARD && !content.contains('\0')
 }
 
 /// Lee un `.desktop` (E11): solo `[Desktop Entry]`, `Type=Application`, sin `NoDisplay=true` ni
@@ -1006,69 +955,6 @@ fn missing(e: &io::Error) -> bool {
 mod tests {
     use super::*;
 
-    // ---- URL (E3) ----
-
-    #[test]
-    fn normalize_lowercases_scheme_and_host_and_adds_the_slash() {
-        assert_eq!(
-            normalize_url("HTTPS://Ejemplo.COM").as_deref(),
-            Ok("https://ejemplo.com/")
-        );
-        assert_eq!(
-            normalize_url("http://example.com/a b?x=1#f").as_deref(),
-            Ok("http://example.com/a%20b?x=1#f")
-        );
-    }
-
-    #[test]
-    fn normalize_is_idempotent() {
-        let once = normalize_url("HTTPS://Ejemplo.COM/ñ").expect("válida");
-        assert_eq!(normalize_url(&once), Ok(once));
-    }
-
-    #[test]
-    fn normalize_rejects_other_schemes_credentials_and_missing_hosts() {
-        for bad in [
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "data:text/plain,hola",
-            "ftp://example.com/",
-            "mailto:a@b.c",
-            "http://u:p@example.com/",
-            "http://u@example.com/",
-            "http://:p@example.com/",
-            "https://",
-            "http://",
-            "https://:80/",
-            "no es una url",
-            "/ruta/relativa",
-            "",
-        ] {
-            assert!(normalize_url(bad).is_err(), "{bad:?} debía fallar");
-        }
-    }
-
-    #[test]
-    fn normalize_rejects_control_and_bidi() {
-        for bad in [
-            "https://example.com/\u{1b}[31m",
-            "https://example.com/\n",
-            "https://example.com/\0",
-            "https://example.com/\u{202E}gpj",
-            "https://example.com/\u{2066}",
-        ] {
-            assert!(normalize_url(bad).is_err(), "{bad:?} debía fallar");
-        }
-    }
-
-    #[test]
-    fn normalize_accepts_2048_characters_and_rejects_2049() {
-        let prefix = "https://example.com/";
-        let url = |n: usize| format!("{prefix}{}", "a".repeat(n - prefix.len()));
-        assert!(normalize_url(&url(MAX_URL)).is_ok());
-        assert!(normalize_url(&url(MAX_URL + 1)).is_err());
-    }
-
     // ---- búsqueda (E3b, CC-09.3) ----
 
     #[test]
@@ -1419,25 +1305,6 @@ mod tests {
         assert!(!is_image(b"BM\x36\0\0\0\x01\0\0\0\x36\0"));
         assert!(!is_image(b"BM hola mundo"));
         assert!(!is_image(b"BM\x36\0\0\0\0\0\0"));
-    }
-
-    #[test]
-    fn the_rules_shared_with_parse() {
-        assert!(is_query(&"ñ".repeat(MAX_QUERY)));
-        assert!(!is_query(&"ñ".repeat(MAX_QUERY + 1)));
-        for bad in ["", "  ", "a\nb", "a\u{202E}b"] {
-            assert!(!is_query(bad), "{bad:?}");
-            assert!(!is_app_name(bad), "{bad:?}");
-        }
-        assert!(is_app_name("-n"));
-        assert!(is_clipboard_text(&"a".repeat(MAX_CLIPBOARD)));
-        for bad in [
-            String::new(),
-            "a\0b".to_owned(),
-            "a".repeat(MAX_CLIPBOARD + 1),
-        ] {
-            assert!(!is_clipboard_text(&bad), "{}", bad.len());
-        }
     }
 
     #[test]

@@ -242,6 +242,7 @@ fn clean(root: &Path, env: &PolicyEnv, budget: &Cell<usize>) -> io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -277,6 +278,7 @@ mod tests {
         assert_eq!(walk(&root, &e, &budget), PROTECTED);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_error_de_lectura_dentro_de_la_carpeta_pide_confirmacion() {
         let home = TempDir::new().expect("TempDir");

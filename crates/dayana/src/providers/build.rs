@@ -95,21 +95,28 @@ fn new_client(https_only: bool) -> Result<reqwest::Client, BuildError> {
 mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(target_os = "linux")]
     use tempfile::TempDir;
+    #[cfg(target_os = "linux")]
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::providers::test_server::{RESP1, reply, serve, session};
 
+    #[cfg(target_os = "linux")]
     const ANTHROPIC_RESP: &str =
         include_str!("../../tests/fixtures/anthropic/respuesta-herramienta.json");
 
+    #[cfg(target_os = "linux")]
     fn config(toml: &str) -> Config {
         Config::parse(toml).expect("config válida")
     }
 
+    #[cfg(target_os = "linux")]
     /// `secrets.toml` real con modo 600 (Secrets::load rechaza otros modos).
     fn secrets(dir: &TempDir, content: &str) -> Secrets {
         let path = dir.path().join("secrets.toml");
@@ -118,6 +125,7 @@ mod tests {
         Secrets::load(&path).expect("secretos")
     }
 
+    #[cfg(target_os = "linux")]
     const TRES: &str = r#"
 [[providers]]
 kind = "ai_studio"
@@ -133,6 +141,7 @@ kind = "openrouter"
 model = "or-model"
 "#;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_tres_compatibles_con_clave_en_orden() {
         let dir = TempDir::new().expect("tmp");
@@ -161,6 +170,7 @@ model = "or-model"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_sin_clave_es_missing_key_en_su_posicion() {
         let dir = TempDir::new().expect("tmp");
@@ -178,6 +188,7 @@ model = "or-model"
         assert!(built[2].is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_vertex_y_anthropic_con_clave_son_ok() {
         let dir = TempDir::new().expect("tmp");
@@ -217,6 +228,7 @@ model = "llama-x"
         assert!(built[2].is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_anthropic_sin_clave_es_missing_key() {
         let dir = TempDir::new().expect("tmp");
@@ -235,6 +247,7 @@ model = "llama-x"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_devuelve_tantas_entradas_como_proveedores() {
         let dir = TempDir::new().expect("tmp");
@@ -245,6 +258,7 @@ model = "llama-x"
         assert_eq!(build(&config(TRES), &s).len(), 3);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn build_cada_proveedor_lleva_su_clave_y_su_url() {
         let dir = TempDir::new().expect("tmp");
@@ -281,6 +295,7 @@ model = "llama-x"
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn build_anthropic_usa_su_adaptador_con_su_clave_y_su_url() {
         let dir = TempDir::new().expect("tmp");
@@ -312,6 +327,7 @@ model = "llama-x"
         assert_eq!(got.header("authorization"), None);
     }
 
+    #[cfg(target_os = "linux")]
     const VERTEX: &str = r#"
 [[providers]]
 kind = "vertex"
@@ -320,6 +336,7 @@ project = "mi-proyecto"
 location = "global"
 "#;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_vertex_sin_clave_es_missing_key() {
         let dir = TempDir::new().expect("tmp");
@@ -334,6 +351,7 @@ location = "global"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn build_vertex_usa_x_goog_api_key_y_no_authorization() {
         let dir = TempDir::new().expect("tmp");
@@ -387,6 +405,7 @@ location = "global"
         assert_eq!(resolve_base(&vertex_cfg(ProviderKind::Groq), None), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_with_sin_url_base_fuera_de_vertex_es_client_y_no_entra_en_panico() {
         let dir = TempDir::new().expect("tmp");
@@ -406,6 +425,7 @@ location = "global"
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_error_no_menciona_claves() {
         const SECRET: &str = "sk-secreta-123";
