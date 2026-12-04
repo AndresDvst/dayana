@@ -2,7 +2,8 @@
 //! (`model.js` y los `.tsv` de `extension/…/tests/`), puros y sin GTK, para que los lean la ventana
 //! de Linux y la de Windows. `crates/dayana-common/tests/ui_text_island.rs` los compara con la isla.
 
-use crate::dbus_api::{MeetWire, WireState};
+use crate::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, MeetWire, WireState};
+use crate::sha256::sha256;
 use crate::{cut_chars, is_control_or_bidi, is_unsafe_char};
 
 /// Etiqueta y clase CSS de un valor de la propiedad `State`.
@@ -422,4 +423,62 @@ mod tests {
         assert_eq!(heard_state(Some(Idle), Some("algo-nuevo")), None);
         assert_eq!(heard_state(Some(Idle), None), None);
     }
+}
+
+/// Retardo antes de poder pulsar «Ejecutar» o «Aprobar».
+pub const RUN_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// La tarjeta de una aprobación pendiente en la ventana (RF-05.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub kind: CardKind,
+    /// El id que responden Aprobar y Rechazar; `None` (sin botones) salvo en las `normal`.
+    pub approve_id: Option<u64>,
+    pub title: String,
+    pub text: String,
+}
+
+/// `None` sin pendiente (id 0). Una `normal` muestra su título y su detalle, limpios, con botones.
+/// Un `sudo` remite a su ventana de administrador con un título fijo, sin botones ni nada de lo
+/// que trae (el título también puede llevar el comando). Un tipo desconocido no se puede responder.
+pub fn approval_card(view: &ApprovalWire) -> Option<Card> {
+    if view.id == 0 {
+        return None;
+    }
+    let title = || one_line(&strip_unsafe(&view.title));
+    let (kind, approve_id, title, text) = match view.kind.as_str() {
+        KIND_NORMAL => (
+            CardKind::Normal,
+            Some(view.id),
+            title(),
+            strip_unsafe(&view.detail),
+        ),
+        KIND_SUDO => (
+            CardKind::Sudo,
+            None,
+            "Permiso de administrador".to_owned(),
+            "Necesita permisos de administrador. Revisa la ventana de administrador.".to_owned(),
+        ),
+        _ => (
+            CardKind::Unknown,
+            None,
+            title(),
+            "Tipo de aprobación desconocido: no se puede responder desde aquí".to_owned(),
+        ),
+    };
+    Some(Card {
+        kind,
+        approve_id,
+        title,
+        text,
+    })
+}
+
+/// M10: el SHA-256 de lo que la ventana MUESTRA (`título ‖ 0x00 ‖ texto`, UTF-8, ya limpio). El
+/// demonio calcula el mismo valor con esta función para comprobar que se aprobó lo que se vio.
+/// El separador 0x00 es inequívoco solo para tarjetas de `approval_card`, que quita los controles
+/// (NUL incluido) del título y del texto.
+pub fn shown_digest(card: &Card) -> [u8; 32] {
+    let bytes = [card.title.as_bytes(), &[0u8], card.text.as_bytes()].concat();
+    sha256(&bytes)
 }

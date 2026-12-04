@@ -56,14 +56,13 @@ pub enum VadError {
 
 mod files;
 mod library;
-mod sha256;
 mod stream;
 #[cfg(test)]
 mod testing;
 
+pub use dayana_common::sha256::sha256;
 pub use files::open_owned;
 pub(crate) use files::read_owned;
-pub use sha256::sha256;
 
 /// Detector de voz que recibe el hilo de audio, trama a trama. En producción, [`Vad`]; en las
 /// pruebas, un doble.
@@ -181,10 +180,20 @@ impl SpeechDetector for Vad {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
-    use crate::vad::sha256::sha256_hex;
     use crate::wake::FRAME_SAMPLES;
+    use dayana_common::sha256::sha256_hex;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn el_sha_fijado_es_hex_minuscula_de_64_caracteres() {
+        assert_eq!(MODEL_SHA256.len(), 64);
+        assert!(
+            MODEL_SHA256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
 
     /// `(RssAnon, RssFile)` en kB, de `/proc/self/status`.
     fn rss_kb() -> (u64, u64) {

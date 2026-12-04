@@ -301,10 +301,18 @@ dependencies = [
 name = "dayana-voice"
 version = "0.1.0"
 dependencies = [
+ "dayana-common",
  "hound",
  "ort",
  "rustix",
  "thiserror",
+]
+
+[[package]]
+name = "dayana-win-ui"
+version = "0.1.0"
+dependencies = [
+ "dayana-common",
 ]
 
 [[package]]

@@ -1,0 +1,21 @@
+[package]
+name = "dayana-win-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# W-06b, tanda A: solo la lógica pura (se prueba en Linux). Slint y la tubería real llegan en las tandas B y C.
+[dependencies]
+dayana-common = { path = "../dayana-common" }
+
+[lib]
+name = "dayana_win_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dayana-win-ui"
+path = "src/main.rs"

@@ -1,62 +1,18 @@
 //! Las partes puras, sin GTK, de la ventana de Dayana (F4-U05a, F4-U05b, F4-U06): qué se
 //! muestra y qué se puede responder. Las pruebas están en `tests/window_view.rs`.
 
-use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, WireState};
+use dayana_common::dbus_api::{ApprovalWire, WireState};
 
 use crate::{ClientError, RUN_DELAY, one_line, run_enabled};
 
 // Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
-pub use dayana_common::ui_text::{CardKind, SCROLL_HINT, StateView, state_view, strip_unsafe};
+pub use dayana_common::ui_text::{
+    Card, CardKind, SCROLL_HINT, StateView, approval_card, state_view, strip_unsafe,
+};
 
 /// El texto que se puede enviar, sin los espacios de los bordes; `None` si queda vacío.
 pub fn sendable(text: &str) -> Option<&str> {
     Some(text.trim()).filter(|t| !t.is_empty())
-}
-
-/// La tarjeta de una aprobación pendiente en la ventana (RF-05.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Card {
-    pub kind: CardKind,
-    /// El id que responden Aprobar y Rechazar; `None` (sin botones) salvo en las `normal`.
-    pub approve_id: Option<u64>,
-    pub title: String,
-    pub text: String,
-}
-
-/// `None` sin pendiente (id 0). Una `normal` muestra su título y su detalle, limpios, con botones.
-/// Un `sudo` remite a su ventana de administrador con un título fijo, sin botones ni nada de lo
-/// que trae (el título también puede llevar el comando). Un tipo desconocido no se puede responder.
-pub fn approval_card(view: &ApprovalWire) -> Option<Card> {
-    if view.id == 0 {
-        return None;
-    }
-    let title = || one_line(&strip_unsafe(&view.title));
-    let (kind, approve_id, title, text) = match view.kind.as_str() {
-        KIND_NORMAL => (
-            CardKind::Normal,
-            Some(view.id),
-            title(),
-            strip_unsafe(&view.detail),
-        ),
-        KIND_SUDO => (
-            CardKind::Sudo,
-            None,
-            "Permiso de administrador".to_owned(),
-            "Necesita permisos de administrador. Revisa la ventana de administrador.".to_owned(),
-        ),
-        _ => (
-            CardKind::Unknown,
-            None,
-            title(),
-            "Tipo de aprobación desconocido: no se puede responder desde aquí".to_owned(),
-        ),
-    };
-    Some(Card {
-        kind,
-        approve_id,
-        title,
-        text,
-    })
 }
 
 /// Tipo de una línea del detalle de una aprobación.
