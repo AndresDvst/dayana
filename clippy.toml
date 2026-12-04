@@ -3,11 +3,13 @@ allow-expect-in-tests = true
 # F2-U19 (R-21): un hijo que no está en el registro de `reaper` lo puede recoger `sweep`, y su dueño
 # se queda sin código de salida. Todo lanzamiento va dentro de `reaper::spawn_own` (`output` y
 # `status` también lanzan por dentro).
+# `allow-invalid` en las de tokio: un crate sin la feature `process` (p. ej. `dayana-win32` solo)
+# no las ve y clippy avisaría de una ruta inexistente.
 disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
     { path = "std::process::Command::output", reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
     { path = "std::process::Command::status", reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
-    { path = "tokio::process::Command::spawn", reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
-    { path = "tokio::process::Command::output", reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
-    { path = "tokio::process::Command::status", reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
+    { path = "tokio::process::Command::spawn", allow-invalid = true, reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
+    { path = "tokio::process::Command::output", allow-invalid = true, reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
+    { path = "tokio::process::Command::status", allow-invalid = true, reason = "lánzalo dentro de `reaper::spawn_own` (F2-U19): sin registro, `sweep` puede recogerlo" },
 ]
