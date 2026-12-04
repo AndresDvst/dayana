@@ -1,0 +1,211 @@
+//! Contrato de la tubería de Windows entre el demonio y la ventana o la isla (W-05, RNF-04, ADR-65).
+//!
+//! Un JSON por línea. Todo lo que llega por la tubería es hostil: las líneas se leen con tope, los
+//! campos desconocidos son un error y ningún error repite lo recibido (puede llevar el *nonce*).
+//! Es código puro: corre igual en Linux y en Windows.
+
+use std::fmt;
+use std::io::{self, BufRead};
+
+use serde::{Deserialize, Serialize};
+
+use crate::callers::{ApprovalId, CallerClass};
+use crate::dbus_api::ApprovalWire;
+
+/// Tope de una línea de la tubería: 1 MiB.
+pub const MAX_LINE: usize = 1024 * 1024;
+
+/// Lee una línea sin su `\n`. `Ok(None)` si el lector termina limpio; `InvalidData` si pasa de `max`
+/// bytes (sin sacar del lector más de `max + 1`); `UnexpectedEof` si el fin llega a media línea.
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        let newline = buf.iter().position(|b| *b == b'\n');
+        // Nunca se toma más de lo que falta para `max + 1`: ese byte de más basta para saber que sobra.
+        let take = newline.unwrap_or(buf.len()).min(max + 1 - line.len());
+        line.extend_from_slice(&buf[..take]);
+        let found = newline == Some(take);
+        reader.consume(take + usize::from(found));
+        if line.len() > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "línea demasiado larga",
+            ));
+        }
+        if found {
+            return Ok(Some(line));
+        }
+    }
+}
+
+/// Un mensaje que no se pudo leer o escribir. No lleva nada de la línea: serde_json repite valores.
+#[derive(Debug, thiserror::Error)]
+pub enum PipeError {
+    #[error("mensaje de la tubería no válido")]
+    Invalid,
+    #[error("no se pudo codificar el mensaje de la tubería")]
+    Encode,
+}
+
+/// `nonce` y `digest`: 64 dígitos hexadecimales en el cable, `[u8; 32]` en memoria.
+mod hex32 {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        let hex: String = value.iter().map(|b| format!("{b:02x}")).collect();
+        s.serialize_str(&hex)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        let text = String::deserialize(d)?;
+        // Solo ASCII hexadecimal: así cada par se puede cortar por bytes sin partir un carácter.
+        if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(D::Error::custom("hex no válido"));
+        }
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            let digits = text
+                .get(2 * i..2 * i + 2)
+                .ok_or_else(|| D::Error::custom("hex no válido"))?;
+            *byte = u8::from_str_radix(digits, 16).map_err(D::Error::custom)?;
+        }
+        Ok(out)
+    }
+}
+
+/// Primer mensaje del cliente.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum Opening {
+    /// El *nonce* que el demonio dio al hijo que lanzó; se manda una sola vez.
+    Hello {
+        #[serde(with = "hex32")]
+        nonce: [u8; 32],
+    },
+    /// Pide al demonio que lance la ventana. No da ningún rol.
+    OpenWindow,
+}
+
+// A mano: el `Debug` derivado mostraría el *nonce*.
+impl fmt::Debug for Opening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello { .. } => f.write_str("Hello { .. }"),
+            Self::OpenWindow => f.write_str("OpenWindow"),
+        }
+    }
+}
+
+/// Una llamada del cliente tras un `Hello` válido; el servidor la contesta con un `Reply` del mismo `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub id: u64,
+    pub call: CallKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum CallKind {
+    SendText {
+        text: String,
+    },
+    /// `digest`: el de lo que la ventana mostró (`ui_text::shown_digest`); sin él no hay aprobación.
+    Approve {
+        approval: u64,
+        #[serde(with = "hex32")]
+        digest: [u8; 32],
+    },
+    Reject {
+        approval: u64,
+    },
+    Cancel,
+}
+
+/// Del servidor al cliente.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum ServerMsg {
+    Reply {
+        id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Prop(Prop),
+    Message {
+        role: String,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum Prop {
+    /// La aprobación pendiente; `None` si no hay.
+    Approval(Option<ApprovalWire>),
+}
+
+fn parse<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T, PipeError> {
+    serde_json::from_slice(line).map_err(|_| PipeError::Invalid)
+}
+
+/// La línea, sin el `\n`.
+pub fn parse_opening(line: &[u8]) -> Result<Opening, PipeError> {
+    parse(line)
+}
+
+/// La línea, sin el `\n`.
+pub fn parse_call(line: &[u8]) -> Result<Call, PipeError> {
+    parse(line)
+}
+
+/// La línea, sin el `\n`.
+pub fn parse_server_msg(line: &[u8]) -> Result<ServerMsg, PipeError> {
+    parse(line)
+}
+
+/// El JSON y un único `\n` al final (serde_json escapa los saltos de línea de dentro).
+pub fn encode_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, PipeError> {
+    let mut line = serde_json::to_vec(msg).map_err(|_| PipeError::Encode)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// El rol que el demonio ató a un *nonce* al emitirlo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceRole {
+    Window,
+    Island,
+    SudoWindow(ApprovalId),
+}
+
+/// Qué puede hacer un cliente de la tubería.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Rejected,
+    OpenWindowOnly,
+    Class(CallerClass),
+}
+
+/// Exe desconocido: rechazado. Exe correcto sin *nonce*: solo `OpenWindow`. Con *nonce*, la clase del
+/// rol. Nunca `Terminal`: por la tubería no hay forma de serlo.
+#[must_use]
+pub fn classify_pipe_client(exe_ok: bool, nonce: Option<NonceRole>) -> Access {
+    match (exe_ok, nonce) {
+        (false, _) => Access::Rejected,
+        (true, None) => Access::OpenWindowOnly,
+        (true, Some(NonceRole::Window)) => Access::Class(CallerClass::Window),
+        (true, Some(NonceRole::Island)) => Access::Class(CallerClass::Island),
+        (true, Some(NonceRole::SudoWindow(id))) => Access::Class(CallerClass::SudoWindow(id)),
+    }
+}

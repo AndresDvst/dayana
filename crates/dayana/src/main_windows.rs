@@ -1,13 +1,13 @@
-//! Demonio de Windows en modo texto (W-04c, `dayana --text`): lee líneas de la consola y contesta por
-//! ella. Sin D-Bus, voz, Meet ni avisos. Lo crítico se deniega siempre (`Approvals::rejecting`): no hay
-//! canal de aprobación hasta W-05. Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede
-//! comprobar, no arranca y sale con `START_FAILED`.
+//! Demonio de Windows (W-04c y W-05). `dayana --text` lee líneas de la consola y contesta por ella; lo
+//! crítico se deniega siempre, porque no hay canal de aprobación. `dayana --pipe` atiende la tubería con
+//! nombre (ADR-65), con aprobaciones de verdad. Sin D-Bus, voz, Meet ni avisos. Todo lo de D-95, DLL,
+//! token y DPAPI falla cerrado: si no se puede comprobar, no arranca y sale con `START_FAILED`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::daemon::{
@@ -15,6 +15,8 @@ use dayana::daemon::{
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactedStderr;
+use dayana::pipe_server::os::{Shared, WindowLauncher, serve_pipe as serve_connections};
+use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
 use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
 use dayana::policy::approval::Approvals;
@@ -24,11 +26,11 @@ use dayana::policy::windows::wiring::{self, WinPolicy};
 use dayana_common::db::Db;
 use dayana_common::paths::Paths;
 use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
+use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-const TEXT_ONLY: &str =
-    "En Windows, por ahora, el demonio solo funciona en modo texto: `dayana --text`.";
+const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe`.";
 
 /// Un fallo anterior al registro: solo stderr, sin identificadores internos.
 fn fail(e: &dyn std::fmt::Display) -> ExitCode {
@@ -54,10 +56,13 @@ pub(crate) fn main() -> ExitCode {
         return fail(&e);
     }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if !matches!(daemon::parse_daemon_args(&args), Ok(DaemonMode::Text)) {
-        eprintln!("{TEXT_ONLY}");
-        return ExitCode::from(daemon::START_FAILED);
-    }
+    let mode = match daemon::parse_daemon_args(&args) {
+        Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
+        _ => {
+            eprintln!("{MODES_ONLY}");
+            return ExitCode::from(daemon::START_FAILED);
+        }
+    };
     let (paths, exe, loaded) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
@@ -84,7 +89,7 @@ pub(crate) fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
-    let served = runtime.block_on(serve(&paths, &loaded, &exe, keys));
+    let served = runtime.block_on(serve(&paths, &loaded, &exe, keys, &mode));
     // El hilo que lee la consola puede seguir esperando una línea; soltar el runtime esperaría sin
     // plazo a que se escriba una.
     runtime.shutdown_background();
@@ -161,8 +166,14 @@ async fn serve(
     loaded: &Loaded,
     exe: &Path,
     keys: Vec<String>,
+    mode: &DaemonMode,
 ) -> Result<(), StartError> {
     let db = Db::open(&paths.db_file)?;
+    // Antes del trabajador: si la tubería no se puede crear, no arranca nada más.
+    let pipe = match mode {
+        DaemonMode::Pipe => Some(open_pipe(exe)?),
+        _ => None,
+    };
     let router = loaded.router();
     // Stderr con las claves ocultas, también para lo que no es del registro.
     let (mut out, mut err) = (std::io::stdout(), RedactedStderr::new(keys));
@@ -175,11 +186,15 @@ async fn serve(
         daemon::write_console(&mut err, &format!("Aviso al arrancar: {warning}"))
             .map_err(console)?;
     }
-    let approvals = Approvals::rejecting();
+    // El modo texto no tiene a quién preguntar: lo crítico se deniega. La tubería sí.
+    let approvals = match mode {
+        DaemonMode::Pipe => Approvals::from_clock(),
+        _ => Approvals::rejecting(),
+    };
     let sudo = SudoSlot::new(Arc::clone(&approvals));
     let executor = Executor::new(RealRunner).with_os(Arc::new(RealOs));
     let state = watch::Sender::new(TurnState::Idle);
-    let slot = TurnSlot::default();
+    let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let tools = ToolCtx {
@@ -209,22 +224,77 @@ async fn serve(
         mood,
     ));
     let serving = async {
+        if let Some(setup) = pipe {
+            return serve_pipe(setup, &approvals, tx, &slot, &shutdown).await;
+        }
         // `StdinLock` no es `Send`: el hilo de lectura necesita un lector que sí lo sea.
         let input = std::io::BufReader::new(std::io::stdin());
         let served = daemon::serve_text(input, &mut out, &mut err, &tx, &shutdown).await;
         // Sin emisores el trabajador termina: es lo que cierra al llegar al EOF.
         drop(tx);
-        served
+        served.map_err(console)
     };
     let work = async { tokio::join!(worker.as_mut(), serving).1 };
     tokio::select! {
-        served = work => served.map_err(console),
+        served = work => served,
         signal = tokio::signal::ctrl_c() => {
             // Como SIGTERM en Linux: el turno en curso acaba cancelado, con su marcador.
             if !daemon::drain_worker(&shutdown, worker.as_mut(), SHUTDOWN_GRACE).await {
                 tracing::warn!(plazo_s = SHUTDOWN_GRACE.as_secs(), "el turno no se cerró a tiempo");
             }
             signal.map_err(StartError::Signals)
+        }
+    }
+}
+
+/// Lo que necesita el modo `--pipe`, ya comprobado: la primera instancia de la tubería y las rutas.
+struct PipeSetup {
+    pool: Vec<NamedPipeServer>,
+    ui_exe: PathBuf,
+}
+
+/// Crea las `MAX_CONNECTIONS` instancias de `\\.\pipe\dayana-<SID>` y cierra su DACL. Si otro proceso ya
+/// tiene el nombre o algún paso falla, el demonio no arranca.
+fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
+    let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
+    let name = format!(r"\\.\pipe\dayana-{sid}");
+    let pool = dayana_win32::create_pipe_pool(&name, MAX_CONNECTIONS).map_err(StartError::Pipe)?;
+    // Imagen esperada del cliente Y exe que se lanza: la interfaz, no el demonio (ADR-65). La carpeta se
+    // resuelve como la ve el sistema (ADR-68); el exe no tiene que existir para que el demonio arranque.
+    let dir = exe
+        .parent()
+        .ok_or_else(|| StartError::Exe(std::io::Error::other("el ejecutable no tiene carpeta")))?;
+    let ui_exe = dayana_win32::final_path(dir)
+        .map_err(StartError::Exe)?
+        .join("dayana-win-ui.exe");
+    Ok(PipeSetup { pool, ui_exe })
+}
+
+/// El modo `--pipe`: acepta conexiones hasta que falla algo que lo impide. Entonces cierra el
+/// trabajador y devuelve el error.
+async fn serve_pipe(
+    setup: PipeSetup,
+    approvals: &Arc<Approvals>,
+    requests: mpsc::Sender<Request>,
+    slot: &Arc<TurnSlot>,
+    shutdown: &CancellationToken,
+) -> Result<(), StartError> {
+    let shared = Arc::new(Shared {
+        nonces: Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>)),
+        approvals: Arc::clone(approvals),
+        requests,
+        shutdown: shutdown.clone(),
+        slot: Arc::clone(slot),
+        launcher: WindowLauncher::new(setup.ui_exe),
+    });
+    let accepted = serve_connections(setup.pool, shared).await;
+    // Sin aceptar no hay demonio: que el trabajador termine y `serve` salga con el error.
+    shutdown.cancel();
+    match accepted {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::error!(error = %e, "la tubería dejó de aceptar conexiones");
+            Err(StartError::Stopped("la tubería dejó de aceptar conexiones"))
         }
     }
 }

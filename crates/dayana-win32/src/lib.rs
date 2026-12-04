@@ -12,8 +12,14 @@ pub mod audio;
 mod com;
 pub mod input_guard;
 pub mod media;
+mod pipe;
 pub mod power;
 pub mod window_style;
+
+pub use pipe::{
+    Child, create_pipe_pool, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl, process_creation_time,
+    process_id, same_image, spawn_child,
+};
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
@@ -642,8 +648,8 @@ fn private_file_sddl(user_sid: &str) -> String {
     format!("D:P(D;;FA;;;{MARKER_SID})(A;;FA;;;{user_sid})(A;;FA;;;SY)(A;;;;;OW)")
 }
 
-/// `N` bytes del generador del sistema (`BCryptGenRandom`).
-fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
+/// `N` bytes del generador aleatorio del sistema (`BCryptGenRandom`), para nombres y *nonces*.
+pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0u8; N];
     let len = to_u32(N)?;
     // SAFETY: `bytes` tiene `len` bytes escribibles; con `BCRYPT_USE_SYSTEM_PREFERRED_RNG` el
@@ -1258,14 +1264,19 @@ const MAX_SDDL_TEXT: usize = 32_768;
 pub fn file_dacl_sddl(path: &Path) -> io::Result<String> {
     check_input_path(path)?;
     let file = open_read_control(path)?;
+    dacl_sddl(file.as_raw_handle(), SE_FILE_OBJECT)
+}
+
+/// DACL del objeto abierto con `READ_CONTROL` (archivo, tubería…) en SDDL; nunca un texto vacío.
+fn dacl_sddl(handle: HANDLE, kind: SE_OBJECT_TYPE) -> io::Result<String> {
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
-    // no pedidos (dueño, grupo, SACL) son nulos.
+    // SAFETY: `handle` es un handle abierto con `READ_CONTROL` que quien llama mantiene vivo; los
+    // punteros de salida son válidos y los no pedidos (dueño, grupo, SACL) son nulos.
     let rc = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
+            handle,
+            kind,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -1865,7 +1876,8 @@ impl RestrictedChild {
     }
 }
 
-/// Espera como mucho `timeout` al proceso y da su código de salida (`TimedOut` si vence).
+/// Espera como mucho `timeout` a que el proceso termine y da su código de salida (`RestrictedChild::wait`
+/// y `Child::wait`). El *handle* necesita `SYNCHRONIZE` y `PROCESS_QUERY_LIMITED_INFORMATION`.
 fn wait_process(process: &OwnedHandle, timeout: Duration) -> io::Result<u32> {
     // `INFINITE` (u32::MAX) no se admite nunca: el límite máximo es el anterior.
     let millis = u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |m| m.min(INFINITE - 1));
@@ -7372,3 +7384,7 @@ mod tests {
         check_file_not_writable_by_others(&file).expect("System32 no es escribible por otros");
     }
 }
+
+// Al final: `dayana-common/tests/win32_token_elevation.rs` toma como producción lo anterior al primer `#[cfg(test)]`.
+#[cfg(test)]
+mod pipe_tests;

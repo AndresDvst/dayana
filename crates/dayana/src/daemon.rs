@@ -153,7 +153,7 @@ pub fn may_reload(state: State) -> bool {
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail] [drive]] (en Windows: dayana --text)"
+    "uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail] [drive]] (en Windows: dayana --text | --pipe)"
 )]
 pub struct UsageError;
 
@@ -170,9 +170,12 @@ pub enum DaemonMode {
     },
     /// `--text` (W-04c): el demonio de Windows en modo texto, por la consola. En Linux no existe.
     Text,
+    /// `--pipe` (W-05, D5): el demonio de Windows con la tubería con nombre y aprobaciones de verdad.
+    /// En Linux no existe.
+    Pipe,
 }
 
-/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`, solo `--text`,
+/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`, solo `--text`, solo `--pipe`,
 /// `--google-login` con como mucho una ruta (no vacía ni con forma de opción) y nombres de apps, o
 /// el alias de siempre, `--calendar-login` con exactamente una ruta.
 pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
@@ -181,6 +184,7 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
         [] => Ok(DaemonMode::Run { muted: false }),
         [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
         [one] if one == "--text" => Ok(DaemonMode::Text),
+        [one] if one == "--pipe" => Ok(DaemonMode::Pipe),
         [flag, path] if flag == "--calendar-login" && is_path(path) => {
             Ok(DaemonMode::GoogleLogin {
                 json: Some(PathBuf::from(path)),
@@ -1062,6 +1066,10 @@ pub enum StartError {
         step: &'static str,
         source: io::Error,
     },
+    /// W-05: no se pudo crear la primera instancia de la tubería (otro proceso ya tiene el nombre o
+    /// no se pudo aplicar la DACL): el demonio no arranca.
+    #[error("no se pudo crear la tubería del demonio (¿ya hay un Dayana en marcha?): {0}")]
+    Pipe(#[source] io::Error),
 }
 
 /// Código de salida de un arranque fallido (el mismo para todo `StartError`).
