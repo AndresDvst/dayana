@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use ort::environment::Environment;
 
+#[cfg(unix)]
 use super::LIB_PREFIX;
 use super::VadError;
 
@@ -47,8 +48,10 @@ pub(crate) fn same_library(loaded: Option<&Path>, wanted: &Path) -> Result<(), V
 }
 
 /// Lo que se comprueba tras `ort::init_from`: que la biblioteca pedida (`wanted`) es la que ya estaba
-/// cargada (`loaded`), si la había, y la versión R-27 en el nombre real del archivo
-/// (`libonnxruntime.so.1.21.0` → «1.21.0»). Puro: `environment` solo la llama.
+/// cargada (`loaded`), si la había, y en Unix la versión R-27 en el nombre real del archivo
+/// (`libonnxruntime.so.1.21.0` → «1.21.0»). En Windows el nombre no lleva versión y esta ya se
+/// comprobó antes de cargar. Puro: `environment` solo la llama.
+#[cfg(unix)]
 pub(crate) fn check_loaded(
     loaded: Option<&Path>,
     wanted: &Path,
@@ -63,13 +66,21 @@ pub(crate) fn check_loaded(
     check_version(version)
 }
 
+#[cfg(windows)]
+pub(crate) fn check_loaded(
+    loaded: Option<&Path>,
+    wanted: &Path,
+    _real_file_name: &str,
+) -> Result<(), VadError> {
+    same_library(loaded, wanted)
+}
+
 /// R-27 en Windows: la versión sale del recurso de versión de la DLL, `[mayor, menor, compilación, _]`,
 /// y se juzga como «mayor.menor.compilación» con `check_version`. El nombre `onnxruntime.dll` no la lleva.
-// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa y lo llama `check_library`.
 #[cfg(windows)]
-#[allow(dead_code)]
-pub(crate) fn check_file_version(_version: [u16; 4]) -> Result<(), VadError> {
-    Err(VadError::Version("sin implementar".into()))
+pub(crate) fn check_file_version(version: [u16; 4]) -> Result<(), VadError> {
+    let [major, minor, build, _] = version;
+    check_version(&format!("{major}.{minor}.{build}"))
 }
 
 /// `ort::init_from` (la PRIMERA llamada a `ort`) y el `Environment` compartido. `ort` solo admite un
@@ -88,7 +99,11 @@ pub(super) fn environment(ort_lib: &Path) -> Result<Environment, VadError> {
         ort::init_from(ort_lib).map_err(|e| VadError::Library(format!("no carga: {e}")))?;
     // Cargada ya no se descarga: se apunta aunque falle lo que sigue.
     let (_, env) = slot.get_or_insert_with(|| (ort_lib.to_owned(), None));
+    // En Windows la versión sale del recurso, antes de cargar (`check_library`): no hay nombre que leer.
+    #[cfg(unix)]
     check_loaded(loaded.as_deref(), ort_lib, &real_file_name(ort_lib)?)?;
+    #[cfg(windows)]
+    check_loaded(loaded.as_deref(), ort_lib, "")?;
     if let Some(env) = env.as_ref() {
         return Ok(env.clone());
     }
@@ -102,6 +117,7 @@ pub(super) fn environment(ort_lib: &Path) -> Result<Environment, VadError> {
 
 /// La versión en el nombre del archivo real (`libonnxruntime.so.1.21.0` → «1.21.0»); `None` si el
 /// nombre no es `libonnxruntime.so.<algo>`.
+#[cfg(unix)]
 pub(crate) fn version_in_name(file_name: &str) -> Option<&str> {
     file_name.strip_prefix(LIB_PREFIX).filter(|v| !v.is_empty())
 }
@@ -109,6 +125,7 @@ pub(crate) fn version_in_name(file_name: &str) -> Option<&str> {
 /// R-27: la versión sale del nombre real del archivo, tras resolver el enlace. `ort` ya rechaza al
 /// cargar una menor < 21 leyendo `GetVersionString`. Un nombre que no es UTF-8 es `VadError::Version`.
 // shortcut: `ort` no expone `GetVersionString` sin `unsafe`; leerla de ahí si una versión lo ofrece.
+#[cfg(unix)]
 pub(crate) fn real_file_name(ort_lib: &Path) -> Result<String, VadError> {
     let real = std::fs::canonicalize(ort_lib).map_err(|e| {
         VadError::Library(format!("no se pudo resolver «{}»: {e}", ort_lib.display()))
@@ -291,6 +308,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_version_sale_del_nombre_del_archivo() {
         assert_eq!(version_in_name("libonnxruntime.so.1.21.0"), Some("1.21.0"));

@@ -71,14 +71,37 @@ pub(crate) fn check_library(path: &Path, owner: Owner) -> Result<(), VadError> {
     Ok(())
 }
 
-/// Windows: falla siempre. Comprobar el dueño, la ACL y la versión de la DLL llega con W-04c (R-27).
-// shortcut: falla cerrado hasta W-04c (ACL y versión de la DLL, R-27)
+/// Windows: lo que se comprueba ANTES de `ort::init_from`, en este orden: ruta absoluta y de un disco
+/// local; existe y es un archivo regular sin punto de reanálisis; D-95 sobre la DLL y sobre su carpeta
+/// (si otro usuario puede escribir la carpeta, puede plantar la DLL); y la versión del recurso (R-27).
+/// El dueño no se compara con un SID: lo que se exige es D-95, así que `_owner` no se usa.
 #[cfg(windows)]
-pub(crate) fn check_library(_path: &Path, _owner: Owner) -> Result<(), VadError> {
-    Err(VadError::Library(
-        "la comprobación de onnxruntime.dll en Windows llega con W-04c; hasta entonces no se carga"
-            .into(),
-    ))
+pub(crate) fn check_library(path: &Path, _owner: Owner) -> Result<(), VadError> {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    let shown = path.display();
+    let lib = |what: String| VadError::Library(what);
+    if !path.is_absolute() {
+        return Err(lib(format!("la ruta «{shown}» no es absoluta")));
+    }
+    check_path(path).map_err(lib)?;
+    // `symlink_metadata` no sigue el enlace: un punto de reanálisis se ve y se rechaza.
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| lib(format!("no se pudo leer «{shown}»: {e}")))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(lib(format!("«{shown}» no es un archivo regular")));
+    }
+    dayana_win32::check_not_writable_by_others(path).map_err(|e| lib(format!("«{shown}»: {e}")))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| lib(format!("«{shown}» no tiene carpeta")))?;
+    dayana_win32::check_not_writable_by_others(parent)
+        .map_err(|e| lib(format!("la carpeta de «{shown}»: {e}")))?;
+    let version = dayana_win32::file_version(path)
+        .map_err(|e| VadError::Version(format!("no se pudo leer la versión de «{shown}»: {e}")))?;
+    super::library::check_file_version(version)
 }
 
 /// Abre `path` con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` y hace `fstat` sobre el descriptor
@@ -173,10 +196,10 @@ fn check_opened(
 
 /// Windows: abre el enlace mismo (sin seguirlo) y valida con los metadatos del descriptor abierto
 /// (`check_opened`): ni punto de reanálisis ni nada que no sea un archivo regular, y de tamaño <=
-/// `max_bytes`.
-// shortcut: sin comprobar el SID dueño en Windows; lo trae W-04c (ACL)
+/// `max_bytes`. Después, el dueño del handle tiene que ser `owner` y D-95 (nadie de fuera escribe). Todo
+/// error de la API es un error de la lectura: falla cerrado.
 #[cfg(windows)]
-fn open_checked(path: &Path, _owner: Owner, max_bytes: u64) -> Result<File, String> {
+fn open_checked(path: &Path, owner: Owner, max_bytes: u64) -> Result<File, String> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
@@ -204,11 +227,21 @@ fn open_checked(path: &Path, _owner: Owner, max_bytes: u64) -> Result<File, Stri
         max_bytes,
         &name,
     )?;
+    let actual = dayana_win32::file_owner_sid(&file)
+        .map_err(|e| fail(format!("no se pudo saber su dueño: {e}")))?;
+    // El SID no va en el mensaje.
+    if actual != owner {
+        return Err(fail("es de otro usuario".into()));
+    }
+    dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| {
+        fail(format!(
+            "admite escritura de otros usuarios o no se pudo comprobar: {e}"
+        ))
+    })?;
     Ok(file)
 }
 
-/// Lee los bytes de un archivo validado (`open_checked`). Sale de `read_model` (F3-U04a). En Windows
-/// todavía no se comprueba el dueño (SID/ACL, W-04c): solo enlaces, tipo y tamaño.
+/// Lee los bytes de un archivo validado (`open_checked`). Sale de `read_model` (F3-U04a).
 pub(crate) fn read_owned(path: &Path, owner: Owner, max_bytes: u64) -> Result<Vec<u8>, String> {
     let file = open_checked(path, owner, max_bytes)?;
     let name = path

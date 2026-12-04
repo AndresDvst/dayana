@@ -46,9 +46,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    FILE_TYPE_UNKNOWN, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
-    VOLUME_NAME_DOS,
+    FILE_TYPE_UNKNOWN, GetFileInformationByHandle, GetFileType, GetFileVersionInfoSizeW,
+    GetFileVersionInfoW, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
+    VS_FIXEDFILEINFO, VerQueryValueW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
@@ -1002,16 +1003,21 @@ fn read_ace(acl: *const ACL, index: u32) -> io::Result<AceInfo> {
 /// cerrado); el inseguro es `PermissionDenied` con el motivo.
 pub fn check_not_writable_by_others(path: &Path) -> io::Result<()> {
     check_input_path(path)?;
-    let user = current_user_sid()?;
     let file = open_read_control(path)?;
+    check_handle_not_writable_by_others(file.as_raw_handle())
+}
+
+/// Dueño y DACL de un objeto de archivos ya abierto (con `READ_CONTROL`), por `GetSecurityInfo`.
+/// `None` en las ACE = DACL nula.
+fn owner_and_aces(handle: HANDLE) -> io::Result<(String, Option<Vec<AceInfo>>)> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
-    // no pedidos (grupo, SACL) son nulos.
+    // SAFETY: `handle` es un handle abierto con `READ_CONTROL` que quien llama mantiene vivo; los
+    // punteros de salida son válidos y los no pedidos (grupo, SACL) son nulos.
     let rc = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -1046,39 +1052,104 @@ pub fn check_not_writable_by_others(path: &Path) -> io::Result<()> {
                 .collect::<io::Result<Vec<_>>>()?,
         )
     };
+    Ok((owner, aces))
+}
+
+/// D-95 sobre un handle abierto: dueño y DACL con `grants_write_to_others`.
+fn check_handle_not_writable_by_others(handle: HANDLE) -> io::Result<()> {
+    let user = current_user_sid()?;
+    let (owner, aces) = owner_and_aces(handle)?;
     grants_write_to_others(&owner, aces.as_deref(), &user)
         .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))
 }
 
 /// El SID dueño de `file`, un archivo YA ABIERTO: se lee de su handle con `GetSecurityInfo`, sin
 /// volver a resolver la ruta (sin TOCTOU). Es el SID completo, para comparar y nunca para mostrar.
-// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
-pub fn file_owner_sid(_file: &File) -> io::Result<String> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+/// El handle necesita `READ_CONTROL` (lo incluye `GENERIC_READ`, el acceso de `File::open`).
+pub fn file_owner_sid(file: &File) -> io::Result<String> {
+    owner_and_aces(file.as_raw_handle()).map(|(owner, _)| owner)
 }
 
 /// D-95 sobre un archivo YA ABIERTO (`check_not_writable_by_others` por handle): mismo criterio y
 /// mismos errores, sin volver a resolver la ruta.
-// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
-pub fn check_file_not_writable_by_others(_file: &File) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+pub fn check_file_not_writable_by_others(file: &File) -> io::Result<()> {
+    check_handle_not_writable_by_others(file.as_raw_handle())
 }
 
 /// Firma de `VS_FIXEDFILEINFO` (`dwSignature`).
 pub const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
 
+/// Tope del recurso de versión que se lee (un recurso normal mide unos KB): protege de un archivo
+/// que declare un tamaño absurdo.
+const MAX_VERSION_INFO_BYTES: u32 = 1 << 20;
+
 /// La versión de `VS_FIXEDFILEINFO`, decisión pura: `[mayor, menor, compilación, privada]` si la firma
 /// es la buena (`HIWORD(ms)`, `LOWORD(ms)`, `HIWORD(ls)`, `LOWORD(ls)`), o `None`.
-// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
-pub fn fixed_file_version(_signature: u32, _ms: u32, _ls: u32) -> Option<[u16; 4]> {
-    None
+pub fn fixed_file_version(signature: u32, ms: u32, ls: u32) -> Option<[u16; 4]> {
+    if signature != FIXED_FILE_INFO_SIGNATURE {
+        return None;
+    }
+    // Las palabras altas y bajas caben en `u16` por construcción.
+    let word = |v: u32, shift: u32| u16::try_from((v >> shift) & 0xFFFF).ok();
+    Some([word(ms, 16)?, word(ms, 0)?, word(ls, 16)?, word(ls, 0)?])
 }
 
 /// La versión del recurso de versión de un ejecutable o DLL (`VS_FIXEDFILEINFO`), sin cargarlo. `Err` si
 /// no se puede leer o no tiene recurso de versión (nunca un valor inventado).
-// Esqueleto de la RED de W-09a (2a): la GREEN lo implementa.
-pub fn file_version(_path: &Path) -> io::Result<[u16; 4]> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+pub fn file_version(path: &Path) -> io::Result<[u16; 4]> {
+    check_input_path(path)?;
+    let wide = to_wide(path.as_os_str())?;
+    let mut ignored: u32 = 0;
+    // SAFETY: `wide` termina en NUL y vive durante la llamada; `ignored` es un `u32` escribible.
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut ignored) };
+    // 0 es el error; el motivo hay que leerlo justo después de la llamada.
+    if size == 0 {
+        return Err(last_error("GetFileVersionInfoSizeW"));
+    }
+    if size > MAX_VERSION_INFO_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "el recurso de versión pesa {size} bytes (el tope es {MAX_VERSION_INFO_BYTES})"
+            ),
+        ));
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: `wide` termina en NUL; `block` tiene `size` bytes escribibles y vive durante la llamada.
+    let ok = unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, block.as_mut_ptr().cast()) };
+    if ok == 0 {
+        return Err(last_error("GetFileVersionInfoW"));
+    }
+    let root = to_wide(OsStr::new("\\"))?;
+    let mut info: *mut c_void = ptr::null_mut();
+    let mut len: u32 = 0;
+    // SAFETY: `block` es el bloque que rellenó `GetFileVersionInfoW`; `root` termina en NUL; los
+    // punteros de salida son válidos. `info` apunta dentro de `block`, que sigue vivo.
+    let ok = unsafe { VerQueryValueW(block.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) };
+    if ok == 0 {
+        return Err(last_error("VerQueryValueW"));
+    }
+    // Wine no es Windows: se comprueba la longitud y no solo el puntero.
+    if info.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "VerQueryValueW: el recurso de versión fija no existe o es más corto de lo debido",
+        ));
+    }
+    // SAFETY: `info` no es nulo y apunta a `len >= size_of::<VS_FIXEDFILEINFO>()` bytes dentro de
+    // `block`; puede no estar alineado, de ahí `read_unaligned`.
+    let fixed = unsafe { ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>()) };
+    fixed_file_version(
+        fixed.dwSignature,
+        fixed.dwFileVersionMS,
+        fixed.dwFileVersionLS,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "el recurso de versión tiene una firma que no es la de VS_FIXEDFILEINFO",
+        )
+    })
 }
 
 /// Abre un archivo o carpeta con solo `READ_CONTROL` (sin compartir nada en contra). Sigue enlaces.

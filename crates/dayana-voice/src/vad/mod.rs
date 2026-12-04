@@ -36,6 +36,7 @@ const SPEECH_THRESHOLD: f32 = 0.5;
 /// Frecuencia que recibe Silero en su entrada `sr`.
 const SAMPLE_RATE: i64 = 16_000;
 /// Prefijo del nombre real de la biblioteca; lo que sigue es su versión (`…so.1.21.0`).
+#[cfg(unix)]
 const LIB_PREFIX: &str = "libonnxruntime.so.";
 
 /// Fallos del VAD. Los textos van en español y sin audio.
