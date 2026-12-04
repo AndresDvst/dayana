@@ -4,6 +4,7 @@
 //!
 //! GTK va en el hilo principal y D-Bus en el suyo (`dbus.rs`).
 
+mod accent;
 mod actions;
 mod alerts;
 mod card;
@@ -610,20 +611,25 @@ fn load_theme() {
     });
     css.load_from_data(include_str!("style.css"));
     let loaded = Cell::new(false);
-    let apply = move |high_contrast: bool| match css_transition(loaded.get(), high_contrast) {
-        Some(true) => {
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &css,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-            loaded.set(true);
+    accent::install(display.clone(), gtk::CssProvider::new());
+    let apply = move |high_contrast: bool| {
+        match css_transition(loaded.get(), high_contrast) {
+            Some(true) => {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &css,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+                loaded.set(true);
+            }
+            Some(false) => {
+                gtk::style_context_remove_provider_for_display(&display, &css);
+                loaded.set(false);
+            }
+            None => {}
         }
-        Some(false) => {
-            gtk::style_context_remove_provider_for_display(&display, &css);
-            loaded.set(false);
-        }
-        None => {}
+        // El acento va y viene con `style.css`: con Contraste alto no hay acento (D-60).
+        accent::set_custom_css(loaded.get());
     };
     apply(manager.is_high_contrast());
     manager.connect_high_contrast_notify(move |m| apply(m.is_high_contrast()));
@@ -745,6 +751,10 @@ async fn listen(
             Event::MeetingFailed => shell.summary.set_meeting(None),
             Event::Meet(now) => conversation.set_meet(Some(now)),
             Event::MeetFailed => conversation.set_meet(None),
+            Event::Accent(parsed) => accent::set(parsed),
+            Event::AccentFailed => {
+                warn("no se pudo leer el acento del demonio; se queda el que había");
+            }
         }
     }
 }

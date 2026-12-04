@@ -318,6 +318,10 @@ pub trait Dayana {
     #[zbus(property)]
     fn island_position(&self) -> zbus::Result<String>;
 
+    /// `[ui] accent` (RF-06.9): `system` o `#RRGGBB`; fijo mientras vive el demonio.
+    #[zbus(property)]
+    fn accent(&self) -> zbus::Result<String>;
+
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
 }
@@ -619,6 +623,21 @@ mod tests {
             proxy.contains("fn island_position(&self)"),
             "falta island_position"
         );
+    }
+
+    /// W-P5 (RF-06.9), contrato de compilación: `Accent` es una propiedad `s` del proxy (`system` o `#RRGGBB`).
+    #[allow(dead_code)]
+    async fn accent_is_a_string(proxy: &DayanaProxy<'_>) -> zbus::Result<String> {
+        proxy.accent().await
+    }
+
+    /// W-P5: el proxy lee la propiedad con el nombre que publica el demonio (`Accent`), sin renombrar.
+    #[test]
+    fn the_proxy_uses_the_daemon_name_for_accent() {
+        let src = include_str!("dbus_api.rs");
+        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
+        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
+        assert!(proxy.contains("fn accent(&self)"), "falta accent");
     }
 
     /// MB-11: el proxy llama a los métodos de cuentas que publica el demonio (MB-10b,
