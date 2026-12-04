@@ -10,12 +10,12 @@
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⏸ En pausa. Parte 1: la revisión pidió cambios (detalle en privado); parte 2 en RED |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | ⏸ En pausa. Pasos 0-0c hechos, 24/24 en el PC; el paso 1, tras W-10a C; el resto, tras W-07b |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⏸ En pausa. Tanda A ✅ (G2 sin CRÍTICO; MEDIO/BAJO en #100); B1 (proceso --island) en RED a medias (wip); después B2 y C |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 E6 con DeepSeek: B1 en marcha (GREEN pura y funciones Win32 hechas; la ventana Slint, a medias) |
 | #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ (sale de W-10a) |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ |
 | #46 W-11a | Ventana: historial y notas | media | — | ⏸ espera a W-10a |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
-| #48 W-12a | Meet con loopback por proceso | media | — | ⏸ En pausa. Tanda A: RED+GREEN hechas; G2 con 1 ALTO (el loopback muerto no se detecta) → arreglo, G1 y re-revisión al volver; la tanda B, tras W-09b y W-10a |
+| #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); la tanda B, tras W-09b y W-10a |
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⏸ En pausa. Análisis hecho; la RED al volver |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ |
