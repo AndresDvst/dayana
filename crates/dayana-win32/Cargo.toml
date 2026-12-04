@@ -27,10 +27,16 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_JobObjects",
     # GetNamedPipeClientProcessId.
     "Win32_System_Pipes",
+    # GetModuleHandleW (módulo de los *hooks* de `input_guard`).
+    "Win32_System_LibraryLoader",
     # GetSystemDirectoryW (`system_cmd_exe`).
     "Win32_System_SystemInformation",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
+    # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
+    "Win32_UI_Input_KeyboardAndMouse",
+    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

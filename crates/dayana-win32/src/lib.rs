@@ -8,6 +8,8 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+pub mod input_guard;
+
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
