@@ -30,19 +30,19 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, DENY_ACCESS,
-    EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT, SetEntriesInAclW, SetSecurityInfo,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT,
+    SetSecurityInfo,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
     CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, ACL, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    GetAce, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE,
-    IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    ACE_HEADER, ACL, AddAccessAllowedAce, AddAccessDeniedAce, AddAce, CreateRestrictedToken,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GetAce, GetLengthSid,
+    GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl, IsValidSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
     TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenLogonSid, TokenUser,
@@ -2013,11 +2013,49 @@ fn marker_deny_present(aces: Option<&[AceInfo]>, full: u32) -> io::Result<bool> 
         .any(|a| !a.allow && !a.inherit_only && a.sid == MARKER_SID && a.mask & full == full))
 }
 
-/// Una ACL nueva con la ACE `D` del marcador sobre `dacl` (que puede ser nula) y con los derechos
-/// `access`. `SetEntriesInAclW` pone las ACE de denegar antes que las de permitir, así que queda la
-/// primera. El SID se copia dentro de la ACL: la ACL devuelta no depende de nada más.
-fn with_marker_deny(dacl: *mut ACL, access: u32) -> io::Result<LocalMem> {
-    let wide = to_wide(OsStr::new(MARKER_SID))?;
+/// OWNER RIGHTS (`OW`): una ACE de permitir suya con la máscara en 0 quita al dueño los derechos
+/// IMPLÍCITOS (`READ_CONTROL` y `WRITE_DAC`) que una ACE `D` no puede quitar (A3). El dueño del proceso
+/// y de los hilos del demonio es el usuario, y el usuario es SID restrictivo del hijo: sin esto el
+/// hijo reescribiría la DACL con `WRITE_DAC` y se inyectaría.
+const OWNER_RIGHTS_SID: &str = "S-1-3-4";
+
+/// Revisión mínima de una ACL (`ACL_REVISION`); si la actual es mayor (`ACL_REVISION_DS`) se conserva.
+const MIN_ACL_REVISION: u32 = 2;
+
+/// `ACCESS_ALLOWED_ACE` y `ACCESS_DENIED_ACE` sin el SID: cabecera (4 bytes) y máscara (4 bytes).
+const ACE_FIXED_BYTES: u32 = 8;
+
+/// Una ACL armada a mano. `Vec<u32>` da la alineación a 4 bytes que exige una ACL y la libera sola.
+struct NewAcl(Vec<u32>);
+
+impl NewAcl {
+    fn as_mut_ptr(&mut self) -> *mut ACL {
+        self.0.as_mut_ptr().cast::<ACL>()
+    }
+}
+
+/// ¿Hay exactamente UNA ACE de `OW`, de permitir, sin herencia y con la máscara en 0? Cualquier otra
+/// (con derechos, de denegar, solo heredable, repetida) no cuenta: se sustituye.
+fn owner_rights_blocked(aces: &[AceInfo]) -> bool {
+    let mut owner = aces.iter().filter(|a| a.sid == OWNER_RIGHTS_SID);
+    matches!(
+        (owner.next(), owner.next()),
+        (Some(a), None) if a.allow && !a.inherit_only && a.mask == 0
+    )
+}
+
+/// Qué le falta a la DACL para estar protegida (SFH M1, A3). `None`: ya está (la `D` del marcador con
+/// todos los derechos de `full` Y la `OW` de máscara 0). `Some(poner_marcador)`: hay que rehacerla, y
+/// `poner_marcador` dice si además falta la `D`. Una DACL nula es `Err` (ver `marker_deny_present`).
+fn barrier_fix_needed(aces: Option<&[AceInfo]>, full: u32) -> io::Result<Option<bool>> {
+    let has_marker = marker_deny_present(aces, full)?;
+    let owner_ok = aces.is_some_and(owner_rights_blocked);
+    Ok((!(has_marker && owner_ok)).then_some(!has_marker))
+}
+
+/// Un SID en memoria de Win32 a partir de su texto.
+fn string_to_sid(text: &str) -> io::Result<LocalMem> {
+    let wide = to_wide(OsStr::new(text))?;
     let mut sid: PSID = ptr::null_mut();
     // SAFETY: `wide` termina en NUL y vive durante la llamada; `sid` es de salida.
     let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
@@ -2028,38 +2066,89 @@ fn with_marker_deny(dacl: *mut ACL, access: u32) -> io::Result<LocalMem> {
     if sid.0.is_null() {
         return Err(io::Error::other("ConvertStringSidToSidW dio un SID nulo"));
     }
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: access,
-        grfAccessMode: DENY_ACCESS,
-        Trustee: TRUSTEE_W {
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid.0.cast::<u16>(),
-            ..TRUSTEE_W::default()
-        },
-        ..EXPLICIT_ACCESS_W::default()
-    };
-    let mut new_acl: *mut ACL = ptr::null_mut();
-    // SAFETY: `entry` es una entrada válida (1) con un SID vivo (`sid`); `dacl` es la ACL actual o nula;
-    // `new_acl` es de salida.
-    let rc = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_acl) };
-    let new_acl = LocalMem(new_acl.cast());
-    if rc != 0 {
-        return Err(with_api(
-            "SetEntriesInAclW",
-            io::Error::from_raw_os_error(rc.cast_signed()),
-        ));
-    }
-    if new_acl.0.is_null() {
-        return Err(io::Error::other("SetEntriesInAclW dio una ACL nula"));
-    }
-    Ok(new_acl)
+    Ok(sid)
 }
 
-/// Pone la ACE `D` del marcador (`full` es lo que debe quitar entero) en la DACL de un objeto del
-/// núcleo (proceso o hilo) o de `user32` (estación o escritorio), según `kind`. Idempotente. `handle`
-/// tiene `READ_CONTROL` y `WRITE_DAC`.
+/// Tamaño en bytes de una ACE de permitir o denegar con ese SID.
+fn simple_ace_size(sid: &LocalMem) -> u32 {
+    // SAFETY: `sid` es un SID válido que dio `ConvertStringSidToSidW`.
+    ACE_FIXED_BYTES + unsafe { GetLengthSid(sid.0) }
+}
+
+/// Una ACL nueva para la barrera: la `D` del marcador (con los derechos `access`) la primera si
+/// `add_marker`, después TODAS las ACE de `dacl` salvo las de `OW`, y al final la `OW` con la máscara
+/// en 0. Se arma con `InitializeAcl` y `AddAce`, no con `SetEntriesInAclW`: éste puede descartar una ACE
+/// sin derechos. Las `OW` que ya hubiera, con derechos o no, se quitan y se pone una sola, así que
+/// llamarla otra vez nunca repite. Los SID y las ACE se copian dentro de la ACL: la devuelta no depende
+/// de `dacl` ni de nada más. `dacl` es una ACL válida y viva (no nula: eso ya lo rechazó
+/// `marker_deny_present`).
+fn with_barrier_aces(dacl: *const ACL, access: u32, add_marker: bool) -> io::Result<NewAcl> {
+    if dacl.is_null() {
+        return Err(io::Error::other(
+            "el objeto tiene una DACL nula (acceso total para todos)",
+        ));
+    }
+    let marker = string_to_sid(MARKER_SID)?;
+    let owner = string_to_sid(OWNER_RIGHTS_SID)?;
+    // SAFETY: `dacl` no es nulo y, por el contrato, es una ACL válida y viva.
+    let count = u32::from(unsafe { (*dacl).AceCount });
+    // SAFETY: igual que arriba.
+    let revision = u32::from(unsafe { (*dacl).AclRevision }).max(MIN_ACL_REVISION);
+    let mut size = to_u32(std::mem::size_of::<ACL>())? + simple_ace_size(&owner);
+    if add_marker {
+        size += simple_ace_size(&marker);
+    }
+    let mut kept: Vec<(*const c_void, u32)> = Vec::new();
+    for index in 0..count {
+        if read_ace(dacl, index)?.sid == OWNER_RIGHTS_SID {
+            continue;
+        }
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `index` es menor que el `AceCount` de `dacl`, que es válida y viva; `raw` es de salida.
+        let ok = unsafe { GetAce(dacl, index, &mut raw) };
+        if ok == 0 || raw.is_null() {
+            return Err(last_error("GetAce"));
+        }
+        // SAFETY: `GetAce` devolvió un puntero a una ACE dentro de la ACL, que empieza por su cabecera.
+        let header = unsafe { ptr::read_unaligned(raw.cast::<ACE_HEADER>()) };
+        size += u32::from(header.AceSize);
+        kept.push((raw.cast_const(), u32::from(header.AceSize)));
+    }
+    // Una ACL mide un múltiplo de 4 bytes.
+    let size = size.next_multiple_of(4);
+    let words = usize::try_from(size / 4).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut acl = NewAcl(vec![0u32; words]);
+    // SAFETY: `acl` tiene `size` bytes alineados a 4 y se escribe solo dentro de ellos.
+    let ok = unsafe { InitializeAcl(acl.as_mut_ptr(), size, revision) };
+    if ok == 0 {
+        return Err(last_error("InitializeAcl"));
+    }
+    if add_marker {
+        // SAFETY: `acl` es una ACL inicializada con sitio de sobra (se contó arriba); `marker` es un SID válido.
+        let ok = unsafe { AddAccessDeniedAce(acl.as_mut_ptr(), revision, access, marker.0) };
+        if ok == 0 {
+            return Err(last_error("AddAccessDeniedAce"));
+        }
+    }
+    for (ace, ace_size) in kept {
+        // SAFETY: `ace` apunta a una ACE de `dacl` (viva) de `ace_size` bytes; `acl` tiene sitio (contado arriba).
+        let ok = unsafe { AddAce(acl.as_mut_ptr(), revision, u32::MAX, ace, ace_size) };
+        if ok == 0 {
+            return Err(last_error("AddAce"));
+        }
+    }
+    // SAFETY: igual que arriba; `owner` es un SID válido. Máscara 0: solo cuenta que el dueño NO tenga nada implícito.
+    let ok = unsafe { AddAccessAllowedAce(acl.as_mut_ptr(), revision, 0, owner.0) };
+    if ok == 0 {
+        return Err(last_error("AddAccessAllowedAce(OW)"));
+    }
+    Ok(acl)
+}
+
+/// Pone la ACE `D` del marcador (`full` es lo que debe quitar entero) y la `OW` sin derechos (A3) en la
+/// DACL de un objeto del núcleo (proceso o hilo) o de `user32` (estación o escritorio), según `kind`.
+/// Idempotente, y repara una DACL con la `D` pero sin la `OW`. `handle` tiene `READ_CONTROL` y
+/// `WRITE_DAC`.
 fn protect_object(handle: HANDLE, kind: SE_OBJECT_TYPE, full: u32) -> io::Result<()> {
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -2086,10 +2175,10 @@ fn protect_object(handle: HANDLE, kind: SE_OBJECT_TYPE, full: u32) -> io::Result
         ));
     }
     let aces = read_aces(dacl)?;
-    if marker_deny_present(aces.as_deref(), full)? {
+    let Some(add_marker) = barrier_fix_needed(aces.as_deref(), full)? else {
         return Ok(());
-    }
-    let new_acl = with_marker_deny(dacl, full)?;
+    };
+    let mut new_acl = with_barrier_aces(dacl, full, add_marker)?;
     // SAFETY: `handle` es válido, de la clase `kind` y con `WRITE_DAC`; `new_acl` es una ACL válida que vive durante la
     // llamada; los demás componentes son nulos.
     let rc = unsafe {
@@ -2099,7 +2188,7 @@ fn protect_object(handle: HANDLE, kind: SE_OBJECT_TYPE, full: u32) -> io::Result
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            new_acl.0.cast::<ACL>(),
+            new_acl.as_mut_ptr(),
             ptr::null_mut(),
         )
     };
@@ -2127,12 +2216,12 @@ fn protect_token_default_dacl() -> io::Result<()> {
     // `GetTokenInformation` con esa clase; el puntero de la ACL apunta dentro de `buf`, que sigue vivo.
     let current = unsafe { (*buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
     let aces = read_aces(current)?;
-    if marker_deny_present(aces.as_deref(), GENERIC_ALL)? {
+    let Some(add_marker) = barrier_fix_needed(aces.as_deref(), GENERIC_ALL)? else {
         return Ok(());
-    }
-    let new_acl = with_marker_deny(current, GENERIC_ALL)?;
+    };
+    let mut new_acl = with_barrier_aces(current, GENERIC_ALL, add_marker)?;
     let info = TOKEN_DEFAULT_DACL {
-        DefaultDacl: new_acl.0.cast::<ACL>(),
+        DefaultDacl: new_acl.as_mut_ptr(),
     };
     let size = to_u32(std::mem::size_of::<TOKEN_DEFAULT_DACL>())?;
     // SAFETY: `token` es un handle abierto con `TOKEN_ADJUST_DEFAULT`; `info` es un
@@ -2254,8 +2343,11 @@ static PROTECT_LOCK: Mutex<()> = Mutex::new(());
 /// Protege al propio proceso del hijo con la barrera (ADR-67): añade `(D;;<todo>;;;<MARKER_SID>)`, la
 /// primera, a (1) la DACL por defecto del token (los hilos y objetos NUEVOS nacen protegidos), (2) la
 /// DACL del proceso y (3) la de cada hilo que YA existe, para que un hijo con el marcador no pueda
-/// abrir el proceso de Dayana ni inyectarse en sus hilos. La llaman el demonio al arrancar y cada
-/// `dayana-win-ui`. Idempotente: una ACE `D` del marcador con acceso total cuenta como hecha.
+/// abrir el proceso de Dayana ni inyectarse en sus hilos. A cada una le pone también una ACE
+/// `(A;;;;;OW)` sin derechos (A3): la `D` no quita los derechos implícitos del dueño (`READ_CONTROL` y
+/// `WRITE_DAC`) y el usuario dueño es SID restrictivo del hijo. La llaman el demonio al arrancar y cada
+/// `dayana-win-ui`. Idempotente: con la `D` del marcador de acceso total y la `OW` sin derechos ya no
+/// toca nada; si falta alguna, la repara.
 ///
 /// Fallo cerrado: cualquier error, también una DACL nula, devuelve `Err` y **quien llama NO debe
 /// seguir** (abortar el arranque). El orden importa: primero el token, para que un hilo creado mientras
@@ -2321,8 +2413,9 @@ fn open_interactive(access: u32) -> io::Result<(RealStation, RealDesktop)> {
 
 /// Quita al marcador de la barrera todo acceso a `WinSta0` y a su escritorio `Default` (ADR-67): añade
 /// `(D;;<todo>;;;<MARKER_SID>)`, la primera, a la DACL de los dos. Sin esto el hijo, con el SID de inicio
-/// de sesión entre sus SID restrictivos, abriría `WinSta0` y desde ahí el escritorio del usuario. Solo
-/// lo nota el hijo (lleva el marcador entre sus SID restrictivos); nadie más. Idempotente.
+/// de sesión entre sus SID restrictivos, abriría `WinSta0` y desde ahí el escritorio del usuario. Les pone
+/// también la `(A;;;;;OW)` sin derechos (A3), por si el dueño es el usuario. Solo lo nota el hijo (lleva
+/// el marcador entre sus SID restrictivos); nadie más. Idempotente.
 ///
 /// El demonio la llama al arrancar, junto con `protect_own_process`. Fallo cerrado: cualquier error,
 /// también si el proceso no está en `WinSta0`, devuelve `Err` y **quien llama NO debe seguir**. Dura lo
@@ -5067,6 +5160,7 @@ mod tests {
         let sddl = own_process_dacl_sddl();
         let needle = format!(";;;{MARKER_SID})");
         assert_eq!(sddl.matches(&needle).count(), 1, "{sddl}");
+        assert_owner_rights_once(&sddl);
         // Es una ACE de denegar con acceso total (`GA` o su traducción), y va la primera (las `D` antes
         // que las `A`, como pide el orden canónico).
         let first_ace = sddl
@@ -5221,6 +5315,141 @@ mod tests {
     fn a_null_dacl_is_an_error_for_the_marker_check() {
         let err = marker_deny_present(None, PROCESS_ALL_ACCESS).expect_err("DACL nula");
         assert!(err.to_string().contains("nula"), "{err}");
+    }
+
+    // A3: la ACE `OW` sin derechos, que quita al dueño `READ_CONTROL` y `WRITE_DAC` implícitos.
+    #[test]
+    fn owner_rights_blocked_needs_exactly_one_plain_allow_with_no_mask() {
+        let ow = |allow: bool, inherit_only: bool, mask: u32| {
+            marker_ace(allow, inherit_only, OWNER_RIGHTS_SID, mask)
+        };
+        assert!(owner_rights_blocked(&[ow(true, false, 0)]));
+        assert!(owner_rights_blocked(&[
+            marker_ace(true, false, USER_SID, PROCESS_ALL_ACCESS),
+            ow(true, false, 0),
+        ]));
+        let not_enough: [(&str, Vec<AceInfo>); 5] = [
+            ("ninguna", vec![]),
+            ("con derechos", vec![ow(true, false, 0x0002_0000)]),
+            ("de denegar", vec![ow(false, false, 0)]),
+            ("solo heredable", vec![ow(true, true, 0)]),
+            ("repetida", vec![ow(true, false, 0), ow(true, false, 0)]),
+        ];
+        for (why, aces) in not_enough {
+            assert!(!owner_rights_blocked(&aces), "{why}");
+        }
+    }
+
+    #[test]
+    fn barrier_fix_is_needed_until_both_the_marker_deny_and_owner_rights_are_there() {
+        let deny = marker_ace(false, false, MARKER_SID, PROCESS_ALL_ACCESS);
+        let owner = marker_ace(true, false, OWNER_RIGHTS_SID, 0);
+        let full = PROCESS_ALL_ACCESS;
+        // Nada: falta todo. Solo la `D`: falta la `OW` (un demonio protegido antes de A3 se repara).
+        assert_eq!(
+            barrier_fix_needed(Some(&[]), full).expect("decidir"),
+            Some(true)
+        );
+        assert_eq!(
+            barrier_fix_needed(Some(std::slice::from_ref(&deny)), full).expect("decidir"),
+            Some(false)
+        );
+        // Solo la `OW`: falta la `D`.
+        assert_eq!(
+            barrier_fix_needed(Some(std::slice::from_ref(&owner)), full).expect("decidir"),
+            Some(true)
+        );
+        // Las dos: no se toca (idempotente).
+        assert_eq!(
+            barrier_fix_needed(Some(&[deny, owner]), full).expect("decidir"),
+            None
+        );
+        assert!(barrier_fix_needed(None, full).is_err());
+    }
+
+    /// La DACL de un descriptor hecho con SDDL (el descriptor es el dueño de la memoria).
+    fn dacl_of(sd: &LocalMem) -> *mut ACL {
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        // SAFETY: `sd` es un descriptor válido que vive durante la llamada; los punteros de salida son válidos.
+        let ok =
+            unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) };
+        assert_ne!(ok, 0, "GetSecurityDescriptorDacl");
+        assert!(present != 0 && !dacl.is_null());
+        dacl
+    }
+
+    /// Las ACE de la ACL armada, en orden.
+    fn aces_of(acl: &mut NewAcl) -> Vec<AceInfo> {
+        read_aces(acl.as_mut_ptr()).expect("leer").expect("no nula")
+    }
+
+    // La `OW` de máscara 0 SOBREVIVE (con `SetEntriesInAclW` se podía perder), va la última, la `D` la
+    // primera, las demás ACE se conservan en orden y una `OW` con derechos se sustituye. Corre en Wine:
+    // es solo la ACL en memoria.
+    #[test]
+    fn with_barrier_aces_keeps_the_zero_mask_owner_rights_and_replaces_a_granting_one() {
+        let sd = sddl_to_descriptor(&format!("D:(A;;GA;;;SY)(A;;GR;;;OW)(A;;GA;;;{USER_SID})"))
+            .expect("SDDL");
+        let dacl = dacl_of(&sd);
+        let before = read_aces(dacl).expect("leer").expect("no nula");
+        assert_eq!(before.len(), 3, "{before:?}");
+        assert_eq!(
+            barrier_fix_needed(Some(&before), PROCESS_ALL_ACCESS).expect("decidir"),
+            Some(true)
+        );
+        let mut acl = with_barrier_aces(dacl, PROCESS_ALL_ACCESS, true).expect("armar");
+        let aces = aces_of(&mut acl);
+        assert_eq!(aces.len(), 4, "{aces:?}");
+        let first = aces.first().expect("alguna");
+        assert!(
+            !first.allow && first.sid == MARKER_SID && first.mask == PROCESS_ALL_ACCESS,
+            "{aces:?}"
+        );
+        let owners: Vec<_> = aces.iter().filter(|a| a.sid == OWNER_RIGHTS_SID).collect();
+        assert_eq!(owners.len(), 1, "{aces:?}");
+        assert!(
+            owners[0].allow && owners[0].mask == 0 && !owners[0].inherit_only,
+            "{aces:?}"
+        );
+        assert_eq!(
+            aces.last().map(|a| a.sid.as_str()),
+            Some(OWNER_RIGHTS_SID),
+            "{aces:?}"
+        );
+        // Las ACE de antes, salvo la `OW`, siguen en su orden.
+        let rest: Vec<_> = aces[1..3].iter().map(|a| a.sid.as_str()).collect();
+        assert_eq!(rest, ["S-1-5-18", USER_SID], "{aces:?}");
+        // Ya completa: no hace falta nada más.
+        assert_eq!(
+            barrier_fix_needed(Some(&aces), PROCESS_ALL_ACCESS).expect("decidir"),
+            None
+        );
+    }
+
+    #[test]
+    fn with_barrier_aces_only_adds_the_owner_rights_when_the_marker_deny_is_already_there() {
+        let sd = sddl_to_descriptor(&format!("D:(D;;0x1fffff;;;{MARKER_SID})(A;;GA;;;SY)"))
+            .expect("SDDL");
+        let dacl = dacl_of(&sd);
+        let before = read_aces(dacl).expect("leer").expect("no nula");
+        assert_eq!(
+            barrier_fix_needed(Some(&before), PROCESS_ALL_ACCESS).expect("decidir"),
+            Some(false)
+        );
+        let mut acl = with_barrier_aces(dacl, PROCESS_ALL_ACCESS, false).expect("armar");
+        let aces = aces_of(&mut acl);
+        assert_eq!(aces.len(), 3, "{aces:?}");
+        assert_eq!(aces.iter().filter(|a| a.sid == MARKER_SID).count(), 1);
+        // Rehacerla otra vez a la fuerza tampoco repite nada.
+        let again = acl.as_mut_ptr();
+        let mut acl2 = with_barrier_aces(again, PROCESS_ALL_ACCESS, false).expect("armar (2)");
+        assert_eq!(aces_of(&mut acl2), aces);
+    }
+
+    #[test]
+    fn with_barrier_aces_rejects_a_null_dacl() {
+        assert!(with_barrier_aces(ptr::null(), PROCESS_ALL_ACCESS, true).is_err());
     }
 
     // D: el cerrojo de lanzamientos.
@@ -5785,6 +6014,99 @@ mod tests {
         }
     }
 
+    /// Escribe `nombre = denegado (error N)` o `nombre = ABIERTO (error 0)` y dice si se abrió.
+    fn report_open(name: &str, opened: Result<(), i32>) -> bool {
+        match opened {
+            Ok(()) => {
+                eprintln!("{name} = ABIERTO (error 0)");
+                true
+            }
+            Err(code) => {
+                eprintln!("{name} = denegado (error {code})");
+                false
+            }
+        }
+    }
+
+    /// El código de error de un `io::Error` (0 si no es de Windows).
+    fn os_code(err: &io::Error) -> i32 {
+        err.raw_os_error().unwrap_or(0)
+    }
+
+    /// Sonda `write_dac` y `read_control` (hija, A3): abre el proceso y un hilo del demonio, `WinSta0` y
+    /// su escritorio `Default` con SOLO `right`. `arg` es `pid:tid` del demonio. Con `WRITE_DAC` el
+    /// código es 0 si las cuatro se deniegan (lo esperado) y 1 si alguna se abrió; con `READ_CONTROL`
+    /// solo informa y sale con 0. `Default` solo se puede abrir desde `WinSta0`: si ésta no se abre ni
+    /// con `MAXIMUM_ALLOWED`, o no se puede entrar en ella, cuenta como denegado y se dice.
+    fn probe_dac_rights(arg: &str, right: u32, strict: bool) -> i32 {
+        let mut it = arg.split(':');
+        let (Some(Ok(pid)), Some(Ok(tid))) = (
+            it.next().map(str::parse::<u32>),
+            it.next().map(str::parse::<u32>),
+        ) else {
+            eprintln!("argumento de la sonda mal formado: {arg:?}");
+            return PROBE_BROKEN;
+        };
+        let mut opened = 0;
+        // SAFETY: abrir un proceso por PID; el handle se cierra al soltar el `OwnedHandle`.
+        let raw = unsafe { OpenProcess(right, 0, pid) };
+        let process = owned_handle(raw).map(drop).map_err(|e| os_code(&e));
+        opened += i32::from(report_open("OpenProcess(padre)", process));
+        // SAFETY: abrir un hilo por identificador; el handle se cierra al soltar el `OwnedHandle`.
+        let raw = unsafe { OpenThread(right, 0, tid) };
+        let thread = owned_handle(raw).map(drop).map_err(|e| os_code(&e));
+        opened += i32::from(report_open("OpenThread(padre)", thread));
+
+        let winsta0 = to_wide(OsStr::new("WinSta0")).expect("nombre");
+        // SAFETY: `winsta0` termina en NUL y vive durante la llamada.
+        let raw = unsafe { OpenWindowStationW(winsta0.as_ptr(), 0, right) };
+        let station = if raw.is_null() {
+            Err(os_code(&io::Error::last_os_error()))
+        } else {
+            // Se adopta ya: el `Drop` cierra el *handle*.
+            drop(RealStation {
+                raw: raw as usize,
+                name: String::new(),
+            });
+            Ok(())
+        };
+        opened += i32::from(report_open("OpenWindowStationW(WinSta0)", station));
+
+        // Para `Default` hay que estar en `WinSta0`: se abre con lo máximo y se entra.
+        // SAFETY: `winsta0` termina en NUL y vive durante la llamada.
+        let raw = unsafe { OpenWindowStationW(winsta0.as_ptr(), 0, MAXIMUM_ALLOWED) };
+        let default = if raw.is_null() {
+            eprintln!("Default: WinSta0 no se abre ni con MAXIMUM_ALLOWED, no se puede llegar");
+            Err(os_code(&io::Error::last_os_error()))
+        } else {
+            let station = RealStation {
+                raw: raw as usize,
+                name: String::new(),
+            };
+            // SAFETY: `station` es un `HWINSTA` abierto que vive hasta el final de la función.
+            let switched = unsafe { SetProcessWindowStation(station.raw as HANDLE) };
+            if switched == 0 {
+                eprintln!("Default: no se pudo entrar en WinSta0, no se puede llegar");
+                Err(os_code(&io::Error::last_os_error()))
+            } else {
+                let name = to_wide(OsStr::new("Default")).expect("nombre");
+                // SAFETY: `name` termina en NUL y vive durante la llamada; el proceso está en `WinSta0`.
+                let raw = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, right) };
+                if raw.is_null() {
+                    Err(os_code(&io::Error::last_os_error()))
+                } else {
+                    drop(RealDesktop {
+                        raw: raw as usize,
+                        name: Vec::new(),
+                    });
+                    Ok(())
+                }
+            }
+        };
+        opened += i32::from(report_open("OpenDesktopW(Default)", default));
+        i32::from(strict && opened > 0)
+    }
+
     /// Sonda `user32` (hija): si el proceso llegó hasta aquí, `user32` ya inició; se toca una función
     /// suya para que el enlazador no la descarte. Sale con 0.
     fn probe_user32() -> i32 {
@@ -5812,6 +6134,8 @@ mod tests {
             "winsta_escape" => probe_winsta_escape(),
             "named_objects" => probe_named_objects(),
             "thread" => probe_thread(&arg),
+            "write_dac" => probe_dac_rights(&arg, WRITE_DAC, true),
+            "read_control" => probe_dac_rights(&arg, READ_CONTROL, false),
             "user32" => probe_user32(),
             other => {
                 eprintln!("modo de sonda desconocido: {other:?}");
@@ -6265,6 +6589,10 @@ mod tests {
             if !first_ace_denies_marker(sddl) {
                 failures.push(format!("la ACE D del marcador no es la primera de {name}"));
             }
+            // A3: una sola OW sin derechos (dos llamadas y no se duplicó).
+            if sddl.matches("(A;;;;;OW)").count() != 1 || sddl.matches(";OW)").count() != 1 {
+                failures.push(format!("{name} no tiene exactamente una (A;;;;;OW)"));
+            }
         }
 
         // Con la denegación puesta: funcionalidad (debe seguir yendo) y fugas (deben dar 0).
@@ -6298,6 +6626,70 @@ mod tests {
         eprintln!("WinSta0 después: {station_after}\nDefault después: {desktop_after}");
         if restored.is_err() || station_after != station_before || desktop_after != desktop_before {
             failures.push("las DACL de después no son las de antes".to_owned());
+        }
+        assert!(failures.is_empty(), "falló: {failures:?}");
+    }
+
+    /// Imprime la SDDL del proceso, de `WinSta0` y de `Default` con la etiqueta `when`.
+    fn print_barrier_sddls(when: &str, guard: &WindowDaclGuard) {
+        let (station, desktop) = guard.sddls();
+        eprintln!(
+            "proceso {when}: {}\nWinSta0 {when}: {station}\nDefault {when}: {desktop}",
+            own_process_dacl_sddl()
+        );
+    }
+
+    #[test]
+    #[ignore = "sonda para el PC (W-07b, A3): protege el proceso y las ventanas, cambia la DACL de WinSta0 y de Default y la restaura; va en un proceso limpio y solo en la sesión interactiva"]
+    fn real_barrier_child_cannot_get_write_dac() {
+        if !in_clean_process() {
+            assert_clean_run_passes("tests::real_barrier_child_cannot_get_write_dac");
+            return;
+        }
+        let mut guard = match WindowDaclGuard::open() {
+            Ok(guard) => guard,
+            Err(e) => panic!("no se pudo abrir WinSta0 y Default con WRITE_DAC: {e}"),
+        };
+        print_barrier_sddls("antes", &guard);
+        let (station_before, desktop_before) = guard.sddls();
+        let mut failures = Vec::new();
+
+        let protected = protect_own_process()
+            .and_then(|()| protect_interactive_desktop())
+            .and_then(|()| protect_own_process())
+            .and_then(|()| protect_interactive_desktop());
+        eprintln!("protect_own_process y protect_interactive_desktop (dos veces): {protected:?}");
+        print_barrier_sddls("durante", &guard);
+        if protected.is_err() {
+            failures.push("proteger".to_owned());
+        }
+        let (station, desktop) = guard.sddls();
+        for (name, sddl) in [
+            ("proceso", own_process_dacl_sddl()),
+            ("WinSta0", station),
+            ("Default", desktop),
+        ] {
+            if sddl.matches("(A;;;;;OW)").count() != 1 || sddl.matches(";OW)").count() != 1 {
+                failures.push(format!("{name} no tiene exactamente una (A;;;;;OW)"));
+            }
+        }
+
+        // El hijo, con la configuración de producción (`barrier_spawn`): solo `WRITE_DAC` debe dar acceso denegado.
+        let arg = format!("{}:{}", std::process::id(), current_thread_id());
+        for mode in ["write_dac", "read_control"] {
+            let result = run_probe_in(Config::SevenSids, mode, &arg);
+            let ok = report(Config::SevenSids, mode, &result, 0);
+            if mode == "write_dac" && !ok {
+                failures.push("el hijo abrió algo con WRITE_DAC".to_owned());
+            }
+        }
+
+        let restored = guard.restore();
+        eprintln!("restaurar: {restored:?}");
+        print_barrier_sddls("después", &guard);
+        let (station_after, desktop_after) = guard.sddls();
+        if restored.is_err() || station_after != station_before || desktop_after != desktop_before {
+            failures.push("las DACL de ventana de después no son las de antes".to_owned());
         }
         assert!(failures.is_empty(), "falló: {failures:?}");
     }
@@ -6386,8 +6778,20 @@ mod tests {
         String::from_utf16(&wide).expect("utf16")
     }
 
-    /// La primera ACE de la DACL en SDDL es la `D` del marcador y la única que lo nombra.
+    /// Hay UNA ACE `(A;;;;;OW)` (A3): el dueño no tiene derechos implícitos y no se repitió.
+    fn assert_owner_rights_once(sddl: &str) {
+        assert_eq!(sddl.matches("(A;;;;;OW)").count(), 1, "{sddl}");
+        assert_eq!(
+            sddl.matches(";OW)").count(),
+            1,
+            "una OW con derechos: {sddl}"
+        );
+    }
+
+    /// La primera ACE de la DACL en SDDL es la `D` del marcador y la única que lo nombra, y hay una
+    /// sola `(A;;;;;OW)` (A3).
     fn assert_first_ace_denies_marker(sddl: &str) {
+        assert_owner_rights_once(sddl);
         let needle = format!(";;;{MARKER_SID})");
         assert_eq!(sddl.matches(&needle).count(), 1, "{sddl}");
         let first_ace = sddl
@@ -6432,6 +6836,8 @@ mod tests {
         );
         let count = aces.iter().filter(|a| a.sid == MARKER_SID).count();
         assert_eq!(count, 1, "{aces:?}");
+        // A3: una sola `OW` de permitir y sin derechos (y no se duplicó con la segunda llamada).
+        assert!(owner_rights_blocked(&aces), "{aces:?}");
     }
 
     #[test]
