@@ -67,10 +67,8 @@ async fn the_windows_runner_reports_a_turn_already_cancelled() {
     cancel.cancel();
     let out = RealRunner.run(spec(), &cancel).await;
     assert!(out.cancelled);
-    assert!(
-        out.launch_error.is_some(),
-        "tampoco así finge haber lanzado algo"
-    );
+    // W-07b T2: como el de Linux, un turno ya cancelado no lanza nada y no inventa un `launch_error`.
+    assert_eq!(out.launch_error, None);
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 

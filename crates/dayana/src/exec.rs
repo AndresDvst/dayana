@@ -49,6 +49,15 @@ mod real;
 #[cfg(target_os = "linux")]
 pub use real::RealRunner;
 
+// Windows (W-07b, tanda 2): la supervisión no lleva `cfg` para probarla en Linux con un doble.
+#[cfg(windows)]
+mod real_windows;
+#[cfg(any(windows, test))]
+#[allow(dead_code)] // RED: el stub no lo usa; quitarlo cuando lo use `real_windows`
+mod supervise_win;
+#[cfg(windows)]
+pub use real_windows::RealRunner;
+
 #[cfg(target_os = "linux")]
 use crate::alerts::AlertStore;
 #[cfg(target_os = "linux")]
@@ -149,34 +158,6 @@ pub trait CommandRunner: Send + Sync {
         spec: CmdSpec,
         cancel: &CancellationToken,
     ) -> impl Future<Output = CmdOutput> + Send;
-}
-
-/// Lo que se anota cuando se pide lanzar un proceso en Windows, donde todavía no se puede.
-#[cfg(windows)]
-const NO_PROCESSES: &str = "lanzar procesos aún no está disponible en Windows; no se ejecutó";
-
-/// En Windows todavía no se lanza ningún proceso: falla cerrado, sin ejecutar nada.
-// Oculto (TD M3, ver `CmdSpec`): público solo para que el binario se lo dé a `Executor::new`.
-#[cfg(windows)]
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct RealRunner;
-
-#[cfg(windows)]
-impl CommandRunner for RealRunner {
-    async fn run(&self, _spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
-        CmdOutput {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            discarded_bytes: 0,
-            launch_error: Some(NO_PROCESSES.to_owned()),
-            signal: None,
-            exit_code: None,
-            timed_out: false,
-            cancelled: cancel.is_cancelled(),
-            left_running: false,
-        }
-    }
 }
 
 /// Lo que se le devuelve al modelo y se guarda en `actions`.
