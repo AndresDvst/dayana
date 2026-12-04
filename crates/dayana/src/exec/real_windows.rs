@@ -231,23 +231,43 @@ mod tests {
         assert!(out.stdout.is_empty() && out.exit_code.is_none());
     }
 
-    /// El plazo mata el *job*: `ping` largo no sobrevive y el resultado dice `timed_out`.
+    /// El plazo mata el árbol entero, nieto incluido. `cmd` (el hijo) lanza `ping` (el nieto, unos 4 s)
+    /// con la salida a un archivo. Un nieto vivo acaba de escribir (o de volcar lo que tuviera en
+    /// búfer, como en Wine) tras el plazo y el archivo cambia de tamaño; uno muerto lo deja como está.
+    /// Matar solo al hijo no basta, y `PIPE_GRACE` suelta los lectores aunque el nieto viva.
     #[tokio::test]
-    async fn the_timeout_kills_the_job() {
+    async fn the_timeout_kills_the_whole_tree() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("sin carpeta temporal: {e}"));
         let mut s = cmd_echo();
+        let cmd = s.argv.remove(0);
         s.argv = vec![
-            s.argv.remove(0),
+            cmd,
             "/c".into(),
             "ping".into(),
             "-n".into(),
-            "30".into(),
+            "5".into(),
             "127.0.0.1".into(),
+            ">".into(),
+            "grandchild.txt".into(),
         ];
+        s.workdir = dir.path().to_path_buf();
         s.timeout = Duration::from_millis(500);
         let started = std::time::Instant::now();
         let out = RealRunner.run(s, &CancellationToken::new()).await;
         assert!(out.timed_out, "{out:?}");
         assert_eq!(out.exit_code, None);
         assert!(started.elapsed() < Duration::from_secs(15));
+
+        let size = || std::fs::metadata(dir.path().join("grandchild.txt")).map(|m| m.len());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after_kill =
+            size().unwrap_or_else(|e| panic!("el nieto nunca llegó a abrir la salida: {e}"));
+        // Más de lo que le queda al `ping` para acabar.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            size().ok(),
+            Some(after_kill),
+            "el nieto sigue escribiendo tras el plazo"
+        );
     }
 }
