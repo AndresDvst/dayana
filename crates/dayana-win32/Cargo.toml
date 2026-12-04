@@ -13,8 +13,14 @@ workspace = true
 # `net` da `NamedPipeServer` (firma de `pipe_client_exe`); versión ya fijada en el workspace.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
 windows-sys = { version = "0.61", default-features = false, features = [
+    # Dispositivos Bluetooth emparejados: BluetoothFindFirstDevice y compañía (W-12b).
+    "Win32_Devices_Bluetooth",
     # HANDLE, BOOL, LocalFree y los códigos de error.
     "Win32_Foundation",
+    # WlanOpenHandle, WlanEnumInterfaces, WlanGetAvailableNetworkList y WlanConnect (Wi-Fi, W-12b).
+    "Win32_NetworkManagement_WiFi",
+    # WLAN_CONNECTION_PARAMETERS solo existe con esta feature (arrastra DOT11_BSSID_LIST).
+    "Win32_NetworkManagement_Ndis",
     # SECURITY_ATTRIBUTES y GetTokenInformation (TokenUser).
     "Win32_Security",
     # Convertir SDDL y SID de y a texto (DACL al crear, MARKER_SID).
@@ -55,16 +61,18 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Diagnostics_ToolHelp",
     # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
     "Win32_UI_Input_KeyboardAndMouse",
-    # WTSQuerySessionInformationW, WTSRegisterSessionNotification y WTSFreeMemory (bloqueo de sesión, W-09a 2b).
-    "Win32_System_RemoteDesktop",
-    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
+    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10), y el bucle de mensajes
+    # de la bandeja (GetMessageW, PostThreadMessageW; `notify`, W-08b).
     "Win32_UI_WindowsAndMessaging",
+    # WTSQuerySessionInformationW, WTSRegisterSessionNotification y WTSFreeMemory (¿sesión bloqueada?: `notify`, W-08b, y el vigilante `session_lock`, W-09a 2b).
+    "Win32_System_RemoteDesktop",
 ] }
 
-# COM y WinRT (W-10b): `IAudioEndpointVolume` y SMTC no existen en `windows-sys`. 0.62 comparte
-# `windows-link` 0.2 con `windows-sys` 0.61, así que no entra un segundo juego de bibliotecas de importación.
+# COM y WinRT (W-10b: `IAudioEndpointVolume` y SMTC; W-12b: `Windows.Devices.Radios`): nada de eso existe en
+# `windows-sys`. 0.62 comparte `windows-link` 0.2 con `windows-sys` 0.61, así que no entra un segundo juego de
+# bibliotecas de importación.
 windows = { version = "0.62", default-features = false, features = [
-    # CoInitializeEx, CoUninitialize y CoCreateInstance.
+    # CoInitializeEx, CoUninitialize y CoCreateInstance (MTA para WinRT y COM).
     "Win32_System_Com",
     # `IMMDevice::Activate` pide PROPVARIANT (aunque se pase nulo) y, con él, `Win32_System_Variant`.
     "Win32_System_Com_StructuredStorage",
@@ -77,10 +85,16 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_Foundation",
     # SMTC: GlobalSystemMediaTransportControlsSessionManager y sus sesiones.
     "Media_Control",
+    # Radio, RadioState, RadioKind y RadioAccessStatus (leer, encender y apagar el Wi-Fi y el Bluetooth, W-12b).
+    "Devices_Radios",
     # IAsyncOperation y AsyncStatus (las esperas con plazo).
     "Foundation",
-    # IVectorView, que devuelve `GetSessions`.
+    # IVectorView, que devuelven `GetSessions` y `GetRadiosAsync`.
     "Foundation_Collections",
+    # ToastNotificationManager y ToastNotification: los avisos (W-08b).
+    "UI_Notifications",
+    # XmlDocument: el XML del toast (W-08b).
+    "Data_Xml_Dom",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.

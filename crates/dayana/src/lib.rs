@@ -24,6 +24,8 @@ pub(crate) mod test_net;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_pipe;
 pub mod tools;
+#[cfg(any(windows, test))]
+pub mod tray;
 #[cfg(target_os = "linux")]
 pub mod voice;
 #[cfg(target_os = "linux")]
