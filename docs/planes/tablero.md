@@ -12,9 +12,9 @@
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 E4 (tandas A y B1 hechas; B2 en curso; entrega tras W-05) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC) |
-| #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | ¿Aceptas una 4.ª ronda corta? (2 ALTO) | ⏸ E2 (escalada tras 3 rondas; 4.ª ronda preparada, sin fusionar) |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⬜ E2 (empieza por los SID de winget) |
-| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 |
+| #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | 🔄 E2 (se fusiona; sus 2 ALTO pasan a W-07b) |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | 🔄 E2 (con dobles; arregla los 2 ALTO de W-07a) |
+| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ E1 |
 | #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | ⬜ E1 |
 | #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 E3 (parte de dayana-voice; entrega tras W-04c) |
