@@ -296,6 +296,7 @@ async fn a_dictation_that_gives_no_text_fails_with_its_own_error_name() {
             fdo::Error::Disconnected(_) => "Disconnected",
             fdo::Error::NotSupported(_) => "NotSupported",
             fdo::Error::Failed(_) => "Failed",
+            fdo::Error::NoMemory(_) => "NoMemory",
             _ => "otro",
         },
         _ => "no FDO",
@@ -306,6 +307,7 @@ async fn a_dictation_that_gives_no_text_fails_with_its_own_error_name() {
         (DictateError::Cancelled, "Disconnected"),
         (DictateError::Unavailable, "NotSupported"),
         (DictateError::Failed, "Failed"),
+        (DictateError::NoMemory, "NoMemory"),
     ] {
         let (fx, service) = Fx::window();
         let mut requests = fx.subscribe();

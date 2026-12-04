@@ -49,6 +49,9 @@ pub enum DictateError {
     Unavailable,
     /// El Whisper falló o no respondió a tiempo.
     Failed,
+    /// No hay memoria para cargar el Whisper local (ADR-73, W-13a): nunca se manda el audio a un
+    /// remoto que el usuario no eligió.
+    NoMemory,
 }
 
 /// Peticiones pendientes como máximo (arquitectura §5.3).
