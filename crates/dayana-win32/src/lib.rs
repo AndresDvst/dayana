@@ -33,10 +33,11 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, GetFileType, GetFinalPathNameByHandleW,
-    OPEN_EXISTING, VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN,
+    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING,
+    VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -232,14 +233,21 @@ pub fn dpapi_unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
 /// Al abrir por nombre queda además un TOCTOU menor entre la comprobación y el uso, que el llamante
 /// asume.
 pub fn final_path(path: &Path) -> io::Result<PathBuf> {
+    let file = open_disk(path, FILE_READ_ATTRIBUTES)?;
+    final_of(&file)
+}
+
+/// Valida la entrada y abre `path` una vez, con `access`, compartiéndolo todo. Exige que sea un archivo
+/// o una carpeta de disco.
+fn open_disk(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     check_input_path(path)?;
     let wide = to_wide(path.as_os_str())?;
     // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni plantilla.
-    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas; el acceso es solo de atributos.
+    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -263,6 +271,11 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
             "la ruta no es un archivo ni una carpeta de disco",
         ));
     }
+    Ok(file)
+}
+
+/// La ruta final de un *handle* ya abierto, sin el prefijo `\\?\` cuando es seguro quitarlo.
+fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
 
     // Primera pasada: búfer nulo de tamaño 0, devuelve el tamaño necesario con el NUL.
@@ -298,9 +311,15 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
 /// `\\?\`, `\\.\`, `\??\`, rutas no absolutas, flujos, punto o espacio final y nombres reservados.
 ///
 /// ATENCIÓN: como `final_path`, abre la ruta por su nombre; una UNC se confirma ANTES de llamarla.
-pub fn open_final(_path: &Path) -> io::Result<(File, PathBuf, u32)> {
-    // RED (W-07a): sin implementar.
-    Err(io::Error::other("W-07a: open_final sin implementar"))
+pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
+    let file = open_disk(path, GENERIC_READ)?;
+    let resolved = final_of(&file)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` es un handle abierto y `info` es una estructura propia, escribible y viva durante la llamada.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((File::from(file), resolved, info.nNumberOfLinks))
 }
 
 /// Quita el prefijo `\\?\` según las reglas de `final_path`.

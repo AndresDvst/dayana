@@ -10,9 +10,11 @@
 //! - `secrets.bin` y `%APPDATA%\gcloud`: `Never` siempre, también con aprobación.
 //! - Un enlace duro (`links > 1`) en una ruta protegida pide confirmación (`Never` en las de `WIN_NEVER`).
 
+use super::components;
 use crate::policy::paths::{Access, Protection};
 use dayana_common::paths::Paths;
 use std::io;
+use std::path::Path;
 
 /// Las carpetas conocidas de Windows, YA resueltas (`SHGetKnownFolderPath`, W-04); nunca salen de
 /// variables de entorno (A8). Sin `\` final.
@@ -59,65 +61,356 @@ pub trait PathResolver {
     fn resolve(&self, input: &str) -> io::Result<Resolved>;
 }
 
-/// No se leen ni se escriben nunca: `secrets.bin` y `%APPDATA%\gcloud` (ADR-68). RED: la tabla está
-/// vacía a propósito; la rellena `gan-generator`.
-pub const WIN_NEVER: &[(Base, &str)] = &[];
+/// No se leen ni se escriben nunca: `secrets.bin` y `%APPDATA%\gcloud` (ADR-68).
+pub const WIN_NEVER: &[(Base, &str)] = &[
+    (Base::Local, r"Dayana\secrets.bin"),
+    (Base::Roaming, "gcloud"),
+];
 
-/// Piden confirmación para cualquier acceso, también leer (lista de ADR-68).
-pub const WIN_CONFIRM_READ: &[(Base, &str)] = &[];
+/// Piden confirmación para cualquier acceso, también leer (lista de ADR-68). `Dayana-tmp` no está: sale
+/// de `Paths::tmp_dir`, que puede no existir.
+pub const WIN_CONFIRM_READ: &[(Base, &str)] = &[
+    (Base::Profile, ".ssh"),
+    (Base::Profile, ".gnupg"),
+    (Base::Profile, ".aws"),
+    (Base::Profile, ".azure"),
+    (Base::Profile, ".kube"),
+    (Base::Profile, ".docker"),
+    (Base::Profile, ".git-credentials"),
+    (Base::Profile, ".claude"),
+    (Base::Profile, ".npmrc"),
+    (Base::Profile, ".pypirc"),
+    (Base::Profile, "_netrc"),
+    (Base::Profile, ".netrc"),
+    (Base::Profile, r".config\gh"),
+    (Base::Profile, "NTUSER.DAT"),
+    (Base::Roaming, "Dayana"),
+    (Base::Roaming, "GitHub CLI"),
+    (Base::Roaming, "glab-cli"),
+    (Base::Roaming, r"Microsoft\Credentials"),
+    (Base::Roaming, r"Microsoft\Protect"),
+    (Base::Roaming, r"Microsoft\Crypto"),
+    (Base::Roaming, r"Microsoft\Vault"),
+    (
+        Base::Roaming,
+        r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt",
+    ),
+    (Base::Roaming, "Bitwarden"),
+    (Base::Roaming, "KeePass"),
+    (Base::Roaming, "Slack"),
+    (Base::Roaming, "discord"),
+    (Base::Roaming, r"Microsoft\Teams"),
+    (Base::Roaming, r"Mozilla\Firefox\Profiles"),
+    (Base::Roaming, "Opera Software"),
+    (Base::Local, "Dayana"),
+    (Base::Local, r"Microsoft\Credentials"),
+    (Base::Local, r"Microsoft\Vault"),
+    (Base::Local, r"Google\Chrome\User Data"),
+    (Base::Local, r"Microsoft\Edge\User Data"),
+    (Base::Local, "BraveSoftware"),
+    (Base::Local, r"Vivaldi\User Data"),
+    (Base::Local, r"Chromium\User Data"),
+    (Base::ProgramData, r"Microsoft\Crypto"),
+    (Base::System32, "config"),
+];
 
 /// Piden confirmación solo al escribir: las carpetas Startup, `%ProgramFiles%\Dayana` y
 /// `LocalAppData\Dayana-models`.
-pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[];
+pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[
+    (
+        Base::Roaming,
+        r"Microsoft\Windows\Start Menu\Programs\Startup",
+    ),
+    (
+        Base::ProgramData,
+        r"Microsoft\Windows\Start Menu\Programs\StartUp",
+    ),
+    (Base::ProgramFiles, "Dayana"),
+    (Base::Local, "Dayana-models"),
+];
 
 /// Patrones de nombre de archivo, en cualquier carpeta y sin distinguir mayúsculas: `*.kdbx`,
 /// `*.pfx`, `*.p12`, `id_*`, `.env*`, `Local State`, `Login Data` y `Cookies`.
-pub const WIN_NAME_PATTERNS: &[&str] = &[];
+pub const WIN_NAME_PATTERNS: &[&str] = &[
+    "*.kdbx",
+    "*.pfx",
+    "*.p12",
+    "id_*",
+    ".env*",
+    "Local State",
+    "Login Data",
+    "Cookies",
+];
+
+/// Los perfiles de PowerShell se ejecutan al abrir una consola: piden confirmación solo al escribir.
+const WRITE_NAME_PATTERNS: &[&str] = &["profile.ps1", "*_profile.ps1"];
+
+/// La carpeta de una [`Base`].
+fn base_dir(base: Base, kf: &KnownFolders) -> &str {
+    match base {
+        Base::Profile => &kf.profile,
+        Base::Roaming => &kf.roaming_app_data,
+        Base::Local => &kf.local_app_data,
+        Base::ProgramData => &kf.program_data,
+        Base::ProgramFiles => &kf.program_files,
+        Base::System32 => &kf.system32,
+    }
+}
+
+/// `Paths` en Linux lleva `/` mezclados: la política trabaja con `\`.
+fn backslashed(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\")
+}
 
 /// Las raíces protegidas, como texto con `\`, sin tocar el disco ni el entorno: las tres tablas bajo
 /// sus carpetas conocidas más las carpetas y el archivo de secretos de Dayana (`config_dir`,
 /// `data_dir`, `models_dir`, `tmp_dir` y `secrets_file`). Las barras `/` de `Paths` se pasan a `\`.
-pub fn protected_roots_windows(_paths: &Paths, _kf: &KnownFolders) -> Vec<String> {
-    // RED (W-07a): sin implementar.
-    Vec::new()
+pub fn protected_roots_windows(paths: &Paths, kf: &KnownFolders) -> Vec<String> {
+    WIN_NEVER
+        .iter()
+        .chain(WIN_CONFIRM_READ)
+        .chain(WIN_CONFIRM_WRITE)
+        .map(|(base, rel)| format!(r"{}\{rel}", base_dir(*base, kf)))
+        .chain(
+            [
+                &paths.config_dir,
+                &paths.data_dir,
+                &paths.models_dir,
+                &paths.secrets_file,
+            ]
+            .into_iter()
+            .chain(paths.tmp_dir.as_ref())
+            .map(|p| backslashed(p)),
+        )
+        .collect()
+}
+
+/// Una raíz o una ruta: sus componentes en minúsculas, con `.` y `..` quitados como texto.
+// shortcut: minúsculas de Unicode; NTFS usa su propia tabla ($UpCase), no la de Unicode. Usar
+// CompareStringOrdinal en el adaptador real si aparece un caso.
+fn norm(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in components(path) {
+        match c {
+            "." => {}
+            // No se sube por encima de la unidad.
+            ".." => {
+                if out.len() > 1 {
+                    out.pop();
+                }
+            }
+            c => out.push(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// Las raíces de las tablas ya normalizadas, por clase.
+struct Roots {
+    never: Vec<Vec<String>>,
+    /// La configuración de Dayana: tampoco se escribe nunca (ADR-43).
+    config: Vec<Vec<String>>,
+    read: Vec<Vec<String>>,
+    write: Vec<Vec<String>>,
+}
+
+impl Roots {
+    fn new(kf: &KnownFolders, paths: &Paths) -> Self {
+        let table = |t: &[(Base, &str)]| -> Vec<Vec<String>> {
+            t.iter()
+                .map(|(base, rel)| norm(&format!(r"{}\{rel}", base_dir(*base, kf))))
+                .collect()
+        };
+        let dir = |p: &Path| norm(&backslashed(p));
+        let mut never = table(WIN_NEVER);
+        never.push(dir(&paths.secrets_file));
+        let mut read = table(WIN_CONFIRM_READ);
+        read.extend([&paths.config_dir, &paths.data_dir].map(|p| dir(p)));
+        read.extend(paths.tmp_dir.as_deref().map(dir));
+        let mut write = table(WIN_CONFIRM_WRITE);
+        write.push(dir(&paths.models_dir));
+        Roots {
+            never,
+            config: vec![dir(&paths.config_dir), dir(&paths.config_file)],
+            read,
+            write,
+        }
+    }
+}
+
+/// `comps` está dentro de alguna de `roots` (o es ella).
+fn under(comps: &[String], roots: &[Vec<String>]) -> bool {
+    roots.iter().any(|r| !r.is_empty() && comps.starts_with(r))
+}
+
+/// `name` (en minúsculas) casa con algún patrón: `*sufijo`, `prefijo*` o el nombre exacto.
+fn name_matches(name: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|p| {
+        let p = p.to_lowercase();
+        match p.split_once('*') {
+            Some((pre, suf)) => {
+                name.len() >= pre.len() + suf.len() && name.starts_with(pre) && name.ends_with(suf)
+            }
+            None => name == p,
+        }
+    })
+}
+
+/// La protección de UNA ruta ya final, sin mirar su texto de entrada.
+fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection {
+    let comps = norm(path);
+    if under(&comps, &roots.never) || (access == Access::Write && under(&comps, &roots.config)) {
+        return Protection::Never;
+    }
+    let name = comps.last().map_or("", String::as_str);
+    let hit = under(&comps, &roots.read)
+        || name_matches(name, WIN_NAME_PATTERNS)
+        // Un enlace duro con un nombre inocente hacia `secrets.bin` no se mira aquí: lo cubre la DACL
+        // del archivo (ADR-67), que lo niega se llegue por el nombre que se llegue.
+        || (links > 1 && under(&comps, &roots.write))
+        || match access {
+            Access::Read => false,
+            Access::Write => {
+                under(&comps, &roots.write) || name_matches(name, WRITE_NAME_PATTERNS)
+            }
+            // Recorrer un antepasado acaba leyendo lo protegido que cuelga de él.
+            Access::Search => {
+                !comps.is_empty()
+                    && roots
+                        .read
+                        .iter()
+                        .chain(&roots.never)
+                        .any(|r| r.starts_with(&comps))
+            }
+        };
+    if hit {
+        Protection::Confirm
+    } else {
+        Protection::Free
+    }
+}
+
+fn rank(p: Protection) -> u8 {
+    match p {
+        Protection::Free => 0,
+        Protection::Confirm => 1,
+        Protection::Never => 2,
+    }
+}
+
+fn worst(a: Protection, b: Protection) -> Protection {
+    if rank(b) > rank(a) { b } else { a }
+}
+
+/// Lo que se ve en el TEXTO de la entrada, antes de abrir nada (M2): un rechazo es `Never`, una UNC
+/// pide confirmación (abrirla conecta por SMB y filtra NTLM) y el resto sigue (`None`).
+fn text_check(input: &str) -> Option<Protection> {
+    let t = input.replace('/', "\\");
+    if [r"\\?\", r"\\.\", r"\??\"].iter().any(|p| t.starts_with(p)) {
+        return Some(Protection::Never);
+    }
+    let unc = t.starts_with(r"\\");
+    let rest = match t.as_bytes() {
+        [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic() => &t[2..],
+        _ if unc => &t[2..],
+        // Vacía, relativa (`foo\x`), de la unidad actual (`\foo`) o relativa a unidad (`C:foo`).
+        _ => return Some(Protection::Never),
+    };
+    // Cualquier `:` después de la unidad es un flujo alternativo.
+    let bad = rest.contains(':')
+        || components(rest)
+            .iter()
+            .any(|c| *c != "." && *c != ".." && (c.ends_with(['.', ' ']) || is_reserved_name(c)));
+    if bad {
+        Some(Protection::Never)
+    } else if unc {
+        Some(Protection::Confirm)
+    } else {
+        None
+    }
 }
 
 /// Protección de `input` para ese acceso, con la ruta final que dio el resolutor.
 ///
 /// Mira primero el TEXTO de `input` (ver el módulo): rechazos (`Never`) y UNC (`Confirm`). Después
-/// compara `resolved.final_path`. Con `Access::Search`, un antepasado de una raíz de lectura o de
-/// `WIN_NEVER` también pide confirmación (la regla del antepasado de `type`, `dir /s`, `findstr /s` y
-/// `where /r`).
+/// compara la entrada y `resolved.final_path`, y gana la peor. Con `Access::Search`, un antepasado de
+/// una raíz de lectura o de `WIN_NEVER` también pide confirmación (la regla del antepasado de `type`,
+/// `dir /s`, `findstr /s` y `where /r`). Escribir en la configuración de Dayana es `Never` (ADR-43).
 pub fn protection_windows(
-    _input: &str,
-    _resolved: &Resolved,
-    _access: Access,
-    _kf: &KnownFolders,
-    _paths: &Paths,
+    input: &str,
+    resolved: &Resolved,
+    access: Access,
+    kf: &KnownFolders,
+    paths: &Paths,
 ) -> Protection {
-    // RED (W-07a): sin implementar.
-    Protection::Free
+    if let Some(p) = text_check(input) {
+        return p;
+    }
+    let roots = Roots::new(kf, paths);
+    let fin = resolved.final_path.replace('/', "\\");
+    let mut out = classify(input, access, resolved.links, &roots);
+    if fin.starts_with(r"\\") {
+        // Una UNC (o un `\\?\` que quedó): sin conocerla, se pregunta.
+        out = worst(out, Protection::Confirm);
+    } else {
+        out = worst(out, classify(&fin, access, resolved.links, &roots));
+    }
+    out
 }
 
 /// El camino completo: primero el texto, que decide SIN resolver (una UNC o una entrada rechazada no
 /// llegan al resolutor); después `resolver`, y `protection_windows` con lo que devuelva. Si el
 /// resolutor falla, `Confirm` (falla cerrado): sin saber adónde lleva, nunca `Free`.
 pub fn protection_via(
-    _input: &str,
-    _access: Access,
-    _kf: &KnownFolders,
-    _paths: &Paths,
-    _resolver: &dyn PathResolver,
+    input: &str,
+    access: Access,
+    kf: &KnownFolders,
+    paths: &Paths,
+    resolver: &dyn PathResolver,
 ) -> Protection {
-    // RED (W-07a): sin implementar.
-    Protection::Free
+    if let Some(p) = text_check(input) {
+        return p;
+    }
+    match resolver.resolve(input) {
+        Ok(resolved) => protection_windows(input, &resolved, access, kf, paths),
+        Err(e) => {
+            // `?input` escapa los saltos de línea y los caracteres de control del registro.
+            tracing::warn!(path = ?input, error = %e, "no se pudo resolver la ruta");
+            let same = Resolved {
+                final_path: input.to_string(),
+                links: 1,
+            };
+            worst(
+                Protection::Confirm,
+                protection_windows(input, &same, access, kf, paths),
+            )
+        }
+    }
 }
 
 /// Nombre reservado de DOS (`CON`, `NUL`, `COM1`…, también con extensión o `¹ ² ³`).
 // shortcut: duplicado de dayana_win32::is_reserved_name/check_input_path; unificar si crece
-pub fn is_reserved_name(_component: &str) -> bool {
-    // RED (W-07a): sin implementar.
-    false
+pub fn is_reserved_name(component: &str) -> bool {
+    let stem = component
+        .split_once(['.', ':'])
+        .map_or(component, |(head, _)| head)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            let mut chars = n.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('1'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
 }
 
 #[cfg(test)]
@@ -221,12 +514,37 @@ mod tests {
     #[test]
     fn cada_raiz_de_lectura_pide_confirmacion_con_cualquier_acceso() {
         for root in read_roots() {
+            // Escribir en la configuración de Dayana es `Never` (ADR-43); lo cubre la prueba siguiente.
+            let writing = if root == format!(r"{ROAM}\Dayana") {
+                Protection::Never
+            } else {
+                Protection::Confirm
+            };
             for p in variants(&root) {
                 for access in [Access::Read, Access::Write, Access::Search] {
-                    assert_eq!(prot(&p, access), Protection::Confirm, "{p} ({access:?})");
+                    let want = if access == Access::Write {
+                        writing
+                    } else {
+                        Protection::Confirm
+                    };
+                    assert_eq!(prot(&p, access), want, "{p} ({access:?})");
                 }
             }
         }
+    }
+
+    #[test]
+    fn escribir_en_la_configuracion_de_dayana_es_never_y_leerla_pide_confirmacion() {
+        let paths = paths();
+        let cfg_file = paths.config_file.display().to_string();
+        let cfg_dir = paths.config_dir.display().to_string();
+        for p in [cfg_file, cfg_dir.clone(), format!(r"{cfg_dir}\x")] {
+            assert_eq!(prot(&p, Access::Write), Protection::Never, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Confirm, "{p}");
+        }
+        // La base de datos y los registros no son configuración: se escriben con confirmación.
+        let db = format!(r"{LOCAL}\Dayana\dayana.db");
+        assert_eq!(prot(&db, Access::Write), Protection::Confirm);
     }
 
     #[test]

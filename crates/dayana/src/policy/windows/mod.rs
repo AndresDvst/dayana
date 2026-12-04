@@ -13,9 +13,8 @@ pub mod command;
 pub mod paths;
 
 /// Los componentes no vacíos de `path`, partido por `\` y por `/` (en Windows valen las dos).
-pub fn components(_path: &str) -> Vec<&str> {
-    // RED (W-07a): sin implementar.
-    Vec::new()
+pub fn components(path: &str) -> Vec<&str> {
+    path.split(['\\', '/']).filter(|c| !c.is_empty()).collect()
 }
 
 /// Dobles y datos de prueba compartidos por las pruebas de `command` y de `paths`.
