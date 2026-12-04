@@ -253,10 +253,11 @@ for (const [s, exp] of [
 
 // 15. transcriptText.
 // Contrato: transcriptText(t) -> string saneado para la etiqueta.
-//   No string -> ''. Cada carácter de control se sustituye por un espacio, para no pegar palabras.
+//   No string -> ''. Los saltos y espacios raros pasan a un espacio, para no pegar palabras; el resto de lo inseguro
+//   (control, formato, rellenos invisibles) se quita, como strip_unsafe de Rust.
 //   Longitud <= 500 se deja igual; si no, los primeros 499 caracteres + '…' (total 500).
 assertEq(transcriptText('hola mundo'), 'hola mundo', 'transcriptText normal');
-assertEq(transcriptText('a\nb\u0007c\td'), 'a b c d', 'transcriptText sin control');
+assertEq(transcriptText('a\nb\u0007c\td'), 'a bc d', 'transcriptText: el salto y el tab a espacio, U+0007 se quita');
 assertEq(transcriptText('hola\nmundo'), 'hola mundo', 'transcriptText no pega palabras');
 assertEq(transcriptText('con espacio y ñ 😀'), 'con espacio y ñ 😀', 'transcriptText conserva espacios y Unicode');
 for (const t of [undefined, null, 42, {}, ['a']])
@@ -266,19 +267,22 @@ const long = transcriptText('y'.repeat(600));
 assertEq(long.length, 500, 'transcriptText de 600: longitud 500');
 assertEq(long, 'y'.repeat(499) + '…', 'transcriptText de 600: termina en …');
 
-// 16. transcriptText: formato y separadores también van a espacio; el corte no parte un emoji.
-assertEq(transcriptText('a\u202Eb'), 'a b', 'transcriptText sin U+202E');
-assertEq(transcriptText('a\u200Bb'), 'a b', 'transcriptText sin U+200B');
+// 16. transcriptText: el formato invisible se quita, los separadores van a espacio; el corte no parte un emoji.
+assertEq(transcriptText('a\u202Eb'), 'ab', 'transcriptText sin U+202E');
+assertEq(transcriptText('a\u200Bb'), 'ab', 'transcriptText sin U+200B');
 assertEq(transcriptText('a\u2028b\u2029c'), 'a b c', 'transcriptText sin U+2028/U+2029');
 const emoji = transcriptText('😀'.repeat(600));
 assertEq([...emoji].length, 500, 'emoji largo: 500 puntos de código');
 assertEq(emoji, '😀'.repeat(499) + '…', 'emoji largo: corta sin partir el par');
 assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji), 'emoji largo: sin sustituto suelto');
-// B1 de SEC: lo mismo que `is_unsafe_char` de Rust; los espacios raros pasan a espacio normal.
+// B1 de SEC (#65): lo mismo que `strip_unsafe` de Rust; los espacios raros pasan a espacio normal y los rellenos
+// invisibles se quitan.
 for (const c of ['\u3164', '\u115F', '\u1160', '\u2800', '\u034F', '\uFE00', '\uFE0F', '\u{E0100}', '\u{E01EF}',
-    '\u17B4', '\uFFA0', '\u{E0041}', '\u00A0', '\u202F', '\u2000', '\u2005', '\u200A', '\u205F', '\u3000', '\u1680'])
+    '\u17B4', '\uFFA0', '\u{E0041}', '\u00AD', '\uFEFF'])
+    assertEq(transcriptText(`a${c}b`), 'ab', `transcriptText: U+${c.codePointAt(0).toString(16).toUpperCase()} se quita`);
+for (const c of ['\u00A0', '\u202F', '\u2000', '\u2005', '\u200A', '\u205F', '\u3000', '\u1680'])
     assertEq(transcriptText(`a${c}b`), 'a b', `transcriptText: U+${c.codePointAt(0).toString(16).toUpperCase()} a espacio`);
-assertEq(transcriptText('a\u{E0100}'.repeat(300)).length, 500, 'transcriptText: un selector astral cuenta como 1 al recortar');
+assertEq(transcriptText('a\u{E0100}'.repeat(300)), 'a'.repeat(300), 'transcriptText: un selector astral se quita');
 assertEq(transcriptText('niño ñandú ü'), 'niño ñandú ü', 'transcriptText: las letras normales no cambian');
 const huge = transcriptText('z'.repeat(5_000_000));
 assertEq(huge, 'z'.repeat(499) + '…', 'texto de MB: recortado');

@@ -26,25 +26,38 @@ for (const [state, color] of colorCases) {
     check(poseColor(poseFor(view).pose, 'body'), color, `color de ${state}`);
 }
 
-// Saneado: transcriptText sustituye lo inseguro por un espacio; un carácter seguro queda tal cual.
+// Saneado, como strip_unsafe de Rust: lo `space` de la tabla pasa a un espacio, lo `drop` se quita y lo seguro
+// queda tal cual. \n y \t son `space`: Rust los conserva, pero la isla es de una sola línea y los pasa a espacio.
 const unsafeAt = cp => transcriptText(String.fromCodePoint(cp)) !== String.fromCodePoint(cp);
+const hex = c => `U+${c.toString(16).toUpperCase().padStart(4, '0')}`;
+const spaceOrDrop = [];
+const checkKind = (c, kind, what) => {
+    const got = transcriptText(`a${String.fromCodePoint(c)}b`);
+    if (got !== (kind === 'space' ? 'a b' : 'ab'))
+        spaceOrDrop.push(`${hex(c)} ${kind} (${what}) da ${JSON.stringify(got)}`);
+};
 const cp = t => parseInt(t.slice(2), 16);
 const ranges = [];
 for (const [what, kind] of cases('unsafe_char_cases.tsv')) {
     if (what.includes('-')) {
         const [a, b] = what.split('-');
         ranges.push([cp(a), cp(b)]);
+        for (let c = cp(a); c <= cp(b); c++)
+            checkKind(c, kind, what);
     } else {
-        check(unsafeAt(cp(what)), kind === 'unsafe', `${what} (${kind})`);
+        check(unsafeAt(cp(what)), kind !== 'safe', `${what} (${kind})`);
+        if (kind !== 'safe')
+            checkKind(cp(what), kind, what);
     }
 }
+check(spaceOrDrop.length, 0, `espacio frente a quitar, ${spaceOrDrop.length} casos; los primeros: ${spaceOrDrop.slice(0, 8).join('; ')}`);
 const wrong = [];
 for (let c = 0; c <= 0x10FFFF; c++) {
     if (c >= 0xD800 && c <= 0xDFFF)
         continue;
     const listed = ranges.some(([a, b]) => c >= a && c <= b);
     if (unsafeAt(c) !== listed)
-        wrong.push(`U+${c.toString(16).toUpperCase().padStart(4, '0')} (la isla dice ${unsafeAt(c)})`);
+        wrong.push(`${hex(c)} (la isla dice ${unsafeAt(c)})`);
 }
 check(wrong.length, 0, `la isla y unsafe_char_cases.tsv divergen: ${wrong.join(', ')}`);
 
