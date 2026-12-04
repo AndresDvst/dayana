@@ -11,44 +11,90 @@ pub enum TrayAction {
     ToggleMute,
 }
 
+/// El AppUserModelID de los *toasts*. El instalador (W-13b-1) registra
+/// `HKCU\Software\Classes\AppUserModelId\<AUMID>`; sin esa clave, Windows no muestra el aviso.
+pub const AUMID: &str = "io.github.andresdvst.Dayana";
+
+const OPEN_ID: &str = "open_window";
+const MUTE_ID: &str = "toggle_mute";
+/// Lo que se dice con la sesión bloqueada: nada del aviso.
+const LOCKED_TEXT: &str = "Dayana tiene un aviso";
+
 /// El menú de la bandeja, en orden. El segundo texto depende de si los avisos están en silencio.
 #[must_use]
-pub fn menu(_muted: bool) -> [(TrayAction, &'static str); 2] {
-    // RED: valores vacíos para que las pruebas fallen por aserción.
-    [(TrayAction::OpenWindow, ""), (TrayAction::OpenWindow, "")]
+pub fn menu(muted: bool) -> [(TrayAction, &'static str); 2] {
+    [
+        (TrayAction::OpenWindow, "Abrir ventana"),
+        (
+            TrayAction::ToggleMute,
+            if muted {
+                "Activar avisos"
+            } else {
+                "Silenciar avisos"
+            },
+        ),
+    ]
 }
 
 /// El id de `tray-icon` (`MenuId`) de cada acción.
 #[must_use]
-pub fn action_id(_action: TrayAction) -> &'static str {
-    ""
+pub fn action_id(action: TrayAction) -> &'static str {
+    match action {
+        TrayAction::OpenWindow => OPEN_ID,
+        TrayAction::ToggleMute => MUTE_ID,
+    }
 }
 
 /// La acción de un id del menú; `None` si no es de ninguna (un id desconocido nunca hace nada).
 #[must_use]
-pub fn action_from_id(_id: &str) -> Option<TrayAction> {
-    None
+pub fn action_from_id(id: &str) -> Option<TrayAction> {
+    match id {
+        OPEN_ID => Some(TrayAction::OpenWindow),
+        MUTE_ID => Some(TrayAction::ToggleMute),
+        _ => None,
+    }
 }
 
 /// El XML del *toast*: plantilla `ToastGeneric`, título fijo «Dayana» y `text` escapado. Sin
 /// `<actions>`, `activationType` ni `launch`: tocar el aviso no ejecuta nada.
 #[must_use]
-pub fn toast_xml(_text: &str) -> String {
-    String::new()
+pub fn toast_xml(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            // XML 1.0 no admite estos controles y `LoadXml` fallaría.
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => escaped.push(c),
+        }
+    }
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>Dayana</text><text>{escaped}</text></binding></visual></toast>"
+    )
 }
 
 /// El texto del *toast*: con la sesión bloqueada, solo «Dayana tiene un aviso», sin nada del aviso.
 #[must_use]
-pub fn toast_text(_locked: bool, _alert_text: &str) -> String {
-    String::new()
+pub fn toast_text(locked: bool, alert_text: &str) -> String {
+    if locked { LOCKED_TEXT } else { alert_text }.to_owned()
 }
 
 /// Qué avisos toca mostrar y el último id ya tratado. Muestra una vez cada aviso con `id > last_shown`
 /// (por orden de id). Con `muted` no muestra ninguno, pero el id avanza igual: al quitar el silencio
 /// no salen de golpe los viejos.
 #[must_use]
-pub fn pending_toasts(_alerts: &[Alert], _last_shown: u64, _muted: bool) -> (Vec<&Alert>, u64) {
-    (Vec::new(), 0)
+pub fn pending_toasts(alerts: &[Alert], last_shown: u64, muted: bool) -> (Vec<&Alert>, u64) {
+    let mut fresh: Vec<&Alert> = alerts.iter().filter(|a| a.id > last_shown).collect();
+    fresh.sort_by_key(|a| a.id);
+    let last = fresh.last().map_or(last_shown, |a| a.id);
+    if muted {
+        fresh.clear();
+    }
+    (fresh, last)
 }
 
 #[cfg(test)]

@@ -51,8 +51,11 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Threading",
     # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
     "Win32_UI_Input_KeyboardAndMouse",
-    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
+    # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10), y el bucle de mensajes
+    # de la bandeja (GetMessageW, PostThreadMessageW; `notify`, W-08b).
     "Win32_UI_WindowsAndMessaging",
+    # WTSQuerySessionInformationW (¿sesión bloqueada?, `notify`, W-08b).
+    "Win32_System_RemoteDesktop",
 ] }
 
 # COM y WinRT (W-10b): `IAudioEndpointVolume` y SMTC no existen en `windows-sys`. 0.62 comparte
@@ -75,6 +78,10 @@ windows = { version = "0.62", default-features = false, features = [
     "Foundation",
     # IVectorView, que devuelve `GetSessions`.
     "Foundation_Collections",
+    # ToastNotificationManager y ToastNotification: los avisos (W-08b).
+    "UI_Notifications",
+    # XmlDocument: el XML del toast (W-08b).
+    "Data_Xml_Dom",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.
