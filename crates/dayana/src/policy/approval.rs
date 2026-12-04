@@ -206,6 +206,8 @@ pub fn boot_ms(now: rustix::time::Timespec) -> u64 {
 pub struct Approvals {
     inner: Mutex<Inner>,
     view: watch::Sender<Option<ApprovalView>>,
+    /// W-04c: sin canal de aprobación, todo lo que la pide se rechaza al instante.
+    rejecting: bool,
 }
 
 #[derive(Debug, Default)]
@@ -250,6 +252,19 @@ impl Approvals {
                 pending: None,
             }),
             view: watch::Sender::new(None),
+            rejecting: false,
+        })
+    }
+
+    /// Una máquina que rechaza toda aprobación al momento y sin publicar nada: lo crítico se deniega
+    /// siempre, sin canal para preguntar. El texto que recibe el modelo dice que el usuario la rechazó.
+    // shortcut: en Windows no hay canal de aprobación hasta W-05 (ventana) y W-06b (tubería); quitarlo
+    // cuando llegue, y el texto al modelo deja de mentir sobre quién rechazó.
+    pub fn rejecting() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner::default()),
+            view: watch::Sender::new(None),
+            rejecting: true,
         })
     }
 
@@ -279,6 +294,9 @@ impl Approvals {
     {
         if cancel.is_cancelled() {
             return Decision::Cancelled;
+        }
+        if self.rejecting {
+            return Decision::Rejected;
         }
         let ApprovalText {
             kind,

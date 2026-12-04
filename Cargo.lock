@@ -241,6 +241,7 @@ dependencies = [
  "dayana",
  "dayana-common",
  "dayana-voice",
+ "dayana-win32",
  "h2",
  "http",
  "http-body",
