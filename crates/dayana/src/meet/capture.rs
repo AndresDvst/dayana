@@ -14,8 +14,6 @@ use std::time::Duration;
 use dayana_voice::segment::{Ring, SegEvent, Segmenter};
 use dayana_voice::vad::SpeechDetector;
 use dayana_voice::wake::{FRAME_SAMPLES, SAMPLE_RATE};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
 use tokio::sync::mpsc;
 
 use super::{Channel, Segment};
@@ -38,10 +36,7 @@ const VAD_FAILURES_TO_QUIT: u64 = 50;
 /// Un `object.serial` que no es número ya avisó (una vez por proceso, no en cada tic).
 static BAD_SERIAL_WARNED: AtomicBool = AtomicBool::new(false);
 /// Espera máxima de cada `poll` del hilo, como el de F3: `stop` tarda como mucho esto.
-const POLL: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 100_000_000,
-};
+const POLL: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------------------------
 // `pw-dump`
@@ -267,10 +262,10 @@ impl Worker {
         let mut seg = Segmenter::cutting();
         seg.begin(&Ring::new());
         while matches!(stopped.try_recv(), Err(TryRecvError::Empty)) {
-            let mut fds = [PollFd::new(&reader.inner, PollFlags::IN)];
-            match poll(&mut fds, Some(&POLL)) {
-                Ok(0) | Err(Errno::INTR) => continue,
-                Ok(_) => {}
+            match reader.inner.wait_readable(POLL) {
+                Ok(false) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(true) => {}
                 Err(e) => {
                     tracing::warn!(channel = %self.channel, "meet: poll de la captura falló: {e}");
                     break;

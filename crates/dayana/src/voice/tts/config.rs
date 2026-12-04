@@ -225,6 +225,8 @@ mod tests {
     fn paths() -> Paths {
         let p = PathBuf::from;
         Paths {
+            home: p("/h"),
+            tmp_dir: None,
             config_dir: p("/c"),
             data_dir: p("/d"),
             config_file: p("/c/config.toml"),

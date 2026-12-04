@@ -23,12 +23,18 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_Security_Cryptography",
     # CreateFileW (CREATE_NEW) y GetFinalPathNameByHandleW.
     "Win32_Storage_FileSystem",
+    # CreateJobObjectW, SetInformationJobObject y AssignProcessToJobObject (barrera, W-07s).
+    "Win32_System_JobObjects",
     # GetNamedPipeClientProcessId.
     "Win32_System_Pipes",
-    # OpenProcess, OpenProcessToken y QueryFullProcessImageNameW.
+    # GetSystemDirectoryW (`system_cmd_exe`).
+    "Win32_System_SystemInformation",
+    # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3"
+# Solo para las pruebas de la barrera (W-07s): CommandLineToArgvW.
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_UI_Shell"] }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "macros"] }
