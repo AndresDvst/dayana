@@ -5454,3 +5454,80 @@ fn con_drive_apagada_renombrar_papelera_y_compartir_son_deny_aunque_se_aprueben(
         }
     }
 }
+
+// ---- #74: un comodín en una ruta no se salta las rutas protegidas ----
+
+/// Un comodín en un argumento de ruta llega a `secrets.toml`, a gcloud o a lo protegido de lectura, y
+/// cada regla aplica su acceso. Con `home` = /home/prueba; nada de esto existe en disco.
+#[cfg(target_os = "linux")]
+#[test]
+fn un_comodin_en_una_ruta_no_se_salta_las_rutas_protegidas() {
+    let e = env(false);
+    // Control: sin comodín, `secrets.toml` ya se niega.
+    assert!(NEVER.matches(classify(&run("cat ~/.config/dayana/secrets.toml"), &e)));
+    for (cmd, want) in [
+        ("cat ~/.config/day*/secrets.toml", NEVER),
+        ("cat /home/prueba/.config/d?yana/secrets.toml", NEVER),
+        ("cat /home/prueba/.config/*/secrets.toml", NEVER),
+        ("cat ~/.config/dayana/secrets.t?ml", NEVER),
+        ("cat ~/.config/dayana/secrets.[t]oml", NEVER),
+        ("cat ~/.config/dayana/*.toml", NEVER),
+        ("cat ~/.config/gclo*/x", NEVER),
+        ("cat ~/.config/gcl?ud/x", NEVER),
+        // `~/.ssh` pide confirmar para leer: el nombre `known_hosts` no es sensible por sí solo.
+        ("cat ~/.ss?/known_hosts", PROT),
+        ("cat ~/.ss*/known_hosts", PROT),
+        // La lectura de una carpeta protegida de lectura, con el comodín en la carpeta personal.
+        ("cat /home/pr*/.ssh/known_hosts", PROT),
+        // Escribir en la configuración de Dayana no se hace ni aprobado (ADR-43).
+        ("touch ~/.config/day*/x", Want::AnyDeny),
+        ("touch ~/.config/dayan?/x", Want::AnyDeny),
+        // Una búsqueda recursiva por un antepasado de lo protegido pregunta.
+        ("find ~/.conf* -name x", PROT),
+        ("find ~/.conf?g -name x", PROT),
+    ] {
+        let got = classify(&run(cmd), &e);
+        assert!(want.matches(got), "{cmd}: {got:?}");
+    }
+}
+
+/// Con `XDG_CONFIG_HOME` fuera de la carpeta personal, el comodín llega a su `secrets.toml`.
+#[cfg(target_os = "linux")]
+#[test]
+fn un_comodin_llega_al_secrets_toml_de_una_config_dir_fuera_de_home() {
+    let e = PolicyEnv {
+        config_dir: p("/srv/xdg-prueba/cfg/dayana"),
+        data_dir: p("/srv/xdg-prueba/data/dayana"),
+        ..env(false)
+    };
+    // Control: sin comodín, se niega.
+    assert!(NEVER.matches(classify(
+        &run("cat /srv/xdg-prueba/cfg/dayana/secrets.toml"),
+        &e
+    )));
+    for cmd in [
+        "cat /srv/xdg-prueba/cfg/day*/secrets.toml",
+        "cat /srv/xdg-prueba/cfg/d?yana/secrets.toml",
+        "cat /srv/xdg-prueba/*/dayana/secrets.toml",
+        "cat /srv/xdg-prueba/cfg/dayana/secrets.t?ml",
+    ] {
+        let got = classify(&run(cmd), &e);
+        assert!(NEVER.matches(got), "{cmd}: {got:?}");
+    }
+}
+
+/// Los comodines que no llegan a nada protegido siguen igual: lo habitual no pide nada.
+#[cfg(target_os = "linux")]
+#[test]
+fn los_comodines_de_uso_corriente_siguen_libres() {
+    let e = env(false);
+    for cmd in [
+        "ls *.rs",
+        "cat ~/notas/*.md",
+        "grep x ~/proyecto/*.txt",
+        "ls ~/Documentos/*",
+        "cat ~/proyecto/id_rsa.pub",
+    ] {
+        assert_eq!(classify(&run(cmd), &e), Risk::Allow, "{cmd}");
+    }
+}

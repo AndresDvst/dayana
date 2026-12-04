@@ -1,4 +1,4 @@
-use super::super::paths::Access;
+use super::super::paths::{Access, glob_targets, lexical};
 use super::super::risk::on_path;
 use super::{PolicyEnv, Risk, UNV};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,18 @@ pub(super) fn each_path(args: &[String], env: &PolicyEnv, check: impl Fn(&Path) 
                 Some(Ok(path)) => check(&path),
                 // `file://otra-máquina/…`: no se sabe qué archivo es.
                 Some(Err(())) => UNV,
-                None => check(&expand(word, env)),
+                None => {
+                    let path = expand(word, env);
+                    let mut r = check(&path);
+                    // Un comodín puede llegar a una ruta protegida que la ruta tal cual no nombra
+                    // (`~/.config/day*/secrets.toml`): cada una pasa por la misma regla (#74).
+                    if word.contains(['*', '?', '[']) {
+                        for target in glob_targets(&lexical(&path), env) {
+                            r = r.worst(check(&target));
+                        }
+                    }
+                    r
+                }
             });
         }
     }

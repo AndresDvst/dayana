@@ -299,6 +299,25 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Las rutas protegidas a las que puede llegar un patrón con comodines (`*`, `?`, `[…]`), ya
+/// expandido (`~` y lo relativo unidos a `home`) y normalizado con `lexical`. Compara componente a
+/// componente, sin mirar el disco: si el patrón tiene tantos componentes como una raíz o más y casan
+/// los primeros, devuelve la raíz; si es más corto y casa con su principio, devuelve la raíz truncada
+/// (un antepasado), para que la regla de `Access::Search` la vea. `each_path` pasa cada una por su
+/// `check`, y así cada regla aplica su propio acceso.
+// Esqueleto del RED de #74: aún no devuelve nada.
+pub(crate) fn glob_targets(_pattern: &Path, _env: &PolicyEnv) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// ¿Casa `name` con `pat`? `*` y `?` como en `bash`; un `[…]` se trata como `*`, lo conservador.
+/// Sobre bytes, iterativo y sin retroceso exponencial.
+// Esqueleto del RED de #74: aún no casa nada ni lo llama `glob_targets`.
+#[allow(dead_code)]
+pub(crate) fn glob_bytes(_pat: &[u8], _name: &[u8]) -> bool {
+    false
+}
+
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
 /// dotfiles). Si una no se resuelve, no se sabe adónde lleva y todo da `Confirm`.
 fn roots(list: &[&str], env: &PolicyEnv) -> io::Result<Vec<PathBuf>> {
@@ -1521,5 +1540,225 @@ mod tests {
             assert_eq!(f.prot(rel, Read), Confirm, "{rel}");
         }
         assert_eq!(f.prot("usb/.Trashy/a", Read), Free);
+    }
+
+    // ---- #74: comodines en los argumentos de ruta ----
+
+    #[cfg(target_os = "linux")]
+    mod glob {
+        use super::*;
+        use std::collections::BTreeSet;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        fn env() -> PolicyEnv {
+            PolicyEnv::for_tests("/home/prueba", 4242)
+        }
+
+        /// Las raíces a las que llega el patrón, sin repeticiones ni orden.
+        fn targets(pattern: &str) -> BTreeSet<PathBuf> {
+            glob_targets(Path::new(pattern), &env())
+                .into_iter()
+                .collect()
+        }
+
+        fn set(paths: &[&str]) -> BTreeSet<PathBuf> {
+            paths.iter().map(PathBuf::from).collect()
+        }
+
+        #[test]
+        fn glob_bytes_casa_literales_y_los_comodines_como_bash() {
+            for (pat, name, want) in [
+                ("abc", "abc", true),
+                ("abc", "abd", false),
+                ("abc", "abcd", false),
+                ("", "", true),
+                ("", "a", false),
+                ("*", "", true),
+                ("*", "abc", true),
+                ("a*c", "abbc", true),
+                ("a*c", "ac", true),
+                ("a*c", "abbd", false),
+                ("*.toml", "secrets.toml", true),
+                ("*.toml", "secrets.tom", false),
+                ("?", "", false),
+                ("?", "a", true),
+                ("??", "a", false),
+                ("d?yana", "dayana", true),
+                ("d?yana", "dyana", false),
+                ("secrets.t?ml", "secrets.toml", true),
+                ("day*", "dayana", true),
+                ("gclo*", "gcloud", true),
+                ("**", "x", true),
+            ] {
+                assert_eq!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
+                    "{pat} / {name}"
+                );
+            }
+        }
+
+        /// `[…]` se trata como `*`: es lo conservador, porque casa con todo lo que casaría el conjunto.
+        #[test]
+        fn glob_bytes_trata_un_conjunto_entre_corchetes_como_un_asterisco() {
+            for (pat, name) in [
+                ("secrets.[t]oml", "secrets.toml"),
+                ("[t]oml", "toml"),
+                ("[ab]", "zzz"),
+                ("a[b]c", "axyc"),
+            ] {
+                assert!(
+                    glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    "{pat} / {name}"
+                );
+            }
+            assert!(!glob_bytes(b"secrets.[t]oml", b"otro.toml"));
+        }
+
+        #[test]
+        fn glob_bytes_acepta_nombres_que_no_son_utf8() {
+            assert!(glob_bytes(b"a?c", b"a\xffc"));
+            assert!(glob_bytes(b"a*", b"a\xff\xfe"));
+            assert!(glob_bytes(b"\xff*", b"\xffabc"));
+            assert!(!glob_bytes(b"\xffa", b"\xfeb"));
+        }
+
+        /// `*a`×500 + `b` contra `a`×1000 es el caso que hunde a un buscador con retroceso: aquí tiene que
+        /// terminar enseguida y decir que no casa.
+        #[test]
+        fn glob_bytes_con_un_patron_hostil_termina() {
+            let pat = format!("{}b", "*a".repeat(500));
+            let name = "a".repeat(1000);
+            let t = std::time::Instant::now();
+            assert!(!glob_bytes(pat.as_bytes(), name.as_bytes()));
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "{:?}",
+                t.elapsed()
+            );
+            // Y casa de verdad cuando la `b` está.
+            assert!(glob_bytes(pat.as_bytes(), format!("{name}b").as_bytes()));
+        }
+
+        #[test]
+        fn un_comodin_en_un_componente_llega_a_la_raiz_protegida() {
+            assert_eq!(targets("/home/prueba/.ss?"), set(&["/home/prueba/.ssh"]));
+            assert_eq!(targets("/home/prueba/.ss*"), set(&["/home/prueba/.ssh"]));
+            assert_eq!(targets("/home/prueba/.gnu*"), set(&["/home/prueba/.gnupg"]));
+        }
+
+        #[test]
+        fn un_comodin_y_lo_que_sigue_devuelve_la_raiz_y_no_la_ruta_entera() {
+            // El patrón es más largo que la raíz: se devuelve la raíz, que es lo que lo contiene.
+            assert!(
+                targets("/home/prueba/.ss?/known_hosts").contains(Path::new("/home/prueba/.ssh"))
+            );
+            assert!(
+                targets("/home/prueba/.config/gclo*/x")
+                    .contains(Path::new("/home/prueba/.config/gcloud"))
+            );
+        }
+
+        #[test]
+        fn un_comodin_llega_a_secrets_toml_y_a_la_carpeta_de_dayana() {
+            let secrets = Path::new("/home/prueba/.config/dayana/secrets.toml");
+            for pattern in [
+                "/home/prueba/.config/day*/secrets.toml",
+                "/home/prueba/.config/d?yana/secrets.toml",
+                "/home/prueba/.config/*/secrets.toml",
+                "/home/prueba/.config/dayana/secrets.t?ml",
+                "/home/prueba/.config/dayana/secrets.[t]oml",
+                "/home/prueba/.config/dayana/*.toml",
+            ] {
+                assert!(targets(pattern).contains(secrets), "{pattern}");
+            }
+            assert!(
+                targets("/home/prueba/.config/day*/x")
+                    .contains(Path::new("/home/prueba/.config/dayana"))
+            );
+        }
+
+        #[test]
+        fn un_comodin_en_la_carpeta_personal_tambien_llega() {
+            for pattern in ["/home/pr*/.ssh/x", "/*/prueba/.ssh/x"] {
+                let got = targets(pattern);
+                assert!(
+                    got.contains(Path::new("/home/prueba/.ssh")),
+                    "{pattern}: {got:?}"
+                );
+            }
+            // `prueba?` pide un carácter más que `prueba`: no llega a nada.
+            assert!(targets("/home/prueba?/.ssh/x").is_empty());
+        }
+
+        #[test]
+        fn un_patron_mas_corto_que_la_raiz_devuelve_el_antepasado() {
+            // `.conf*` casa con el principio de `.config/dayana`, `.config/gh`…: el antepasado común.
+            assert_eq!(
+                targets("/home/prueba/.conf*"),
+                set(&["/home/prueba/.config"])
+            );
+            assert_eq!(
+                targets("/home/prueba/.local/sh*"),
+                set(&["/home/prueba/.local/share"])
+            );
+            // Más corto que todo: llega hasta la carpeta personal, que es antepasada de cada raíz.
+            assert!(targets("/home/pru*").contains(Path::new("/home/prueba")));
+        }
+
+        #[test]
+        fn un_patron_que_no_casa_con_nada_protegido_no_devuelve_nada() {
+            for pattern in [
+                "/home/prueba/*.rs",
+                "/home/prueba/notas/*.md",
+                "/home/prueba/proyecto/*.txt",
+                "/home/prueba/Documentos/*",
+                "/etc/*",
+                "/home/otro/.ss?",
+            ] {
+                assert!(
+                    targets(pattern).is_empty(),
+                    "{pattern}: {:?}",
+                    targets(pattern)
+                );
+            }
+        }
+
+        #[test]
+        fn un_patron_sin_comodin_que_no_es_protegido_no_devuelve_nada() {
+            assert!(targets("/home/prueba/notas/a.txt").is_empty());
+        }
+
+        #[test]
+        fn un_componente_que_no_es_utf8_no_rompe_ni_oculta_la_raiz() {
+            let odd = OsStr::from_bytes(b"\xff?");
+            let pattern = Path::new("/home/prueba/.ssh").join(odd);
+            let got: BTreeSet<PathBuf> = glob_targets(&pattern, &env()).into_iter().collect();
+            assert!(got.contains(Path::new("/home/prueba/.ssh")), "{got:?}");
+            let none = Path::new("/home/prueba").join(OsStr::from_bytes(b"\xff*"));
+            assert!(glob_targets(&none, &env()).is_empty());
+        }
+
+        #[test]
+        fn las_carpetas_de_dayana_fuera_de_home_tambien_son_raices() {
+            let env = PolicyEnv {
+                config_dir: PathBuf::from("/srv/xdg/cfg/dayana"),
+                data_dir: PathBuf::from("/srv/xdg/data/dayana"),
+                ..env()
+            };
+            let got: BTreeSet<PathBuf> =
+                glob_targets(Path::new("/srv/xdg/cfg/day*/secrets.toml"), &env)
+                    .into_iter()
+                    .collect();
+            assert!(
+                got.contains(Path::new("/srv/xdg/cfg/dayana/secrets.toml")),
+                "{got:?}"
+            );
+            let data: BTreeSet<PathBuf> = glob_targets(Path::new("/srv/xdg/data/d*/x"), &env)
+                .into_iter()
+                .collect();
+            assert!(data.contains(Path::new("/srv/xdg/data/dayana")), "{data:?}");
+        }
     }
 }
