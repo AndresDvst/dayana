@@ -717,6 +717,11 @@ Se instala con `install.ps1` de W-08c (D-86).
   - la salida de `--detect` es estable (formato clave=valor) y conserva las claves de W-08c.
 - **G1:** G1-L + G1-W + G1-Wine; `shellcheck` si el mantenedor lo instala. **G2:** RR, SFH, PTA, **ShR** (`install.sh`), SEC.
 - **Depende de:** G3-E3. **Hito:** Multi-OS.
+- **Lo que pide el instalador de Linux** (`docs/planes/fase-6.md`, F6-U02c; E4, 2026-12-04):
+  - los nombres exactos de las claves de `--detect` (SO, escritorio y RAM), fijados y documentados. En Linux funciona **sin el demonio en marcha y sin configuración**, porque `install.sh` lo llama recién compilado, antes de escribir `config.toml`;
+  - `--detect` da ya el veredicto `ram_advice` (`Ok` / `Warn4G` / `Confirm2G`), además de `total_mb`, para que `install.sh` no repita los umbrales;
+  - la prueba de «salida estable» incluye Linux con `XDG_CURRENT_DESKTOP=GNOME` y con otro valor.
+
 
 ### W-13b · `install.ps1` completo
 - **Requisitos:** CC-05, RF-06.6 y RF-05 · ADR-66, ADR-67, ADR-68 y ADR-73 · D-84 (M8). **Riesgo:** RF-05.
