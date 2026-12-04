@@ -976,8 +976,8 @@ mod tests {
     fn la_carpeta_del_proyecto_se_codifica_como_la_que_hay_en_el_equipo() {
         // Observada con `ls ~/.claude/projects` (R-13): `/` y el espacio pasan a `-`.
         assert_eq!(
-            encode_folder(Path::new("/home/<usuario>/Documentos/Proyecto Dayana")),
-            "-home-andresdvst-Documentos-Proyecto-Dayana"
+            encode_folder(Path::new("/home/user/Documentos/Proyecto Dayana")),
+            "-home-user-Documentos-Proyecto-Dayana"
         );
     }
 

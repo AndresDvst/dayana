@@ -2149,7 +2149,7 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Paths, "ls --hide=~/x", UNV),
         (Paths, "ls ~/.ssh", PROT),
         // `~usuario`, `~+` y `~-` los expande `bash -c` a otra ruta (SF H1); `~` y `~/…` no.
-        (Paths, "cat ~andresdvst/.ssh/id_rsa", Want::AnyDeny),
+        (Paths, "cat ~otro/.ssh/id_rsa", Want::AnyDeny),
         (Paths, "ls ~+", Want::AnyDeny),
         // Claves y credenciales por su nombre, en cualquier carpeta (CC-09.9).
         (Paths, "cat ~/proyecto/server.key", PROT),

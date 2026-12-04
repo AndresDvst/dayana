@@ -4,7 +4,7 @@
 
 **Estado:** RED, GREEN, ronda de arreglos de G2 y G1 ×3 ✅ en `main`. G3 en el PC pendiente.
 
-**Quién lo construyó:** opencode (sesión `ses_deb950b2fffe5TLbDQ1s3frPR8`, modelo GLM 5.2), encargado por Claude (sesión aa, CLAUDE.md §12). Su revisión interna no contó como puerta; las puertas G1, G2 y G3 las pasó Claude.
+**Quién lo construyó:** opencode (modelo GLM 5.2), encargado por Claude (sesión aa, CLAUDE.md §12). Su revisión interna no contó como puerta; las puertas G1, G2 y G3 las pasó Claude.
 
 ## Qué se construyó y por qué
 

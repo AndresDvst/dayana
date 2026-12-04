@@ -6,7 +6,7 @@
 
 **Estado:** en `main`. G1 ✅ (×3) y G2 completa ✅ tras una ronda de arreglos. G3 en el PC pendiente, junto con PN4a, PN4p y PN4b (ver `ENELPC.md`, sección «PN4c»).
 
-**Quién lo construyó:** opencode (sesión `ses_deb950b2fffe5TLbDQ1s3frPR8`, DeepSeek V4.1 Flash), encargado por Claude (CLAUDE.md §12). Se cortó dos veces: el primer tramo solo dejó `tests/attach.rs`, y el segundo tuvo una llamada a herramienta mal formada que dejó el código sin compilar (7 errores). La terminó `gan-generator`, que también hizo la ronda 1 de arreglos. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
+**Quién lo construyó:** opencode (DeepSeek V4.1 Flash), encargado por Claude (CLAUDE.md §12). Se cortó dos veces: el primer tramo solo dejó `tests/attach.rs`, y el segundo tuvo una llamada a herramienta mal formada que dejó el código sin compilar (7 errores). La terminó `gan-generator`, que también hizo la ronda 1 de arreglos. Su revisión interna no contó como puerta: las puertas G1 y G2 las pasó Claude.
 
 ## Qué se construyó y por qué
 
