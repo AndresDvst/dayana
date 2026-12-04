@@ -9,6 +9,7 @@
 )]
 
 pub mod input_guard;
+pub mod session_lock;
 pub mod window_style;
 
 use std::ffi::{OsStr, OsString, c_void};

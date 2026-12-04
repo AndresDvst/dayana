@@ -45,6 +45,8 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Threading",
     # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
     "Win32_UI_Input_KeyboardAndMouse",
+    # WTSQuerySessionInformationW, WTSRegisterSessionNotification y WTSFreeMemory (bloqueo de sesión, W-09a 2b).
+    "Win32_System_RemoteDesktop",
     # Hooks WH_*_LL, WindowFromPoint, GetAncestor e IsWindow (`input_guard`, M10).
     "Win32_UI_WindowsAndMessaging",
 ] }
