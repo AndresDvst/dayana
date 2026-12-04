@@ -81,6 +81,6 @@ Tipos: `feat`, `fix`, `test`, `docs`, `refactor`, `chore`. `#n` es el issue.
 
 Se permiten si se declaran: con la casilla del PR o con `Co-Authored-By` en el commit. Pasan las mismas puertas que las demás, y quien las envía responde de ellas.
 
-## Licencia
+## Licencia y CLA
 
-Al contribuir, aceptas que tu aporte se distribuya bajo GPL-3.0-or-later (ver [LICENSE](LICENSE) y [NOTICE](NOTICE)).
+Dayana se distribuye bajo GPL-3.0-or-later (ver [LICENSE](LICENSE) y [NOTICE](NOTICE)). Para contribuir hay que firmar el [acuerdo de licencia de colaborador (CLA)](CLA.md): conservas tu copyright y permites que tu aporte se distribuya bajo la GPL y también bajo otras licencias, incluida una comercial. Un bot lo pide en tu primer PR.
