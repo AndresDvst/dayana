@@ -7,7 +7,8 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -20,8 +21,9 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_CLOSE, WM_DESTROY,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOGOFF,
 };
 
 use crate::{last_error, with_api};
@@ -30,6 +32,9 @@ use crate::{last_error, with_api};
 const INFO_LEVEL_1: u32 = 1;
 /// Tope para que el hilo del vigilante diga «registrado» o «error».
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Mensaje propio: «consulta a WTS». Se manda con `PostMessageW` y se atiende en el bucle, nunca
+/// dentro del `wndproc`. Que otro proceso lo mande solo provoca una consulta de la verdad.
+const WM_REQUERY: u32 = WM_APP + 1;
 
 /// Estado del bloqueo de la sesión actual.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,14 +56,24 @@ pub fn lock_from_session_flags(flags: i32) -> SessionLock {
     }
 }
 
-/// `wParam` de `WM_WTSSESSION_CHANGE`: `WTS_SESSION_LOCK` (7) → `Locked`, `WTS_SESSION_UNLOCK` (8)
-/// → `Unlocked`; el resto de códigos (logon, logoff, remoto…) no cambian el bloqueo: `None`.
-#[must_use]
-pub fn lock_from_session_change(code: usize) -> Option<SessionLock> {
+/// Qué hacer ante un aviso `WM_WTSSESSION_CHANGE`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChangeReaction {
+    /// Emitir `Unknown` sin consultar.
+    EmitUnknown,
+    /// Preguntar a WTS el estado real.
+    Requery,
+}
+
+/// Decide por el `wParam` de `WM_WTSSESSION_CHANGE`. Desconectar o cerrar la sesión da `Unknown`
+/// sin consultar (WTS puede seguir diciendo «desbloqueada»); lo demás, también 7 y 8, se
+/// reconsulta: el `wParam` lo puede falsificar otro proceso del mismo usuario.
+pub(crate) fn reaction_to_session_change(code: usize) -> ChangeReaction {
     match u32::try_from(code) {
-        Ok(WTS_SESSION_LOCK) => Some(SessionLock::Locked),
-        Ok(WTS_SESSION_UNLOCK) => Some(SessionLock::Unlocked),
-        _ => None,
+        Ok(WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF) => {
+            ChangeReaction::EmitUnknown
+        }
+        _ => ChangeReaction::Requery,
     }
 }
 
@@ -132,6 +147,22 @@ type Callback = Box<dyn Fn(SessionLock)>;
 thread_local! {
     /// El aviso del vigilante, para el procedimiento de ventana (solo existe en el hilo de la ventana).
     static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
+    /// «Parada pedida por `Drop`», para que el `wndproc` distinga un `WM_CLOSE` propio de uno ajeno.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+fn stop_requested() -> bool {
+    STOP.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    })
+}
+
+/// Pregunta a WTS y emite lo que diga; si la consulta falla, `Unknown` (nunca `Unlocked` inventado).
+fn requery_and_emit() {
+    // El error no se pierde: se traduce en el estado más prudente, que es el que lee la voz.
+    emit(current_session_lock().unwrap_or(SessionLock::Unknown));
 }
 
 fn emit(state: SessionLock) {
@@ -143,17 +174,28 @@ fn emit(state: SessionLock) {
 }
 
 /// Se ejecuta en el hilo de la ventana: `WM_WTSSESSION_CHANGE` llega aquí por `SendMessage`,
-/// no por `GetMessageW`.
+/// no por `GetMessageW`. Aquí no se llama a WTS (riesgo de interbloqueo con el servicio que envía
+/// el aviso): se apunta la consulta con `WM_REQUERY` y la atiende el bucle.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_WTSSESSION_CHANGE => {
-            if let Some(state) = lock_from_session_change(wparam) {
-                emit(state);
+            match reaction_to_session_change(wparam) {
+                ChangeReaction::EmitUnknown => emit(SessionLock::Unknown),
+                ChangeReaction::Requery => {
+                    // SAFETY: `hwnd` es la ventana de este hilo; `PostMessageW` solo encola.
+                    if unsafe { PostMessageW(hwnd, WM_REQUERY, 0, 0) } == 0 {
+                        // Sin poder apuntar la consulta no se sabe nada: falla cerrado.
+                        emit(SessionLock::Unknown);
+                    }
+                }
             }
             0
         }
+        // Solo `Drop` puede cerrar el vigilante; un `WM_CLOSE` ajeno se ignora.
         WM_CLOSE => {
-            destroy(hwnd);
+            if stop_requested() {
+                destroy(hwnd);
+            }
             0
         }
         WM_DESTROY => {
@@ -230,8 +272,13 @@ fn create_registered_window() -> io::Result<HWND> {
 }
 
 /// Cuerpo del hilo: ventana, aviso a `start` y bucle de mensajes hasta `WM_QUIT`.
-fn watcher_thread(callback: Callback, started: &mpsc::Sender<io::Result<isize>>) {
+fn watcher_thread(
+    callback: Callback,
+    stop: Arc<AtomicBool>,
+    started: &mpsc::Sender<io::Result<isize>>,
+) {
     CALLBACK.with(|c| *c.borrow_mut() = Some(callback));
+    STOP.with(|s| *s.borrow_mut() = Some(stop));
     match create_registered_window() {
         Err(e) => {
             // Sin oyente, `start` ya se rindió: no hay a quién avisar.
@@ -241,28 +288,36 @@ fn watcher_thread(callback: Callback, started: &mpsc::Sender<io::Result<isize>>)
             if started.send(Ok(hwnd as isize)).is_err() {
                 // `start` se rindió por el tope: no queda nadie que pare la ventana.
                 destroy(hwnd);
-            } else if message_loop() {
-                emit(SessionLock::Unknown);
-                destroy(hwnd);
+            } else {
+                message_loop();
+                // Si el bucle acabó sin que lo pidiera `Drop` (`WM_QUIT` ajeno o error), el último
+                // estado queda congelado: se avisa `Unknown` y se limpia la ventana.
+                if !stop_requested() {
+                    emit(SessionLock::Unknown);
+                    destroy(hwnd);
+                }
             }
         }
     }
     // Se suelta el aviso dentro del hilo: así, tras el `join`, ya no queda ningún clon suyo.
     CALLBACK.with(|c| c.borrow_mut().take());
+    STOP.with(|s| s.borrow_mut().take());
 }
 
-/// `true` si el bucle murió por un error (`GetMessageW` = -1); `false` si acabó con `WM_QUIT`.
-fn message_loop() -> bool {
+/// Bucle de mensajes hasta `WM_QUIT` o error de `GetMessageW`; atiende `WM_REQUERY` aquí, fuera del
+/// `wndproc` (un `WM_REQUERY` enviado con `SendMessage` no pasa por `GetMessageW`: no consulta).
+fn message_loop() {
     // SAFETY: `MSG` es una estructura de enteros y punteros; ceros es un valor válido.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         // SAFETY: `msg` es escribible; nulo = mensajes de cualquier ventana de este hilo.
         let r = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-        if r == 0 {
-            return false;
+        if r == 0 || r == -1 {
+            return;
         }
-        if r == -1 {
-            return true;
+        if msg.message == WM_REQUERY {
+            requery_and_emit();
+            continue;
         }
         // SAFETY: `msg` lo acaba de rellenar `GetMessageW`.
         unsafe { TranslateMessage(&msg) };
@@ -277,22 +332,28 @@ pub struct SessionLockWatcher {
     /// `HWND` como entero para poder moverlo entre hilos.
     hwnd: isize,
     thread: Option<JoinHandle<()>>,
+    /// Lo pone `Drop` antes de pedir el cierre.
+    stop: Arc<AtomicBool>,
 }
 
 impl SessionLockWatcher {
     /// Arranca el hilo y espera a que la ventana esté registrada. `on_change` corre en el hilo del
-    /// vigilante, solo con `Locked` o `Unlocked`; si el bucle de mensajes muere, avisa `Unknown`.
+    /// vigilante, con lo que diga WTS tras cada aviso; si el bucle de mensajes muere o se desconecta la
+    /// sesión, avisa `Unknown`.
     pub fn start(
         on_change: impl Fn(SessionLock) + Send + 'static,
     ) -> io::Result<SessionLockWatcher> {
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("dayana-session-lock".into())
-            .spawn(move || watcher_thread(Box::new(on_change), &tx))?;
+            .spawn(move || watcher_thread(Box::new(on_change), thread_stop, &tx))?;
         match rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(hwnd)) => Ok(SessionLockWatcher {
                 hwnd,
                 thread: Some(thread),
+                stop,
             }),
             Ok(Err(e)) => {
                 // El hilo ya salió tras avisar del error: el `join` no espera.
@@ -314,6 +375,7 @@ impl Drop for SessionLockWatcher {
         let Some(thread) = self.thread.take() else {
             return;
         };
+        self.stop.store(true, Ordering::Release);
         // `DestroyWindow` solo vale desde el hilo de la ventana: se le pide con `WM_CLOSE`.
         // SAFETY: `PostMessageW` acepta cualquier `HWND`; si ya no existe, devuelve 0.
         if unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) } == 0 {
@@ -334,6 +396,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::RemoteDesktop::WTSINFOEXW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_QUIT};
 
     use super::*;
 
@@ -358,16 +421,39 @@ mod tests {
     }
 
     #[test]
-    fn codigo_de_cambio_de_sesion_a_estado() {
-        assert_eq!(lock_from_session_change(7), Some(SessionLock::Locked));
-        assert_eq!(lock_from_session_change(8), Some(SessionLock::Unlocked));
+    fn desconexion_y_cierre_de_sesion_son_unknown_sin_consultar() {
+        // 2 consola desconectada, 4 remoto desconectado, 6 cierre de sesión: WTS puede seguir
+        // diciendo «desbloqueada» con la sesión desconectada.
+        for code in [2, 4, 6] {
+            assert_eq!(
+                reaction_to_session_change(code),
+                ChangeReaction::EmitUnknown,
+                "{code}"
+            );
+        }
     }
 
     #[test]
-    fn el_resto_de_codigos_de_sesion_no_cambian_el_bloqueo() {
-        // 1 conectar, 2 desconectar, 5 inicio de sesión, 6 cierre, 9 control remoto, y uno inventado.
-        for code in [0, 1, 2, 3, 4, 5, 6, 9, 10, usize::MAX] {
-            assert_eq!(lock_from_session_change(code), None, "{code}");
+    fn el_resto_de_codigos_reconsultan_a_wts() {
+        // 7 y 8 también: el `wParam` no es de fiar, lo que cuenta es lo que diga WTS.
+        for code in [0, 1, 3, 5, 7, 8, 9, 10, 11, 12, u32::MAX as usize] {
+            assert_eq!(
+                reaction_to_session_change(code),
+                ChangeReaction::Requery,
+                "{code}"
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn un_codigo_fuera_de_u32_reconsulta() {
+        for code in [u32::MAX as usize + 1, usize::MAX] {
+            assert_eq!(
+                reaction_to_session_change(code),
+                ChangeReaction::Requery,
+                "{code}"
+            );
         }
     }
 
@@ -428,5 +514,74 @@ mod tests {
         let t = Instant::now();
         drop(w);
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Arranca el vigilante real; el canal recibe lo que emite.
+    fn start_watcher() -> (SessionLockWatcher, mpsc::Receiver<SessionLock>) {
+        let (tx, rx) = mpsc::channel();
+        let w = SessionLockWatcher::start(move |s| {
+            tx.send(s).ok();
+        })
+        .unwrap();
+        (w, rx)
+    }
+
+    /// Manda un mensaje con `SendMessageW`, como haría otro proceso del mismo usuario.
+    fn send(w: &SessionLockWatcher, msg: u32, wparam: usize) {
+        // SAFETY: `hwnd` es la ventana viva del vigilante; `SendMessageW` acepta cualquier mensaje.
+        unsafe { SendMessageW(w.hwnd as HWND, msg, wparam, 0) };
+    }
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_aviso_de_bloqueo_falso_emite_lo_que_dice_wts() {
+        let (w, rx) = start_watcher();
+        let real = current_session_lock().unwrap();
+        send(&w, WM_WTSSESSION_CHANGE, 7);
+        // En una sesión normal es `Unlocked`: el `7` del mensaje no se cree.
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), real);
+        assert_eq!(real, SessionLock::Unlocked);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_aviso_de_desbloqueo_falso_emite_lo_que_dice_wts() {
+        let (w, rx) = start_watcher();
+        let real = current_session_lock().unwrap();
+        send(&w, WM_WTSSESSION_CHANGE, 8);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), real);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_cierre_de_sesion_emite_unknown() {
+        let (w, rx) = start_watcher();
+        send(&w, WM_WTSSESSION_CHANGE, 6);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unknown);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_wm_close_ajeno_no_mata_al_vigilante() {
+        let (w, rx) = start_watcher();
+        // SAFETY: `hwnd` es la ventana viva del vigilante.
+        assert_ne!(unsafe { PostMessageW(w.hwnd as HWND, WM_CLOSE, 0, 0) }, 0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!w.thread.as_ref().unwrap().is_finished(), "sigue vivo");
+        assert!(rx.try_recv().is_err(), "no emite nada por el WM_CLOSE");
+        // Y un aviso posterior se sigue atendiendo.
+        send(&w, WM_WTSSESSION_CHANGE, 8);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unlocked);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_wm_quit_ajeno_emite_unknown() {
+        let (w, rx) = start_watcher();
+        // SAFETY: `hwnd` es la ventana viva del vigilante.
+        assert_ne!(unsafe { PostMessageW(w.hwnd as HWND, WM_QUIT, 0, 0) }, 0);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unknown);
     }
 }
