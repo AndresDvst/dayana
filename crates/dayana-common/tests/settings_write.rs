@@ -1,5 +1,4 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
-#![cfg(unix)] // usan modos y enlaces de Unix; en Windows, `fsutil::windows_tests` y `db/tests_windows`
 
 //! F4-U08a: escritura segura de `config.toml` y `secrets.toml` (ADR-30, CC-03.5, D-19).
 //! Solo API pública; todo en un `TempDir`, ninguna clave real.
@@ -35,6 +34,7 @@
 use std::fmt::{Debug, Display};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -43,17 +43,22 @@ use dayana_common::config::{
     read_small_file, render, save_config,
 };
 use dayana_common::dbus_api::DayanaProxy;
-use dayana_common::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
+#[cfg(unix)]
+use dayana_common::fsutil::copy_atomic;
+use dayana_common::fsutil::{FileAccess, Written, write_atomic};
 use dayana_common::secrets::{
-    ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, remove_google,
-    save_google_since, save_key,
+    ApiKey, GoogleCreds, Secrets, is_valid_key, remove_google, save_google_since, save_key,
 };
+// Solo los usan las pruebas de secretos en claro (`cfg(unix)`: en Windows el archivo va con DPAPI).
+#[cfg(unix)]
+use dayana_common::secrets::{SaveKeyError, SecretsError};
 use tempfile::TempDir;
 
 fn dir() -> TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
 }
@@ -107,6 +112,7 @@ fn voice(stt: &str, whisper: &str, piper: &str) -> VoiceConfig {
 
 // ---------------------------------------------------------------- write_atomic
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_new_file_is_600() {
     let d = dir();
@@ -117,6 +123,7 @@ fn write_atomic_new_file_is_600() {
     assert_eq!(names(d.path()), ["a.toml"], "sin temporal");
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_normal_is_644() {
     let d = dir();
@@ -125,6 +132,7 @@ fn write_atomic_normal_is_644() {
     assert_eq!(mode(&p), 0o644);
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_private_and_normal_fix_the_mode_when_replacing() {
     // El modo del archivo de antes no se hereda: lo manda el acceso pedido, en los dos sentidos.
@@ -139,6 +147,7 @@ fn write_atomic_private_and_normal_fix_the_mode_when_replacing() {
     assert_eq!(fs::read(&p).expect("leer"), b"y");
 }
 
+#[cfg(unix)]
 #[test]
 fn copy_atomic_copies_with_the_requested_access() {
     let d = dir();
@@ -156,6 +165,7 @@ fn copy_atomic_copies_with_the_requested_access() {
     assert_eq!(names(d.path()).len(), 3, "sin temporales");
 }
 
+#[cfg(unix)]
 #[test]
 fn copy_atomic_private_fixes_the_mode_of_an_existing_destination() {
     let d = dir();
@@ -176,10 +186,12 @@ fn write_atomic_replaces_content() {
     fs::write(&p, "viejo").expect("previo");
     write_atomic(&p, b"nuevo", FileAccess::Private, |_| Ok(())).expect("escribe");
     assert_eq!(fs::read(&p).expect("leer"), b"nuevo");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     assert_eq!(names(d.path()), ["a.toml"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_refuses_a_symlink_and_leaves_the_target_intact() {
     let d = dir();
@@ -203,6 +215,7 @@ fn write_atomic_refuses_a_directory() {
     assert_eq!(names(d.path()), ["carpeta"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_in_a_read_only_directory_fails_and_keeps_the_original() {
     let d = dir();
@@ -447,7 +460,9 @@ fn save_config_valid_keeps_a_bak_with_the_previous_bytes() {
 
     let bak = d.path().join("config.toml.bak");
     assert_eq!(fs::read_to_string(&bak).expect("bak"), PREVIO);
+    #[cfg(unix)]
     assert_eq!(mode(&bak), 0o600);
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let back = Config::load(&p).expect("se lee igual");
     assert_eq!(back.providers(), providers.as_slice());
@@ -466,6 +481,7 @@ fn save_config_without_previous_file_makes_no_bak() {
     )
     .expect("guarda");
     assert_eq!(names(d.path()), ["config.toml"]);
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
 }
 
@@ -529,20 +545,25 @@ fn secrets_render_follows_provider_order_and_round_trips() {
         assert!(pos >= last, "fuera de orden: {}", kind.name());
         last = pos;
     }
-    let d = dir();
-    let p = d.path().join("secrets.toml");
-    write_atomic(&p, text.as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
-    let back = Secrets::load(&p).expect("carga");
-    for kind in ProviderKind::ALL {
-        assert_eq!(
-            back.get(kind).map(ApiKey::expose),
-            Some(format!("clave-{}", kind.name()).as_str())
-        );
+    // `secrets.toml` en claro solo se lee en Unix: en Windows va sellado con DPAPI.
+    #[cfg(unix)]
+    {
+        let d = dir();
+        let p = d.path().join("secrets.toml");
+        write_atomic(&p, text.as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
+        let back = Secrets::load(&p).expect("carga");
+        for kind in ProviderKind::ALL {
+            assert_eq!(
+                back.get(kind).map(ApiKey::expose),
+                Some(format!("clave-{}", kind.name()).as_str())
+            );
+        }
     }
 }
 
 // ---------------------------------------------------------------- save_key
 
+#[cfg(unix)]
 fn secrets_file(d: &TempDir, contenido: &str, modo: u32) -> PathBuf {
     let p = d.path().join("secrets.toml");
     fs::write(&p, contenido).expect("previo");
@@ -555,6 +576,7 @@ fn save_key_creates_the_file_in_600_when_missing() {
     let d = dir();
     let p = d.path().join("secrets.toml");
     save_key(&p, ProviderKind::Nvidia, "nv-123").expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -564,6 +586,7 @@ fn save_key_creates_the_file_in_600_when_missing() {
     assert_eq!(names(d.path()), ["secrets.toml"], "sin .bak ni temporal");
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_keeps_other_entries_even_if_not_in_providers() {
     // `groq` la usa el Whisper aunque Groq no esté entre los proveedores.
@@ -586,6 +609,7 @@ fn save_key_keeps_other_entries_even_if_not_in_providers() {
     assert_eq!(mode(&p), 0o600);
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_replaces_only_its_own_entry() {
     let d = dir();
@@ -611,6 +635,7 @@ fn save_key_accepts_underscore() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
     for malo in ["SECRETO 1", "SECRETO\"1", "SECRETOñ1", "", "SECRETO\n1"] {
@@ -635,6 +660,7 @@ fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_refuses_an_insecure_or_invalid_file_and_leaves_it_byte_identical() {
     let valida = "SECRETO_OK-1";
@@ -678,6 +704,7 @@ fn save_key_refuses_an_insecure_or_invalid_file_and_leaves_it_byte_identical() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_refuses_a_directory_and_a_symlink() {
     let d = dir();
@@ -700,6 +727,7 @@ fn save_key_refuses_a_directory_and_a_symlink() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_result_is_always_600() {
     let d = dir();
@@ -732,6 +760,7 @@ fn write_atomic_reports_the_directory_sync_when_it_works() {
     assert!(w.dir_synced, "en un TempDir la carpeta se sincroniza");
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     let tmp_name = format!(".a.toml.{}.tmp", std::process::id());
@@ -760,6 +789,7 @@ fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     assert!(!p.exists());
 }
 
+#[cfg(unix)]
 /// Escribe con los dos accesos y exige el modo exacto, sea cual sea la `umask` del proceso.
 fn assert_exact_modes() {
     let d = dir();
@@ -773,6 +803,7 @@ fn assert_exact_modes() {
     assert_eq!(mode(&normal), 0o644, "la umask no recorta Normal");
 }
 
+#[cfg(unix)]
 /// Con `umask 0277` el `open` deja 0o400 en los dos (quita el bit de escritura del dueño), así
 /// que solo el `fchmod` posterior da 0o600 y 0o644. Con la `umask` de siempre (022), 0o644 saldría
 /// solo y la prueba no vería si falta el `fchmod`. Como no hay `libc` ni `unsafe`, la `umask` se
@@ -807,6 +838,7 @@ fn write_atomic_sets_the_exact_mode_even_past_the_umask() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn write_atomic_says_when_the_temp_file_could_not_be_removed() {
     let d = dir();
@@ -851,6 +883,7 @@ fn a_missing_config_directory_is_a_clear_error_and_is_not_created() {
     assert!(!missing.exists(), "no se crea la carpeta");
 }
 
+#[cfg(unix)]
 #[test]
 fn save_config_through_a_symlink_fails_without_touching_the_victim_or_making_a_bak() {
     let d = dir();
@@ -913,6 +946,7 @@ fn a_broken_previous_config_does_not_overwrite_a_good_bak() {
     assert_eq!(names(d.path()), ["config.toml", "config.toml.ilegible"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn save_key_writes_exactly_the_expected_keys() {
     let d = dir();
@@ -956,6 +990,7 @@ fn wake_threshold_round_trips_through_save_config() {
 
 // ---------------------------------------------------------------- F5-U05a: gcal_*
 
+#[cfg(unix)]
 const GCAL: &str = "gcal_client_id = \"123-abc.apps.googleusercontent.com\"\ngcal_secret = \"GOCSPX-fake_secret\"\ngcal_refresh = \"1//0gFAKE_refresh-token\"\n";
 
 fn creds(id: &str, secret: &str, refresh: &str) -> GoogleCreds {
@@ -970,6 +1005,7 @@ fn expose(c: &GoogleCreds) -> [&str; 3] {
     [c.client_id.expose(), c.secret.expose(), c.refresh.expose()]
 }
 
+#[cfg(unix)]
 #[test]
 fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
     let d = dir();
@@ -1008,6 +1044,7 @@ fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
     assert_eq!(back.render(), s.render());
 }
 
+#[cfg(unix)]
 #[test]
 fn google_is_all_or_nothing_and_provider_keys_survive() {
     let lines: Vec<&str> = GCAL.lines().collect();
@@ -1029,6 +1066,7 @@ fn google_is_all_or_nothing_and_provider_keys_survive() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn an_incomplete_gcal_trio_is_not_lost_when_another_key_is_saved() {
     // Decisión 6 del orquestador: `google()` es `None`, pero las `gcal_*` que hay se conservan.
@@ -1074,6 +1112,7 @@ fn set_google_makes_google_available_and_render_writes_it() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn save_google_keeps_every_other_entry_and_leaves_600() {
     let d = dir();
@@ -1112,10 +1151,12 @@ fn save_google_creates_the_file_in_600_when_missing() {
     let d = dir();
     let p = d.path().join("secrets.toml");
     save_google_since(&p, creds("id-1", "sec_1", "ref-1"), SINCE).expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     assert!(Secrets::load(&p).expect("carga").google().is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_file() {
     let previo = "groq = \"previa-1\"\n";
@@ -1135,6 +1176,7 @@ fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_fil
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     let d = dir();
@@ -1166,6 +1208,7 @@ fn gcal_values_with_underscore_and_slash_survive_save_and_load() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn gcal_errors_and_debug_never_show_a_value() {
     // Un valor mal copiado en una gcal_*: el error dice cuál es, no qué contiene.
@@ -1218,8 +1261,10 @@ fn gcal_errors_and_debug_never_show_a_value() {
 //   Es parcial si falta una parte del cliente o hay `gcal_refresh` sin el cliente entero.
 
 const SINCE: u64 = 1_794_754_800;
+#[cfg(unix)]
 const CLIENT: &str = "gcal_client_id = \"123-abc.apps.googleusercontent.com\"\ngcal_secret = \"GOCSPX-fake_secret\"\n";
 
+#[cfg(unix)]
 #[test]
 fn gcal_since_is_a_valid_name_outside_keys_and_not_partial() {
     let d = dir();
@@ -1241,6 +1286,7 @@ fn gcal_since_is_a_valid_name_outside_keys_and_not_partial() {
     assert!(s.google().is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_gcal_since_that_is_not_a_number_reads_as_none_without_error() {
     let d = dir();
@@ -1251,6 +1297,7 @@ fn a_gcal_since_that_is_not_a_number_reads_as_none_without_error() {
     assert!(!s.has_partial_google());
 }
 
+#[cfg(unix)]
 #[test]
 fn render_writes_gcal_since_last_and_save_key_keeps_it() {
     let d = dir();
@@ -1263,6 +1310,7 @@ fn render_writes_gcal_since_last_and_save_key_keeps_it() {
     assert!(s.google().is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn save_google_since_writes_the_trio_and_the_date_in_600() {
     let d = dir();
@@ -1287,6 +1335,7 @@ fn save_google_since_writes_the_trio_and_the_date_in_600() {
     assert_eq!(fs::read_to_string(&p).expect("leer"), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn remove_google_drops_refresh_and_since_but_keeps_the_client_and_the_rest() {
     let d = dir();
@@ -1328,6 +1377,7 @@ fn remove_google_without_a_secrets_file_creates_nothing() {
     assert!(names(d.path()).is_empty(), "sin temporales");
 }
 
+#[cfg(unix)]
 #[test]
 fn remove_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     let d = dir();
@@ -1339,6 +1389,7 @@ fn remove_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     assert_eq!(mode(&p), 0o644);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_client_alone_is_disconnected_not_partial() {
     let d = dir();
@@ -1357,6 +1408,7 @@ fn the_client_alone_is_disconnected_not_partial() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_missing_part_of_the_client_or_a_refresh_without_it_is_partial() {
     let lines: Vec<&str> = GCAL.lines().collect(); // [id, secret, refresh]
@@ -1416,10 +1468,12 @@ fn saving_over_an_unreadable_config_keeps_every_app_off_and_a_copy_of_the_file()
     );
     let back = Config::parse(&fs::read_to_string(&path).expect("leer")).expect("relee");
     assert_eq!(back.apps_off(), AppsOff::ALL);
+    #[cfg(unix)]
     assert_eq!(mode(&path), 0o600);
     // Lo que había no se pierde: queda en `.ilegible` (600), no en `.bak`.
     let copy = d.path().join("config.toml.ilegible");
     assert_eq!(fs::read_to_string(&copy).expect("copia"), broken);
+    #[cfg(unix)]
     assert_eq!(mode(&copy), 0o600);
     assert!(!d.path().join("config.toml.bak").exists());
     // Sobre uno válido ya no hay rescate.
@@ -1453,6 +1507,7 @@ fn saving_over_a_config_larger_than_64_kib_keeps_every_app_off_and_copies_it_who
     assert_eq!(back.apps_off(), AppsOff::ALL);
     let copy = d.path().join("config.toml.ilegible");
     assert_eq!(fs::read_to_string(&copy).expect("copia"), big);
+    #[cfg(unix)]
     assert_eq!(mode(&copy), 0o600);
     assert!(!d.path().join("config.toml.bak").exists());
 }
@@ -1460,6 +1515,7 @@ fn saving_over_a_config_larger_than_64_kib_keeps_every_app_off_and_copies_it_who
 /// SEC M-1: un FIFO en lugar de `config.toml` no se abre (bloquearía) ni se copia, y
 /// `write_atomic` lo rechaza sin tocarlo.
 #[test]
+#[cfg(unix)]
 // En `dayana-common` no hay `reaper` ni `sweep` que pueda recoger el `mkfifo`.
 #[allow(clippy::disallowed_methods)]
 fn saving_over_a_fifo_fails_without_opening_it_or_making_a_copy() {

@@ -448,27 +448,46 @@ fn check_mode(path: &Path, meta: &Metadata) -> Result<(), SecretsError> {
     Ok(())
 }
 
-// Estas pruebas usan modos de Unix (`chmod`); las del códec, en `codec_tests`, corren en todas partes.
+// Las pruebas de modos (`chmod`) llevan `cfg(unix)`; el resto, y las del códec en `codec_tests`, corren en todas partes.
 // clippy solo reconoce `cfg(test)` a secas para `allow-expect-in-tests`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const VALOR: &str = "sk-SECRETO-12345";
 
+    // En Windows no hay modo (ADR-67): el archivo se queda con la DACL de la carpeta.
+    #[cfg_attr(windows, allow(unused_variables))]
     fn archivo(contenido: &str, modo: u32) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tmp");
         let ruta = dir.path().join("secrets.toml");
         std::fs::write(&ruta, contenido).expect("escribir");
-        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(modo)).expect("chmod");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(modo)).expect("chmod");
+        }
         (dir, ruta)
+    }
+
+    // `Secrets::load` en Windows pasa por DPAPI y estos archivos van en claro: se carga con la identidad.
+    fn cargar(ruta: &Path) -> Result<Secrets, SecretsError> {
+        #[cfg(unix)]
+        return Secrets::load(ruta);
+        #[cfg(windows)]
+        Secrets::load_with(
+            ruta,
+            &Codec {
+                protect: |b| Ok(b.to_vec()),
+                unprotect: |b| Ok(b.to_vec()),
+            },
+        )
     }
 
     fn err(contenido: &str) -> String {
         let (_d, ruta) = archivo(contenido, 0o600);
-        let e = Secrets::load(&ruta).expect_err("debía fallar").to_string();
+        let e = cargar(&ruta).expect_err("debía fallar").to_string();
         assert!(!e.contains(VALOR), "el mensaje filtra el valor: {e}");
         e
     }
@@ -479,7 +498,7 @@ mod tests {
             &format!("groq = \"{VALOR}\"\nai_studio = \"otra\"\n"),
             0o600,
         );
-        let s = Secrets::load(&ruta).expect("carga");
+        let s = cargar(&ruta).expect("carga");
         assert_eq!(s.get(ProviderKind::Groq).map(ApiKey::expose), Some(VALOR));
         assert_eq!(
             s.get(ProviderKind::AiStudio).map(ApiKey::expose),
@@ -490,22 +509,23 @@ mod tests {
     #[test]
     fn proveedor_sin_clave_es_none() {
         let (_d, ruta) = archivo(&format!("groq = \"{VALOR}\"\n"), 0o600);
-        let s = Secrets::load(&ruta).expect("carga");
+        let s = cargar(&ruta).expect("carga");
         assert!(s.get(ProviderKind::Nvidia).is_none());
     }
 
     #[test]
     fn archivo_vacio_carga_sin_claves() {
         let (_d, ruta) = archivo("", 0o600);
-        let s = Secrets::load(&ruta).expect("carga");
+        let s = cargar(&ruta).expect("carga");
         assert!(ProviderKind::ALL.iter().all(|k| s.get(*k).is_none()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn permisos_de_grupo_u_otros_son_error_sin_filtrar_valores() {
         for modo in [0o640, 0o644, 0o604] {
             let (_d, ruta) = archivo(&format!("groq = \"{VALOR}\"\n"), modo);
-            let e = Secrets::load(&ruta).expect_err("inseguro").to_string();
+            let e = cargar(&ruta).expect_err("inseguro").to_string();
             assert!(e.contains("permisos inseguros"), "modo {modo:o}: {e}");
             assert!(!e.contains(VALOR));
         }
@@ -515,7 +535,7 @@ mod tests {
     fn archivo_inexistente_es_error_con_la_ruta() {
         let dir = tempfile::tempdir().expect("tmp");
         let ruta = dir.path().join("no-hay.toml");
-        let e = Secrets::load(&ruta).expect_err("falta").to_string();
+        let e = cargar(&ruta).expect_err("falta").to_string();
         assert!(e.contains("no-hay.toml"));
     }
 
@@ -562,11 +582,12 @@ mod tests {
         err(&format!("[[[ {VALOR}\n"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cada_bit_de_grupo_u_otros_es_inseguro_y_devuelve_el_modo() {
         for modo in [0o010, 0o020, 0o040, 0o001, 0o002, 0o004, 0o660, 0o777] {
             let (_d, ruta) = archivo(&format!("groq = \"{VALOR}\"\n"), modo);
-            let r = Secrets::load(&ruta);
+            let r = cargar(&ruta);
             assert!(
                 matches!(&r, Err(SecretsError::InsecurePermissions { mode, .. }) if *mode == modo),
                 "modo {modo:o}: {r:?}"
@@ -575,20 +596,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn modos_solo_del_dueno_cargan() {
         for modo in [0o600, 0o400, 0o700] {
             let (_d, ruta) = archivo(&format!("groq = \"{VALOR}\"\n"), modo);
-            let s = Secrets::load(&ruta).expect("carga");
+            let s = cargar(&ruta).expect("carga");
             assert_eq!(s.get(ProviderKind::Groq).map(ApiKey::expose), Some(VALOR));
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_modo_se_mira_antes_de_interpretar_el_contenido() {
         let (_d, ruta) = archivo("esto [[ no es toml", 0o644);
         assert!(matches!(
-            Secrets::load(&ruta),
+            cargar(&ruta),
             Err(SecretsError::InsecurePermissions { .. })
         ));
     }
@@ -610,7 +633,7 @@ mod tests {
     #[test]
     fn invalid_indica_la_linea_sin_citar_el_texto() {
         let (_d, ruta) = archivo(&format!("groq = \"bueno-1\"\nai_studio = {VALOR}\n"), 0o600);
-        let r = Secrets::load(&ruta);
+        let r = cargar(&ruta);
         assert!(
             matches!(&r, Err(SecretsError::Invalid { line: Some(2), .. })),
             "{r:?}"
@@ -632,7 +655,7 @@ mod tests {
             "sk-SECRETO\\u0007",
         ] {
             let (_d, ruta) = archivo(&format!("groq = \"{valor}\"\n"), 0o600);
-            let r = Secrets::load(&ruta);
+            let r = cargar(&ruta);
             assert!(
                 matches!(
                     &r,
@@ -653,7 +676,7 @@ mod tests {
     fn una_carpeta_no_es_un_archivo_valido() {
         let dir = tempfile::tempdir().expect("tmp");
         assert!(matches!(
-            Secrets::load(dir.path()),
+            cargar(dir.path()),
             Err(SecretsError::NotAFile { .. })
         ));
     }
@@ -663,7 +686,7 @@ mod tests {
         let grande = format!("# {}\n", "x".repeat(64 * 1024));
         let (_d, ruta) = archivo(&grande, 0o600);
         assert!(matches!(
-            Secrets::load(&ruta),
+            cargar(&ruta),
             Err(SecretsError::Invalid { line: None, .. })
         ));
     }
@@ -710,7 +733,7 @@ mod tests {
             "sk-a€b",
         ] {
             let (_d, ruta) = archivo(&format!("groq = \"{valor}\"\n"), 0o600);
-            let r = Secrets::load(&ruta);
+            let r = cargar(&ruta);
             assert!(
                 matches!(
                     &r,
@@ -741,7 +764,7 @@ mod tests {
             .map(|(n, v)| format!("{n} = \"{v}\"\n"))
             .collect();
         let (_d, ruta) = archivo(&texto, 0o600);
-        let s = Secrets::load(&ruta).expect("carga");
+        let s = cargar(&ruta).expect("carga");
         for (nombre, valor) in claves {
             let kind = ProviderKind::ALL
                 .into_iter()
@@ -754,7 +777,7 @@ mod tests {
     #[test]
     fn debug_de_secrets_no_muestra_las_claves() {
         let (_d, ruta) = archivo(&format!("groq = \"{VALOR}\"\n"), 0o600);
-        let s = Secrets::load(&ruta).expect("carga");
+        let s = cargar(&ruta).expect("carga");
         let d = format!("{s:?}");
         assert!(!d.contains(VALOR), "{d}");
         assert!(d.contains("***"), "{d}");

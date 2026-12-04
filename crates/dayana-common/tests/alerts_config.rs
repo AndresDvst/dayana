@@ -1,5 +1,4 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
-#![cfg(unix)] // usan modos y enlaces de Unix; en Windows, `fsutil::windows_tests` y `db/tests_windows`
 
 //! F5-U04 (D-9, D-25, D-27): la sección `[alerts] watch_repos` de `config.toml`.
 //!
@@ -461,7 +460,6 @@ fn save_with_none_behaves_like_save_config() {
 
 #[test]
 fn save_config_over_an_unreadable_file_keeps_a_copy_in_ilegible() {
-    use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().expect("tempdir");
     let path = d.path().join("config.toml");
     let broken = "[alerts]\nwatch_repos = ['github:a/b']\nroto = [[[\n";
@@ -469,8 +467,12 @@ fn save_config_over_an_unreadable_file_keeps_a_copy_in_ilegible() {
     save_config(&path, &[prov()], &VoiceConfig::default()).expect("guarda");
     let copy = d.path().join("config.toml.ilegible");
     assert_eq!(std::fs::read_to_string(&copy).expect("copia"), broken);
-    let mode = std::fs::metadata(&copy).expect("meta").permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&copy).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     // ADR-30 sigue igual: un archivo roto no va a `.bak`.
     assert!(!d.path().join("config.toml.bak").exists());
     // Ya legible: el siguiente guardado va a `.bak` y no toca la copia.

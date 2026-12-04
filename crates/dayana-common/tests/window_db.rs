@@ -1,9 +1,9 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
-#![cfg(unix)] // usan modos y enlaces de Unix; la `Db` de Windows se prueba en `db/tests_windows.rs`
 
 //! F4-U05a: lectura de la BD por la ventana (`Db::open_existing`, `latest_session`,
 //! `conversation_turns`). Solo API pública; BD temporal, sin tocar la real.
 
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -43,6 +43,8 @@ fn reader(dir: &TempDir) -> Db {
     Db::open_existing(&db_path(dir)).expect("open_existing")
 }
 
+// Los modos solo existen en Unix; en Windows la BD no se comprueba por modo.
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
 }
@@ -74,6 +76,7 @@ fn a_relative_path_is_rejected() {
     assert!(matches!(e, DbError::RelativePath { .. }), "{e:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn mode_644_is_insecure() {
     let dir = dir();
@@ -83,6 +86,7 @@ fn mode_644_is_insecure() {
     assert!(matches!(e, DbError::InsecureFile { .. }), "{e:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlink_is_insecure() {
     let dir = dir();
@@ -107,6 +111,7 @@ fn an_empty_hand_made_file_is_version_0_and_stays_untouched() {
     let dir = dir();
     let path = db_path(&dir);
     std::fs::write(&path, b"").expect("crear vacío");
+    #[cfg(unix)]
     set_mode(&path, 0o600);
     let e = err_of(Db::open_existing(&path));
     assert!(matches!(e, DbError::UnknownVersion(0)), "{e:?}");
@@ -131,6 +136,7 @@ fn user_version_2_is_unknown() {
     conn.pragma_update(None, "user_version", 2)
         .expect("versión");
     drop(conn);
+    #[cfg(unix)]
     set_mode(&path, 0o600);
     let e = err_of(Db::open_existing(&path));
     assert!(matches!(e, DbError::UnknownVersion(2)), "{e:?}");

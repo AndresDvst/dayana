@@ -1,5 +1,6 @@
 //! Pruebas de `db` (en su propio archivo, `db/tests.rs`).
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -21,14 +22,18 @@ fn open_tmp() -> (TempDir, Db) {
 fn raw(dir: &TempDir) -> (PathBuf, Connection) {
     let path = dir.path().join("dayana.db");
     let conn = Connection::open(&path).unwrap();
+    #[cfg(unix)]
     set_mode(&path, 0o600);
     (path, conn)
 }
 
+// Los modos solo existen en Unix; en Windows, la DACL se prueba en `tests_windows`.
+#[cfg(unix)]
 fn set_mode(p: &Path, mode: u32) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[cfg(unix)]
 fn mode_of(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
@@ -161,6 +166,7 @@ fn garbage_file_is_rejected_and_left_unchanged() {
     let path = dir.path().join("dayana.db");
     let garbage = vec![b'x'; 4096];
     std::fs::write(&path, &garbage).unwrap();
+    #[cfg(unix)]
     set_mode(&path, 0o600);
     assert!(matches!(Db::open(&path), Err(DbError::Sqlite(_))));
     assert_eq!(std::fs::read(&path).unwrap(), garbage);
@@ -220,6 +226,7 @@ fn defensive_mode_blocks_schema_tampering() {
 
 // --- Archivo: permisos, tipo y nombres raros ---
 
+#[cfg(unix)]
 #[test]
 fn new_db_and_its_wal_files_are_private() {
     let (d, db) = open_tmp();
@@ -231,6 +238,7 @@ fn new_db_and_its_wal_files_are_private() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn existing_file_must_be_private_regular_file() {
     let dir = TempDir::new().unwrap();
@@ -289,10 +297,15 @@ fn relative_path_is_rejected_before_touching_disk() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "`:` y `?` no valen en un nombre de archivo de Windows y la ruta se rechaza a propósito; en Windows lo cubre a_relative_path_is_still_rejected"
+)]
 fn absolute_path_with_uri_like_name_is_a_real_file() {
     let dir = TempDir::new().unwrap();
     let real = dir.path().join("file:dayana.db?mode=memory");
     let sid = session(&Db::open(&real).unwrap());
+    #[cfg(unix)]
     assert_eq!(mode_of(&real), 0o600);
     let c = Connection::open(&real).unwrap();
     let n: i64 = c
@@ -1387,6 +1400,10 @@ const TZ_CHILD: &str = "DAYANA_TEST_TZ_CHILD";
 // G2 de F2, PT M-2: la zona del equipo de pruebas (UTC en la VPS) no prueba la conversión. Se
 // vuelve a lanzar este binario con `TZ` y solo esta prueba, que hace la comprobación en `in_zone`.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "el `TZ` con nombres IANA es de glibc; la hora local de Windows va aparte (no es de Wine)"
+)]
 fn reminders_follow_the_time_zone_of_the_process() {
     if std::env::var_os(TZ_CHILD).is_some() {
         return in_zone();

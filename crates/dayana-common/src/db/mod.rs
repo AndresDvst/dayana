@@ -306,9 +306,9 @@ fn user_version(conn: &Connection) -> Result<i64, DbError> {
     }
 }
 
-// `tests` usa modos de Unix (`chmod`); en Windows, `tests_windows`.
+// `tests` corre en todas partes (lo de modos y enlaces va con `cfg(unix)` dentro); `tests_windows`, solo en Windows.
 // clippy solo reconoce `cfg(test)` a secas para `allow-*-in-tests`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
 #[cfg(all(test, windows))]
