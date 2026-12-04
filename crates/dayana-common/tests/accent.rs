@@ -13,7 +13,6 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use dayana_common::accent::{Accent, Rgb, accent_for, contrast};
-use std::path::PathBuf;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
     Rgb { r, g, b }
@@ -124,9 +123,9 @@ fn accent_for_moves_toward_white_on_a_dark_background_and_toward_black_on_a_ligh
 /// Las líneas de datos de `accent_cases.tsv`. Un comentario empieza por «# » (con espacio): un dato
 /// empieza por «#» y el color, así que no vale el filtro `starts_with('#')` de las otras tablas.
 fn rows() -> Vec<Vec<String>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extension/dayana@andresdvst.github.io/tests/accent_cases.tsv");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    // La tabla va dentro del binario: la prueba no depende de la ruta del repositorio (#71).
+    let text =
+        include_str!("../../../extension/dayana@andresdvst.github.io/tests/accent_cases.tsv");
     text.lines()
         .filter(|l| !l.is_empty() && !l.starts_with("# "))
         .map(|l| l.split('\t').map(str::to_owned).collect())
