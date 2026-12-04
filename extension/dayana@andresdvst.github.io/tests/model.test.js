@@ -291,6 +291,13 @@ assertEq(transcriptText('😀'.repeat(500)), '😀'.repeat(500), '500 emoji: int
 assertEq(transcriptText('\u200B'.repeat(1000) + 'texto'), '…', '1000 invisibles y texto detrás: termina en …');
 assertEq(transcriptText('a' + '\u200B'.repeat(1000) + 'texto'), 'a…', 'invisibles en medio y texto detrás: con …');
 assertEq(transcriptText('\u200B'.repeat(999) + 'a'), 'a', 'justo en el tope previo y cabe entero: sin …');
+// #65 G: los bordes del tope previo (2 * 500): 1000 invisibles exactos caben (vacío); con uno más queda texto detrás.
+assertEq(transcriptText('\u200B'.repeat(1000)), '', '1000 invisibles exactos: vacío, sin …');
+assertEq(transcriptText('\u200B'.repeat(1000) + 'a'), '…', '1000 invisibles y una «a» detrás: …');
+// #65 A: el tope previo no deja un sustituto alto suelto antes de la elipsis.
+const loneHigh = transcriptText('\u200B'.repeat(995) + 'aaaa' + '😀' + 'b'.repeat(100));
+assertEq(loneHigh, 'aaaa…', 'transcriptText: el corte en mitad de un emoji no deja un sustituto suelto');
+assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(loneHigh), 'sin suelto');
 
 // 17. providersMalformed: aviso de la isla.
 for (const [name, rows, exp] of [
@@ -438,6 +445,26 @@ const longL = tryView(ap({3: 'L'.repeat(500)}), T0, T0, 'línea larga');
 assertEq(longL?.detailText, 'L'.repeat(500), 'línea larga: 500 caracteres sin elipsis (cabe en 16 KiB)');
 const hugeD = tryView(ap({3: 'z'.repeat(5_000_000)}), T0, T0, 'detalle de MB');
 assertEq([...hugeD?.detailText].length, DETAIL_MAX, 'detalle de MB: recortado a DETAIL_MAX con elipsis');
+// #65 F: la elipsis sale siempre que el original no cabe entero, aunque lo que queda sin invisibles sí quepa.
+const invTooLong = tryView(ap({3: 'a' + '\u200B'.repeat(DETAIL_MAX)}), T0, T0, 'invisibles largos');
+assertEq(invTooLong?.detailText, 'a…', 'detalle de más de 16 KiB que sin invisibles cabe: con …');
+assertEq(invTooLong?.tooLong, true, 'detalle de más de 16 KiB que sin invisibles cabe: tooLong');
+// #65 G: solo invisibles no es nada que revisar, ni en el detalle ni en el título.
+const onlyInv = tryView(ap({2: '\u200B\u2060', 3: '\u200B\u202E\u2060'}), T0, T0, 'solo invisibles');
+assertEq(onlyInv?.detailText, '', 'detalle de solo invisibles: vacío');
+assertEq(onlyInv?.approvable, false, 'detalle de solo invisibles: no se aprueba');
+assertEq(onlyInv?.notice, 'Sin detalle que revisar: ábrela en la ventana', 'detalle de solo invisibles: aviso fijo');
+assertEq(onlyInv?.title, '', 'título de solo invisibles: vacío');
+// #65 G: un aviso del demonio con un invisible dentro del prefijo se sigue reconociendo (Rust: strip_unsafe antes).
+const N10 = UNTYPED_RECIPIENT_NOTICE;
+const noticeInv = `${N10.slice(0, 10)}\u200B${N10.slice(10)} x@y.z\nresto`;
+assertEq(tryView(ap({3: noticeInv}), T0, T0, 'aviso')?.notices.length, 1, 'aviso con invisible: se reconoce');
+// #65 E: diferencias conocidas con Rust, anteriores a #65 y que no se cambian. Rust (`diff_lines`, `.lines()`) conserva
+// `\t` y no parte por U+2028; la isla pasa `\t` a espacio y parte por U+2028.
+assertEq(tryView(ap({3: 'a\tb'}), T0, T0, 'tab')?.detailText, 'a b',
+    'detalle: \t a espacio (difiere de Rust, conocido)');
+assertEq(tryView(ap({3: 'a\u2028b'}), T0, T0, 'U+2028')?.detailText, 'a\nb',
+    'detalle: U+2028 es línea nueva (difiere de Rust, conocido)');
 
 // 23. Fracción: [0,1], recortada.
 const SEC = T0 / 1000 + 60;

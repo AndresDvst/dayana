@@ -6,8 +6,9 @@
 # space: lo inseguro que es espacio en blanco (White_Space de Unicode) pasa a un espacio, para no pegar palabras.
 # drop: el resto se quita («a<U+00AD>b» es «ab»). Rust conserva \n y \t a propósito; la isla, de una línea, los
 # pasa a espacio.
-# Esto vale para strip_unsafe y su par de la isla (transcriptText). Los demás campos (proveedores, avisos, aprobación)
-# tienen sus tablas o sus pruebas: allí todo lo inseguro pasa a espacio.
+# Vale para strip_unsafe y para la isla donde Rust lo usa: transcriptText y el título y el detalle de la aprobación.
+# Proveedores y avisos tienen sus tablas, y allí todo lo inseguro pasa a espacio; el comando de sudo y el error de
+# Meet (sin equivalente en Rust) también.
 U+0000-U+0008	drop
 U+0009-U+000D	space
 U+000E-U+001F	drop

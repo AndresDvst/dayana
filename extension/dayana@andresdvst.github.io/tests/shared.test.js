@@ -39,7 +39,10 @@ const checkKind = (c, kind, what) => {
 const cp = t => parseInt(t.slice(2), 16);
 const ranges = [];
 for (const [what, kind] of cases('unsafe_char_cases.tsv')) {
+    // Como shared_cases.rs: una errata en la clase o un rango «safe» no pasan por drop.
+    check(['safe', 'space', 'drop'].includes(kind), true, `${what}: clase desconocida «${kind}»`);
     if (what.includes('-')) {
+        check(kind === 'safe', false, `${what}: un rango solo puede ser space o drop`);
         const [a, b] = what.split('-');
         ranges.push([cp(a), cp(b)]);
         for (let c = cp(a); c <= cp(b); c++)

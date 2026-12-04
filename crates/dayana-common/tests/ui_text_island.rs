@@ -307,13 +307,19 @@ fn strip_unsafe_matches_the_island_unsafe_chars() {
         for ch in (a..=b).filter_map(char::from_u32) {
             visited += 1;
             let text = format!("a{ch}b");
-            let expected = match c[1].as_str() {
+            // La clase se valida antes de la excepción de \n y \t: una errata no puede pasar por ahí.
+            let class = c[1].as_str();
+            assert!(
+                matches!(class, "safe" | "space" | "drop"),
+                "clase desconocida «{class}» en la fila {}",
+                c[0]
+            );
+            let expected = match class {
                 "safe" => text.clone(),
                 // Rust los conserva a propósito: la isla, de una sola línea, los pasa a espacio.
                 _ if matches!(ch, '\n' | '\t') => text.clone(),
                 "space" => "a b".to_owned(),
-                "drop" => "ab".to_owned(),
-                other => panic!("{other}"),
+                _ => "ab".to_owned(),
             };
             assert_eq!(
                 strip_unsafe(&text),
