@@ -19,7 +19,7 @@
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ E1 |
 | #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | ⬜ E1 |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | ⬜ E3 |
+| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 E3 (parte de dayana-voice; entrega tras W-04c) |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ E3 |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
 | #44 W-10b | Música, volumen, energía y apagado | media | — | ⬜ E4 |
@@ -32,9 +32,7 @@
 | #51 W-13a | Detección común y tope de RAM | media | — | ⬜ E4 |
 | #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 |
 | #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | 🔄 E4 |
-| #6 PN-6 | La carita de Dayana como icono de la app | baja | — | 🔄 E3 |
-| #7 PN-7 | Icono del tipo de archivo en la burbuja del adjunto | baja | — | 🔄 E3 |
-| #65 | La ventana y la isla sanean distinto los caracteres invisibles | baja | — | ⬜ |
+| #65 | La ventana y la isla sanean distinto los caracteres invisibles | baja | — | 🔄 E3 (decidido: manda Rust) |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
