@@ -148,7 +148,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:** las existentes, más el banco.
 - **Aceptación:**
   - G1-M;
-  - el mismo número de pruebas, incluidas las 227 del banco (cifra de `main` el 2026-12-04);
+  - el mismo número de pruebas, incluidas las del banco (227 hasta W-06b; 225 desde W-06b, que llevó `sha256` a `dayana-common`);
   - `gjs` en verde.
 - **G1:** G1-L + banco + gjs + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-01a. **G3:** —. **Va sola.**
 - **Ajuste (E1, 2026-12-04):** `dayana-stt` no se toca: todo es de Linux, y su lado de Windows lo hace W-09b. En `dayana-ui` se pone el `cfg` sin mover archivos, porque la isla lee sus rutas.
@@ -177,7 +177,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Requisitos:** ADR-62 · CC-01. **Riesgo:** bajo.
 - **Entra:** se quita `AsFd` del límite del trait `Source`. La implementación de Linux lo sigue exigiendo por dentro.
 - **Pruebas:** un doble de `Source` sin descriptor de archivo que pasa por el bucle del detector.
-- **Aceptación:** banco con 227 pruebas o más (cifra de `main` el 2026-12-04); RSS en reposo sin cambios.
+- **Aceptación:** banco con todas sus pruebas (225 desde W-06b); RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
 - **También el `poll` de `meet/capture.rs`** (líneas 270-278 en `main` el 2026-12-04): espera sobre el fd de un `Source`, como `voice/capture/thread.rs`. Sale con el mismo cambio (E3, 2026-12-04).
 
@@ -455,6 +455,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **De la prueba real de W-07s (PC, 2026-12-04; detalle en el #30):**
   - **Primer paso de W-07b:** `winget list` falla **solo con la barrera**, con 0x80090305 (`SEC_E_SECPKG_NOT_FOUND`) al actualizar las fuentes; sin la barrera da 0. Se hace una variante de la sonda que acepte SID extra **solo para la prueba**, y la orquestadora la lanza en el PC (`/IT`) con INTERACTIVE (S-1-5-4), LOCAL (S-1-2-0) y lo que haga falta, hasta dar con el conjunto mínimo. **Nunca se quita la restricción** ni se añaden SID con privilegios (Administradores, SYSTEM). Si no hay conjunto que funcione, `winget` queda como «no se puede ejecutar con la barrera» y se avisa al usuario.
   - **`git` y los repositorios de `Administradores`** (creados desde una consola elevada): con el token restringido git da *dubious ownership*. Se documenta y el mensaje de error lo explica; no se añade el grupo de Administradores.
+- **Decisión del mantenedor (2026-12-04):** W-07a se fusiona con sus 2 ALTO pendientes, que se arreglan **aquí**: `-x:valor` se trata como `/x:valor` en `findstr`/`where`, y un comodín intermedio frente a las raíces de «nunca» da `Deny`. Además, `winget list`/`search` que fallen por no poder actualizar las fuentes lo dicen así, porque `install` va por UAC en W-08a.
 
 ### W-08a · `--shell-op` (papelera y `open`) y `sudo` con UAC
 - **Requisitos:** RF-05.5, RF-05 (borrar y abrir) y RF-08.3 · ADR-66 y ADR-70 · R-133 · D-93. **Riesgo:** RF-05.
@@ -487,6 +488,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** todas las pruebas con dobles; G1-W en verde.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
 - **Depende de:** W-06b, W-07a y W-07b. **G3:** S9 a S12 en G3-E1.
+- **`winget install`/`upgrade`/`uninstall` por UAC (decisión del mantenedor, 2026-12-04; ADR-66):** con la ventana `--sudo` y sin capturar la salida. El exe es el `winget.exe` real de `%ProgramFiles%\WindowsApps\Microsoft.DesktopAppInstaller_…`, no el alias del usuario. Hay pruebas de que el alias se rechaza y de que nada de esto se ejecuta sin aprobación. La prueba real va en el PC (G3-E1).
 
 ### W-08b · Bandeja, *toast* e icono .ico (PN-6 en Windows)
 - **Requisitos:** RF-08 (avisos) y PN-6 · ADR-64, ADR-70 y ADR-74. **Riesgo:** bajo.

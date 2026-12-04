@@ -8,6 +8,9 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+pub mod input_guard;
+pub mod window_style;
+
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
@@ -38,11 +41,11 @@ use windows_sys::Win32::Security::{
     TOKEN_USER, TokenLogonSid, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, GetFileType, GetFinalPathNameByHandleW,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
-    VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN,
+    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -258,14 +261,21 @@ pub fn dpapi_unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
 /// Al abrir por nombre queda además un TOCTOU menor entre la comprobación y el uso, que el llamante
 /// asume.
 pub fn final_path(path: &Path) -> io::Result<PathBuf> {
+    let file = open_disk(path, FILE_READ_ATTRIBUTES)?;
+    final_of(&file)
+}
+
+/// Valida la entrada y abre `path` una vez, con `access`, compartiéndolo todo. Exige que sea un archivo
+/// o una carpeta de disco.
+fn open_disk(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     check_input_path(path)?;
     let wide = to_wide(path.as_os_str())?;
     // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni plantilla.
-    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas; el acceso es solo de atributos.
+    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -289,6 +299,11 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
             "la ruta no es un archivo ni una carpeta de disco",
         ));
     }
+    Ok(file)
+}
+
+/// La ruta final de un *handle* ya abierto, sin el prefijo `\\?\` cuando es seguro quitarlo.
+fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
 
     // Primera pasada: búfer nulo de tamaño 0, devuelve el tamaño necesario con el NUL.
@@ -314,6 +329,36 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
     }
     buf.truncate(len as usize);
     Ok(stable_form(&buf))
+}
+
+/// Abre `path` UNA vez y devuelve el *handle* abierto para leer, la ruta final y el número de enlaces
+/// (ADR-68 M2, W-07a): `check_input_path`, `CreateFileW` con `GENERIC_READ`, `FILE_FLAG_BACKUP_SEMANTICS` y
+/// todo compartido, `GetFinalPathNameByHandleW` SOBRE ESE *handle* (con `stable_form`) y
+/// `nNumberOfLinks` de `GetFileInformationByHandle`. Quien llama lee con el `File` devuelto y no vuelve a
+/// abrir por la ruta (TOCTOU). Un archivo normal da 1; una carpeta, 1. Falla cerrado: `InvalidInput` con
+/// `\\?\`, `\\.\`, `\??\`, rutas no absolutas, flujos, punto o espacio final, nombres reservados y
+/// cualquier ruta UNC (`\\` o `//`): abrirla conecta por SMB y filtra el hash NTLM, así que no se abre
+/// nunca desde aquí.
+///
+/// El *handle* es de SOLO LECTURA (`GENERIC_READ`). Escribir con el mismo *handle* necesitará una
+/// variante con acceso de escritura, que llegará en W-07b.
+pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
+    // `\/srv\x` y `/\srv\x` también son UNC: Win32 trata las dos barras igual.
+    let text = path.to_string_lossy().replace('/', r"\");
+    if text.starts_with(r"\\") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ruta rechazada: una UNC no se abre (conecta por SMB y filtra NTLM)",
+        ));
+    }
+    let file = open_disk(path, GENERIC_READ)?;
+    let resolved = final_of(&file)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` es un handle abierto y `info` es una estructura propia, escribible y viva durante la llamada.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((File::from(file), resolved, info.nNumberOfLinks))
 }
 
 /// Quita el prefijo `\\?\` según las reglas de `final_path`.
@@ -355,8 +400,9 @@ fn is_reserved_name(component: &str) -> bool {
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"));
     // `¹ ² ³` también cuentan como dígito en COM/LPT (Windows 10).
+    // `COM0` y `LPT0` también están reservados.
     numbered.is_some_and(|n| {
-        n.chars().count() == 1 && matches!(n.chars().next(), Some('1'..='9' | '¹' | '²' | '³'))
+        n.chars().count() == 1 && matches!(n.chars().next(), Some('0'..='9' | '¹' | '²' | '³'))
     })
 }
 
@@ -1452,6 +1498,14 @@ mod tests {
     }
 
     #[test]
+    fn com0_and_lpt0_are_reserved() {
+        for n in ["COM0", "lpt0", "com0.txt"] {
+            assert!(is_reserved_name(n), "{n}");
+        }
+        assert!(!is_reserved_name("COM10"));
+    }
+
+    #[test]
     fn check_input_path_accepts_plain_dotdot_and_unc() {
         for p in [
             r"C:\a\b.txt",
@@ -1485,6 +1539,111 @@ mod tests {
         let direct = final_path(&target.join("f.txt")).expect("final_path");
         assert_eq!(via_link, direct);
         assert!(!via_link.to_string_lossy().contains("enlace"));
+    }
+
+    // --- open_final ---
+
+    #[test]
+    fn open_final_plain_file_gives_handle_final_path_and_one_link() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hola").expect("write");
+        let (mut handle, resolved, links) = open_final(&file).expect("open_final");
+        assert_eq!(links, 1);
+        assert!(resolved.ends_with("a.txt"));
+        assert!(resolved.is_absolute());
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "{resolved:?}"
+        );
+        assert_eq!(resolved, final_path(&file).expect("final_path"));
+        let mut text = String::new();
+        handle
+            .read_to_string(&mut text)
+            .expect("leer con el handle");
+        assert_eq!(text, "hola");
+    }
+
+    #[test]
+    fn open_final_counts_hard_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"x").expect("write");
+        std::fs::hard_link(&a, &b).expect("hard_link");
+        assert_eq!(open_final(&a).expect("a").2, 2);
+        let (_, resolved, links) = open_final(&b).expect("b");
+        assert_eq!(links, 2);
+        assert!(
+            resolved.ends_with("b.txt"),
+            "la ruta final es la del nombre abierto"
+        );
+    }
+
+    #[test]
+    fn open_final_opens_directories_and_shares_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, resolved, links) = open_final(dir.path()).expect("carpeta");
+        assert_eq!(resolved, final_path(dir.path()).expect("final_path"));
+        assert_eq!(links, 1);
+        // Con un escritor abierto y abierto otra vez: se comparte todo.
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("escritor");
+        open_final(&file).expect("primera");
+        open_final(&file).expect("segunda");
+    }
+
+    #[test]
+    fn open_final_missing_or_tricky_input_is_err() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(open_final(&dir.path().join("no-existe")).is_err());
+        let t = dir.path().display().to_string();
+        for p in [
+            r"\\?\C:\x".to_string(),
+            r"\\.\pipe\x".to_string(),
+            r"\??\C:\x".to_string(),
+            "C:foo".to_string(),
+            format!(r"{t}\a.txt:s"),
+            format!(r"{t}\a."),
+            format!(r"{t}\con.txt"),
+            format!(r"{t}\com0"),
+            format!(r"{t}\LPT0.txt"),
+            r"\\srv\share\x".to_string(),
+            "//srv/share/x".to_string(),
+            r"\\localhost\c$\x".to_string(),
+            r"\/srv\x".to_string(),
+            r"/\srv\x".to_string(),
+        ] {
+            let err = open_final(Path::new(&p)).expect_err(&p);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{p}");
+        }
+    }
+
+    #[test]
+    fn open_final_handle_keeps_reading_the_original_after_a_rename() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"original").expect("write");
+        let (mut handle, opened, links) = open_final(&file).expect("open_final");
+        // Se comparte DELETE: renombrar con el handle abierto es posible, y el handle sigue en el archivo.
+        std::fs::rename(&file, dir.path().join("b.txt")).expect("rename");
+        // La ruta que devolvió `open_final` es una foto del momento de abrir: lleva el nombre VIEJO y no
+        // sigue al archivo. Quien la use después del renombrado ve `a.txt`. (Wine 10 tampoco actualiza el
+        // nombre del handle tras renombrar, así que el nombre vivo no se comprueba aquí.)
+        assert!(opened.ends_with("a.txt"), "{opened:?}");
+        assert_eq!(links, 1);
+        std::fs::write(&file, b"otro").expect("un archivo nuevo con el nombre viejo");
+        let mut text = String::new();
+        handle
+            .read_to_string(&mut text)
+            .expect("leer con el handle");
+        assert_eq!(text, "original");
     }
 
     #[test]

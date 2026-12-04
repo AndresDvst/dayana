@@ -220,6 +220,9 @@
 ---
 
 ## 5. La barrera de `run_command`
+- **`winget install` por esta vía (decisión del mantenedor, 2026-12-04):** con la barrera de ADR-67, `winget` no puede actualizar sus fuentes (0x80090305), y ningún SID extra lo arregla (#37). Como instalar ya es crítico (RF-05), **`winget install`/`upgrade`/`uninstall` se lanzan por UAC, fuera del *job***, con la misma ventana `--sudo` (programa, argumentos exactos y qué hace) y sin capturar la salida (solo el código).
+  - **El exe** es el `winget.exe` real del paquete `Microsoft.DesktopAppInstaller` en `%ProgramFiles%\WindowsApps\…`, una carpeta que solo escriben TrustedInstaller y los administradores. Nunca el alias de `%LOCALAPPDATA%\Microsoft\WindowsApps`, que puede escribir el usuario.
+  - **Lo de solo lectura** (`winget list`/`search`/`show`) sigue por `run_command` con la barrera; si falla porque no puede actualizar las fuentes, se dice así.
 
 ### ADR-67 · *Job object* + token restringido con marcador + escritorio privado; fallo cerrado
 

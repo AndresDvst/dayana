@@ -246,13 +246,8 @@ pub fn exit_code(e: &ClientError) -> u8 {
     }
 }
 
-/// Retardo antes de poder pulsar «Ejecutar».
-pub const RUN_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// `true` si ya pasó [`RUN_DELAY`]: antes no se puede aprobar.
-pub fn run_enabled(elapsed: std::time::Duration) -> bool {
-    elapsed >= RUN_DELAY
-}
+// Movido a `dayana-common` (W-06b): lo comparte la ventana de Windows.
+pub use dayana_common::ui_text::{RUN_DELAY, run_enabled};
 
 /// Lo que el usuario hace en la ventana de `sudo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

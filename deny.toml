@@ -8,9 +8,18 @@
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]
 
 # Valores por defecto de cargo-deny 0.20.2: falla con cualquier aviso de RustSec
-# (vulnerabilidad, sin mantenimiento, retirada) y no ignora ninguno.
+# (vulnerabilidad, sin mantenimiento, retirada). Solo se ignoran los de Slint (W-06b, ventana de
+# Windows): todos son «sin mantenimiento», ninguno es una vulnerabilidad, y `cargo update -p` no trae
+# versión nueva de ninguno (2026-12-04). Hay que revisarlos al subir Slint.
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono sin mantenimiento; lo trae i-slint-core (Windows), sin alternativa en Slint 1.19.1" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils sin mantenimiento; lo trae spin_on, de slint-macros (solo al compilar)" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser sin mantenimiento; ramas de Slint/winit solo de Unix (cargo-deny une los dos objetivos)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names sin mantenimiento; accesibilidad de Slint solo en Unix (AT-SPI), no entra en Windows" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant sin mantenimiento; accesibilidad de Slint solo en Unix (AT-SPI), no entra en Windows" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive sin mantenimiento; accesibilidad de Slint solo en Unix (AT-SPI), no entra en Windows" },
+]
 # Una versión retirada (*yanked*) de crates.io es un error (M12).
 yanked = "deny"
 
@@ -26,8 +35,24 @@ allow = [
     "MIT-0",                          # MIT sin atribución (aws-lc-sys, dunce)
     "Unicode-3.0",                    # datos y código de Unicode (icu_*, zerovec, unicode-ident)
     "Unlicense",                      # dominio público (memchr, walkdir, same-file)
+    "BSD-2-Clause",                   # permisiva (arrayref, del grafo de Slint)
+    "BSL-1.0",                        # permisiva, tipo Boost (clipboard-win y error-code, del portapapeles de Slint)
+    "Zlib",                           # permisiva (slotmap y foldhash, de Slint)
 ]
 confidence-threshold = 0.8
+# D-77, M12: la licencia de Slint es una disyunción (GPL-3.0-only OR royalty-free OR software).
+# Dayana es GPL-3.0-or-later, así que se elige GPL-3.0-only y solo para estos crates, uno por nombre.
+exceptions = [
+    { crate = "slint", allow = ["GPL-3.0-only"] },
+    { crate = "slint-macros", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-backend-selector", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-backend-winit", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-common", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-compiler", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-core", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-core-macros", allow = ["GPL-3.0-only"] },
+    { crate = "i-slint-renderer-software", allow = ["GPL-3.0-only"] },
+]
 # Las crates propias son GPL-3.0-or-later pero no se publican (`publish = false`, CC-04): `deny` no las comprueba.
 private = { ignore = true }
 
