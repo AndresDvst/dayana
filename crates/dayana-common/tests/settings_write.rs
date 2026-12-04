@@ -558,7 +558,6 @@ fn secrets_render_follows_provider_order_and_round_trips() {
 
 /// Deja `secrets.toml` como lo dejaría Dayana: en claro con ese modo en Unix; en Windows no hay modo y
 /// el contenido va sellado con DPAPI (ADR-67).
-#[cfg_attr(windows, allow(unused_variables))]
 fn secrets_file(d: &TempDir, contenido: &str, modo: u32) -> PathBuf {
     let p = d.path().join("secrets.toml");
     #[cfg(unix)]
@@ -567,11 +566,17 @@ fn secrets_file(d: &TempDir, contenido: &str, modo: u32) -> PathBuf {
         fs::set_permissions(&p, fs::Permissions::from_mode(modo)).expect("chmod");
     }
     #[cfg(windows)]
-    fs::write(
-        &p,
-        dayana_win32::dpapi_protect(contenido.as_bytes()).expect("sellar"),
-    )
-    .expect("previo");
+    {
+        assert_eq!(
+            modo, 0o600,
+            "en Windows no hay modos: una prueba con otro modo es solo de Unix"
+        );
+        fs::write(
+            &p,
+            dayana_win32::dpapi_protect(contenido.as_bytes()).expect("sellar"),
+        )
+        .expect("previo");
+    }
     p
 }
 
@@ -1829,20 +1834,26 @@ fn saving_with_accent_none_keeps_the_accent_and_the_island_position_of_the_file(
 
 #[test]
 fn saving_some_accent_writes_it_and_ui_has_both_keys_under_one_header() {
-    use dayana_common::accent::Accent;
+    use dayana_common::accent::{Accent, VIOLET};
     use dayana_common::island::IslandPosition as P;
     let d = dir();
     let path = d.path().join("config.toml");
-    draft_accent(&path, Some(P::Left), Some(Accent::System));
+    // Un acento que no sea el de la plataforma: el por defecto no se escribe (ADR-74).
+    let some = if Accent::default() == Accent::System {
+        Accent::Color(VIOLET)
+    } else {
+        Accent::System
+    };
+    draft_accent(&path, Some(P::Left), Some(some));
     let text = fs::read_to_string(&path).expect("leer");
     assert_eq!(text.matches("[ui]").count(), 1, "{text}");
     assert!(text.contains("island_position = \"left\""), "{text}");
-    assert!(text.contains("accent = \"system\""), "{text}");
-    let back = Config::parse(&text).expect("relee");
-    assert_eq!(
-        (back.island_position(), back.accent()),
-        (P::Left, Accent::System)
+    assert!(
+        text.contains(&format!("accent = \"{}\"", some.as_config_str())),
+        "{text}"
     );
+    let back = Config::parse(&text).expect("relee");
+    assert_eq!((back.island_position(), back.accent()), (P::Left, some));
     draft_accent(&path, Some(P::Top), Some(blue()));
     let text = fs::read_to_string(&path).expect("leer");
     assert!(text.contains("accent = \"#3584E4\""), "{text}");
