@@ -237,6 +237,8 @@
   - **Token (A2):**
     - `CreateRestrictedToken` con `DISABLE_MAX_PRIVILEGE`;
     - lista de SID restringidos: el usuario, el SID de inicio de sesión (`TokenLogonSid`), Everyone, BUILTIN\Users, Authenticated Users, RESTRICTED y **el marcador**. Así pasan las ACL normales de System32 y del perfil.
+    - **se mantienen los 7 SID:** quitar el SID de inicio de sesión rompe `user32` (los hijos mueren con 0xC0000142), así que esa vía no sirve y el cierre de `WinSta0` se hace con la denegación al marcador;
+    - **`TokenDefaultDacl` propia** (usuario, SYSTEM e inicio de sesión, **sin el marcador**). Si no, el hijo heredaba la de Dayana, con la denegación al marcador, y `user32` fallaba con `STATUS_DLL_INIT_FAILED` (0xC0000142).
   - **La denegación del marcador, en los datos de Dayana (C1).** El marcador tiene una ACE `D` (`GA`, más `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`) **explícita y primera**:
     - en cada archivo que escribe `write_atomic(Private)`: `D:P(D;;FA;;;<marcador>)(A;;FA;;;<usuario>)(A;;FA;;;SY)(A;;;;;OW)`, puesta **al crear el archivo** con `SECURITY_ATTRIBUTES`, nunca después; `FA` y no `GA` (un bit genérico puede quedar sin traducir), y la ACE de OWNER RIGHTS sin derechos (`OW`) quita al dueño el READ_CONTROL y el WRITE_DAC implícitos (MS-DTYP 2.5.3.2), como en la tubería (W-03, SEC, 2026-12-04);
     - en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`: `(D;OICI;FA;;;<marcador>)`, que heredan `dayana.db`, `-wal`, `-shm` y los registros. La ACE de OWNER RIGHTS que deben heredar los archivos se decide y se prueba en W-08c y en la G3 de W-07s;
@@ -253,13 +255,17 @@
     - **se borra al terminar el hijo**, también si falla o vence su tiempo;
     - al arrancar, el demonio borra lo que quede de una ejecución anterior.
   - **Procesos de Dayana (A3):** el demonio y cada `dayana-win-ui` que lanza ponen su DACL de proceso (`SetSecurityInfo`) con `(D;;GA;;;<marcador>)`. El comando no puede leer la memoria del demonio ni inyectarse en la interfaz.
+    - **Hilos (A2, W-07b T1):** `protect_own_process` pone la misma denegación en la `TokenDefaultDacl` del proceso, para los objetos nuevos, y en los hilos que ya existen. Los hilos del demonio no quedan abiertos al hijo.
   - **Claves de registro (A8):** el marcador tiene denegada la escritura en `HKCU\Environment` y en la clave Run de Dayana. Es un refuerzo; lo pone el instalador.
   - **Job (A3):**
     - `KILL_ON_JOB_CLOSE`, sin `BREAKAWAY_OK`;
     - 512 MB de memoria y 32 procesos;
     - `JOB_OBJECT_BASIC_UI_RESTRICTIONS` con `HANDLES`, `READCLIPBOARD`, `WRITECLIPBOARD`, `SYSTEMPARAMETERS`, `DESKTOP`, `EXITWINDOWS`, `GLOBALATOMS` y `DISPLAYSETTINGS`;
     - el tiempo límite mata el *job* entero.
-  - **Escritorio privado (A3, D-90):** `CreateDesktopW` + `STARTUPINFO.lpDesktop`, para que el comando no pueda mandar `SendInput` a «Aprobar» ni ver las ventanas.
+  - **Escritorio privado (A3, D-90), dentro de una estación propia (A1, W-07b T1):**
+    - `CreateDesktopW` + `STARTUPINFO.lpDesktop`, para que el comando no pueda mandar `SendInput` a «Aprobar» ni ver las ventanas;
+    - el escritorio vive **dentro de una estación de ventanas propia y sin nombre** (`CreateWindowStationW(NULL…)`, como Chromium; el sistema le pone `Service-0x0-<luid>$` y se comparte por sesión). Un usuario normal no puede crearla con nombre (acceso denegado en el PC). Se pide el acceso mínimo para poder reabrirla;
+    - **además, el marcador tiene `(D;;<todo>;;;MARKER)` la primera en la DACL de `WinSta0` y de `Default`** (`protect_interactive_desktop()`). Sin eso, el hijo volvía a `WinSta0` con `OpenWindowStationW` + `SetProcessWindowStation`, gracias al SID de inicio de sesión. Es idempotente, de fallo cerrado y dura lo que la sesión de inicio. La llama el demonio al arrancar (T3), junto con `protect_own_process`.
   - **Arranque:** `CREATE_SUSPENDED`, se asigna al *job* y después se reanuda. Sin heredar *handles* salvo la lista explícita (`HANDLE_LIST`), con un entorno mínimo y el PATH del sistema (M11). stdin cerrado y salida recortada (`CmdSpec`).
   - **Fallo cerrado (A2):** si falla crear el token, el *job*, la asignación, la DACL o el escritorio, **el comando no se ejecuta** y se registra el error. Vale para cada hijo con barrera (ADR-69).
 - **Qué protege, con honestidad (A3, D-91).** La barrera evita que **un hijo no malicioso**, por error o porque lo manipulan:
@@ -272,7 +278,8 @@
 
   **No contiene código malicioso aprobado:**
   - puede persistir con el Programador de tareas o WMI por COM, con claves Run o con servicios (si es administrador);
-  - y lee todo el perfil del usuario.
+  - lee todo el perfil del usuario;
+  - y puede inyectarse en otros procesos del usuario de integridad media (`PROCESS_VM_WRITE` sobre `explorer`, el navegador o una PowerShell abierta) y salir de la barrera con el token completo. Pasa porque el SID del usuario es uno de los SID restrictivos (sin él no se podría leer el perfil) y porque el hijo sigue en integridad media. Es la misma clase de riesgo que el Programador de tareas o WMI. La mejora, integridad baja para las órdenes sin aprobación, está en el #85 (A4 de la re-revisión de SEC de W-07b T1, 2026-12-04).
 
   **La defensa real es la aprobación (RF-05) y la lista negra (ADR-70).**
 - **Descartado:**
@@ -280,6 +287,12 @@
   - solo el *job* (no protege los datos);
   - quitar la restricción si algo falla (R-135: se arregla la lista de SID);
   - los modelos dentro de `%LOCALAPPDATA%\Dayana` (heredan la denegación total y los hijos no podrían leerlos).
+- **Revisado el 2026-12-04 tras las pruebas reales de W-07b T1** (5 rondas en el PC):
+  - **R1:** la denegación al marcador pasa también a la `TokenDefaultDacl` y a los hilos existentes (A2).
+  - **R2:** los hijos con `user32` morían con 0xC0000142; el token restringido recibe su `TokenDefaultDacl` propia.
+  - **R3:** se confirmó A1 (el hijo abría el escritorio del usuario). Una estación con nombre dio acceso denegado.
+  - **R4:** estación sin nombre; el hijo ya no abre `Default`, pero volvía a `WinSta0` por el SID de inicio de sesión, y quitarlo rompe `user32`.
+  - **R5** (aprobada por el mantenedor tras el límite de 3 rondas): `protect_interactive_desktop()`. En el PC, `user32`, los objetos con nombre, `cmd` y `powershell` funcionan; `winsta_escape` y `desktop_escape` dan acceso denegado; la DACL se restauró idéntica. **A1 cerrado.**
 - **Consecuencias:**
   - todo va en `dayana-win32`;
   - las pruebas de seguridad son manuales en el PC (§17).

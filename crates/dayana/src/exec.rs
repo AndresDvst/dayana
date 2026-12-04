@@ -61,10 +61,14 @@ pub use real_windows::RealRunner;
 use crate::alerts::AlertStore;
 #[cfg(target_os = "linux")]
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
+#[cfg(windows)]
+use crate::platform::windows::tools::Os;
 #[cfg(target_os = "linux")]
 use crate::tools::{
     DesktopAction, FsAction, claude_code, desktop, fs, media, net, process, system,
 };
+#[cfg(windows)]
+use crate::tools::{DesktopAction, media, system};
 
 /// Cómo se recoge un proceso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +223,10 @@ pub struct Executor<R: CommandRunner> {
     /// Una sola captura en vuelo, contando su limpieza tardía (M9 de la G2).
     #[cfg(target_os = "linux")]
     shot_in_flight: Arc<tokio::sync::Semaphore>,
+    /// El sistema de Windows (música, volumen, batería, bloquear…). Sin él, esas herramientas dan
+    /// `NotExecuted`: ninguna prueba toca el sistema real.
+    #[cfg(windows)]
+    os: Option<Arc<dyn Os>>,
     /// Cierres y `lock`/`suspend` que salieron con `Ok` (CC-12.4). Uno solo para voz y texto: el
     /// demonio tiene un único `Executor`. Solo en memoria: un reinicio lo vacía.
     // shortcut: dos turnos a la vez (voz y texto) leen `recent` antes de que se anote el otro y
@@ -281,6 +289,8 @@ impl<R: CommandRunner> Executor<R> {
             calendar: None,
             gmail: None,
             drive: None,
+            #[cfg(windows)]
+            os: None,
             #[cfg(target_os = "linux")]
             screenshot: None,
             #[cfg(target_os = "linux")]
@@ -391,6 +401,16 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_session_bus(self, bus: zbus::Connection) -> Executor<R> {
         Executor {
             session: Some(Arc::new(media::Session::new(bus))),
+            ..self
+        }
+    }
+
+    /// Conecta el sistema de Windows para las herramientas de música, volumen, batería y energía.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_os(self, os: Arc<dyn Os>) -> Executor<R> {
+        Executor {
+            os: Some(os),
             ..self
         }
     }
@@ -652,11 +672,19 @@ impl<R: CommandRunner> Executor<R> {
                     exit_code: None,
                 }
             }
+            #[cfg(windows)]
+            Action::Desktop(
+                DesktopAction::MediaPlay
+                | DesktopAction::MediaPause
+                | DesktopAction::MediaNext
+                | DesktopAction::MediaPrev
+                | DesktopAction::MediaStatus,
+            ) => media::run(self.os.as_ref(), &a, cancel).await,
+            #[cfg(windows)]
+            Action::System(_) => system::run(self.os.as_ref(), &a, cancel).await,
             // Todo esto lanza procesos o toca el escritorio, y en Windows todavía no se puede.
             #[cfg(windows)]
-            Action::Fs(_) | Action::Desktop(_) | Action::System(_) | Action::ClaudeCode(_) => {
-                unavailable()
-            }
+            Action::Fs(_) | Action::Desktop(_) | Action::ClaudeCode(_) => unavailable(),
         };
         self.note_recent(a.action(), &out);
         out
@@ -710,7 +738,7 @@ impl<R: CommandRunner> Executor<R> {
 
 /// Lo que recibe el modelo de una herramienta del PC que en Windows todavía no existe.
 #[cfg(windows)]
-fn unavailable() -> ToolOutput {
+pub(crate) fn unavailable() -> ToolOutput {
     ToolOutput {
         content: "esta herramienta aún no está disponible en Windows; no se ejecutó".to_owned(),
         outcome: Outcome::NotExecuted,

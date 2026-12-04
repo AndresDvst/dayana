@@ -79,6 +79,7 @@ async fn every_pc_tool_group_comes_back_not_executed_and_as_an_error() {
         ("fs", json!({ "action": "list", "path": "~" })),
         ("fs", json!({ "action": "trash", "path": "~/a.txt" })),
         ("desktop", json!({ "action": "clipboard_read" })),
+        // Sin `with_os` (este `Executor` no lo lleva), hasta la batería queda sin ejecutar.
         ("system", json!({ "action": "battery" })),
         (
             "claude_code",
