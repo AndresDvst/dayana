@@ -52,6 +52,7 @@ Verificación (si algo no cumple, no se sube):
   - si se limitan las acciones permitidas, autorizar `step-security/contributor-assistant-github-action` en el SHA fijado;
   - exigir la comprobación `CLA` en la protección de `main` (aparece tras la primera ejecución);
   - probar con un PR de una segunda cuenta **cuando el repositorio ya sea público**: en privado, la acción exige una suscripción de pago a StepSecurity y falla;
+  - comprobar que `cla.yml` valida (sin error en la pestaña *Actions*) y corre en ese PR de prueba;
   - la acción solo lee los primeros 30 comentarios del PR: una firma posterior se anota a mano en el JSON o se abre un PR nuevo;
   - antes de fusionar un PR, mirar que quien lo abre cuadre con los autores de los commits: el CLA se fía de esos metadatos y no mira los `Co-authored-by`.
 
