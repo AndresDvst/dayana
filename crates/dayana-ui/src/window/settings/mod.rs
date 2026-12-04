@@ -17,6 +17,7 @@ use dayana_common::config::{
 };
 use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
+use dayana_common::ram::{TOPE_INVALID_NOTE, checked_tope, read_ram};
 use dayana_ui::{ReloadWait, SettingsSnapshot, can_add, can_add_repo, one_line, strip_unsafe};
 use tokio::sync::mpsc;
 
@@ -335,7 +336,13 @@ impl Settings {
                 sections: Some((config.alerts().clone(), config.apps_off())),
                 island_position: config.island_position(),
                 accent: config.accent(),
-                note: String::new(),
+                // Sin poder leer la RAM no se sabe: la nota solo sale con un tope que no cabe.
+                note: match read_ram() {
+                    Ok(r) if checked_tope(config.ram().tope_mb, r.total_mb).is_none() => {
+                        TOPE_INVALID_NOTE.to_owned()
+                    }
+                    _ => String::new(),
+                },
             },
             Err(ConfigError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>

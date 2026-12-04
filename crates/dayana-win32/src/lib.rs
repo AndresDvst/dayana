@@ -50,7 +50,9 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
     OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
@@ -880,6 +882,19 @@ pub fn system_cmd_exe() -> io::Result<PathBuf> {
         )));
     }
     Ok(dir.join("cmd.exe"))
+}
+
+/// RAM física en bytes, `(total, disponible)`, por `GlobalMemoryStatusEx` (W-13a).
+pub fn memory_status() -> io::Result<(u64, u64)> {
+    // SAFETY: `MEMORYSTATUSEX` es una estructura de enteros; el valor cero es válido.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = to_u32(std::mem::size_of::<MEMORYSTATUSEX>())?;
+    // SAFETY: `status` es un `MEMORYSTATUSEX` con `dwLength` puesto y vive durante la llamada.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return Err(last_error("GlobalMemoryStatusEx"));
+    }
+    Ok((status.ullTotalPhys, status.ullAvailPhys))
 }
 
 /// Everyone, BUILTIN\Users, Authenticated Users y RESTRICTED (ADR-67): con ellos pasan las ACL normales.

@@ -1890,14 +1890,21 @@ async fn con_el_local_sin_memoria_el_audio_no_vuelve_al_remoto_ni_lo_toca_local_
 
 /// Respaldo del remoto al local (CC-03.3), con el `LocalTranscriber` de verdad y memoria de sobra.
 /// (Las pruebas de arriba cubren los enfriamientos con un local falso.)
-#[tokio::test(start_paused = true)]
+// Sin `start_paused`: con un ayudante real, el reloj parado se adelantaría al `READY_TIMEOUT` mientras
+// el proceso arranca.
+#[tokio::test]
 async fn si_el_remoto_falla_responde_el_local_real_con_memoria() {
     let env = Env::new();
     let remote = FakeTranscriber::new(vec![Err(provider(ProviderError::Auth))]);
     let spy = remote.spy();
     let local = env.transcriber_with_ram(&marking(&env), Arc::new(Semaphore::new(1)), avail_600);
     let mut f = Fallback::new(Some(Box::new(remote)), Box::new(local));
-    assert_eq!(said(&mut f).await, "hola");
+    // `audio()` y no `AUDIO`: el ayudante falso lee la petición completa (`REQ` bytes).
+    let heard = f
+        .transcribe(&audio(), &CancellationToken::new())
+        .await
+        .expect("debía responder");
+    assert_eq!(heard.text, "hola");
     assert_eq!(spy.calls(), 1);
     assert!(env.path("lanzado").exists(), "el local lanzó su ayudante");
     f.release().await;
