@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/mockup/readme/header-dark.svg">
-  <img src="docs/mockup/readme/header-light.svg" alt="Dayana: tu agente de IA por voz para el escritorio" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/header-dark.svg">
+  <img src="../../assets/readme/header-light.svg" alt="Dayana: tu agente de IA por voz para el escritorio" width="100%">
 </picture>
 
 <br>
@@ -18,7 +18,7 @@
 
 </div>
 
-<p align="center"><img src="docs/mockup/readme/divider.svg" alt="" width="60%"></p>
+<p align="center"><img src="../../assets/readme/divider.svg" alt="" width="60%"></p>
 
 ## ✨ Qué es
 
@@ -26,8 +26,8 @@ Dayana vive en tu escritorio y la controlas con la voz. Dices **«Dayana»** o *
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/mockup/readme/demo-dark.svg">
-    <img src="docs/mockup/readme/demo-light.svg" alt="Ilustración de la isla flotante de Dayana y de su ventana con una tarjeta de aprobación" width="860">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/demo-dark.svg">
+    <img src="../../assets/readme/demo-light.svg" alt="Ilustración de la isla flotante de Dayana y de su ventana con una tarjeta de aprobación" width="860">
   </picture>
   <br>
   <sub>Ilustración. Se cambiará por capturas reales de la isla y la ventana.</sub>
@@ -49,8 +49,8 @@ Los asistentes de IA suelen vivir en una pestaña del navegador, mandan tu voz a
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/mockup/readme/flow-dark.svg">
-    <img src="docs/mockup/readme/flow-light.svg" alt="Recorrido de una orden: activación y VAD en local, Whisper local o remoto, proveedores de IA con respaldo, herramientas con puerta de aprobación y Piper en local" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme/flow-dark.svg">
+    <img src="../../assets/readme/flow-light.svg" alt="Recorrido de una orden: activación y VAD en local, Whisper local o remoto, proveedores de IA con respaldo, herramientas con puerta de aprobación y Piper en local" width="880">
   </picture>
 </p>
 
@@ -63,13 +63,13 @@ Los asistentes de IA suelen vivir en una pestaña del navegador, mandan tu voz a
 ## 🖼️ Cómo se ve
 
 <p align="center">
-  <img src="docs/mockup/readme/desktop-windows.svg" alt="Ilustración del escritorio de Windows 11 con la isla de Dayana arriba en el centro y su ventana abierta" width="880">
+  <img src="../../assets/readme/desktop-windows.svg" alt="Ilustración del escritorio de Windows 11 con la isla de Dayana arriba en el centro y su ventana abierta" width="880">
   <br>
   <sub>Windows 11: la isla siempre visible arriba y la ventana de Dayana. Ilustración; se cambiará por una captura real.</sub>
 </p>
 
 <p align="center">
-  <img src="docs/mockup/readme/desktop-gnome.svg" alt="Ilustración del escritorio de GNOME con la isla colgando del reloj y la ventana GTK4 de Dayana" width="880">
+  <img src="../../assets/readme/desktop-gnome.svg" alt="Ilustración del escritorio de GNOME con la isla colgando del reloj y la ventana GTK4 de Dayana" width="880">
   <br>
   <sub>Linux con GNOME: la isla es una extensión de GNOME Shell y la ventana usa GTK4 y libadwaita. Ilustración; se cambiará por una captura real.</sub>
 </p>
@@ -80,22 +80,22 @@ Los asistentes de IA suelen vivir en una pestaña del navegador, mandan tu voz a
 <br>
 
 <p align="center">
-  <img src="docs/mockup/readme/island-states.svg" alt="Los cinco estados de la isla: reposo, escuchando, pensando, hablando y aprobación pendiente" width="880">
+  <img src="../../assets/readme/island-states.svg" alt="Los cinco estados de la isla: reposo, escuchando, pensando, hablando y aprobación pendiente" width="880">
   <br>
   <sub>La isla y sus estados. Ilustración; se cambiará por capturas reales.</sub>
 </p>
 
 <p align="center">
-  <img src="docs/mockup/readme/sudo-window.svg" alt="Ventana de aprobación de administrador con el comando exacto y su explicación" width="880">
+  <img src="../../assets/readme/sudo-window.svg" alt="Ventana de aprobación de administrador con el comando exacto y su explicación" width="880">
   <br>
   <sub>Antes de cualquier `sudo`, una ventana con el comando exacto y qué hace. La contraseña la pide el sistema, nunca Dayana. Ilustración; se cambiará por una captura real.</sub>
 </p>
 
 | | |
 |:-:|:-:|
-| <img src="docs/mockup/readme/win-conversacion.svg" alt="Conversación con una tarjeta de aprobación" width="430"> | <img src="docs/mockup/readme/win-notas.svg" alt="Lista de notas" width="430"> |
+| <img src="../../assets/readme/win-conversacion.svg" alt="Conversación con una tarjeta de aprobación" width="430"> | <img src="../../assets/readme/win-notas.svg" alt="Lista de notas" width="430"> |
 | **Conversación** | **Notas** |
-| <img src="docs/mockup/readme/win-ajustes.svg" alt="Ajustes con las pestañas Proveedores, Voz, Apps y Avisos" width="430"> | <img src="docs/mockup/readme/win-meet.svg" alt="Transcripción de una llamada de Meet" width="430"> |
+| <img src="../../assets/readme/win-ajustes.svg" alt="Ajustes con las pestañas Proveedores, Voz, Apps y Avisos" width="430"> | <img src="../../assets/readme/win-meet.svg" alt="Transcripción de una llamada de Meet" width="430"> |
 | **Ajustes** (Proveedores, Voz, Apps y Avisos) | **Transcripción de Meet** |
 
 <p align="center"><sub>Ilustraciones; se cambiarán por capturas reales.</sub></p>

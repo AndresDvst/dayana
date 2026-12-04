@@ -31,17 +31,17 @@ details summary{cursor:pointer}details[open]>summary{margin-bottom:8px}
 <div class="tabs"><span class="on">Code</span><span>Issues</span><span>Pull requests</span><span>Discussions</span><span>Actions</span><span>Security</span></div>
 <div class="wrap"><div class="card"><div class="h">📖 README.md · GPL-3.0</div><article class="md">
 <div class="c">
-<img class="th" data-n="header" alt="Dayana: tu agente de IA por voz para el escritorio" src="header-light.svg" width="100%">
+<img class="th" data-n="header" alt="Dayana: tu agente de IA por voz para el escritorio" src="../../assets/readme/header-light.svg" width="100%">
 <br>
 <p><a href="#"><span class="bd"><i>licencia</i><u style="background:#A78BFA;color:#1b1b1f">GPL-3.0</u></span></a> <a href="#"><span class="bd"><i>escrito en</i><u style="background:#DEA584;color:#1b1b1f">Rust</u></span></a> <a href="#"><span class="bd"><i>RAM en reposo</i><u style="background:#34D399;color:#1b1b1f">≤ 100 MB</u></span></a> <a href="#"><span class="bd"><i>voz</i><u style="background:#4CC2FF;color:#1b1b1f">local</u></span></a></p>
 <p><strong>Español</strong> · <a href="#">English</a></p>
 <p><a href="#"><strong>Qué es</strong></a> · <a href="#"><strong>Cómo funciona</strong></a> · <a href="#"><strong>Instalar</strong></a> · <a href="#"><strong>Guía</strong></a> · <a href="#"><strong>Desarrollo</strong></a> · <a href="#"><strong>Apoyar</strong></a></p>
 </div>
-<p class="c"><img src="divider.svg" alt="" width="60%"></p>
+<p class="c"><img src="../../assets/readme/divider.svg" alt="" width="60%"></p>
 <h2>✨ Qué es</h2>
 <p>Dayana vive en tu escritorio y la controlas con la voz. Dices <strong>«Dayana»</strong> o <strong>«Dayana, ¿estás ahí?»</strong>, ella procesa la orden, la hace y te responde hablando. Si la acción es crítica, <strong>te pide permiso antes</strong>.</p>
 <p class="c">
-  <img class="th" data-n="demo" alt="Ilustración de la isla flotante de Dayana y de su ventana con una tarjeta de aprobación" src="demo-light.svg" width="860">
+  <img class="th" data-n="demo" alt="Ilustración de la isla flotante de Dayana y de su ventana con una tarjeta de aprobación" src="../../assets/readme/demo-light.svg" width="860">
   <br>
   <sub>Ilustración. Se cambiará por capturas reales de la isla y la ventana.</sub>
 </p>
@@ -50,17 +50,17 @@ details summary{cursor:pointer}details[open]>summary{margin-bottom:8px}
 <table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td class="">🔒 <strong>Tu voz, en tu equipo</strong></td><td class="">La captura, el VAD, el detector de «Dayana» y la voz de respuesta son locales. Ningún audio anterior a «Dayana» sale del PC.</td></tr><tr><td class="">🛡️ <strong>Tú decides lo crítico</strong></td><td class="">Lo de solo lectura lo hace sin preguntar. Borrar, instalar, <code>sudo</code>, escribir código o cambiar GitHub pide tu aprobación, con el comando exacto a la vista.</td></tr><tr><td class="">🔀 <strong>Sin depender de un proveedor</strong></td><td class="">7 proveedores de IA soportados, 3 activos a la vez. Si uno agota la cuota o falla, responde el siguiente sin que hagas nada.</td></tr><tr><td class="">🪶 <strong>Ligera</strong></td><td class="">≤ 100 MB de RAM en reposo. Los modelos pesados se cargan solo mientras hablas y se liberan después.</td></tr><tr><td class="">🔓 <strong>Abierta</strong></td><td class="">Código abierto (GPL-3.0), escrito en Rust y con pruebas automáticas.</td></tr></tbody></table>
 <h2>⚙️ Cómo funciona</h2>
 <p class="c">
-  <img class="th" data-n="flow" alt="Recorrido de una orden: activación y VAD en local, Whisper local o remoto, proveedores de IA con respaldo, herramientas con puerta de aprobación y Piper en local" src="flow-light.svg" width="880">
+  <img class="th" data-n="flow" alt="Recorrido de una orden: activación y VAD en local, Whisper local o remoto, proveedores de IA con respaldo, herramientas con puerta de aprobación y Piper en local" src="../../assets/readme/flow-light.svg" width="880">
 </p>
 <ol><li><strong>Escucha en local.</strong> Un detector busca «Dayana» y un VAD distingue la voz del ruido. Nada sale del PC.</li><li><strong>Transcribe.</strong> Whisper pasa tu orden a texto, en local o en un servicio remoto que eliges; si el remoto falla, usa el local.</li><li><strong>Piensa.</strong> El enrutador prueba tus proveedores en orden y pasa al siguiente si uno falla.</li><li><strong>Actúa.</strong> Las herramientas del PC pasan por la <strong>puerta de aprobación</strong> (RF-05): lo crítico no se ejecuta sin tu «sí».</li><li><strong>Responde.</strong> Piper habla la respuesta, también en local.</li></ol>
 <h2>🖼️ Cómo se ve</h2>
 <p class="c">
-  <img src="desktop-windows.svg" alt="Ilustración del escritorio de Windows 11 con la isla de Dayana arriba en el centro y su ventana abierta" width="880">
+  <img src="../../assets/readme/desktop-windows.svg" alt="Ilustración del escritorio de Windows 11 con la isla de Dayana arriba en el centro y su ventana abierta" width="880">
   <br>
   <sub>Windows 11: la isla siempre visible arriba y la ventana de Dayana. Ilustración; se cambiará por una captura real.</sub>
 </p>
 <p class="c">
-  <img src="desktop-gnome.svg" alt="Ilustración del escritorio de GNOME con la isla colgando del reloj y la ventana GTK4 de Dayana" width="880">
+  <img src="../../assets/readme/desktop-gnome.svg" alt="Ilustración del escritorio de GNOME con la isla colgando del reloj y la ventana GTK4 de Dayana" width="880">
   <br>
   <sub>Linux con GNOME: la isla es una extensión de GNOME Shell y la ventana usa GTK4 y libadwaita. Ilustración; se cambiará por una captura real.</sub>
 </p>
@@ -68,16 +68,16 @@ details summary{cursor:pointer}details[open]>summary{margin-bottom:8px}
 <summary><b>Ver más: estados de la isla, ventana de sudo y la ventana por dentro</b></summary>
 <br>
 <p class="c">
-  <img src="island-states.svg" alt="Los cinco estados de la isla: reposo, escuchando, pensando, hablando y aprobación pendiente" width="880">
+  <img src="../../assets/readme/island-states.svg" alt="Los cinco estados de la isla: reposo, escuchando, pensando, hablando y aprobación pendiente" width="880">
   <br>
   <sub>La isla y sus estados. Ilustración; se cambiará por capturas reales.</sub>
 </p>
 <p class="c">
-  <img src="sudo-window.svg" alt="Ventana de aprobación de administrador con el comando exacto y su explicación" width="880">
+  <img src="../../assets/readme/sudo-window.svg" alt="Ventana de aprobación de administrador con el comando exacto y su explicación" width="880">
   <br>
   <sub>Antes de cualquier <code>sudo</code>, una ventana con el comando exacto y qué hace. La contraseña la pide el sistema, nunca Dayana. Ilustración; se cambiará por una captura real.</sub>
 </p>
-<table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td class="c"><img src="win-conversacion.svg" alt="Conversación con una tarjeta de aprobación" width="430"></td><td class="c"><img src="win-notas.svg" alt="Lista de notas" width="430"></td></tr><tr><td class="c"><strong>Conversación</strong></td><td class="c"><strong>Notas</strong></td></tr><tr><td class="c"><img src="win-ajustes.svg" alt="Ajustes con las pestañas Proveedores, Voz, Apps y Avisos" width="430"></td><td class="c"><img src="win-meet.svg" alt="Transcripción de una llamada de Meet" width="430"></td></tr><tr><td class="c"><strong>Ajustes</strong> (Proveedores, Voz, Apps y Avisos)</td><td class="c"><strong>Transcripción de Meet</strong></td></tr></tbody></table>
+<table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td class="c"><img src="../../assets/readme/win-conversacion.svg" alt="Conversación con una tarjeta de aprobación" width="430"></td><td class="c"><img src="../../assets/readme/win-notas.svg" alt="Lista de notas" width="430"></td></tr><tr><td class="c"><strong>Conversación</strong></td><td class="c"><strong>Notas</strong></td></tr><tr><td class="c"><img src="../../assets/readme/win-ajustes.svg" alt="Ajustes con las pestañas Proveedores, Voz, Apps y Avisos" width="430"></td><td class="c"><img src="../../assets/readme/win-meet.svg" alt="Transcripción de una llamada de Meet" width="430"></td></tr><tr><td class="c"><strong>Ajustes</strong> (Proveedores, Voz, Apps y Avisos)</td><td class="c"><strong>Transcripción de Meet</strong></td></tr></tbody></table>
 <p class="c"><sub>Ilustraciones; se cambiarán por capturas reales.</sub></p>
 </details>
 <h2>🧩 Lo que hace</h2>
@@ -191,5 +191,5 @@ details summary{cursor:pointer}details[open]>summary{margin-bottom:8px}
 <script>
 const b=document.getElementById('b'),g=document.getElementById('tg');
 g.onclick=()=>{const d=b.dataset.t!=='dark';b.dataset.t=d?'dark':'light';g.textContent=d?'Tema: oscuro (pulsa para claro)':'Tema: claro (pulsa para oscuro)';g.setAttribute('aria-pressed',d);
-document.querySelectorAll('img.th').forEach(i=>i.src=i.dataset.n+(d?'-dark':'-light')+'.svg')};
+document.querySelectorAll('img.th').forEach(i=>i.src='../../assets/readme/'+i.dataset.n+(d?'-dark':'-light')+'.svg')};
 </script></body></html>
