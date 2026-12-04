@@ -7,6 +7,7 @@ pub mod fsutil;
 pub mod island;
 pub mod localtime;
 pub mod paths;
+#[cfg(unix)]
 pub mod proc;
 pub mod secrets;
 pub mod ui_text;

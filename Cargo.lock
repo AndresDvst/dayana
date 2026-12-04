@@ -265,6 +265,7 @@ dependencies = [
 name = "dayana-common"
 version = "0.1.0"
 dependencies = [
+ "dayana-win32",
  "rusqlite",
  "serde",
  "tempfile",

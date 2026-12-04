@@ -41,7 +41,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, GetFileType, GetFinalPathNameByHandleW,
-    OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
+    VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -586,9 +587,24 @@ pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
     create_private_file_named(dir, &name)
 }
 
-/// Igual que `create_private_file` pero con el nombre dado (para probar `CREATE_NEW`).
-fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+/// Igual que `create_private_file` pero con el nombre dado: `dayana-common` crea así `dayana.db`.
+/// Con `CREATE_NEW` (si el nombre ya existe, `AlreadyExists`) y la DACL puesta al crear.
+///
+/// Valida la entrada con `InvalidInput`: `name` ha de ser un único componente normal (sin
+/// separadores, `.` ni `..`) y `dir/name` pasa por `check_input_path` (absoluta, sin flujos ni
+/// prefijos `\\?\`, ni nombres reservados). No resuelve enlaces de `dir`: eso es de `final_path`.
+pub fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+    if name.is_empty()
+        || name.contains(['\\', '/'])
+        || Path::new(name).file_name() != Some(OsStr::new(name))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el nombre debe ser un único componente de archivo",
+        ));
+    }
     let path = dir.join(name);
+    check_input_path(&path)?;
     let wide_path = to_wide(path.as_os_str())?;
     let sddl = to_wide(OsStr::new(&private_file_sddl(&current_user_sid()?)))?;
 
@@ -633,6 +649,31 @@ fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, PathBu
     };
     let handle = owned_handle(raw)?;
     Ok((File::from(handle), path))
+}
+
+/// Mueve `from` a `to`, reemplazando `to` si existe, y no vuelve hasta que el disco lo confirma
+/// (`MOVEFILE_WRITE_THROUGH`: en Windows no se sincroniza la carpeta, W-04a). Si falla, `to` queda
+/// intacto. Ninguno de los dos puede estar abierto sin compartir: quien llama suelta antes su `File`.
+/// `WRITE_THROUGH` espera al disco, pero no está probado contra cortes de luz (G3-E1).
+///
+/// Valida las dos rutas con `check_input_path` (`InvalidInput`).
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    check_input_path(from)?;
+    check_input_path(to)?;
+    let from = to_wide(from.as_os_str())?;
+    let to = to_wide(to.as_os_str())?;
+    // SAFETY: `from` y `to` terminan en NUL y viven durante la llamada.
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("MoveFileExW"));
+    }
+    Ok(())
 }
 
 /// Tope del SDDL de una DACL en UTF-16: una DACL normal cabe de sobra; si no cabe, `Err`.
@@ -1499,6 +1540,81 @@ mod tests {
             again.expect_err("CREATE_NEW debe fallar").kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    // --- replace_file (W-04a) ---
+
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn replace_file_overwrites_an_existing_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("nuevo.tmp");
+        let to = dir.path().join("destino.bin");
+        std::fs::write(&from, b"nuevo").expect("preparar");
+        std::fs::write(&to, b"viejo").expect("preparar");
+        replace_file(&from, &to).expect("reemplazar");
+        assert_eq!(std::fs::read(&to).expect("leer"), b"nuevo");
+        assert!(!from.exists(), "el origen debía moverse");
+    }
+
+    #[test]
+    fn replace_file_creates_a_missing_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("nuevo.tmp");
+        let to = dir.path().join("destino.bin");
+        std::fs::write(&from, b"nuevo").expect("preparar");
+        replace_file(&from, &to).expect("mover");
+        assert_eq!(std::fs::read(&to).expect("leer"), b"nuevo");
+    }
+
+    #[test]
+    fn replace_file_with_a_missing_source_is_err_and_keeps_the_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let to = dir.path().join("destino.bin");
+        std::fs::write(&to, b"viejo").expect("preparar");
+        assert!(replace_file(&dir.path().join("no-existe.tmp"), &to).is_err());
+        assert_eq!(std::fs::read(&to).expect("leer"), b"viejo");
+    }
+
+    #[test]
+    fn replace_file_over_a_destination_open_without_sharing_is_err() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("nuevo.tmp");
+        let to = dir.path().join("destino.bin");
+        std::fs::write(&from, b"nuevo").expect("preparar");
+        std::fs::write(&to, b"viejo").expect("preparar");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&to)
+            .expect("abrir sin compartir");
+        let r = replace_file(&from, &to);
+        drop(held);
+        assert!(r.is_err(), "ERROR_SHARING_VIOLATION esperado");
+        assert_eq!(std::fs::read(&to).expect("leer"), b"viejo");
+        assert_eq!(std::fs::read(&from).expect("leer"), b"nuevo");
+    }
+
+    #[test]
+    fn replace_file_rejects_a_stream_destination_and_keeps_the_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("a.tmp");
+        std::fs::write(&from, b"x").expect("preparar");
+        let e = replace_file(&from, &dir.path().join("b.bin:flujo")).expect_err("flujo");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&from).expect("leer"), b"x");
+    }
+
+    #[test]
+    fn replace_file_rejects_interior_nul() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("a.tmp");
+        std::fs::write(&from, b"x").expect("preparar");
+        assert!(replace_file(&from, &dir.path().join("b\0c")).is_err());
+        assert!(replace_file(&dir.path().join("b\0c"), &from).is_err());
+        assert_eq!(std::fs::read(&from).expect("leer"), b"x");
     }
 
     #[test]
