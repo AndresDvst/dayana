@@ -14,9 +14,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, SystemParametersInfoW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Los estilos de la isla (W-10a, ADR-64): siempre encima, sin foco y fuera de Alt+Tab y de la barra
@@ -141,7 +141,8 @@ pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
 
 /// Estilos de la isla (W-10a, ADR-64): siempre encima, sin tomar el foco y fuera de Alt+Tab y de la barra
 /// de tareas (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), y la coloca en la capa de las
-/// ventanas superiores (`HWND_TOPMOST`) sin activarla. Un HWND inválido da `Err`.
+/// ventanas superiores (`HWND_TOPMOST`) sin activarla. Quita `WS_EX_APPWINDOW`, que winit pone a las
+/// ventanas sin dueño y las fuerza a la barra de tareas. Un HWND inválido da `Err`.
 pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
     let hwnd = ensure_window(hwnd)?;
     // `GetWindowLongPtrW` puede devolver 0 tanto por un estilo nulo como por un fallo; se limpia el
@@ -157,7 +158,8 @@ pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(code as i32));
         }
     }
-    let wanted = current | ISLAND_BITS as isize;
+    // `WS_EX_TOPMOST` solo se pone con `SetWindowPos` (documentación de «Extended Window Styles»).
+    let wanted = (current & !(WS_EX_APPWINDOW as isize)) | (ISLAND_BITS & !WS_EX_TOPMOST) as isize;
     // SAFETY: `SetLastError` no tiene precondiciones.
     unsafe { SetLastError(0) };
     // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` admite el nuevo valor.
@@ -169,7 +171,14 @@ pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(code as i32));
         }
     }
-    set_window_pos(hwnd, HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    // `SWP_FRAMECHANGED`: los estilos están en caché hasta el siguiente `SetWindowPos`.
+    set_window_pos(
+        hwnd,
+        HWND_TOPMOST,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        0,
+        0,
+    )
 }
 
 /// El área de trabajo del monitor principal (la pantalla sin la barra de tareas), en píxeles físicos:
@@ -203,8 +212,7 @@ pub fn move_window(hwnd: NonZeroIsize, x: i32, y: i32) -> io::Result<()> {
     )
 }
 
-/// `SetWindowPos` con los parámetros de la isla, sin cambiar tamaño ni orden salvo lo que pidan los
-/// `flags`. La usan [`apply_island_styles`] y [`move_window`].
+/// `SetWindowPos` sin tamaño (los `flags` deben llevar `SWP_NOSIZE`). La usan [`apply_island_styles`] y [`move_window`].
 fn set_window_pos(
     hwnd: HWND,
     insert_after: HWND,
@@ -212,7 +220,7 @@ fn set_window_pos(
     x: i32,
     y: i32,
 ) -> io::Result<()> {
-    // SAFETY: `hwnd` ya está validado; los punteros `HWND` son de inserción y `flags` acotan qué cambia.
+    // SAFETY: `hwnd` ya está validado e `insert_after` es nulo o `HWND_TOPMOST`; no recibe punteros a memoria.
     let ok = unsafe { SetWindowPos(hwnd, insert_after, x, y, 0, 0, flags) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
