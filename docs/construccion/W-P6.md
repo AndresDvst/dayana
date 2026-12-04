@@ -29,12 +29,12 @@ El icono de Dayana en Linux pasa de un micrófono a la carita: en el selector Ct
 
 Bloque «W-P6» de `tests/model.test.js`: el SVG existe, tiene `viewBox` `10 12 80 80` y carga con `GdkPixbuf` a 16, 32 y 256 px; sus `<path>` son los de `avatar.svg`; `APP_ICON` vale el nombre y lo usa `addGroup`; no queda el micrófono en `addGroup`; `Icon=` del `.desktop` es `APP_ICON`. El RED falló por las 5 razones esperadas.
 
-G1, con `main` en `8c8c0b6`:
+G1, con `main` en `92d3259` (repetida tras traerlo; antes, sobre `8c8c0b6`, 4 828 pasadas):
 
 - `cargo fmt --all -- --check`: OK.
 - `cargo clippy --all-targets --all-features -- -D warnings`: sin avisos.
 - `cargo deny check`: OK.
-- `cargo test --workspace`: **4 828 pasadas, 0 fallos**.
+- `cargo test --workspace`: **4 842 pasadas, 0 fallos**.
 - `grep -rn "allow(unsafe_code)" crates`: solo las excepciones previstas.
 - `gjs` de la isla (bucle `for t in tests/*.test.js`): las cinco líneas «todo bien».
 
