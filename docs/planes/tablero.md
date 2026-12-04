@@ -10,12 +10,12 @@
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main; C en marcha (E4) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 E2 (T1 LISTA, pero choca con main (W-05) en dayana-win32: trae main y re-LISTA; T3 en RED) |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | — | — | 🔄 T1 en main (241/241 en el PC); T2 aprobada, trae main; T3 en GREEN (E2) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | 🔄 E1 (decisiones cerradas; .ico con rsvg-convert) |
 | #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | 🔄 E4 (en el PC: sonda 32/0 y `-WhatIf` completo; trae main por un choque en lib.rs y re-LISTA) |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 partes 1 y 2a en main; 2b LISTA, choca con main: E3 trae main tras T1 |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (paso 0b hecho; paso 0c: marcas de Locked y WTSActive) |
+| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 partes 1 y 2a en main; 2b: E3 trae main (con T1) y re-LISTA |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 E3 (pasos 0-0c hechos y 24/24 en el PC; el resto espera a W-07b) |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ E1 |
@@ -38,6 +38,7 @@
 | #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | Decidir cuándo | ⬜ |
 | #86 | W-09a 2b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #87 | W-12b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
+| #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
