@@ -136,7 +136,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | **No se usan** | `python-reviewer`, `react-reviewer`, `react-build-resolver`, `network-architect`, `e2e-runner`, `spec-miner`, `gan-planner` | No aplican (el stack no es Python, ni React, ni web). Los requisitos ya existen |
 | | `docs-lookup` | No funciona: le falta el MCP Context7. Yo investigo la documentación y se la paso en el encargo |
 
-**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 (`architect`, `planner`, `gan-generator`, `gan-planner`, `spec-miner`) usan `effort: low`. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
+**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 `architect`, `planner`, `gan-planner` y `spec-miner` usan `effort: low`; **`gan-generator` (Opus 5.5) usa `effort: medium`** desde el 2026-12-04, por decisión del usuario. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
 
 ### 5.2 Equivalencias para los encargos
 

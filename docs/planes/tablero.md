@@ -55,5 +55,3 @@
 | **MULTI-SO** | **Windows → Linux → macOS** | | | |
 | #17 | Documentos `PROGRESO-*.md` | media | — | ⬜ E3 |
 | #18 | Rehacer el plan del instalador para multi-SO | media | — | ⬜ E4 |
-| **OTROS** | | | | |
-| #19 | Limpieza a medias del carril 1 (worktree `carril1-limpieza`) | baja | Terminar o descartar | ⏸ |
