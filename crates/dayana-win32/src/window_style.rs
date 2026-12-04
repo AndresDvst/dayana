@@ -312,6 +312,12 @@ mod tests {
             unsafe { GetWindowLongPtrW(self.0.get() as HWND, GWL_EXSTYLE) as u32 }
         }
 
+        fn add_ex_style(&self, bits: u32) {
+            let wanted = (self.ex_style() | bits) as isize;
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { SetWindowLongPtrW(self.0.get() as HWND, GWL_EXSTYLE, wanted) };
+        }
+
         fn show_without_activating(&self) {
             // SAFETY: la ventana es nuestra y sigue viva.
             unsafe { ShowWindow(self.0.get() as HWND, SW_SHOWNOACTIVATE) };
@@ -354,6 +360,17 @@ mod tests {
         apply_island_styles(window.0).expect("2.ª vez");
         assert_eq!(window.ex_style(), once, "repetirlo no cambia nada");
         assert_eq!(once & ISLAND_BITS, ISLAND_BITS);
+    }
+
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn apply_island_styles_removes_appwindow() {
+        let window = TestWindow::new();
+        window.add_ex_style(WS_EX_APPWINDOW);
+        assert_ne!(window.ex_style() & WS_EX_APPWINDOW, 0, "preparación");
+        apply_island_styles(window.0).expect("estilos de la isla");
+        assert_eq!(window.ex_style() & WS_EX_APPWINDOW, 0);
+        assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
     }
 
     #[test]

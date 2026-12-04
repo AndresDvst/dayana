@@ -17,7 +17,8 @@ dayana-common = { path = "../dayana-common" }
 # Todo el `unsafe` de Win32 vive en dayana-win32 (ADR-72); aquí solo se llama a su API segura.
 dayana-win32 = { path = "../dayana-win32" }
 # Sin las features por defecto (Skia, Qt, GL…). `accessibility` = AccessKit, que no se recorta (RNF-04).
-slint = { version = "1.19.1", default-features = false, features = [
+# Fijada con `=`: `unstable-winit-030` está fuera de semver y una menor podría romper la isla (W-10a).
+slint = { version = "=1.19.1", default-features = false, features = [
     # La biblioteca estándar de Rust.
     "std",
     # Render por CPU: sin GPU (CC-01, i5-7300U sin GPU dedicada).
