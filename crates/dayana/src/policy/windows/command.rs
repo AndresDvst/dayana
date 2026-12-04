@@ -27,9 +27,10 @@
 //! - Las internas de `cmd` fuera de `INTERNAL` (`del`, `copy`, `mklink`…) se clasifican, pero `run_plan`
 //!   no las conoce: dan `NotFound` y no se ejecutan (W-07b).
 
+use super::components;
 use super::paths::{
-    KnownFolders, PathResolver, backslashed, has_drive, is_reserved_name, norm,
-    protected_roots_windows, protection_via, text_check, worst,
+    KnownFolders, PathResolver, backslashed, has_drive, is_reserved_name, never_roots_windows,
+    norm, protected_roots_windows, protection_via, text_check, worst,
 };
 use crate::policy::paths::{Access, Protection};
 use crate::policy::risk::{Reason, Risk};
@@ -464,12 +465,16 @@ fn has_combined_s(arg: &str) -> bool {
         })
 }
 
-/// `findstr` acepta `-s` como `/s`: una opción con `-` y solo letras se mira como si empezara por `/`.
-/// Lo que lleva `\`, `/` o `.` (`-a\..\.ssh`) sigue siendo una ruta.
+/// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
+/// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva).
+/// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
 fn as_slash(eff: &str, arg: &str) -> String {
     match arg.strip_prefix('-') {
         Some(r)
-            if eff == "findstr" && !r.is_empty() && r.chars().all(|c| c.is_ascii_alphabetic()) =>
+            if matches!(eff, "findstr" | "where")
+                && r.split([':', '=']).next().is_some_and(|h| {
+                    !h.is_empty() && h.chars().all(|c| c.is_ascii_alphabetic())
+                }) =>
         {
             format!("/{r}")
         }
@@ -596,12 +601,75 @@ fn is_unparseable(c: char) -> bool {
 /// Un comodín en cualquier componente.
 const WILD: [char; 2] = ['*', '?'];
 
+/// El patrón completo (`dir` + `last`) podría casar una raíz de «nunca»: tiene al menos tantos
+/// componentes como la raíz y los primeros casan uno a uno. Un patrón más corto es un antepasado y
+/// solo pide confirmación. Se prueba el patrón tal cual y con el prefijo literal (el que va antes del
+/// primer comodín) ya resuelto, por si es una unión o un nombre 8.3. Un componente con `~` puede ser un
+/// nombre 8.3 de cualquier cosa: cuenta como `*`. En `last`, `cmd` quita `.` y espacios finales y
+/// descarta el flujo (`:x`).
+fn middle_hits_never(dir: &str, last: &str, access: Access, ctx: &CommandCtx<'_>) -> bool {
+    let last = last
+        .split_once(':')
+        .map_or(last, |(l, _)| l)
+        .trim_end_matches(['.', ' ']);
+    let full = format!(r"{dir}\{last}");
+    let raw = components(&full);
+    let Some(first_wild) = raw.iter().position(|c| c.contains(WILD)) else {
+        return false;
+    };
+    let tilde: Vec<&str> = raw
+        .iter()
+        .map(|c| if c.contains('~') { "*" } else { *c })
+        .collect();
+    let mut candidates = vec![norm(&tilde.join(r"\"))];
+    if let Some(resolved) = resolved_prefix(&raw[..first_wild], ctx) {
+        // La forma resuelta del prefijo y el resto del patrón (con `~` ya como `*`).
+        candidates.push(norm(&format!(
+            r"{resolved}\{}",
+            tilde[first_wild..].join(r"\")
+        )));
+    }
+    never_roots_windows(ctx.paths, ctx.kf, access == Access::Write)
+        .iter()
+        .map(|r| norm(r))
+        .any(|root| {
+            !root.is_empty()
+                && candidates.iter().any(|pat| {
+                    pat.len() >= root.len() && pat.iter().zip(&root).all(|(p, r)| glob_match(p, r))
+                })
+        })
+}
+
+/// La forma resuelta del prefijo literal de un patrón. `None` si no hay prefijo, si su texto ya se
+/// rechaza (una UNC no se resuelve nunca: fuga de NTLM) o si no se puede resolver; el fallo del
+/// resolutor se registra, y el patrón sigue pidiendo `Confirm` como mínimo por tener un comodín.
+fn resolved_prefix(prefix: &[&str], ctx: &CommandCtx<'_>) -> Option<String> {
+    let text = match prefix {
+        [] => return None,
+        // `C:` solo es la carpeta actual de esa unidad: se resuelve la raíz.
+        [drive] => format!(r"{drive}\"),
+        _ => prefix.join(r"\"),
+    };
+    if text_check(&text).is_some() {
+        return None;
+    }
+    match ctx.resolver.resolve(&text) {
+        Ok(r) => Some(r.final_path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!(path = ?text, error = %e, "no se pudo resolver el prefijo del comodín");
+            None
+        }
+    }
+}
+
 /// Protección de un operando con comodín (`dir` es su carpeta, `last` el último componente). Siempre
 /// `Confirm` como mínimo: adivinar qué puede casar un comodín (nombres 8.3, tablas) no tiene fin. Solo
 /// `lists` (`dir` sin recorrer: lista nombres, no lee) lo deja libre. Lo de «nunca» que pueda casar es
 /// `Never`: un componente del medio que casa con `secrets.bin` o `gcloud`, o una raíz protegida que
-/// cuelga de la misma carpeta (por texto o ya resuelta) y que casa con `last`. Con `lists`, `Never` baja
-/// a `Confirm`.
+/// cuelga de la misma carpeta (por texto o ya resuelta) y que casa con `last`; con un comodín en el
+/// medio, también el patrón entero frente a las raíces de «nunca». Con `lists` (sin comodín en el medio),
+/// `Never` baja a `Confirm`.
 fn wildcard_protection(
     dir: &str,
     last: &str,
@@ -616,11 +684,13 @@ fn wildcard_protection(
         Protection::Confirm
     };
     if middle {
+        // shortcut: `dir C:\Users\x\AppData\*\*` da `Deny` porque el `*` casa con las raíces de «nunca»;
+        // es un fallo cerrado, se afina (por ejemplo, rebajar a `Confirm` en `dir`) si molesta.
         let hits_never = dir
             .split(['\\', '/'])
             .filter(|c| c.contains(WILD))
             .any(|c| glob_match(c, "secrets.bin") || glob_match(c, "gcloud"));
-        if hits_never {
+        if hits_never || middle_hits_never(dir, last, access, ctx) {
             prot = Protection::Never;
         }
     } else if last.contains(WILD) {
@@ -652,7 +722,8 @@ fn wildcard_protection(
             }
         }
     }
-    if lists && prot == Protection::Never {
+    // El caso intermedio no se rebaja: `dir` lista, pero el comodín del medio puede ser cualquier cosa.
+    if lists && !middle && prot == Protection::Never {
         Protection::Confirm
     } else {
         prot
@@ -2199,6 +2270,40 @@ mod tests {
         }
     }
 
+    // W-07b, tanda 0, ALTO 2: un comodín en una carpeta intermedia frente a las raíces de «nunca».
+    #[test]
+    fn un_comodin_intermedio_que_podria_casar_la_ruta_de_nunca_se_niega() {
+        // Se juntan todos los fallos para ver cada caso, no solo el primero.
+        let mut bad = Vec::new();
+        for line in [
+            r"type C:\Users\x\AppData\Local\Da*\secret?.bin",
+            r"type C:\Users\x\AppData\Local\Da*\*",
+            r"type C:\Users\x\App*\Local\Dayana\*",
+            r"type C:\Users\x\AppData\*\Dayana\secrets.bin",
+            r"type C:\Users\x\AppData\Ro*\gcloud\access_tokens.db",
+            r"copy x C:\Users\x\AppData\Roaming\Day*\config.toml",
+            // Sin excepción para `dir`: aunque solo liste, el caso intermedio se niega.
+            r"dir C:\Users\x\AppData\Local\Da*\*",
+            r"dir C:\Users\x\AppData\*\Dayana\secrets.bin",
+            // Sin el literal `secrets.bin` ni `\gcloud`: solo los frena la comparación del patrón.
+            r"type C:\Users\x\AppData\*\Dayana\secret?.bin",
+            r"type C:\Users\x\AppData\Ro*\gc*\x",
+            // `dir` con `gcloud` literal tras un comodín: `lists` ya no lo rebaja.
+            r"dir C:\Users\x\AppData\Ro*\gcloud\*",
+        ] {
+            if !matches!(risk(line), Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {:?}", risk(line)));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn un_comodin_intermedio_que_no_toca_lo_de_nunca_no_se_niega() {
+        assert_eq!(risk(r"type C:\Users\x\Doc*\a.txt"), PROT);
+        assert_eq!(risk(r"dir C:\Users\x\Documents\*.txt"), Risk::Allow);
+    }
+
     #[test]
     fn un_comodin_se_mira_tambien_por_su_forma_resuelta() {
         let r = FakeResolver::identity()
@@ -2221,6 +2326,81 @@ mod tests {
             risk_with(r"dir C:\Users\x\Documents\*.txt", None, &fail),
             PROT
         );
+    }
+
+    // W-07b, tanda 0, MEDIO: la regla de longitud. Un patrón más corto que la raíz es un antepasado.
+    #[test]
+    fn un_comodin_intermedio_mas_corto_o_que_no_casa_solo_pide_confirmacion() {
+        assert_eq!(risk(r"type C:\Users\x\App*\*"), PROT);
+        assert_eq!(risk(r"type C:\Users\x\AppData\Local\Da*\models\x"), PROT);
+    }
+
+    // W-07b, tanda 0, MEDIO: un alias de carpeta antes del comodín (nombre 8.3 o unión).
+    #[test]
+    fn un_comodin_intermedio_tras_un_alias_de_carpeta_se_niega() {
+        let r = FakeResolver::identity()
+            .map(r"C:\Users\ANDRES~1", r"C:\Users\x", 1)
+            .map(r"C:\Link", r"C:\Users\x\AppData", 1);
+        let mut bad = Vec::new();
+        for line in [
+            r"type C:\Users\ANDRES~1\AppData\Lo*\Dayana\secrets.bin",
+            r"type C:\Users\ANDRES~1\AppData\Lo*\Dayana\secret?.bin",
+            r"type C:\Users\x\AppData\*\Dayana\SECRET~1.BIN",
+            r"type C:\Users\x\AppData\Lo*\DAYANA~1\secret?.bin",
+            // La unión se ve solo al resolver el prefijo literal.
+            r"type C:\Link\Lo*\Dayana\*",
+            r"type C:\Link\Ro*\gc*\x",
+        ] {
+            let got = risk_with(line, default_image(line).as_deref(), &r);
+            if !matches!(got, Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {got:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        // Una unión que no lleva a «nunca» solo pide confirmación; si el resolutor falla, también.
+        let other = FakeResolver::identity().map(r"C:\Link", r"C:\Users\x\Documents", 1);
+        let line = r"type C:\Link\Lo*\Dayana\*";
+        assert_eq!(
+            risk_with(line, default_image(line).as_deref(), &other),
+            PROT
+        );
+        let fail = FakeResolver::identity().fail(r"C:\Link");
+        assert_eq!(risk_with(line, default_image(line).as_deref(), &fail), PROT);
+    }
+
+    // W-07b, tanda 0, MEDIO: punto final, espacio final y flujo alternativo en el último componente.
+    #[test]
+    fn un_comodin_intermedio_con_punto_espacio_o_flujo_final_se_niega() {
+        let mut bad = Vec::new();
+        for line in [
+            r"type C:\Users\x\AppData\Local\Da*\secret?.bin.",
+            r"type C:\Users\x\AppData\Local\Da*\secret?.bin::$DATA",
+            r"type C:\Users\x\AppData\Local\Da*\secret?.bin:x",
+        ] {
+            if !matches!(risk(line), Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {:?}", risk(line)));
+            }
+        }
+        // Un espacio no cabe en una palabra: se prueba la función directamente.
+        let (kf, paths) = (kf(), paths());
+        let resolver = FakeResolver::identity();
+        let ctx = CommandCtx {
+            kf: &kf,
+            paths: &paths,
+            resolver: &resolver,
+        };
+        for last in ["secret?.bin ", "secret?.bin. ", "secret?.bin ::$DATA"] {
+            if !middle_hits_never(r"C:\Users\x\AppData\Local\Da*", last, Access::Read, &ctx) {
+                bad.push(format!("{last:?}: no se niega"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // W-07b, tanda 0, B3: sobredenegación conocida y cerrada.
+    #[test]
+    fn un_comodin_que_casa_con_las_raices_de_nunca_se_niega_aunque_sea_demasiado() {
+        denied(r"dir C:\Users\x\AppData\*\*");
     }
 
     #[test]
@@ -2277,6 +2457,107 @@ mod tests {
         ] {
             assert_eq!(risk(line), PROT, "{line}");
         }
+        assert_eq!(
+            risk(r"findstr -i x C:\Users\x\Documents\a.txt"),
+            Risk::Allow
+        );
+    }
+
+    // W-07b, tanda 0, ALTO 1: `findstr` y `where` aceptan `-x:valor` y `-r` como `/x:valor` y `/r`.
+
+    #[test]
+    fn findstr_con_guion_y_valor_mira_la_ruta_del_valor() {
+        // Se juntan todos los fallos para ver cada caso, no solo el primero.
+        let mut bad = Vec::new();
+        for line in [
+            r"findstr -d:C:\Users\x\.ssh . id_rsa",
+            r"findstr -d:C:\Users\x\.ssh x a.txt",
+            r"findstr -g:C:\Users\x\.ssh\id_rsa x C:\Users\x\Documents\a.txt",
+            r"findstr -f:C:\Users\x\.ssh\id_rsa x",
+        ] {
+            let r = risk(line);
+            if r != PROT && !matches!(r, Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {r:?}"));
+            }
+        }
+        let line = r"findstr -d:C:\Users\x\AppData\Local\Dayana . secrets.bin";
+        if !matches!(risk(line), Risk::Deny(_)) {
+            bad.push(format!("{line}: salió {:?}", risk(line)));
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// `findstr -x:v` y `findstr /x:v` dan el mismo riesgo.
+    #[test]
+    fn findstr_con_guion_da_el_mismo_riesgo_que_con_barra() {
+        let mut bad = Vec::new();
+        for (dash, slash) in [
+            (
+                r"findstr -d:C:\Users\x\.ssh x a.txt",
+                r"findstr /d:C:\Users\x\.ssh x a.txt",
+            ),
+            (
+                r"findstr -d:C:\Users\x\AppData\Local\Dayana x a.txt",
+                r"findstr /d:C:\Users\x\AppData\Local\Dayana x a.txt",
+            ),
+            (
+                r"findstr -g:C:\Users\x\.ssh\id_rsa x a.txt",
+                r"findstr /g:C:\Users\x\.ssh\id_rsa x a.txt",
+            ),
+            (
+                r"findstr -f:C:\Users\x\.ssh\id_rsa x",
+                r"findstr /f:C:\Users\x\.ssh\id_rsa x",
+            ),
+        ] {
+            if risk(dash) != risk(slash) {
+                bad.push(format!(
+                    "{dash}: {:?}; con barra: {:?}",
+                    risk(dash),
+                    risk(slash)
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// `as_slash` conserva el valor y no distingue mayúsculas ni `=`.
+    #[test]
+    fn findstr_y_where_con_guion_en_mayuscula_o_con_igual_dan_lo_mismo_que_con_barra() {
+        let mut bad = Vec::new();
+        for (dash, slash) in [
+            (
+                r"findstr -D:C:\Users\x\.ssh x a.txt",
+                r"findstr /D:C:\Users\x\.ssh x a.txt",
+            ),
+            (
+                r"findstr -d=C:\Users\x\.ssh x a.txt",
+                r"findstr /d=C:\Users\x\.ssh x a.txt",
+            ),
+            (r"where -R C:\Users\x x", r"where /R C:\Users\x x"),
+        ] {
+            if risk(dash) != risk(slash) {
+                bad.push(format!(
+                    "{dash}: {:?}; con barra: {:?}",
+                    risk(dash),
+                    risk(slash)
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert_eq!(risk(r"where -R C:\Users\x x"), PROT);
+        assert_eq!(risk(r"findstr -D:C:\Users\x\.ssh x a.txt"), PROT);
+    }
+
+    #[test]
+    fn where_con_guion_recorre_como_con_barra() {
+        assert_eq!(risk(r"where /r C:\Users\x x"), PROT);
+        assert_eq!(risk(r"where -r C:\Users\x x"), PROT);
+        assert_eq!(risk("where notepad"), Risk::Allow);
+    }
+
+    #[test]
+    fn findstr_con_guion_controles_que_no_cambian() {
+        assert_eq!(risk(r"findstr x -a\..\.ssh\id_rsa"), PROT);
         assert_eq!(
             risk(r"findstr -i x C:\Users\x\Documents\a.txt"),
             Risk::Allow
