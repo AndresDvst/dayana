@@ -1,0 +1,35 @@
+# Dónde pone la isla su esquina superior izquierda (W-P8, RF-06.12): island_origin de dayana-common y islandOrigin de model.js.
+# Columnas, separadas por tabulador: <posición> <área de trabajo: x y w h> <tamaño de la isla: w h> <esperado: x y>.
+# Margen de 8 px; centrar redondea hacia abajo; si no cabe con margen a los dos lados, pega al borde con el margen.
+top	0 32 1920 1048	400 60	760 40
+bottom	0 32 1920 1048	400 60	760 1012
+left	0 32 1920 1048	400 60	8 526
+right	0 32 1920 1048	400 60	1512 526
+top	64 0 1856 1080	401 61	791 8
+bottom	64 0 1856 1080	401 61	791 1011
+left	64 0 1856 1080	401 61	72 509
+right	64 0 1856 1080	401 61	1511 509
+top	0 32 1366 736	400 60	483 40
+top	0 0 300 700	400 60	8 8
+bottom	0 0 300 700	400 60	8 632
+bottom	0 32 1000 200	300 400	350 40
+left	0 32 1000 200	300 400	8 40
+bogus	0 32 1920 1048	400 60	760 40
+	0 32 1920 1048	400 60	760 40
+TOP	0 32 1920 1048	400 60	760 40
+# W-P8, G2: más ancha que el área a la derecha; el límite exacto (ancho + 16 == área: cabe) y +1 (no cabe).
+right	0 32 300 700	400 60	8 352
+top	0 0 416 100	400 60	8 8
+top	0 0 416 100	401 60	8 8
+right	0 0 416 100	401 60	8 20
+bottom	0 0 500 76	100 60	200 8
+bottom	0 0 500 76	100 61	200 8
+# Monitor a la izquierda o encima del principal: origen negativo.
+top	-1920 0 1920 1080	400 60	-1160 8
+top	-1920 0 1920 1080	401 60	-1161 8
+right	-1920 0 1920 1080	400 60	-408 510
+left	-1920 -1080 1920 1080	400 60	-1912 -570
+# A un lado con el área desplazada en y (barra arriba o un dock).
+left	0 100 1280 600	300 80	8 360
+right	0 100 1280 600	300 80	972 360
+left	0 101 1280 601	300 80	8 361

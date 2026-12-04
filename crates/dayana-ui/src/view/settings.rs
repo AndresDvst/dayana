@@ -1,5 +1,7 @@
 //! Las partes puras de la página Ajustes (F4-U08b, F4.6): textos y reglas, sin GTK.
 
+use dayana_common::island::IslandPosition;
+
 use crate::{ClientError, one_line, strip_unsafe};
 
 /// El texto de `Providers` de la fila `index`, solo si en esa posición está en marcha el mismo
@@ -284,6 +286,44 @@ pub struct SettingsSnapshot {
     pub noise_w: Option<f32>,
     /// El umbral de «Dayana» tal como se guardaría ([`threshold_to_save`]).
     pub wake_threshold: Option<f32>,
+    /// El borde de la isla en la pestaña Avisos (W-P8, RF-06.12).
+    pub island_position: IslandPosition,
+}
+
+/// Las opciones de `[ui] island_position`, en el orden de `IslandPosition::ALL` y del desplegable.
+pub const ISLAND_POSITIONS: [(IslandPosition, &str); 4] = [
+    (IslandPosition::Top, "Arriba"),
+    (IslandPosition::Right, "Derecha"),
+    (IslandPosition::Bottom, "Abajo"),
+    (IslandPosition::Left, "Izquierda"),
+];
+
+/// El índice de `position` en [`ISLAND_POSITIONS`].
+pub fn island_position_index(position: IslandPosition) -> u32 {
+    match position {
+        IslandPosition::Top => 0,
+        IslandPosition::Right => 1,
+        IslandPosition::Bottom => 2,
+        IslandPosition::Left => 3,
+    }
+}
+
+/// La posición del índice `index` del desplegable; `None` fuera de la lista (también con
+/// `GTK_INVALID_LIST_POSITION`).
+pub fn island_position_at(index: u32) -> Option<IslandPosition> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| ISLAND_POSITIONS.get(i))
+        .map(|(p, _)| *p)
+}
+
+/// Lo que Guardar pasa a `ConfigDraft::ui`: `None` si no se tocó el selector (se conserva lo que
+/// haya en el archivo, aunque otro lo cambiara), `Some(now.island_position)` si cambió (ADR-76).
+pub fn island_position_to_save(
+    loaded: &SettingsSnapshot,
+    now: &SettingsSnapshot,
+) -> Option<IslandPosition> {
+    (loaded.island_position != now.island_position).then_some(now.island_position)
 }
 
 /// Los interruptores de `[alerts]`.

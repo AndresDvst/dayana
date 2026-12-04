@@ -44,6 +44,7 @@ fn save_with(
         voice,
         alerts,
         apps_off: None,
+        ui: None,
     }
     .save(path)
 }
@@ -554,6 +555,7 @@ fn draft_save(
         voice: &VoiceConfig::default(),
         alerts,
         apps_off: apps,
+        ui: None,
     }
     .save(path)
 }
@@ -736,6 +738,7 @@ fn draft_with_none_keeps_alerts_and_apps_of_the_file() {
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
+        ui: None,
     }
     .save(&path)
     .expect("guarda");

@@ -62,6 +62,7 @@ use dayana::providers::{DisableReason, SlotState, SlotStatus};
 use dayana::voice::start::{DETECTOR, HELPER, WAKE_DIR};
 use dayana::voice::{VoiceError, run_branch};
 use dayana_common::config::{ProviderKind, SttChoice, VoiceConfig};
+use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -623,6 +624,34 @@ fn loaded_alerts_come_from_the_config_or_are_empty_if_it_is_broken() {
     let loaded = load_degraded(&h.paths);
     assert!(!loaded.warnings().is_empty(), "sin proveedores no vale");
     assert!(loaded.alerts().watch_repos.is_empty());
+}
+
+#[test]
+fn loaded_island_position_comes_from_ui_and_defaults_to_top() {
+    // W-P8 (RF-06.12): `Loaded::island_position()`.
+    let h = home();
+    write(&h.paths.secrets_file, "", 0o600);
+    write(
+        &h.paths.config_file,
+        &format!("{GOOD_CONFIG}\n[ui]\nisland_position = \"left\"\n"),
+        0o644,
+    );
+    assert_eq!(
+        load_degraded(&h.paths).island_position(),
+        IslandPosition::Left
+    );
+
+    write(&h.paths.config_file, GOOD_CONFIG, 0o644);
+    assert_eq!(
+        load_degraded(&h.paths).island_position(),
+        IslandPosition::Top
+    );
+
+    // Sin configuración válida (carga degradada): arriba.
+    write(&h.paths.config_file, "esto no es toml [", 0o644);
+    let loaded = load_degraded(&h.paths);
+    assert!(!loaded.warnings().is_empty());
+    assert_eq!(loaded.island_position(), IslandPosition::Top);
 }
 
 #[test]

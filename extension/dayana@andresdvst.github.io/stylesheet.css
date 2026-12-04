@@ -17,6 +17,8 @@
      personaje son ease() de character.js, que se paran sin `mapped` (error 14). */
   padding: 6px 14px 6px 4px;
 }
+/* W-P8: abajo, la isla es la misma al revés (el panel va encima de la píldora, island.js). */
+.dayana-island:bottom .dayana-pill { border-radius: 18px 18px 0 0; }
 /* Desplegada es la tarjeta del boceto (ADR-46): borde #26262B y esquinas de 28 px abajo. La píldora es
    su cabecera, con el personaje a 32 px (island.js). */
 .dayana-island:expanded .dayana-pill { border-radius: 0; border: 1px solid #26262B; border-top-width: 0; border-bottom-width: 0; }
@@ -33,6 +35,7 @@
   spacing: 8px;
   max-width: 360px;
 }
+.dayana-island:bottom .dayana-panel { border-top-width: 1px; border-bottom-width: 0; border-radius: 28px 28px 0 0; padding: 18px 18px 2px 18px; }
 
 /* R-44: el texto de fuera nunca ensancha el panel; St.Label recorta con elipsis. */
 .dayana-transcript { max-width: 360px; color: #fff; }

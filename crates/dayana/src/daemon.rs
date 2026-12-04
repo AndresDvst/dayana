@@ -12,6 +12,7 @@ use std::time::Duration;
 use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
 use dayana_common::dbus_api::WireMood;
+use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
 use dayana_common::{cut_chars, is_unsafe_char};
@@ -1021,6 +1022,15 @@ impl Loaded {
     #[must_use]
     pub fn apps_off(&self) -> AppsOff {
         self.config.as_ref().map_or(AppsOff::ALL, Config::apps_off)
+    }
+
+    /// CC-03, valor por defecto justificado (RF-06.12): sin configuración, la isla va arriba; el
+    /// aviso ya está en `warnings`.
+    #[must_use]
+    pub fn island_position(&self) -> IslandPosition {
+        self.config
+            .as_ref()
+            .map_or(IslandPosition::Top, Config::island_position)
     }
 
     /// Las claves: las de `secrets.toml`, o ninguna si no cargó.
