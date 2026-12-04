@@ -1,0 +1,273 @@
+//! Bandeja y avisos de Windows (W-08b, #39, ADR-64): la lógica pura, sin Win32, para probarla en Linux.
+//! La bandeja (`tray-icon`) y el *toast* los cablea `main_windows.rs`; aquí solo se decide qué menú se
+//! pinta, qué XML se manda y qué avisos tocan. RF-05: la bandeja no hace nada crítico.
+
+use crate::alerts::Alert;
+
+/// Lo único que la bandeja puede pedir. Sin Meet, sin aprobar y sin nada crítico (RF-05, M10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    OpenWindow,
+    ToggleMute,
+}
+
+/// El menú de la bandeja, en orden. El segundo texto depende de si los avisos están en silencio.
+#[must_use]
+pub fn menu(_muted: bool) -> [(TrayAction, &'static str); 2] {
+    // RED: valores vacíos para que las pruebas fallen por aserción.
+    [(TrayAction::OpenWindow, ""), (TrayAction::OpenWindow, "")]
+}
+
+/// El id de `tray-icon` (`MenuId`) de cada acción.
+#[must_use]
+pub fn action_id(_action: TrayAction) -> &'static str {
+    ""
+}
+
+/// La acción de un id del menú; `None` si no es de ninguna (un id desconocido nunca hace nada).
+#[must_use]
+pub fn action_from_id(_id: &str) -> Option<TrayAction> {
+    None
+}
+
+/// El XML del *toast*: plantilla `ToastGeneric`, título fijo «Dayana» y `text` escapado. Sin
+/// `<actions>`, `activationType` ni `launch`: tocar el aviso no ejecuta nada.
+#[must_use]
+pub fn toast_xml(_text: &str) -> String {
+    String::new()
+}
+
+/// El texto del *toast*: con la sesión bloqueada, solo «Dayana tiene un aviso», sin nada del aviso.
+#[must_use]
+pub fn toast_text(_locked: bool, _alert_text: &str) -> String {
+    String::new()
+}
+
+/// Qué avisos toca mostrar y el último id ya tratado. Muestra una vez cada aviso con `id > last_shown`
+/// (por orden de id). Con `muted` no muestra ninguno, pero el id avanza igual: al quitar el silencio
+/// no salen de golpe los viejos.
+#[must_use]
+pub fn pending_toasts(_alerts: &[Alert], _last_shown: u64, _muted: bool) -> (Vec<&Alert>, u64) {
+    (Vec::new(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::Level;
+
+    const OPEN: &str = "Abrir ventana";
+
+    #[test]
+    fn menu_has_exactly_open_and_mute() {
+        for muted in [false, true] {
+            let actions: Vec<_> = menu(muted).iter().map(|(a, _)| *a).collect();
+            assert_eq!(actions, [TrayAction::OpenWindow, TrayAction::ToggleMute]);
+        }
+    }
+
+    #[test]
+    fn menu_texts_follow_the_mute_state() {
+        assert_eq!(menu(false)[0].1, OPEN);
+        assert_eq!(menu(true)[0].1, OPEN);
+        assert_eq!(menu(false)[1].1, "Silenciar avisos");
+        assert_eq!(menu(true)[1].1, "Activar avisos");
+    }
+
+    /// RF-05: si alguien añade una acción (Meet, aprobar…), este `match` deja de compilar y obliga a
+    /// revisar el menú. Los textos tampoco pueden prometer nada crítico.
+    #[test]
+    fn menu_offers_nothing_critical() {
+        let harmless = |a: TrayAction| match a {
+            TrayAction::OpenWindow | TrayAction::ToggleMute => true,
+        };
+        for muted in [false, true] {
+            for (action, label) in menu(muted) {
+                assert!(harmless(action));
+                assert!(!label.is_empty());
+                let label = label.to_lowercase();
+                for word in ["aprob", "meet", "sudo", "borrar", "apagar"] {
+                    assert!(!label.contains(word), "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn menu_ids_round_trip_and_differ() {
+        let ids = [TrayAction::OpenWindow, TrayAction::ToggleMute].map(action_id);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(action_from_id(ids[0]), Some(TrayAction::OpenWindow));
+        assert_eq!(action_from_id(ids[1]), Some(TrayAction::ToggleMute));
+    }
+
+    #[test]
+    fn unknown_menu_id_is_none() {
+        for id in ["", "quit", "OpenWindow ", "1000"] {
+            assert_eq!(action_from_id(id), None, "{id:?}");
+        }
+    }
+
+    // ---- toast_xml ----
+
+    #[test]
+    fn toast_xml_is_a_generic_toast_with_fixed_title_and_text() {
+        let xml = toast_xml("Batería baja: 10 %");
+        assert!(xml.starts_with("<toast"), "{xml}");
+        assert!(xml.ends_with("</toast>"), "{xml}");
+        assert!(xml.contains("template=\"ToastGeneric\""), "{xml}");
+        assert!(xml.contains("<text>Dayana</text>"), "{xml}");
+        assert!(xml.contains("<text>Batería baja: 10 %</text>"), "{xml}");
+    }
+
+    #[test]
+    fn toast_xml_never_activates_anything() {
+        let xml = toast_xml("hola");
+        assert!(xml.starts_with("<toast"), "{xml}");
+        for banned in ["<actions", "activationType", "launch", "<action "] {
+            assert!(!xml.contains(banned), "{banned}: {xml}");
+        }
+    }
+
+    /// Un texto hostil no añade etiquetas, atributos ni comillas sin escapar: el XML tiene las mismas
+    /// marcas que con un texto inocuo, y `&` solo aparece como inicio de una entidad.
+    #[test]
+    fn toast_xml_escapes_hostile_text() {
+        let baseline = toast_xml("x");
+        let hostile =
+            "a<b>c&d\"e'f</text><actions><action content=\"x\" arguments=\"y\"/></actions><text>";
+        let xml = toast_xml(hostile);
+        for mark in ['<', '>', '"', '\''] {
+            assert_eq!(
+                xml.matches(mark).count(),
+                baseline.matches(mark).count(),
+                "{mark}: {xml}"
+            );
+        }
+        assert!(!xml.contains("<actions"), "{xml}");
+        assert!(!xml.contains("<action "), "{xml}");
+        assert!(toast_xml("&").contains("&amp;"));
+        for (i, _) in xml.match_indices('&') {
+            let rest = &xml[i..];
+            assert!(
+                ["&lt;", "&gt;", "&amp;", "&quot;", "&apos;", "&#"]
+                    .iter()
+                    .any(|e| rest.starts_with(e)),
+                "{rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn toast_xml_with_empty_text_is_still_well_formed() {
+        let xml = toast_xml("");
+        assert!(
+            xml.starts_with("<toast") && xml.ends_with("</toast>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<text>Dayana</text>"), "{xml}");
+        assert_eq!(
+            xml.matches("<text>").count(),
+            xml.matches("</text>").count()
+        );
+    }
+
+    /// Unicode y emojis salen tal cual; los caracteres de control que XML 1.0 no admite (y con los que
+    /// `LoadXml` falla) no salen.
+    #[test]
+    fn toast_xml_keeps_unicode_and_drops_xml_invalid_controls() {
+        assert!(toast_xml("añá 🎉 日本").contains("añá 🎉 日本"));
+        let xml = toast_xml("a\u{0}b\u{1b}c\u{8}d");
+        assert!(
+            !xml.chars()
+                .any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')),
+            "{xml:?}"
+        );
+        assert!(xml.contains('a') && xml.contains('d'));
+    }
+
+    // ---- toast_text ----
+
+    #[test]
+    fn locked_session_hides_the_alert_text() {
+        let secret = "Recordatorio: llamar al banco, clave 1234";
+        let shown = toast_text(true, secret);
+        assert_eq!(shown, "Dayana tiene un aviso");
+        assert!(!shown.contains("banco"));
+    }
+
+    #[test]
+    fn unlocked_session_shows_the_alert_text() {
+        assert_eq!(
+            toast_text(false, "Batería baja: 10 %"),
+            "Batería baja: 10 %"
+        );
+    }
+
+    // ---- pending_toasts ----
+
+    fn alert(id: u64, text: &str) -> Alert {
+        Alert {
+            id,
+            level: if id.is_multiple_of(2) {
+                Level::Warn
+            } else {
+                Level::Info
+            },
+            text: text.to_owned(),
+        }
+    }
+
+    fn ids(shown: &[&Alert]) -> Vec<u64> {
+        shown.iter().map(|a| a.id).collect()
+    }
+
+    #[test]
+    fn new_alerts_show_once_in_id_order_and_advance_the_cursor() {
+        let alerts = [alert(3, "c"), alert(4, "d"), alert(5, "e")];
+        let (shown, last) = pending_toasts(&alerts, 3, false);
+        assert_eq!(ids(&shown), [4, 5]);
+        assert_eq!(last, 5);
+        // La segunda vuelta con el id nuevo no repite nada.
+        let (again, last) = pending_toasts(&alerts, last, false);
+        assert!(again.is_empty());
+        assert_eq!(last, 5);
+    }
+
+    #[test]
+    fn first_pass_from_zero_shows_everything() {
+        let alerts = [alert(1, "a"), alert(2, "b")];
+        let (shown, last) = pending_toasts(&alerts, 0, false);
+        assert_eq!(ids(&shown), [1, 2]);
+        assert_eq!(last, 2);
+    }
+
+    #[test]
+    fn muted_shows_nothing_but_the_cursor_advances() {
+        let alerts = [alert(8, "a"), alert(9, "b")];
+        let (shown, last) = pending_toasts(&alerts, 7, true);
+        assert!(shown.is_empty());
+        assert_eq!(last, 9);
+        // Al quitar el silencio no salen los avisos viejos; sí el siguiente.
+        let more = [alert(8, "a"), alert(9, "b"), alert(10, "c")];
+        let (shown, last) = pending_toasts(&more, last, false);
+        assert_eq!(ids(&shown), [10]);
+        assert_eq!(last, 10);
+    }
+
+    #[test]
+    fn no_alerts_keeps_the_cursor() {
+        let (shown, last) = pending_toasts(&[], 7, false);
+        assert!(shown.is_empty());
+        assert_eq!(last, 7);
+    }
+
+    /// Quitar un aviso (`dismiss`) no baja el cursor ni vuelve a mostrar los que quedan.
+    #[test]
+    fn cursor_never_goes_back_when_alerts_are_dismissed() {
+        let alerts = [alert(2, "b")];
+        let (shown, last) = pending_toasts(&alerts, 9, false);
+        assert!(shown.is_empty());
+        assert_eq!(last, 9);
+    }
+}

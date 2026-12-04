@@ -12,6 +12,7 @@ pub mod audio;
 mod com;
 pub mod input_guard;
 pub mod media;
+pub mod notify;
 mod pipe;
 pub mod power;
 pub mod window_style;
