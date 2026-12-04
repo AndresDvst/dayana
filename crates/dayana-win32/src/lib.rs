@@ -32,8 +32,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, DENY_ACCESS,
     EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_W,
+    SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT, SetEntriesInAclW, SetSecurityInfo,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
@@ -76,7 +76,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Pipes::{CreatePipe, GetNamedPipeClientProcessId};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
-    GetProcessWindowStation, GetUserObjectInformationW, SetProcessWindowStation, UOI_NAME,
+    GetProcessWindowStation, GetUserObjectInformationW, OpenDesktopW, OpenWindowStationW,
+    SetProcessWindowStation, UOI_NAME,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -1955,16 +1956,17 @@ fn with_marker_deny(dacl: *mut ACL, access: u32) -> io::Result<LocalMem> {
 }
 
 /// Pone la ACE `D` del marcador (`full` es lo que debe quitar entero) en la DACL de un objeto del
-/// núcleo (proceso o hilo). Idempotente. `handle` tiene `READ_CONTROL` y `WRITE_DAC`.
-fn protect_kernel_object(handle: HANDLE, full: u32) -> io::Result<()> {
+/// núcleo (proceso o hilo) o de `user32` (estación o escritorio), según `kind`. Idempotente. `handle`
+/// tiene `READ_CONTROL` y `WRITE_DAC`.
+fn protect_object(handle: HANDLE, kind: SE_OBJECT_TYPE, full: u32) -> io::Result<()> {
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `handle` es válido y con `READ_CONTROL`; los punteros de salida son válidos y los no
+    // SAFETY: `handle` es válido, de la clase `kind` y con `READ_CONTROL`; los punteros de salida son válidos y los no
     // pedidos (dueño, grupo, SACL) son nulos.
     let rc = unsafe {
         GetSecurityInfo(
             handle,
-            SE_KERNEL_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -1986,12 +1988,12 @@ fn protect_kernel_object(handle: HANDLE, full: u32) -> io::Result<()> {
         return Ok(());
     }
     let new_acl = with_marker_deny(dacl, full)?;
-    // SAFETY: `handle` es válido y con `WRITE_DAC`; `new_acl` es una ACL válida que vive durante la
+    // SAFETY: `handle` es válido, de la clase `kind` y con `WRITE_DAC`; `new_acl` es una ACL válida que vive durante la
     // llamada; los demás componentes son nulos.
     let rc = unsafe {
         SetSecurityInfo(
             handle,
-            SE_KERNEL_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
@@ -2099,7 +2101,7 @@ fn protect_existing_threads() -> io::Result<()> {
             Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) => continue,
             Err(e) => return Err(with_api("OpenThread", e)),
         };
-        protect_kernel_object(thread.as_raw_handle(), THREAD_ALL_ACCESS)?;
+        protect_object(thread.as_raw_handle(), SE_KERNEL_OBJECT, THREAD_ALL_ACCESS)?;
     }
     Ok(())
 }
@@ -2165,8 +2167,73 @@ pub fn protect_own_process() -> io::Result<()> {
     // SAFETY: `GetCurrentProcess` no tiene precondiciones; devuelve un pseudo-handle que no se cierra y
     // que tiene acceso total (también `READ_CONTROL` y `WRITE_DAC`).
     let process = unsafe { GetCurrentProcess() };
-    protect_kernel_object(process, PROCESS_ALL_ACCESS)?;
+    protect_object(process, SE_KERNEL_OBJECT, PROCESS_ALL_ACCESS)?;
     protect_existing_threads()
+}
+
+/// Todos los derechos de una estación de ventanas: los nueve específicos (`0x37F`) y
+/// `STANDARD_RIGHTS_REQUIRED` (`0xF0000`). Explícitos y sin `GENERIC_ALL`: Windows traduce los genéricos
+/// al guardar la ACE y entonces `marker_deny_present` no la reconocería como hecha.
+const WINSTA_FULL: u32 = 0x000F_037F;
+
+/// Todos los derechos de un escritorio: los nueve específicos (`0x1FF`) y `STANDARD_RIGHTS_REQUIRED`.
+const DESKTOP_FULL: u32 = 0x000F_01FF;
+
+/// Abre `WinSta0` y su escritorio `Default` con `access`. Fallo cerrado: si este proceso no está en
+/// `WinSta0`, `OpenDesktopW` abriría el `Default` de OTRA estación, así que es `Err`.
+fn open_interactive(access: u32) -> io::Result<(RealStation, RealDesktop)> {
+    // SAFETY: sin argumentos; da la estación del proceso, que no se cierra.
+    let current = unsafe { GetProcessWindowStation() };
+    if current.is_null() {
+        return Err(last_error("GetProcessWindowStation"));
+    }
+    let name = user_object_name(current)?;
+    if !name.eq_ignore_ascii_case("WinSta0") {
+        return Err(io::Error::other(format!(
+            "este proceso no está en la estación interactiva WinSta0 sino en {name:?}"
+        )));
+    }
+    let wide = to_wide(OsStr::new("WinSta0"))?;
+    // SAFETY: `wide` termina en NUL y vive durante la llamada.
+    let raw = unsafe { OpenWindowStationW(wide.as_ptr(), 0, access) };
+    if raw.is_null() {
+        return Err(last_error("OpenWindowStationW(WinSta0)"));
+    }
+    // Se adopta ya: el `Drop` cierra el *handle* aunque falle lo siguiente.
+    let station = RealStation {
+        raw: raw as usize,
+        name,
+    };
+    let default = to_wide(OsStr::new("Default"))?;
+    // SAFETY: `default` termina en NUL y vive durante la llamada; el proceso está en `WinSta0` (arriba).
+    let raw = unsafe { OpenDesktopW(default.as_ptr(), 0, 0, access) };
+    if raw.is_null() {
+        return Err(last_error("OpenDesktopW(Default)"));
+    }
+    let desktop = RealDesktop {
+        raw: raw as usize,
+        name: Vec::new(),
+    };
+    Ok((station, desktop))
+}
+
+/// Quita al marcador de la barrera todo acceso a `WinSta0` y a su escritorio `Default` (ADR-67): añade
+/// `(D;;<todo>;;;<MARKER_SID>)`, la primera, a la DACL de los dos. Sin esto el hijo, con el SID de inicio
+/// de sesión entre sus SID restrictivos, abriría `WinSta0` y desde ahí el escritorio del usuario. Solo
+/// lo nota el hijo (lleva el marcador entre sus SID restrictivos); nadie más. Idempotente.
+///
+/// El demonio la llama al arrancar, junto con `protect_own_process`. Fallo cerrado: cualquier error,
+/// también si el proceso no está en `WinSta0`, devuelve `Err` y **quien llama NO debe seguir**. Dura lo
+/// que la sesión de inicio y no hay que quitarla.
+pub fn protect_interactive_desktop() -> io::Result<()> {
+    // Mirar y poner la ACE no es atómico: sin esto, dos llamadas a la vez la añadirían dos veces.
+    let _once = PROTECT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let (station, desktop) = open_interactive(READ_CONTROL | WRITE_DAC)
+        .map_err(|e| with_api("abrir WinSta0 y Default con WRITE_DAC", e))?;
+    protect_object(station.raw as HANDLE, SE_WINDOW_OBJECT, WINSTA_FULL)
+        .map_err(|e| with_api("proteger WinSta0", e))?;
+    protect_object(desktop.raw as HANDLE, SE_WINDOW_OBJECT, DESKTOP_FULL)
+        .map_err(|e| with_api("proteger WinSta0\\Default", e))
 }
 
 /// Los pasos nuevos de la barrera completa sobre los de `BarrierSys` (token, *job*, asignar, reanudar,
@@ -4818,33 +4885,43 @@ mod tests {
     #[test]
     #[ignore = "enumerar las estaciones de ventanas solo da algo fiable en una sesión real de Windows (con SSH, la estación de servicio da acceso denegado); se comprueba en el PC (W-07b)"]
     fn real_barrier_child_gets_a_private_desktop_closed_with_it() {
-        // El escritorio vive dentro de una estación que el sistema nombra (`Service-0x…$`): la nuestra es
-        // la que aparece nueva mientras vive el hijo, y desaparece cuando se cierra.
-        let before = station_names();
-        let new_ones =
-            |names: &[String]| -> usize { names.iter().filter(|n| !before.contains(n)).count() };
+        // La estación la nombra el sistema (`Service-0x…$`): no se mira su nombre sino el CONJUNTO de
+        // estaciones. Durante, el mismo y una más (que no es `WinSta0`); después, otra vez el de antes.
+        let sorted = || {
+            let mut names = station_names();
+            names.sort();
+            names
+        };
+        let before = sorted();
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
         let child = barrier_spawn(&spec).expect("barrier_spawn");
-        let during = station_names();
-        assert_eq!(new_ones(&during), 1, "una estación privada mientras vive");
+        let during = sorted();
+        let added: Vec<&String> = during.iter().filter(|n| !before.contains(n)).collect();
+        assert_eq!(
+            added.len(),
+            1,
+            "una estación privada mientras vive: {before:?} -> {during:?}"
+        );
         assert!(
-            !during
-                .iter()
-                .any(|n| !before.contains(n) && n.eq_ignore_ascii_case("WinSta0")),
+            before.iter().all(|n| during.contains(n)),
+            "no desaparece ninguna: {before:?} -> {during:?}"
+        );
+        assert!(
+            !added[0].eq_ignore_ascii_case("WinSta0"),
             "la estación nueva no puede ser WinSta0"
         );
         drop(child);
         // La estación se destruye cuando el último handle se cierra y los procesos mueren.
-        let mut left = 1;
+        let mut after = sorted();
         for _ in 0..50 {
-            left = new_ones(&station_names());
-            if left == 0 {
+            if after == before {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+            after = sorted();
         }
-        assert_eq!(left, 0, "la estación privada debía cerrarse con el hijo");
+        assert_eq!(after, before, "las estaciones debían volver a las de antes");
     }
 
     /// SDDL de la DACL del propio proceso.
@@ -5867,30 +5944,226 @@ mod tests {
         table(&mut failures, "named_objects", 0, |c| {
             run_probe_in(c, "named_objects", "")
         });
-        table(&mut failures, "cmd /c echo hola", 0, |c| {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let (code, text) = run_spec(
-                c,
-                &cmd_spec(&["echo hola"], dir.path()),
-                Duration::from_secs(60),
-            )?;
-            let good = code == 0 && text.trim() == "hola";
-            Ok((if good { 0 } else { code.max(CODE_BAD_OUTPUT) }, text))
-        });
-        table(&mut failures, "powershell exit 7", 7, |c| {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            let spec = BarrierSpec {
-                exe: PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-                args: ["-NoProfile", "-NonInteractive", "-Command", "exit 7"]
-                    .map(OsString::from)
-                    .to_vec(),
-                env: Vec::new(),
-                cwd: dir.path().to_path_buf(),
-            };
-            run_spec(c, &spec, Duration::from_secs(60))
-        });
+        table(&mut failures, "cmd /c echo hola", 0, echo_hola);
+        table(&mut failures, "powershell exit 7", 7, powershell_exit7);
         assert!(failures.is_empty(), "falló en producción: {failures:?}");
+    }
+
+    /// `cmd /d /c echo hola` en `config`: 0 si salió bien y escribió `hola`; si no, un código distinto de 0.
+    fn echo_hola(config: Config) -> io::Result<(u32, String)> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (code, text) = run_spec(
+            config,
+            &cmd_spec(&["echo hola"], dir.path()),
+            Duration::from_secs(60),
+        )?;
+        let good = code == 0 && text.trim() == "hola";
+        Ok((if good { 0 } else { code.max(CODE_BAD_OUTPUT) }, text))
+    }
+
+    /// `powershell … exit 7` en `config`: el código de salida esperado es 7.
+    fn powershell_exit7(config: Config) -> io::Result<(u32, String)> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let spec = BarrierSpec {
+            exe: PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            args: ["-NoProfile", "-NonInteractive", "-Command", "exit 7"]
+                .map(OsString::from)
+                .to_vec(),
+            env: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+        };
+        run_spec(config, &spec, Duration::from_secs(60))
+    }
+
+    // --- W-07b T1, ronda 5: el marcador sin acceso a WinSta0 y a su escritorio Default (A1) ---
+
+    /// Guarda la DACL de `WinSta0` y de `Default` y las devuelve al soltarla, también con un pánico: la
+    /// sonda cambia la DACL de objetos de la SESIÓN del usuario y no puede dejarlos cambiados.
+    struct WindowDaclGuard {
+        station: RealStation,
+        desktop: RealDesktop,
+        /// El descriptor que dio `GetSecurityInfo` (dueño de la memoria) y su DACL, de estación y escritorio.
+        saved: [(LocalMem, *mut ACL); 2],
+        restored: bool,
+    }
+
+    /// `(descriptor, DACL)` de un objeto de ventana, para guardarlo.
+    fn save_window_dacl(handle: HANDLE) -> io::Result<(LocalMem, *mut ACL)> {
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `handle` es de ventana y con `READ_CONTROL`; los punteros de salida son válidos y los no
+        // pedidos son nulos.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let sd = LocalMem(sd);
+        if rc != 0 {
+            return Err(with_api(
+                "GetSecurityInfo(ventana)",
+                io::Error::from_raw_os_error(rc.cast_signed()),
+            ));
+        }
+        Ok((sd, dacl))
+    }
+
+    impl WindowDaclGuard {
+        fn open() -> io::Result<Self> {
+            let (station, desktop) = open_interactive(READ_CONTROL | WRITE_DAC)?;
+            let saved = [
+                save_window_dacl(station.raw as HANDLE)?,
+                save_window_dacl(desktop.raw as HANDLE)?,
+            ];
+            Ok(Self {
+                station,
+                desktop,
+                saved,
+                restored: false,
+            })
+        }
+
+        /// SDDL de la DACL de `WinSta0` y de `Default` ahora.
+        fn sddls(&self) -> (String, String) {
+            (
+                object_dacl_sddl_of(self.station.raw as HANDLE, SE_WINDOW_OBJECT),
+                object_dacl_sddl_of(self.desktop.raw as HANDLE, SE_WINDOW_OBJECT),
+            )
+        }
+
+        /// Devuelve las dos DACL a como estaban y cuenta si falló (el `Drop` no puede).
+        fn restore(&mut self) -> io::Result<()> {
+            if self.restored {
+                return Ok(());
+            }
+            let targets = [self.station.raw, self.desktop.raw];
+            let mut first_error = None;
+            for (raw, (_, dacl)) in targets.into_iter().zip(&self.saved) {
+                // SAFETY: `raw` es un handle de ventana abierto con `WRITE_DAC`; `dacl` apunta dentro de
+                // un descriptor que vive en `saved`; los demás componentes son nulos.
+                let rc = unsafe {
+                    SetSecurityInfo(
+                        raw as HANDLE,
+                        SE_WINDOW_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        *dacl,
+                        ptr::null_mut(),
+                    )
+                };
+                if rc != 0 && first_error.is_none() {
+                    first_error = Some(with_api(
+                        "SetSecurityInfo(restaurar)",
+                        io::Error::from_raw_os_error(rc.cast_signed()),
+                    ));
+                }
+            }
+            self.restored = first_error.is_none();
+            first_error.map_or(Ok(()), Err)
+        }
+    }
+
+    impl Drop for WindowDaclGuard {
+        fn drop(&mut self) {
+            if let Err(err) = self.restore() {
+                eprintln!("NO SE PUDO RESTAURAR la DACL de WinSta0 o Default: {err}");
+            }
+        }
+    }
+
+    /// La DACL empieza por la ACE `D` del marcador y esa es la única que lo nombra.
+    fn first_ace_denies_marker(sddl: &str) -> bool {
+        let first = sddl
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(ace, _)| ace);
+        sddl.matches(&format!(";;;{MARKER_SID})")).count() == 1
+            && first.is_some_and(|ace| ace.starts_with("D;") && ace.ends_with(MARKER_SID))
+    }
+
+    /// Cuenta una sonda en la configuración A y apunta en `failures` lo que falle.
+    fn check_a(
+        failures: &mut Vec<String>,
+        name: &str,
+        expected: u32,
+        result: &io::Result<(u32, String)>,
+    ) {
+        if !report(Config::SevenSids, name, result, expected) {
+            failures.push(name.to_owned());
+        }
+    }
+
+    #[test]
+    #[ignore = "sonda para el PC (W-07b, ronda 5, A1): cambia la DACL de WinSta0 y de Default y la restaura; va en un proceso limpio y solo en la sesión interactiva"]
+    fn real_barrier_probe_with_the_marker_denied_on_winsta0() {
+        if !clean_with_protect("tests::real_barrier_probe_with_the_marker_denied_on_winsta0") {
+            return;
+        }
+        // Antes: si el proceso puede abrirlos con WRITE_DAC y cómo están. Se imprime todo antes de afirmar.
+        let mut guard = match WindowDaclGuard::open() {
+            Ok(guard) => guard,
+            Err(e) => panic!("no se pudo abrir WinSta0 y Default con WRITE_DAC: {e}"),
+        };
+        eprintln!("abrir WinSta0 y Default con READ_CONTROL | WRITE_DAC: OK");
+        let (station_before, desktop_before) = guard.sddls();
+        eprintln!("WinSta0 antes: {station_before}\nDefault antes: {desktop_before}");
+        let mut failures = Vec::new();
+
+        let protected = protect_interactive_desktop().and_then(|()| protect_interactive_desktop());
+        let (station_during, desktop_during) = guard.sddls();
+        eprintln!("protect_interactive_desktop (dos veces): {protected:?}");
+        eprintln!("WinSta0 durante: {station_during}\nDefault durante: {desktop_during}");
+        if protected.is_err() {
+            failures.push("protect_interactive_desktop".to_owned());
+        }
+        for (name, sddl) in [("WinSta0", &station_during), ("Default", &desktop_during)] {
+            if !first_ace_denies_marker(sddl) {
+                failures.push(format!("la ACE D del marcador no es la primera de {name}"));
+            }
+        }
+
+        // Con la denegación puesta: funcionalidad (debe seguir yendo) y fugas (deben dar 0).
+        let a = Config::SevenSids;
+        check_a(&mut failures, "user32", 0, &run_probe_in(a, "user32", ""));
+        check_a(
+            &mut failures,
+            "named_objects",
+            0,
+            &run_probe_in(a, "named_objects", ""),
+        );
+        check_a(&mut failures, "cmd /c echo hola", 0, &echo_hola(a));
+        check_a(&mut failures, "powershell exit 7", 7, &powershell_exit7(a));
+        check_a(
+            &mut failures,
+            "winsta_escape",
+            0,
+            &run_probe_in(a, "winsta_escape", ""),
+        );
+        check_a(
+            &mut failures,
+            "desktop_escape",
+            0,
+            &run_probe_in(a, "desktop_escape", ""),
+        );
+
+        // Después: la guarda devuelve las DACL y tienen que ser las de antes.
+        let restored = guard.restore();
+        let (station_after, desktop_after) = guard.sddls();
+        eprintln!("restaurar: {restored:?}");
+        eprintln!("WinSta0 después: {station_after}\nDefault después: {desktop_after}");
+        if restored.is_err() || station_after != station_before || desktop_after != desktop_before {
+            failures.push("las DACL de después no son las de antes".to_owned());
+        }
+        assert!(failures.is_empty(), "falló: {failures:?}");
     }
 
     /// La configuración B (solo sondas) también lanza: sin el SID de inicio de sesión como restrictivo
@@ -5934,13 +6207,18 @@ mod tests {
 
     /// SDDL de la DACL de un objeto del núcleo (`handle` con `READ_CONTROL`).
     fn object_dacl_sddl(handle: HANDLE) -> String {
+        object_dacl_sddl_of(handle, SE_KERNEL_OBJECT)
+    }
+
+    /// SDDL de la DACL de un objeto de la clase `kind` (`handle` con `READ_CONTROL`).
+    fn object_dacl_sddl_of(handle: HANDLE, kind: SE_OBJECT_TYPE) -> String {
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `handle` es un handle con `READ_CONTROL`; los punteros de salida son válidos y los no
-        // pedidos son nulos.
+        // SAFETY: `handle` es un handle de la clase `kind` con `READ_CONTROL`; los punteros de salida son
+        // válidos y los no pedidos son nulos.
         let rc = unsafe {
             GetSecurityInfo(
                 handle,
-                SE_KERNEL_OBJECT,
+                kind,
                 DACL_SECURITY_INFORMATION,
                 ptr::null_mut(),
                 ptr::null_mut(),
