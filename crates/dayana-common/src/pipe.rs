@@ -15,6 +15,13 @@ use crate::dbus_api::ApprovalWire;
 /// Tope de una línea de la tubería: 1 MiB.
 pub const MAX_LINE: usize = 1024 * 1024;
 
+/// El nombre de la tubería del demonio para el usuario `sid`: `\\.\pipe\dayana-<SID>` (ADR-65). Lo usan
+/// el demonio, para crearla, y la ventana, para abrirla: un solo sitio.
+#[must_use]
+pub fn pipe_name(sid: &str) -> String {
+    format!(r"\\.\pipe\dayana-{sid}")
+}
+
 /// Lee una línea sin su `\n`. `Ok(None)` si el lector termina limpio; `InvalidData` si pasa de `max`
 /// bytes (sin sacar del lector más de `max + 1`); `UnexpectedEof` si el fin llega a media línea.
 pub fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Option<Vec<u8>>> {

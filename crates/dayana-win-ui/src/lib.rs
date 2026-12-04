@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
@@ -18,6 +18,24 @@ pub enum Mode {
     ShellOp,
 }
 
+/// Lo que `dayana-win-ui` entiende de su línea de órdenes: el modo y, solo si lo lanzó el demonio con
+/// `--window`, de dónde leer el *nonce* y qué PID debe tener el servidor (ADR-65).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Args {
+    pub mode: Mode,
+    pub launch: Option<LaunchArgs>,
+}
+
+/// `--window --nonce-handle <n> --server-pid <p>`. Ninguno de los dos es secreto: el *nonce* viaja
+/// por el *handle*, no por argv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchArgs {
+    /// El número del *handle* heredado del que se lee el *nonce*.
+    pub handle: NonZeroU64,
+    /// El PID del demonio: el único proceso al que se le da el *nonce*.
+    pub server_pid: NonZeroU32,
+}
+
 /// Argumentos que no son ninguno de los modos conocidos.
 #[derive(Debug)]
 pub struct UsageError(String);
@@ -30,11 +48,11 @@ impl fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-const USAGE: &str = "uso: dayana-win-ui --window | --sudo <id> | --island | --shell-op";
+const USAGE: &str = "uso: dayana-win-ui --window [--nonce-handle <n> --server-pid <p>] | --sudo <id> | --island | --shell-op";
 
 /// Analiza los argumentos (sin el nombre del programa). Estricto: sin nada, repetido, de más o
 /// que no sea UTF-8 es un error, para no adivinar un modo (M1).
-pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, UsageError> {
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, UsageError> {
     let args = args
         .into_iter()
         .map(|a| {
@@ -43,22 +61,37 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, Usag
         })
         .collect::<Result<Vec<_>, _>>()?;
     let bad = || UsageError(USAGE.to_owned());
+    let plain = |mode| Ok(Args { mode, launch: None });
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--window"] => Ok(Mode::Window),
-        ["--island"] => Ok(Mode::Island),
-        ["--shell-op"] => Ok(Mode::ShellOp),
-        ["--sudo", id] => {
-            // Solo dígitos ASCII: `parse` admitiría un `+` inicial.
-            if !id.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(bad());
-            }
-            let id = id.parse::<u64>().map_err(|_| bad())?;
-            NonZeroU64::new(id)
-                .map(|id| Mode::Sudo { id })
+        ["--window"] => plain(Mode::Window),
+        ["--window", "--nonce-handle", handle, "--server-pid", pid] => {
+            let handle = digits::<u64>(handle).and_then(NonZeroU64::new);
+            let server_pid = digits::<u32>(pid).and_then(NonZeroU32::new);
+            handle
+                .zip(server_pid)
+                .map(|(handle, server_pid)| Args {
+                    mode: Mode::Window,
+                    launch: Some(LaunchArgs { handle, server_pid }),
+                })
                 .ok_or_else(bad)
         }
+        ["--island"] => plain(Mode::Island),
+        ["--shell-op"] => plain(Mode::ShellOp),
+        ["--sudo", id] => digits::<u64>(id)
+            .and_then(NonZeroU64::new)
+            .map(|id| Mode::Sudo { id })
+            .ok_or_else(bad)
+            .and_then(plain),
         _ => Err(bad()),
     }
+}
+
+/// Solo dígitos ASCII (`parse` admitiría un `+` inicial) y que quepa en `T`.
+fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 /// En W-06b solo arranca la ventana normal; el resto falla cerrado hasta su unidad.
@@ -103,6 +136,16 @@ impl ApprovalView {
         let card = approval_card(wire)?;
         let id = card.approve_id?;
         (card.kind == CardKind::Normal).then_some(Self { id, card, shown_at })
+    }
+
+    /// La misma tarjeta como si se pintara de nuevo en `now` (D9): si el servidor rechaza un `approve`,
+    /// el retardo de [`RUN_DELAY`] empieza otra vez.
+    #[must_use]
+    pub fn shown_again(&self, now: Instant) -> Self {
+        Self {
+            shown_at: now,
+            ..self.clone()
+        }
     }
 
     /// Lo que se pinta: la misma tarjeta cuyo *digest* se devuelve al aprobar.
@@ -304,13 +347,22 @@ pub struct Launch {
     pub server_pid: u32,
 }
 
-/// Por qué falla la tubería con el demonio (ADR-63).
+/// Por qué falla la tubería con el demonio (ADR-63). Ninguna variante lleva datos: ni el *nonce* ni lo
+/// que llegó por la tubería (D7) pueden salir en un mensaje de error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
     /// Al otro lado no está el proceso que debía (PID distinto): no se le habla.
     ServerMismatch,
     /// La tubería se cerró o falló.
     Closed,
+    /// Todas las instancias de la tubería siguen ocupadas pasado el plazo (`ERROR_PIPE_BUSY`).
+    Busy,
+    /// El servidor mandó algo que no es el protocolo: se cierra la conexión (D7).
+    Protocol,
+    /// No se pudo leer el *nonce* del *handle* heredado.
+    NonceUnavailable,
+    /// El servidor no contestó a tiempo (D8).
+    Timeout,
 }
 
 impl fmt::Display for LinkError {
@@ -318,26 +370,61 @@ impl fmt::Display for LinkError {
         f.write_str(match self {
             Self::ServerMismatch => "el servidor de la tubería no es el esperado",
             Self::Closed => "la tubería con Dayana se cerró",
+            Self::Busy => "la tubería con Dayana está ocupada",
+            Self::Protocol => "Dayana mandó un mensaje que no se entiende",
+            Self::NonceUnavailable => "no se pudo leer la clave de un solo uso",
+            Self::Timeout => "Dayana no contestó a tiempo",
         })
     }
 }
 
 impl std::error::Error for LinkError {}
 
+/// Quién dice un mensaje del servidor. `user` nunca llega: la ventana pinta su propio texto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageRole {
+    Assistant,
+    Error,
+}
+
 /// Lo que llega del demonio.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// Una aprobación pendiente.
-    Approval(ApprovalWire),
-    // shortcut: los demás eventos llegan con el protocolo de W-05 (#32), tanda C.
+    /// La aprobación pendiente, o `None` si no hay ninguna.
+    Approval(Option<ApprovalWire>),
+    /// Texto de la respuesta del turno (o un error del turno).
+    Message { role: MessageRole, text: String },
+    /// La contestación a una llamada: el `id` es el que devolvió `approve`, `reject` o `send_text`.
+    Reply {
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
 /// La conexión con rol ya establecida con el demonio: existe solo si el servidor se comprobó.
+///
+/// Las tres llamadas devuelven el `id` con el que se pidió: la contestación llega después como
+/// [`Event::Reply`] con ese mismo `id`. Tras un error de protocolo o de la tubería, el enlace queda
+/// cerrado y todo da `Closed`.
 pub trait Link {
-    fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<(), LinkError>;
-    fn reject(&mut self, id: u64) -> Result<(), LinkError>;
-    fn send_text(&mut self, text: &str) -> Result<(), LinkError>;
+    fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<u64, LinkError>;
+    fn reject(&mut self, id: u64) -> Result<u64, LinkError>;
+    fn send_text(&mut self, text: &str) -> Result<u64, LinkError>;
     fn next_event(&mut self) -> Result<Event, LinkError>;
+
+    /// La aprobación que traía la primera `Prop` del saludo (la que había al abrir la ventana). Se da
+    /// una sola vez; los `Link` que no la guardan dan `None`.
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+        None
+    }
+
+    /// Un asa que puede ir a otro hilo para esperar eventos (`next_event`) mientras este enlace llama
+    /// (`approve`, `send_text`): la E/S es dúplex y la interfaz nunca espera a la tubería (D1). Comparte
+    /// el estado con este enlace. `None` si el enlace no admite dos hilos.
+    fn reader(&self) -> Option<Box<dyn Link + Send>> {
+        None
+    }
 }
 
 /// Abre la tubería con el demonio.
@@ -372,6 +459,16 @@ pub fn start(
         None => connector.open_window().map(|()| Start::Exit),
     }
 }
+
+pub mod client;
+pub use client::{
+    BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
+    PipeConnector, Transport, read_nonce, retry_busy,
+};
+
+/// La tubería real con tokio (W-06b C): solo existe en Windows.
+#[cfg(windows)]
+pub mod named_pipe;
 
 /// Ventana de Windows (W-06b, ADR-63): solo existe en Windows, donde está Slint.
 #[cfg(windows)]

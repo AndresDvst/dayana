@@ -52,14 +52,8 @@ pub(crate) fn main() -> ExitCode {
     if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
         return fail(&e);
     }
-    // W-07b T3: antes de crear hilos (el de tokio nace después) y antes de lanzar nada, el proceso y el
-    // escritorio se protegen de los hijos de `run_command`. Falla cerrado: sin eso no hay barrera.
-    if let Err(e) = daemon::protect_process(
-        dayana_win32::protect_own_process,
-        dayana_win32::protect_interactive_desktop,
-    ) {
-        return fail(&e);
-    }
+    // Leer los argumentos no crea hilos ni lanza nada: un uso incorrecto da su mensaje sin depender de la
+    // protección del proceso.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mode = match daemon::parse_daemon_args(&args) {
         Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
@@ -68,6 +62,14 @@ pub(crate) fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
+    // W-07b T3: antes de crear hilos (el de tokio nace después) y antes de lanzar nada, el proceso y el
+    // escritorio se protegen de los hijos de `run_command`. Falla cerrado: sin eso no hay barrera.
+    if let Err(e) = daemon::protect_process(
+        dayana_win32::protect_own_process,
+        dayana_win32::protect_interactive_desktop,
+    ) {
+        return fail(&e);
+    }
     let (paths, exe, loaded) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
@@ -270,7 +272,7 @@ struct PipeSetup {
 /// tiene el nombre o algún paso falla, el demonio no arranca.
 fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
     let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
-    let name = format!(r"\\.\pipe\dayana-{sid}");
+    let name = dayana_common::pipe::pipe_name(&sid);
     let pool = dayana_win32::create_pipe_pool(&name, MAX_CONNECTIONS).map_err(StartError::Pipe)?;
     // Imagen esperada del cliente Y exe que se lanza: la interfaz, no el demonio (ADR-65). La carpeta se
     // resuelve como la ve el sistema (ADR-68); el exe no tiene que existir para que el demonio arranque.

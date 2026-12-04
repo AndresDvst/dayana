@@ -889,7 +889,7 @@ fn ls_call(id: &str) -> Result<AssistantTurn, ProviderError> {
         vec![Part::ToolCall {
             call_id: id.into(),
             name: "run_command".into(),
-            args: serde_json::json!({"command": "ls", "why": "prueba"}),
+            args: serde_json::json!({"command": if cfg!(windows) { "dir" } else { "ls" }, "why": "prueba"}),
         }],
         Native {
             provider: KIND,
