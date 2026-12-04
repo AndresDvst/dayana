@@ -13,7 +13,7 @@ pub mod command;
 pub mod paths;
 
 /// Los componentes no vacíos de `path`, partido por `\` y por `/` (en Windows valen las dos).
-pub fn components(path: &str) -> Vec<&str> {
+pub(crate) fn components(path: &str) -> Vec<&str> {
     path.split(['\\', '/']).filter(|c| !c.is_empty()).collect()
 }
 
@@ -27,14 +27,15 @@ pub(crate) mod fakes {
     use std::path::Path;
 
     pub(crate) fn kf() -> KnownFolders {
-        KnownFolders {
-            profile: r"C:\Users\x".into(),
-            roaming_app_data: r"C:\Users\x\AppData\Roaming".into(),
-            local_app_data: r"C:\Users\x\AppData\Local".into(),
-            program_data: r"C:\ProgramData".into(),
-            program_files: r"C:\Program Files".into(),
-            system32: r"C:\Windows\System32".into(),
-        }
+        KnownFolders::new(
+            r"C:\Users\x",
+            r"C:\Users\x\AppData\Roaming",
+            r"C:\Users\x\AppData\Local",
+            r"C:\ProgramData",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+        )
+        .expect("carpetas de prueba válidas")
     }
 
     /// Las rutas de Dayana en Windows. En Linux `join` pone `/`: las rutas que salen llevan barras
@@ -51,8 +52,9 @@ pub(crate) mod fakes {
     /// porque una UNC no se puede resolver (fuga de NTLM).
     #[derive(Default)]
     pub(crate) struct FakeResolver {
-        map: Vec<(String, Resolved)>,
+        map: Vec<(String, (String, u32))>,
         fail: Vec<String>,
+        missing: Vec<String>,
         calls: Cell<u32>,
     }
 
@@ -63,16 +65,19 @@ pub(crate) mod fakes {
 
         /// `from` se resuelve a `to`, con `links` enlaces (se compara sin mayúsculas).
         pub(crate) fn map(mut self, from: &str, to: &str, links: u32) -> Self {
-            let r = Resolved {
-                final_path: to.to_string(),
-                links,
-            };
-            self.map.push((from.to_lowercase(), r));
+            self.map
+                .push((from.to_lowercase(), (to.to_string(), links)));
             self
         }
 
         pub(crate) fn fail(mut self, input: &str) -> Self {
             self.fail.push(input.to_lowercase());
+            self
+        }
+
+        /// `input` no existe: el resolutor da `NotFound` (un archivo que se va a crear).
+        pub(crate) fn missing(mut self, input: &str) -> Self {
+            self.missing.push(input.to_lowercase());
             self
         }
 
@@ -88,13 +93,18 @@ pub(crate) mod fakes {
             if self.fail.contains(&key) {
                 return Err(io::Error::other("el doble falla a propósito"));
             }
+            if self.missing.contains(&key) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
             let found = self.map.iter().find(|(from, _)| *from == key);
-            Ok(match found {
-                Some((_, r)) => r.clone(),
-                None => Resolved {
-                    final_path: input.to_string(),
-                    links: 1,
-                },
+            let (final_path, links) = match found {
+                Some((_, (to, links))) => (to.clone(), *links),
+                None => (input.to_string(), 1),
+            };
+            Ok(Resolved {
+                final_path,
+                links,
+                handle: None,
             })
         }
     }

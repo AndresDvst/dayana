@@ -7,8 +7,14 @@
 //!   conecta por SMB y filtra el hash NTLM.
 //! - **Después (con la ruta final):** se compara sin distinguir mayúsculas, como
 //!   `CompareStringOrdinal(…, TRUE)`.
-//! - `secrets.bin` y `%APPDATA%\gcloud`: `Never` siempre, también con aprobación.
-//! - Un enlace duro (`links > 1`) en una ruta protegida pide confirmación (`Never` en las de `WIN_NEVER`).
+//! - `secrets.bin` y `%APPDATA%\gcloud`: `Never` siempre, también con aprobación; en una UNC (también
+//!   hacia el propio equipo: `\\localhost\c$\…`), cualquier componente `secrets.bin` o `gcloud`.
+//! - Un enlace duro (`links > 1`) en CUALQUIER archivo pide confirmación para cualquier acceso: el
+//!   nombre abierto no dice adónde apunta el otro nombre, y la DACL de ADR-67 solo cubre lo de Dayana,
+//!   no `.ssh` ni `gcloud`. Lo que toca `WIN_NEVER` por su ruta sigue siendo `Never`.
+//! - Una ruta final rara (vacía, sin unidad, `\\?\C:\…`, UNC) no se da por buena: se normaliza o se pregunta.
+//! - Una ruta que aún no existe (el resolutor da `NotFound`) se clasifica por su carpeta padre resuelta.
+//! - Si una raíz de `Paths` no tiene unidad, todo pide confirmación (fallo cerrado).
 
 use super::components;
 use crate::policy::paths::{Access, Protection};
@@ -17,21 +23,69 @@ use std::io;
 use std::path::Path;
 
 /// Las carpetas conocidas de Windows, YA resueltas (`SHGetKnownFolderPath`, W-04); nunca salen de
-/// variables de entorno (A8). Sin `\` final.
+/// variables de entorno (A8). Cada una lleva unidad (`X:\…`), no es UNC y no acaba en `\`: lo valida
+/// [`KnownFolders::new`], y los campos son privados para que no se salte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownFolders {
     /// `%USERPROFILE%`.
-    pub profile: String,
+    profile: String,
     /// `%APPDATA%` (`RoamingAppData`).
-    pub roaming_app_data: String,
+    roaming_app_data: String,
     /// `%LOCALAPPDATA%` (`LocalAppData`).
-    pub local_app_data: String,
+    local_app_data: String,
     /// `%ProgramData%`.
-    pub program_data: String,
+    program_data: String,
     /// `%ProgramFiles%`.
-    pub program_files: String,
+    program_files: String,
     /// `C:\Windows\System32` (`GetSystemDirectoryW`).
-    pub system32: String,
+    system32: String,
+}
+
+impl KnownFolders {
+    /// Valida cada carpeta: con unidad, ni UNC ni relativa, sin `\` ni `/` al final. Una vacía o rara
+    /// daría una raíz protegida que no protege nada.
+    pub fn new(
+        profile: &str,
+        roaming_app_data: &str,
+        local_app_data: &str,
+        program_data: &str,
+        program_files: &str,
+        system32: &str,
+    ) -> io::Result<Self> {
+        for (what, dir) in [
+            ("profile", profile),
+            ("roaming_app_data", roaming_app_data),
+            ("local_app_data", local_app_data),
+            ("program_data", program_data),
+            ("program_files", program_files),
+            ("system32", system32),
+        ] {
+            if !has_drive(dir) || dir.ends_with(['\\', '/']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("carpeta conocida `{what}` inválida: sin unidad o con barra final"),
+                ));
+            }
+        }
+        Ok(Self {
+            profile: profile.to_string(),
+            roaming_app_data: roaming_app_data.to_string(),
+            local_app_data: local_app_data.to_string(),
+            program_data: program_data.to_string(),
+            program_files: program_files.to_string(),
+            system32: system32.to_string(),
+        })
+    }
+
+    /// `%USERPROFILE%`: contra él se resuelve lo relativo.
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+}
+
+/// `p` es una letra de unidad, `:` y una barra (`C:\x`, `C:/x`).
+pub(super) fn has_drive(p: &str) -> bool {
+    matches!(p.as_bytes(), [l, b':', b'\\' | b'/', ..] if l.is_ascii_alphabetic())
 }
 
 /// De qué carpeta conocida cuelga una entrada de las tablas.
@@ -45,14 +99,17 @@ pub enum Base {
     System32,
 }
 
-/// Resultado de abrir y normalizar una ruta (ADR-68 M2). La versión real también guarda el *handle*;
-/// aquí basta con lo que necesita la política.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Resultado de abrir y normalizar una ruta (ADR-68 M2).
+#[derive(Debug)]
 pub struct Resolved {
     /// La ruta final: sin enlaces ni uniones, sin nombres 8.3 y sin el prefijo `\\?\`.
     pub final_path: String,
     /// `nNumberOfLinks` del archivo; 1 en una carpeta.
     pub links: u32,
+    /// El *handle* con el que se abrió (`dayana_win32::open_final`, de SOLO LECTURA). Quien lee usa
+    /// este *handle*, nunca vuelve a abrir por la ruta (TOCTOU). Los dobles de prueba ponen `None`; el
+    /// adaptador real de W-07b pondrá el `File`.
+    pub handle: Option<std::fs::File>,
 }
 
 /// Quien abre la ruta UNA vez y da su forma final. En las pruebas, un doble; en Windows, el adaptador
@@ -158,7 +215,7 @@ fn base_dir(base: Base, kf: &KnownFolders) -> &str {
 }
 
 /// `Paths` en Linux lleva `/` mezclados: la política trabaja con `\`.
-fn backslashed(p: &Path) -> String {
+pub(super) fn backslashed(p: &Path) -> String {
     p.to_string_lossy().replace('/', "\\")
 }
 
@@ -215,7 +272,24 @@ struct Roots {
 }
 
 impl Roots {
-    fn new(kf: &KnownFolders, paths: &Paths) -> Self {
+    /// `None` si alguna ruta de Dayana no lleva unidad (vacía, relativa…): sus raíces no protegerían
+    /// nada, y quien llama pregunta por todo.
+    fn new(kf: &KnownFolders, paths: &Paths) -> Option<Self> {
+        let own = [
+            &paths.config_dir,
+            &paths.config_file,
+            &paths.data_dir,
+            &paths.models_dir,
+            &paths.secrets_file,
+        ];
+        if let Some(bad) = own
+            .into_iter()
+            .chain(paths.tmp_dir.as_ref())
+            .find(|p| !has_drive(&backslashed(p)))
+        {
+            tracing::warn!(root = ?bad, "una ruta de Dayana no tiene unidad: la política pregunta por todo");
+            return None;
+        }
         let table = |t: &[(Base, &str)]| -> Vec<Vec<String>> {
             t.iter()
                 .map(|(base, rel)| norm(&format!(r"{}\{rel}", base_dir(*base, kf))))
@@ -229,12 +303,12 @@ impl Roots {
         read.extend(paths.tmp_dir.as_deref().map(dir));
         let mut write = table(WIN_CONFIRM_WRITE);
         write.push(dir(&paths.models_dir));
-        Roots {
+        Some(Roots {
             never,
             config: vec![dir(&paths.config_dir), dir(&paths.config_file)],
             read,
             write,
-        }
+        })
     }
 }
 
@@ -244,7 +318,7 @@ fn under(comps: &[String], roots: &[Vec<String>]) -> bool {
 }
 
 /// `name` (en minúsculas) casa con algún patrón: `*sufijo`, `prefijo*` o el nombre exacto.
-fn name_matches(name: &str, patterns: &[&str]) -> bool {
+pub(super) fn name_matches(name: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| {
         let p = p.to_lowercase();
         match p.split_once('*') {
@@ -265,9 +339,9 @@ fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection
     let name = comps.last().map_or("", String::as_str);
     let hit = under(&comps, &roots.read)
         || name_matches(name, WIN_NAME_PATTERNS)
-        // Un enlace duro con un nombre inocente hacia `secrets.bin` no se mira aquí: lo cubre la DACL
-        // del archivo (ADR-67), que lo niega se llegue por el nombre que se llegue.
-        || (links > 1 && under(&comps, &roots.write))
+        // Otro nombre del mismo archivo puede apuntar a `.ssh` o a `gcloud`, y la DACL de ADR-67 solo
+        // cubre lo de Dayana: un archivo con varios enlaces siempre se pregunta.
+        || links > 1
         || match access {
             Access::Read => false,
             Access::Write => {
@@ -298,13 +372,27 @@ fn rank(p: Protection) -> u8 {
     }
 }
 
-fn worst(a: Protection, b: Protection) -> Protection {
+pub(super) fn worst(a: Protection, b: Protection) -> Protection {
     if rank(b) > rank(a) { b } else { a }
 }
 
+/// Una UNC no se abre, así que no se sabe adónde lleva (`\\localhost\c$\…` es el propio equipo): con un
+/// componente `secrets.bin` o `gcloud` es `Never`; si no, se pregunta.
+fn unc_protection(unc: &str) -> Protection {
+    let hit = components(unc)
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("secrets.bin") || c.eq_ignore_ascii_case("gcloud"));
+    if hit {
+        Protection::Never
+    } else {
+        Protection::Confirm
+    }
+}
+
 /// Lo que se ve en el TEXTO de la entrada, antes de abrir nada (M2): un rechazo es `Never`, una UNC
-/// pide confirmación (abrirla conecta por SMB y filtra NTLM) y el resto sigue (`None`).
-fn text_check(input: &str) -> Option<Protection> {
+/// pide confirmación (abrirla conecta por SMB y filtra NTLM; `Never` si nombra `secrets.bin` o
+/// `gcloud`) y el resto sigue (`None`).
+pub(super) fn text_check(input: &str) -> Option<Protection> {
     let t = input.replace('/', "\\");
     if [r"\\?\", r"\\.\", r"\??\"].iter().any(|p| t.starts_with(p)) {
         return Some(Protection::Never);
@@ -324,9 +412,27 @@ fn text_check(input: &str) -> Option<Protection> {
     if bad {
         Some(Protection::Never)
     } else if unc {
-        Some(Protection::Confirm)
+        Some(unc_protection(&t))
     } else {
         None
+    }
+}
+
+/// La protección de la ruta final que dio el resolutor. Fallo cerrado ante una forma rara: `\\?\X:\…`
+/// pierde el prefijo y se clasifica; una UNC (`\\?\UNC\…` y demás `\\`) sigue la regla de las UNC; vacía
+/// o sin unidad, `Confirm`.
+fn final_protection(final_path: &str, access: Access, links: u32, roots: &Roots) -> Protection {
+    let t = final_path.replace('/', "\\");
+    let t = match t.strip_prefix(r"\\?\") {
+        Some(rest) if has_drive(rest) => rest,
+        _ => &t,
+    };
+    if has_drive(t) {
+        classify(t, access, links, roots)
+    } else if t.starts_with(r"\\") {
+        unc_protection(t)
+    } else {
+        Protection::Confirm
     }
 }
 
@@ -336,7 +442,7 @@ fn text_check(input: &str) -> Option<Protection> {
 /// compara la entrada y `resolved.final_path`, y gana la peor. Con `Access::Search`, un antepasado de
 /// una raíz de lectura o de `WIN_NEVER` también pide confirmación (la regla del antepasado de `type`,
 /// `dir /s`, `findstr /s` y `where /r`). Escribir en la configuración de Dayana es `Never` (ADR-43).
-pub fn protection_windows(
+pub(crate) fn protection_windows(
     input: &str,
     resolved: &Resolved,
     access: Access,
@@ -346,21 +452,50 @@ pub fn protection_windows(
     if let Some(p) = text_check(input) {
         return p;
     }
-    let roots = Roots::new(kf, paths);
-    let fin = resolved.final_path.replace('/', "\\");
-    let mut out = classify(input, access, resolved.links, &roots);
-    if fin.starts_with(r"\\") {
-        // Una UNC (o un `\\?\` que quedó): sin conocerla, se pregunta.
-        out = worst(out, Protection::Confirm);
-    } else {
-        out = worst(out, classify(&fin, access, resolved.links, &roots));
+    let Some(roots) = Roots::new(kf, paths) else {
+        return Protection::Confirm;
+    };
+    worst(
+        classify(input, access, resolved.links, &roots),
+        final_protection(&resolved.final_path, access, resolved.links, &roots),
+    )
+}
+
+/// Para una ruta que no existe: la carpeta padre resuelta (UNA vez) con el nombre vuelto a añadir. Así
+/// un archivo nuevo bajo una unión que lleva a `.ssh` se clasifica como lo que será. `None` si no hay
+/// padre o no se resuelve (quien llama pregunta).
+fn with_resolved_parent(input: &str, resolver: &dyn PathResolver) -> Option<Resolved> {
+    let t = input.replace('/', "\\");
+    let (dir, name) = t.trim_end_matches('\\').rsplit_once('\\')?;
+    if name == "." || name == ".." {
+        return None;
     }
-    out
+    // `C:` es la unidad actual, no su raíz.
+    let dir = if dir.ends_with(':') {
+        format!(r"{dir}\")
+    } else {
+        dir.to_string()
+    };
+    match resolver.resolve(&dir) {
+        Ok(parent) => Some(Resolved {
+            final_path: format!(
+                r"{}\{name}",
+                parent.final_path.trim_end_matches(['\\', '/'])
+            ),
+            links: 1,
+            handle: None,
+        }),
+        Err(e) => {
+            tracing::warn!(path = ?dir, error = %e, "no se pudo resolver la carpeta padre");
+            None
+        }
+    }
 }
 
 /// El camino completo: primero el texto, que decide SIN resolver (una UNC o una entrada rechazada no
 /// llegan al resolutor); después `resolver`, y `protection_windows` con lo que devuelva. Si el
-/// resolutor falla, `Confirm` (falla cerrado): sin saber adónde lleva, nunca `Free`.
+/// resolutor falla, `Confirm` (falla cerrado): sin saber adónde lleva, nunca `Free`. Si la ruta no
+/// existe (`NotFound`), se resuelve su carpeta padre una vez y vale lo que valga el nombre bajo ella.
 pub fn protection_via(
     input: &str,
     access: Access,
@@ -373,24 +508,37 @@ pub fn protection_via(
     }
     match resolver.resolve(input) {
         Ok(resolved) => protection_windows(input, &resolved, access, kf, paths),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Un archivo que aún no existe (se va a crear): vale lo que valga su carpeta padre.
+            match with_resolved_parent(input, resolver) {
+                Some(parent) => protection_windows(input, &parent, access, kf, paths),
+                None => closed(input, access, kf, paths),
+            }
+        }
         Err(e) => {
             // `?input` escapa los saltos de línea y los caracteres de control del registro.
             tracing::warn!(path = ?input, error = %e, "no se pudo resolver la ruta");
-            let same = Resolved {
-                final_path: input.to_string(),
-                links: 1,
-            };
-            worst(
-                Protection::Confirm,
-                protection_windows(input, &same, access, kf, paths),
-            )
+            closed(input, access, kf, paths)
         }
     }
 }
 
+/// Sin poder resolver la ruta: `Confirm` como mínimo, y lo de «nunca» por el texto sigue ganando.
+fn closed(input: &str, access: Access, kf: &KnownFolders, paths: &Paths) -> Protection {
+    let same = Resolved {
+        final_path: input.to_string(),
+        links: 1,
+        handle: None,
+    };
+    worst(
+        Protection::Confirm,
+        protection_windows(input, &same, access, kf, paths),
+    )
+}
+
 /// Nombre reservado de DOS (`CON`, `NUL`, `COM1`…, también con extensión o `¹ ² ³`).
 // shortcut: duplicado de dayana_win32::is_reserved_name/check_input_path; unificar si crece
-pub fn is_reserved_name(component: &str) -> bool {
+pub(crate) fn is_reserved_name(component: &str) -> bool {
     let stem = component
         .split_once(['.', ':'])
         .map_or(component, |(head, _)| head)
@@ -408,7 +556,7 @@ pub fn is_reserved_name(component: &str) -> bool {
             let mut chars = n.chars();
             matches!(
                 (chars.next(), chars.next()),
-                (Some('1'..='9' | '¹' | '²' | '³'), None)
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
             )
         })
 }
@@ -418,7 +566,7 @@ mod tests {
     use super::super::components;
     use super::super::fakes::{FakeResolver, kf, paths};
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     const U: &str = r"C:\Users\x";
     const ROAM: &str = r"C:\Users\x\AppData\Roaming";
@@ -428,6 +576,7 @@ mod tests {
         let r = Resolved {
             final_path: input.to_string(),
             links,
+            handle: None,
         };
         protection_windows(input, &r, access, &kf(), &paths())
     }
@@ -605,21 +754,27 @@ mod tests {
 
     #[test]
     fn las_mayusculas_unicode_tambien_se_igualan() {
-        let kf = KnownFolders {
-            profile: r"C:\Users\Ánxela".into(),
-            roaming_app_data: r"C:\Users\Ánxela\AppData\Roaming".into(),
-            local_app_data: r"C:\Users\Ánxela\AppData\Local".into(),
-            ..kf()
-        };
-        let paths = Paths::resolve_windows(
-            Path::new(&kf.profile),
-            Path::new(&kf.roaming_app_data),
-            Path::new(&kf.local_app_data),
+        let (profile, roaming, local) = (
+            r"C:\Users\Ánxela",
+            r"C:\Users\Ánxela\AppData\Roaming",
+            r"C:\Users\Ánxela\AppData\Local",
         );
+        let kf = KnownFolders::new(
+            profile,
+            roaming,
+            local,
+            r"C:\ProgramData",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+        )
+        .expect("carpetas válidas");
+        let paths =
+            Paths::resolve_windows(Path::new(profile), Path::new(roaming), Path::new(local));
         let input = r"C:\USERS\ÁNXELA\.SSH\id";
         let r = Resolved {
             final_path: input.to_string(),
             links: 1,
+            handle: None,
         };
         assert_eq!(
             protection_windows(input, &r, Access::Read, &kf, &paths),
@@ -1037,13 +1192,203 @@ mod tests {
             "nul.tar.gz",
             "NUL:",
             "aux .x",
+            "COM0",
+            "lpt0",
+            "COM0.txt",
         ] {
             assert!(is_reserved_name(n), "{n}");
         }
         for n in [
-            "COM0", "COM10", "LPT0", "CONSOLE", "com", "lpt", "CONN", "a.con", "xcon", "", "COM1x",
+            "COM10", "CONSOLE", "com", "lpt", "CONN", "a.con", "xcon", "", "COM1x",
         ] {
             assert!(!is_reserved_name(n), "{n}");
         }
+    }
+
+    // ---- Ronda 1 de la G2 ----
+
+    #[test]
+    fn un_enlace_duro_en_cualquier_archivo_pide_confirmacion() {
+        let p = format!(r"{U}\Documents\a.txt");
+        for access in [Access::Read, Access::Write, Access::Search] {
+            assert_eq!(prot_links(&p, access, 1), Protection::Free, "{access:?}");
+            assert_eq!(prot_links(&p, access, 2), Protection::Confirm, "{access:?}");
+        }
+        // Un enlace duro a `.ssh` con un nombre inocente: lo único que se ve es el nombre abierto.
+        let r = FakeResolver::identity().map(&p, &p, 2);
+        assert_eq!(via(&p, Access::Read, &r), Protection::Confirm);
+    }
+
+    #[test]
+    fn una_unc_hacia_el_propio_equipo_con_secrets_o_gcloud_es_never_sin_resolver() {
+        for p in [
+            r"\\localhost\c$\Users\x\AppData\Local\Dayana\secrets.bin",
+            "//127.0.0.1/c$/Users/x/AppData/Roaming/gcloud/x",
+            r"\\LOCALHOST\C$\Users\x\AppData\Roaming\GCLOUD",
+        ] {
+            let r = FakeResolver::identity();
+            for access in [Access::Read, Access::Write, Access::Search] {
+                assert_eq!(via(p, access, &r), Protection::Never, "{p} ({access:?})");
+                assert_eq!(prot(p, access), Protection::Never, "{p} ({access:?})");
+            }
+            assert_eq!(r.calls(), 0, "{p}");
+        }
+        let r = FakeResolver::identity();
+        assert_eq!(
+            via(r"\\localhost\c$\Users\x\Documents\a.txt", Access::Read, &r),
+            Protection::Confirm
+        );
+    }
+
+    #[test]
+    fn una_ruta_final_rara_se_normaliza_o_se_pregunta() {
+        let input = r"C:\Users\x\Documents\atajo";
+        let case = |fin: &str| {
+            let r = FakeResolver::identity().map(input, fin, 1);
+            via(input, Access::Read, &r)
+        };
+        // `\\?\X:\…` pierde el prefijo y se clasifica.
+        assert_eq!(
+            case(r"\\?\C:\Users\x\AppData\Roaming\gcloud\x"),
+            Protection::Never
+        );
+        assert_eq!(case(r"\\?\C:\Users\x\.ssh\id"), Protection::Confirm);
+        assert_eq!(case(r"\\?\C:\Users\x\Documents\ok.txt"), Protection::Free);
+        // UNC y demás `\\`: la regla de las UNC.
+        assert_eq!(case(r"\\?\UNC\srv\share\x"), Protection::Confirm);
+        assert_eq!(case(r"\\?\UNC\srv\share\gcloud\x"), Protection::Never);
+        assert_eq!(case(r"\\?\Volume{0000}\x"), Protection::Confirm);
+        // Vacía o sin unidad.
+        assert_eq!(case(""), Protection::Confirm);
+        assert_eq!(case(r"Users\x"), Protection::Confirm);
+        assert_eq!(case(r"\Users\x"), Protection::Confirm);
+    }
+
+    #[test]
+    fn un_archivo_nuevo_se_clasifica_por_su_carpeta_padre() {
+        let new = format!(r"{U}\Documents\nuevo.txt");
+        let docs = format!(r"{U}\Documents");
+        // Carpeta libre: el archivo nuevo es libre.
+        let r = FakeResolver::identity().missing(&new);
+        assert_eq!(via(&new, Access::Write, &r), Protection::Free);
+        assert_eq!(r.calls(), 2, "la entrada y la carpeta padre, una vez");
+        // La carpeta padre es una unión que lleva a `.ssh`.
+        let junction = format!(r"{U}\Documents\union");
+        let child = format!(r"{junction}\nuevo");
+        let r = FakeResolver::identity()
+            .missing(&child)
+            .map(&junction, r"C:\Users\x\.ssh", 1);
+        assert_eq!(via(&child, Access::Write, &r), Protection::Confirm);
+        // El padre también falla: se pregunta.
+        let r = FakeResolver::identity().missing(&new).fail(&docs);
+        assert_eq!(via(&new, Access::Write, &r), Protection::Confirm);
+        // Un padre que no existe: se pregunta.
+        let r = FakeResolver::identity().missing(&new).missing(&docs);
+        assert_eq!(via(&new, Access::Write, &r), Protection::Confirm);
+        // La raíz de una unidad.
+        let root_new = r"C:\nuevo.txt";
+        let r = FakeResolver::identity().missing(root_new);
+        assert_eq!(via(root_new, Access::Write, &r), Protection::Free);
+    }
+
+    #[test]
+    fn si_el_resolutor_falla_lo_de_nunca_por_texto_sigue_ganando() {
+        let cfg = paths().config_file.display().to_string();
+        for (input, access, want) in [
+            (
+                format!(r"{LOCAL}\Dayana\secrets.bin"),
+                Access::Read,
+                Protection::Never,
+            ),
+            (
+                format!(r"{ROAM}\gcloud\credentials.db"),
+                Access::Read,
+                Protection::Never,
+            ),
+            (cfg, Access::Write, Protection::Never),
+            (format!(r"{U}\.ssh\x"), Access::Read, Protection::Confirm),
+        ] {
+            let other = FakeResolver::identity().fail(&input);
+            assert_eq!(via(&input, access, &other), want, "{input} (error)");
+            let missing = FakeResolver::identity().missing(&input);
+            assert_eq!(via(&input, access, &missing), want, "{input} (NotFound)");
+        }
+    }
+
+    #[test]
+    fn known_folders_new_valida_cada_carpeta() {
+        let ok = [
+            r"C:\Users\x",
+            r"C:\Users\x\AppData\Roaming",
+            r"C:\Users\x\AppData\Local",
+            r"C:\ProgramData",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+        ];
+        let build = |v: &[&str; 6]| KnownFolders::new(v[0], v[1], v[2], v[3], v[4], v[5]);
+        assert!(build(&ok).is_ok());
+        for bad in [
+            "",
+            r"Users\x",
+            r"\Users\x",
+            r"\\srv\share",
+            "C:",
+            r"C:\Users\x\",
+            "C:foo",
+        ] {
+            for i in 0..6 {
+                let mut v = ok;
+                v[i] = bad;
+                let err = build(&v).expect_err(&format!("{bad:?} en {i}"));
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+    }
+
+    #[test]
+    fn una_raiz_de_paths_sin_unidad_hace_que_todo_pida_confirmacion() {
+        let libre = format!(r"{U}\Documents\a.txt");
+        let r = FakeResolver::identity();
+        assert_eq!(via(&libre, Access::Read, &r), Protection::Free);
+        let broken = |f: fn(&mut Paths)| {
+            let mut p = paths();
+            f(&mut p);
+            protection_via(&libre, Access::Read, &kf(), &p, &r)
+        };
+        assert_eq!(
+            broken(|p| p.config_dir = PathBuf::new()),
+            Protection::Confirm
+        );
+        assert_eq!(
+            broken(|p| p.data_dir = PathBuf::from("datos")),
+            Protection::Confirm
+        );
+        assert_eq!(
+            broken(|p| p.tmp_dir = Some(PathBuf::from(r"\\srv\tmp"))),
+            Protection::Confirm
+        );
+        assert_eq!(
+            broken(|p| p.secrets_file = PathBuf::new()),
+            Protection::Confirm
+        );
+    }
+
+    #[test]
+    fn resolved_lleva_el_handle_y_los_dobles_ponen_none() {
+        let r = FakeResolver::identity();
+        let Ok(resolved) = r.resolve(r"C:\x\a.txt") else {
+            panic!("la identidad no falla");
+        };
+        assert!(resolved.handle.is_none());
+    }
+
+    #[test]
+    fn un_nombre_8_3_no_se_expande_en_la_politica() {
+        // La política es pura: con el resolutor identidad `PROGRA~1` queda como está. En producción lo
+        // expande el resolutor real (`GetFinalPathNameByHandleW`); aquí solo se fija lo que pasa sin él.
+        let p = r"C:\PROGRA~1\Dayana\a.dll";
+        assert_eq!(prot(p, Access::Write), Protection::Free);
+        let r = FakeResolver::identity().map(p, r"C:\Program Files\Dayana\a.dll", 1);
+        assert_eq!(via(p, Access::Write, &r), Protection::Confirm);
     }
 }

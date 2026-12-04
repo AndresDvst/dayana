@@ -331,10 +331,20 @@ fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
 /// todo compartido, `GetFinalPathNameByHandleW` SOBRE ESE *handle* (con `stable_form`) y
 /// `nNumberOfLinks` de `GetFileInformationByHandle`. Quien llama lee con el `File` devuelto y no vuelve a
 /// abrir por la ruta (TOCTOU). Un archivo normal da 1; una carpeta, 1. Falla cerrado: `InvalidInput` con
-/// `\\?\`, `\\.\`, `\??\`, rutas no absolutas, flujos, punto o espacio final y nombres reservados.
+/// `\\?\`, `\\.\`, `\??\`, rutas no absolutas, flujos, punto o espacio final, nombres reservados y
+/// cualquier ruta UNC (`\\` o `//`): abrirla conecta por SMB y filtra el hash NTLM, así que no se abre
+/// nunca desde aquí.
 ///
-/// ATENCIÓN: como `final_path`, abre la ruta por su nombre; una UNC se confirma ANTES de llamarla.
+/// El *handle* es de SOLO LECTURA (`GENERIC_READ`). Escribir con el mismo *handle* necesitará una
+/// variante con acceso de escritura, que llegará en W-07b.
 pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\") || text.starts_with("//") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ruta rechazada: una UNC no se abre (conecta por SMB y filtra NTLM)",
+        ));
+    }
     let file = open_disk(path, GENERIC_READ)?;
     let resolved = final_of(&file)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -384,8 +394,9 @@ fn is_reserved_name(component: &str) -> bool {
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"));
     // `¹ ² ³` también cuentan como dígito en COM/LPT (Windows 10).
+    // `COM0` y `LPT0` también están reservados.
     numbered.is_some_and(|n| {
-        n.chars().count() == 1 && matches!(n.chars().next(), Some('1'..='9' | '¹' | '²' | '³'))
+        n.chars().count() == 1 && matches!(n.chars().next(), Some('0'..='9' | '¹' | '²' | '³'))
     })
 }
 
@@ -1428,6 +1439,14 @@ mod tests {
     }
 
     #[test]
+    fn com0_and_lpt0_are_reserved() {
+        for n in ["COM0", "lpt0", "com0.txt"] {
+            assert!(is_reserved_name(n), "{n}");
+        }
+        assert!(!is_reserved_name("COM10"));
+    }
+
+    #[test]
     fn check_input_path_accepts_plain_dotdot_and_unc() {
         for p in [
             r"C:\a\b.txt",
@@ -1533,10 +1552,32 @@ mod tests {
             format!(r"{t}\a.txt:s"),
             format!(r"{t}\a."),
             format!(r"{t}\con.txt"),
+            format!(r"{t}\com0"),
+            format!(r"{t}\LPT0.txt"),
+            r"\\srv\share\x".to_string(),
+            "//srv/share/x".to_string(),
+            r"\\localhost\c$\x".to_string(),
         ] {
             let err = open_final(Path::new(&p)).expect_err(&p);
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{p}");
         }
+    }
+
+    #[test]
+    fn open_final_handle_keeps_reading_the_original_after_a_rename() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"original").expect("write");
+        let (mut handle, _, _) = open_final(&file).expect("open_final");
+        // Se comparte DELETE: renombrar con el handle abierto es posible, y el handle sigue en el archivo.
+        std::fs::rename(&file, dir.path().join("b.txt")).expect("rename");
+        std::fs::write(&file, b"otro").expect("un archivo nuevo con el nombre viejo");
+        let mut text = String::new();
+        handle
+            .read_to_string(&mut text)
+            .expect("leer con el handle");
+        assert_eq!(text, "original");
     }
 
     #[test]
