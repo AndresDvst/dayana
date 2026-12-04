@@ -93,6 +93,7 @@ pub(crate) mod opens;
 pub mod paths;
 pub mod recipients;
 pub mod risk;
+pub mod windows;
 
 use crate::tools::Action;
 use approval::{ApprovedBy, Decision, Granted};
