@@ -2199,6 +2199,35 @@ mod tests {
         }
     }
 
+    // W-07b, tanda 0, ALTO 2: un comodín en una carpeta intermedia frente a las raíces de «nunca».
+    #[test]
+    fn un_comodin_intermedio_que_podria_casar_la_ruta_de_nunca_se_niega() {
+        // Se juntan todos los fallos para ver cada caso, no solo el primero.
+        let mut bad = Vec::new();
+        for line in [
+            r"type C:\Users\x\AppData\Local\Da*\secret?.bin",
+            r"type C:\Users\x\AppData\Local\Da*\*",
+            r"type C:\Users\x\App*\Local\Dayana\*",
+            r"type C:\Users\x\AppData\*\Dayana\secrets.bin",
+            r"type C:\Users\x\AppData\Ro*\gcloud\access_tokens.db",
+            r"copy x C:\Users\x\AppData\Roaming\Day*\config.toml",
+            // Sin excepción para `dir`: aunque solo liste, el caso intermedio se niega.
+            r"dir C:\Users\x\AppData\Local\Da*\*",
+            r"dir C:\Users\x\AppData\*\Dayana\secrets.bin",
+        ] {
+            if !matches!(risk(line), Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {:?}", risk(line)));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn un_comodin_intermedio_que_no_toca_lo_de_nunca_no_se_niega() {
+        assert_eq!(risk(r"type C:\Users\x\Doc*\a.txt"), PROT);
+        assert_eq!(risk(r"dir C:\Users\x\Documents\*.txt"), Risk::Allow);
+    }
+
     #[test]
     fn un_comodin_se_mira_tambien_por_su_forma_resuelta() {
         let r = FakeResolver::identity()
@@ -2277,6 +2306,79 @@ mod tests {
         ] {
             assert_eq!(risk(line), PROT, "{line}");
         }
+        assert_eq!(
+            risk(r"findstr -i x C:\Users\x\Documents\a.txt"),
+            Risk::Allow
+        );
+    }
+
+    // W-07b, tanda 0, ALTO 1: `findstr` y `where` aceptan `-x:valor` y `-r` como `/x:valor` y `/r`.
+
+    #[test]
+    fn findstr_con_guion_y_valor_mira_la_ruta_del_valor() {
+        // Se juntan todos los fallos para ver cada caso, no solo el primero.
+        let mut bad = Vec::new();
+        for line in [
+            r"findstr -d:C:\Users\x\.ssh . id_rsa",
+            r"findstr -d:C:\Users\x\.ssh x a.txt",
+            r"findstr -g:C:\Users\x\.ssh\id_rsa x C:\Users\x\Documents\a.txt",
+            r"findstr -f:C:\Users\x\.ssh\id_rsa x",
+        ] {
+            let r = risk(line);
+            if r != PROT && !matches!(r, Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {r:?}"));
+            }
+        }
+        let line = r"findstr -d:C:\Users\x\AppData\Local\Dayana . secrets.bin";
+        if !matches!(risk(line), Risk::Deny(_)) {
+            bad.push(format!("{line}: salió {:?}", risk(line)));
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// `findstr -x:v` y `findstr /x:v` dan el mismo riesgo.
+    #[test]
+    fn findstr_con_guion_da_el_mismo_riesgo_que_con_barra() {
+        let mut bad = Vec::new();
+        for (dash, slash) in [
+            (
+                r"findstr -d:C:\Users\x\.ssh x a.txt",
+                r"findstr /d:C:\Users\x\.ssh x a.txt",
+            ),
+            (
+                r"findstr -d:C:\Users\x\AppData\Local\Dayana x a.txt",
+                r"findstr /d:C:\Users\x\AppData\Local\Dayana x a.txt",
+            ),
+            (
+                r"findstr -g:C:\Users\x\.ssh\id_rsa x a.txt",
+                r"findstr /g:C:\Users\x\.ssh\id_rsa x a.txt",
+            ),
+            (
+                r"findstr -f:C:\Users\x\.ssh\id_rsa x",
+                r"findstr /f:C:\Users\x\.ssh\id_rsa x",
+            ),
+        ] {
+            if risk(dash) != risk(slash) {
+                bad.push(format!(
+                    "{dash}: {:?}; con barra: {:?}",
+                    risk(dash),
+                    risk(slash)
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn where_con_guion_recorre_como_con_barra() {
+        assert_eq!(risk(r"where /r C:\Users\x x"), PROT);
+        assert_eq!(risk(r"where -r C:\Users\x x"), PROT);
+        assert_eq!(risk("where notepad"), Risk::Allow);
+    }
+
+    #[test]
+    fn findstr_con_guion_controles_que_no_cambian() {
+        assert_eq!(risk(r"findstr x -a\..\.ssh\id_rsa"), PROT);
         assert_eq!(
             risk(r"findstr -i x C:\Users\x\Documents\a.txt"),
             Risk::Allow
