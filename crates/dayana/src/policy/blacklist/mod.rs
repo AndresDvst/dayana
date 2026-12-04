@@ -45,7 +45,8 @@ use opts::{Opts, has_long, has_short, is_long, long_name, split_value};
 use resolve::{kinds, parts};
 use segment::{escalates, segment};
 use std::path::PathBuf;
-use tables::{Kind, SUDO_ALONE, listed, program_off, word_off};
+pub(crate) use tables::word_off;
+use tables::{Kind, SUDO_ALONE, listed, program_off};
 
 pub(crate) use args::expand;
 pub use resolve::{find_in_dirs, find_program, install_packages};

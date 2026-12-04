@@ -1,10 +1,9 @@
 //! El resolutor de rutas real de Windows (W-07b T3; ADR-68 M2): el [`PathResolver`] de la política sobre
 //! `dayana_win32::open_final`. Abre la ruta UNA vez, de solo lectura, y entrega el *handle* (TOCTOU).
-//!
-//! RED de W-07b T3: `resolve` está sin implementar.
 
 use crate::policy::windows::paths::{PathResolver, Resolved};
 use std::io;
+use std::path::Path;
 
 /// Abre con `open_final`. Sin estado: se puede compartir entre hilos.
 #[derive(Debug, Clone, Copy, Default)]
@@ -14,8 +13,19 @@ impl PathResolver for RealResolver {
     /// `Resolved { final_path, links, handle: Some(file) }`. Un error de `open_final` se devuelve tal
     /// cual (`NotFound` sigue siendo `NotFound`: la política mira entonces la carpeta padre); un
     /// `final_path` que no sea UTF-8 da `InvalidData`.
-    fn resolve(&self, _input: &str) -> io::Result<Resolved> {
-        todo!("W-07b T3: open_final y su Resolved")
+    fn resolve(&self, input: &str) -> io::Result<Resolved> {
+        let (file, path, links) = dayana_win32::open_final(Path::new(input))?;
+        let final_path = path.into_os_string().into_string().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "la ruta final no es UTF-8; no se puede clasificar",
+            )
+        })?;
+        Ok(Resolved {
+            final_path,
+            links,
+            handle: Some(file),
+        })
     }
 }
 

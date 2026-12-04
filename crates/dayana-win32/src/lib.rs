@@ -98,8 +98,8 @@ use windows_sys::Win32::System::Threading::{
     THREAD_ALL_ACCESS, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
-    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
+    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
@@ -789,12 +789,8 @@ pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
         KnownFolder::LocalAppData => FOLDERID_LocalAppData,
         KnownFolder::Documents => FOLDERID_Documents,
         KnownFolder::Profile => FOLDERID_Profile,
-        // RED de W-07b T3: sin implementar, hasta que las pruebas de `known_folder` los pidan.
-        KnownFolder::ProgramData | KnownFolder::ProgramFiles => {
-            return Err(io::Error::other(
-                "W-07b T3: carpeta conocida sin implementar",
-            ));
-        }
+        KnownFolder::ProgramData => FOLDERID_ProgramData,
+        KnownFolder::ProgramFiles => FOLDERID_ProgramFiles,
     };
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del

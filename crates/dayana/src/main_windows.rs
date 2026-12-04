@@ -15,9 +15,12 @@ use dayana::daemon::{
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactedStderr;
+use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
+use dayana::policy::windows::paths::KnownFolders;
+use dayana::policy::windows::wiring::{self, WinPolicy};
 use dayana_common::db::Db;
 use dayana_common::paths::Paths;
 use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
@@ -40,6 +43,14 @@ pub(crate) fn main() -> ExitCode {
     }
     // Antes de tocar ninguna carpeta (C8).
     if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
+        return fail(&e);
+    }
+    // W-07b T3: antes de crear hilos (el de tokio nace después) y antes de lanzar nada, el proceso y el
+    // escritorio se protegen de los hijos de `run_command`. Falla cerrado: sin eso no hay barrera.
+    if let Err(e) = daemon::protect_process(
+        dayana_win32::protect_own_process,
+        dayana_win32::protect_interactive_desktop,
+    ) {
         return fail(&e);
     }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -96,11 +107,13 @@ fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
         })
     };
     // La carpeta de documentos no se usa todavía: la necesitan las notas de W-10.
-    let paths = Paths::resolve_windows(
-        &folder(KnownFolder::Profile)?,
-        &folder(KnownFolder::RoamingAppData)?,
-        &folder(KnownFolder::LocalAppData)?,
+    let (profile, roaming, local) = (
+        folder(KnownFolder::Profile)?,
+        folder(KnownFolder::RoamingAppData)?,
+        folder(KnownFolder::LocalAppData)?,
     );
+    let paths = Paths::resolve_windows(&profile, &roaming, &local);
+    install_policy(&folder, &paths, [&profile, &roaming, &local])?;
     for dir in [&paths.data_dir, &paths.config_dir] {
         create_private_dir(dir).map_err(|source| StartError::Dir {
             path: dir.clone(),
@@ -115,6 +128,32 @@ fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
     // Arranque degradado (ADR-36): una configuración rota no impide servir.
     let loaded = daemon::load_degraded(&paths);
     Ok((paths, exe, loaded))
+}
+
+/// La política de `run_command` (W-07b T3): las mismas carpetas conocidas que `Paths`, más `ProgramData`,
+/// `ProgramFiles` y `System32`. Un fallo impide arrancar: sin política, `run_command` niega todo.
+fn install_policy(
+    folder: &impl Fn(KnownFolder) -> Result<PathBuf, StartError>,
+    paths: &Paths,
+    [profile, roaming, local]: [&Path; 3],
+) -> Result<(), StartError> {
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let invalid = |source| StartError::Dir {
+        path: PathBuf::from("carpetas conocidas"),
+        source,
+    };
+    let system = dayana_win32::system_dir().map_err(invalid)?;
+    let kf = KnownFolders::new(
+        &text(profile),
+        &text(roaming),
+        &text(local),
+        &text(&folder(KnownFolder::ProgramData)?),
+        &text(&folder(KnownFolder::ProgramFiles)?),
+        &text(&system),
+    )
+    .map_err(invalid)?;
+    let policy = WinPolicy::new(kf, paths.clone(), Box::new(RealResolver));
+    wiring::install(policy).map_err(|_| StartError::Stopped("la política ya estaba instalada"))
 }
 
 async fn serve(

@@ -6,14 +6,16 @@
 //!   (el mismo error que en Linux).
 //! - Fallo cerrado: sin política instalada, con `Deny` o con `sudo` (de W-08a), nada se lanza.
 //! - Lo libre va en modo `Capture` con `DIRECT_TIMEOUT`; lo aprobado, en `Approved` con `APPROVED_TIMEOUT`.
-//!
-//! RED de W-07b T3: lo que lleva `todo!()` está sin implementar.
 
-use crate::exec::{CmdSpec, CommandRunner, ToolOutput};
+use super::command::{APPROVED_TIMEOUT, DIRECT_TIMEOUT, render};
+use crate::exec::{CmdMode, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
-use crate::policy::risk::Risk;
+use crate::policy::risk::{Reason, Risk};
 use crate::policy::windows::wiring::{self, WinPolicy};
+use crate::tools::{CANCELLED, Halted, blocking, done};
 use dayana_common::config::AppsOff;
+use dayana_common::db::Outcome;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// El `run` de Windows: la política instalada y el disco de verdad.
@@ -43,33 +45,84 @@ pub(crate) async fn windows_run<R: CommandRunner>(
 /// Prepara y ejecuta `line`, autorizada con el riesgo `authorized`. `Err` de [`prepare`] es lo que se le
 /// devuelve al modelo sin lanzar nada.
 pub(crate) async fn run_with<R: CommandRunner>(
-    _runner: &R,
-    _line: &str,
-    _authorized: Risk,
-    _apps_off: AppsOff,
-    _wp: Option<&'static WinPolicy>,
-    _exists: fn(&str) -> bool,
-    _cancel: &CancellationToken,
+    runner: &R,
+    line: &str,
+    authorized: Risk,
+    apps_off: AppsOff,
+    wp: Option<&'static WinPolicy>,
+    exists: fn(&str) -> bool,
+    cancel: &CancellationToken,
 ) -> ToolOutput {
-    todo!("W-07b T3: prepare, runner.run y render")
+    // Clasificar y buscar el programa leen el disco: fuera del hilo de tokio, como en Linux.
+    let line = line.to_owned();
+    let prepared = blocking(
+        move || prepare(&line, authorized, apps_off, wp, &exists),
+        cancel,
+        Duration::ZERO,
+    )
+    .await;
+    let spec = match prepared {
+        Ok(Ok(spec)) => spec,
+        Ok(Err(refused)) => return refused,
+        Err(Halted::Cancelled) => return done(Outcome::Cancelled, CANCELLED),
+        Err(Halted::Failed(e)) => {
+            tracing::warn!("run_command: falló la comprobación del comando: {e}");
+            return done(
+                Outcome::Error,
+                "no se pudo comprobar el comando; no se ejecutó",
+            );
+        }
+    };
+    render(&runner.run(spec, cancel).await)
 }
 
-/// Todo lo previo a lanzar, puro y síncrono: sin política → error; vuelve a clasificar y compara con
-/// `authorized` (`wiring::recheck`); `Deny` y `sudo` no se ejecutan; el resto, `plan_for` y
-/// `command_spec` con `Capture` y `DIRECT_TIMEOUT` si `authorized` es `Allow`, o con `Approved` y
-/// `APPROVED_TIMEOUT` si es una aprobación. El `Err` es el resultado ya hecho para el modelo:
-/// `NotExecuted` para `sudo`, `Error` para lo demás (sin política, el texto es `wiring::NO_POLICY`; si el
-/// riesgo cambió, `wiring::RISK_CHANGED`).
-// RED: lo usa `run_with` al implementarse; hasta entonces nadie lo llama.
-#[allow(dead_code)]
+/// Todo lo previo a lanzar, puro y síncrono: sin política → error; `Deny` y `sudo` no se ejecutan; vuelve
+/// a clasificar y compara con `authorized` (`wiring::recheck`); el resto, `plan_for` y `command_spec` con
+/// `Capture` y `DIRECT_TIMEOUT` si `authorized` es `Allow`, o con `Approved` y `APPROVED_TIMEOUT` si es
+/// una aprobación. El `Err` es el resultado ya hecho para el modelo: `NotExecuted` para `sudo`, `Error`
+/// para lo demás (sin política, el texto es `wiring::NO_POLICY`; si el riesgo cambió,
+/// `wiring::RISK_CHANGED`).
 pub(crate) fn prepare(
-    _line: &str,
-    _authorized: Risk,
-    _apps_off: AppsOff,
-    _wp: Option<&WinPolicy>,
-    _exists: &dyn Fn(&str) -> bool,
+    line: &str,
+    authorized: Risk,
+    apps_off: AppsOff,
+    wp: Option<&WinPolicy>,
+    exists: &dyn Fn(&str) -> bool,
 ) -> Result<CmdSpec, ToolOutput> {
-    todo!("W-07b T3: política, recheck, sudo, plan_for y command_spec")
+    let Some(wp) = wp else {
+        return Err(done(Outcome::Error, wiring::NO_POLICY));
+    };
+    // Un `Deny` no se ejecuta aunque la nueva clasificación coincida con él.
+    if let Risk::Deny(why) = authorized {
+        return Err(done(Outcome::Error, why));
+    }
+    if authorized == Risk::Confirm(Reason::Sudo) {
+        return Err(done(
+            Outcome::NotExecuted,
+            "sudo todavía no se ejecuta en Windows (W-08a); no se ejecutó",
+        ));
+    }
+    let now = wiring::classify_action(line, wp, apps_off, exists);
+    if let Err(changed) = wiring::recheck(authorized, now) {
+        tracing::warn!(
+            ?authorized,
+            ?now,
+            "run_command: el riesgo cambió antes de ejecutar"
+        );
+        return Err(done(Outcome::Error, changed));
+    }
+    let (plan, args) = wiring::plan_for(line, wp, exists);
+    let program = line
+        .split([' ', '\t'])
+        .find(|w| !w.is_empty())
+        .unwrap_or_default();
+    let (mode, timeout) = if authorized == Risk::Allow {
+        (CmdMode::Capture, DIRECT_TIMEOUT)
+    } else {
+        (CmdMode::Approved, APPROVED_TIMEOUT)
+    };
+    wiring::command_spec(program, &plan, &args, wp, mode, timeout)
+        .map_err(|why| done(Outcome::Error, why))
 }
 
 #[cfg(test)]

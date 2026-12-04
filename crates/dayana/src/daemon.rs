@@ -1224,10 +1224,17 @@ pub fn refuse_elevated(elevated: io::Result<bool>) -> Result<(), StartError> {
 /// probar el orden sin Windows). Se llama a `own` y, solo si salió bien, a `desktop`. El primer fallo
 /// aborta el arranque con `StartError::Protect` (`step` = `el proceso` o `el escritorio`) y NO se sigue.
 pub fn protect_process(
-    _own: impl FnOnce() -> io::Result<()>,
-    _desktop: impl FnOnce() -> io::Result<()>,
+    own: impl FnOnce() -> io::Result<()>,
+    desktop: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), StartError> {
-    todo!("W-07b T3: own, luego desktop, y el primer fallo aborta")
+    own().map_err(|source| StartError::Protect {
+        step: "el proceso",
+        source,
+    })?;
+    desktop().map_err(|source| StartError::Protect {
+        step: "el escritorio",
+        source,
+    })
 }
 
 /// D-95, antes de cargar nada: la carpeta del exe, `data_dir`, `config_dir` y, si existen,

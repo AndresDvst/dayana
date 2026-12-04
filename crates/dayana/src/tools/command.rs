@@ -367,11 +367,7 @@ pub(crate) async fn run<R: CommandRunner>(
     };
     if risk != a.risk() {
         tracing::warn!(authorized = ?a.risk(), now = ?risk, "run_command: el riesgo cambió antes de ejecutar");
-        return done(
-            Outcome::Error,
-            "el riesgo del comando cambió desde que se autorizó (algo cambió en el disco); no se \
-             ejecutó. Vuelve a pedirlo.",
-        );
+        return done(Outcome::Error, crate::policy::windows::wiring::RISK_CHANGED);
     }
     // CC-09.10: el agente SSH, solo para un `git` aprobado que el clasificador reconoce en todos sus
     // tramos: con `-c`, un alias, `ext::` o `--exec-path` da `UnverifiedCommand` (SEC M1, ronda 2 de
