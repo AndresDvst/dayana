@@ -6,7 +6,7 @@
 
 ## Quién lo construyó
 
-- **Implementada por opencode**, sesión `ses_dea1ba0deffeXvIw5TJcag4I2C`, con el modelo **DeepSeek V4.1 Flash** (decisión del usuario del 2026-11-26).
+- **Implementada por opencode**, con el modelo **DeepSeek V4.1 Flash** (decisión del usuario del 2026-11-26).
 - **Encargada por Claude** (sesión aa, CLAUDE.md §12). Su revisión interna no contó como puerta; las puertas G1 y G2 las pasó Claude.
 
 ## Qué se construyó y por qué
@@ -70,6 +70,6 @@ Con `poppler-utils` instalado, adjuntar en la ventana: un PDF real, uno escanead
 Prueba real del núcleo:
 
 ```bash
-cd '/home/<usuario>/Documentos/Proyecto Dayana'
+cd <carpeta del proyecto>
 DAYANA_TEST_PDFTOTEXT=1 cargo test -p dayana --lib tools::fs::pdf -- --ignored --nocapture
 ```

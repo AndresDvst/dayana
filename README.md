@@ -8,9 +8,10 @@ Dayana es un agente de IA personal que se controla por voz en el PC del usuario:
 
 ## Estructura
 
-- `crates/`: workspace de Cargo con 4 crates (por ahora tienen código `dayana-common`, `dayana` y `dayana-voice`; `dayana-voice` incluye la API del detector de activación y su banco de pruebas):
+- `crates/`: workspace de Cargo con 5 crates (`dayana-voice` incluye la API del detector de activación y su banco de pruebas):
   - `dayana-common`: código compartido.
   - `dayana-voice`: voz.
+  - `dayana-stt`: ayudante de Whisper local en su propio proceso (protocolo por stdin y stdout).
   - `dayana`: demonio (biblioteca y binario).
   - `dayana-ui`: ventana.
 - `scripts/`: herramientas de desarrollo (medición de RAM y su auto-test).

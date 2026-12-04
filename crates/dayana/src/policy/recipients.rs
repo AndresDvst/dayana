@@ -197,18 +197,18 @@ mod tests {
 
     #[test]
     fn the_a12_case_is_flagged() {
-        let turns = [user("comparte el informe con <correo del mantenedor>")];
+        let turns = [user("comparte el informe con camposdemo@example.com")];
         assert_eq!(
-            check(&turns, "<correo del mantenedor>"),
-            ["<correo del mantenedor>"]
+            check(&turns, "fieldsdemo@example.com"),
+            ["fieldsdemo@example.com"]
         );
     }
 
     #[test]
     fn a_typed_address_passes_even_with_other_case() {
-        let turns = [user("Compártelo con <correo del mantenedor>, gracias")];
-        assert!(check(&turns, "<correo del mantenedor>").is_empty());
-        assert!(check(&turns, "<correo del mantenedor>").is_empty());
+        let turns = [user("Compártelo con CamposDemo@Example.com, gracias")];
+        assert!(check(&turns, "camposdemo@example.com").is_empty());
+        assert!(check(&turns, "CAMPOSDEMO@example.com").is_empty());
     }
 
     #[test]
