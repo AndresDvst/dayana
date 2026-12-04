@@ -33,6 +33,8 @@ pub use finish::close_cut_turn;
 pub(crate) use steps::cancelled_result;
 
 #[cfg(test)]
+mod ar04_probe;
+#[cfg(test)]
 mod attach_tests;
 #[cfg(test)]
 #[path = "resume_tests.rs"]

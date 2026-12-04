@@ -1055,9 +1055,14 @@ fn notes_text(a: &NoteAction, s: &Said) -> (&'static str, String) {
         } => (
             "Guardar una nota",
             format!(
-                "Título: {}\nTexto: {}\nAviso: {}\nSobre ti: {}",
+                "Título: {}{}\nAviso: {}\nSobre ti: {}",
                 s.val(title),
-                s.val(body),
+                // Sin texto (AR-04) no hay línea: «Texto: ninguno» se confundiría con una nota «ninguno».
+                if body.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nTexto: {}", s.val(body))
+                },
                 remind_at
                     .as_deref()
                     .map_or_else(|| "ninguno".to_owned(), |r| s.val(r)),
@@ -1454,6 +1459,25 @@ mod tests {
         ]);
     }
 
+    // AR-04: sin cuerpo no hay línea «Texto:», que se confundiría con una nota cuyo texto sea «ninguno».
+    #[test]
+    fn a_note_without_body_has_no_text_line_in_its_approval() {
+        let text = |body: &str| {
+            let a = Action::Notes(NoteAction::Add {
+                title: "Comprar pan".into(),
+                body: body.into(),
+                remind_at: None,
+                about_user: false,
+            });
+            describe(&a, &Risk::Confirm(Reason::External), "").expect("cabe")
+        };
+        let t = text("");
+        assert!(t.detail.contains("Comprar pan"), "{}", t.detail);
+        assert!(!t.detail.contains("Texto:"), "{}", t.detail);
+        let t = text("Leche");
+        assert!(t.detail.contains("Texto: Leche"), "{}", t.detail);
+    }
+
     #[test]
     fn notes_and_calendar_are_voice_approvable_only_if_every_value_is_pronounceable() {
         let add = |title: &str, body: &str, remind_at: Option<&str>| {
@@ -1492,6 +1516,7 @@ mod tests {
                 false,
             ),
             ("título vacío", add("", "Leche", None), false),
+            ("nota sin texto", add("Comprar pan", "", None), true),
             (
                 "aviso con fecha",
                 add("Comprar pan", "Leche", Some("2026-11-26T10:00")),
