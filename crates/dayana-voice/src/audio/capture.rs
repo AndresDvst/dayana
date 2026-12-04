@@ -156,9 +156,11 @@ pub fn idle_limit(target: CaptureTarget) -> Option<Duration> {
 }
 
 /// Cada cuánto se sondea un loopback en silencio, para detectar que el dispositivo se fue.
+#[cfg(any(windows, test))]
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 
 /// Qué hacer cuando `wait_for_event` vuelve sin evento.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Idle {
     /// Seguir esperando: no ha pasado nada que merezca atención.
@@ -174,6 +176,7 @@ pub(crate) enum Idle {
 /// Qué hacer cuando `wait_for_event` vuelve sin evento.
 /// `waited`: lo que tardó esta espera de 100 ms; `idle`: tiempo desde el último evento;
 /// `since_probe`: tiempo desde la última sonda.
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn on_idle(
     limit: Option<Duration>,
@@ -186,19 +189,11 @@ pub(crate) fn on_idle(
     if waited < Duration::from_millis(50) {
         return Idle::WaitFailed;
     }
-    if let Some(l) = limit {
-        // El micro conserva su vigilancia de siempre.
-        if idle > l {
-            return Idle::Dead;
-        }
-        // Un loopback en silencio no da eventos: sin eventos no hay nada que sondear aquí.
-        return Idle::Keep;
+    match limit {
+        Some(l) if idle > l => Idle::Dead,
+        None if since_probe >= PROBE_EVERY => Idle::Probe,
+        _ => Idle::Keep,
     }
-    // Loopback: sin eventos, se sondea de vez en cuando para ver si el dispositivo sigue vivo.
-    if since_probe >= PROBE_EVERY {
-        return Idle::Probe;
-    }
-    Idle::Keep
 }
 
 /// Cómo se llama lo que se captura, para los errores y el nombre del hilo (sin el PID).
@@ -410,11 +405,17 @@ fn run_capture(
     let limit = idle_limit(target);
     let result = (|| {
         while !stop.load(Ordering::SeqCst) {
-            // `Err` = no hubo evento en 100 ms: se mira la parada y se sigue.
+            // `Err` = no hubo evento en 100 ms (u otro retorno): lo decide `on_idle`.
             let waited = Instant::now();
-            if event.wait_for_event(100).is_err() {
-                let waited = waited.elapsed();
-                match on_idle(limit, waited, idle.elapsed(), since_probe.elapsed()) {
+            if event.wait_for_event(100).is_ok() {
+                idle = Instant::now();
+            } else {
+                match on_idle(
+                    limit,
+                    waited.elapsed(),
+                    idle.elapsed(),
+                    since_probe.elapsed(),
+                ) {
                     Idle::WaitFailed => {
                         return Err(io::Error::other(format!(
                             "{}: falló la espera de eventos del audio",
@@ -430,29 +431,12 @@ fn run_capture(
                             ),
                         ));
                     }
-                    Idle::Probe => {
-                        // En un loopback por proceso el sondeo bueno es `get_next_packet_size`:
-                        // `get_current_padding` no funciona ahí. Detecta `AUDCLNT_E_DEVICE_INVALIDATED`
-                        // si la salida desaparece o cambia.
-                        // La muerte del proceso de `App(pid)` no da error aquí: la vigila la tanda B
-                        // con `process_alive`.
-                        since_probe = Instant::now();
-                        let frames = reader
-                            .get_next_packet_size()
-                            .map_err(|e| werr("GetNextPacketSize", e))?
-                            .ok_or_else(|| {
-                                io::Error::other("GetNextPacketSize: sin tamaño de paquete")
-                            })?;
-                        if frames == 0 {
-                            continue;
-                        }
-                        // Hay paquete: se cae al bucle de lectura que ya existe, más abajo.
-                        idle = Instant::now();
-                    }
+                    // La sonda es el `GetNextPacketSize` del bucle de abajo: falla si la salida
+                    // desaparece o cambia, y `get_current_padding` no funciona en el loopback por
+                    // proceso. La muerte del proceso de `App(pid)` no da error: la vigila la tanda B.
+                    Idle::Probe => since_probe = Instant::now(),
                     Idle::Keep => continue,
                 }
-            } else {
-                idle = Instant::now();
             }
             loop {
                 let frames = reader
