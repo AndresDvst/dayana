@@ -6,7 +6,7 @@ Orden de los sistemas: **Windows → Linux → macOS**. Enlaces: [General](PROGR
 
 Linux está construido en parte: GNOME en Wayland; otros escritorios, más adelante. En GNOME están hechas las fases 0 a 5; la 6 (instalador) está pendiente. Las pruebas reales en el PC (G3) están **en pausa** (#15) hasta que haya un equipo con Linux.
 
-## Fases
+## Fases de Linux (GNOME)
 
 | Fase | Contenido | Estado | Enlaces |
 |---|---|---|---|
