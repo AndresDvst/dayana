@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use common::{approve, policy_env::env_at};
+use common::{
+    approve,
+    policy_env::{env_at, quoted},
+};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, Executor, RealRunner};
 use dayana::policy::approval::ApprovedBy;
 use dayana::policy::authorize;
@@ -548,11 +551,7 @@ async fn an_approved_tar_extract_in_home_through_run_command_leaves_the_config_i
     let w = World::new();
     // Sin nombrar la configuración: la política de texto lo deja aprobable (el hueco de R-96).
     // Entrecomillada: con espacios en `TMPDIR` el `tar` partiría la ruta y no extraería nada.
-    let tar = w.root.join("x.tar");
-    let command = format!(
-        "tar -xf {}",
-        shlex::try_quote(&tar.to_string_lossy()).expect("sin NUL")
-    );
+    let command = format!("tar -xf {}", quoted(w.root.join("x.tar")));
     let action = Action::Command(CommandLine {
         command,
         why: "prueba".into(),
@@ -567,6 +566,12 @@ async fn an_approved_tar_extract_in_home_through_run_command_leaves_the_config_i
     let out = Executor::new(RealRunner)
         .run(a, &CancellationToken::new())
         .await;
+    // `tar` llegó a ejecutarse y la barrera le negó la escritura (no es un fallo al montarla).
+    assert!(
+        out.content.contains("tar: .config/dayana/config.toml"),
+        "tar debía ejecutarse y chocar con la barrera: {}",
+        out.content
+    );
     assert!(
         w.config_intact(),
         "la configuración cambió por run_command ({}): {:?}",

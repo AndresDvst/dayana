@@ -18,3 +18,10 @@ pub fn env_at(home: impl AsRef<Path>, daemon_pid: u32) -> PolicyEnv {
         recent: dayana::policy::risk::Recent::default(),
     }
 }
+
+/// La ruta entrecomillada como lo haría la shell, para que una carpeta con espacios (`TMPDIR`)
+/// llegue entera al comando.
+pub fn quoted(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref().to_str().expect("ruta UTF-8");
+    shlex::try_quote(path).expect("sin NUL").into_owned()
+}

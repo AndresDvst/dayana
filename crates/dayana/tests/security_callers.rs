@@ -5,7 +5,7 @@
 //! La tabla de `classify` vive en `policy/caller.rs` (es privada); aquí, lo público. Sin D-Bus real.
 
 mod common;
-use common::policy_env::env_at;
+use common::policy_env::{env_at, quoted};
 
 use dayana::dbus::{
     CallerCheck, Peer, SenderDenied, ShellOwner, check_sender, in_time, shell_owner, verify_caller,
@@ -434,11 +434,7 @@ fn gnome_shell_and_mutter_ask_for_approval() {
     // También dado por ruta absoluta: lanzar un `gnome-shell` propio no se salta la lista.
     for name in ["gnome-shell", "mutter"] {
         // Entrecomillada: `TMPDIR` puede llevar espacios.
-        let path = dir.path().join(name);
-        let by_path = format!(
-            "{} --wayland",
-            shlex::try_quote(&path.to_string_lossy()).expect("sin NUL")
-        );
+        let by_path = format!("{} --wayland", quoted(dir.path().join(name)));
         assert_eq!(risk(&by_path, &[]), unv, "{by_path}");
     }
 }

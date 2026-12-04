@@ -4,7 +4,7 @@
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
 mod common;
-use common::policy_env::env_at;
+use common::policy_env::{env_at, quoted};
 
 use common::approve;
 use common::fake_runner::FakeRunner;
@@ -1216,6 +1216,13 @@ fn una_ruta_entrecomillada_con_espacios_no_evade_la_proteccion_de_secrets_toml()
             );
         }
     }
+    // Control: un archivo libre en la misma carpeta con espacio no se niega; el `Deny` viene de
+    // `secrets.toml` y no de que la ruta tenga espacios.
+    let otro = xdg.path().join("mi carpeta/otro.txt");
+    std::fs::create_dir_all(otro.parent().expect("padre")).expect("carpeta");
+    std::fs::write(&otro, "x").expect("archivo");
+    let libre = run(&format!("cat {}", quoted(&otro)));
+    assert_eq!(classify(&libre, &env), Risk::Allow);
 }
 
 /// SEC M2: historiales, tokens y conversaciones de Claude Code piden confirmación para leerse; lo
@@ -1310,14 +1317,6 @@ async fn expired_approval_does_not_authorize() {
 // F2-U06a · lista negra de `run_command` (F2.3, CC-09.2, CC-09.5, CC-09.6). Solo se clasifica:
 // ningún comando de estas tablas se ejecuta.
 // ---------------------------------------------------------------------------------------------
-
-/// La ruta entrecomillada como lo haría la shell, para que una carpeta con espacios (`TMPDIR`)
-/// llegue entera al comando.
-fn quoted(path: &std::path::Path) -> String {
-    shlex::try_quote(&path.to_string_lossy())
-        .expect("sin NUL")
-        .into_owned()
-}
 
 fn run(cmd: &str) -> Action {
     Action::Command(CommandLine {
@@ -4066,8 +4065,8 @@ fn rutas_a_traves_de_proc_root_se_niegan() {
     h.file("Documentos/x");
     let via = |rel: &str| format!("/proc/self/root{}", h.h(rel).display());
     // Entrecomilladas para los comandos: `TMPDIR` puede llevar espacios.
-    let qvia = |rel: &str| quoted(std::path::Path::new(&via(rel)));
-    let qh = |rel: &str| quoted(&h.h(rel));
+    let qvia = |rel: &str| quoted(via(rel));
+    let qh = |rel: &str| quoted(h.h(rel));
     for c in [
         format!("cat {}", qvia(".config/gcloud/x")),
         format!("cat {}", qvia(".config/dayana/secrets.toml")),
