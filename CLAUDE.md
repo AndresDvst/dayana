@@ -119,7 +119,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | | `planner` (opus) | Plan de implementación por fase y tarea, en `docs/planes/` |
 | | `code-explorer` (sonnet) | Analiza el código existente **antes** de tocar una zona que ya existe |
 | **Construcción** | `tdd-guide` (sonnet) | **Escribe primero las pruebas** (RED) a partir de los criterios de aceptación |
-| | `gan-generator` (opus) | **Implementa** hasta que las pruebas pasen (GREEN). Toma el plan como su "spec" |
+| | `gan-generator` (sonnet) | **Implementa** hasta que las pruebas pasen (GREEN). Toma el plan como su "spec" |
 | | `build-error-resolver` (sonnet) | Errores de compilación y de clippy, con cambios mínimos |
 | | `refactor-cleaner` (sonnet) | Limpieza al cerrar cada fase, nunca a mitad de una |
 | | `doc-updater` (sonnet) | README y `docs/` (codemaps) al cerrar cada unidad o fase |
@@ -136,7 +136,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | **No se usan** | `python-reviewer`, `react-reviewer`, `react-build-resolver`, `network-architect`, `e2e-runner`, `spec-miner`, `gan-planner` | No aplican (el stack no es Python, ni React, ni web). Los requisitos ya existen |
 | | `docs-lookup` | No funciona: le falta el MCP Context7. Yo investigo la documentación y se la paso en el encargo |
 
-**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 `architect`, `planner`, `gan-planner` y `spec-miner` usan `effort: low`; **`gan-generator` (Opus 5.5) usa `effort: medium`** desde el 2026-12-04, por decisión del usuario. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
+**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 `architect`, `planner`, `gan-planner` y `spec-miner` usan `effort: low`. **Los ejecutores (`gan-generator`, `tdd-guide` y `build-error-resolver`) usan Sonnet 5.5 con `effort: high`** desde el 2026-12-04, por decisión del usuario, para no agotar la cuota. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
 
 ### 5.2 Equivalencias para los encargos
 
