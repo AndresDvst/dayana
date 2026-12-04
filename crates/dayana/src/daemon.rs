@@ -1346,7 +1346,19 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StartError> {
 
 /// Borra lo que haya DENTRO de `dir` (restos de una ejecución anterior, ADR-67 y R-151) sin borrar la
 /// carpeta, que lleva la DACL del instalador. Devuelve cuántas entradas quitó.
+/// La raíz tampoco se sigue: si es un enlace, una unión o no es una carpeta, no se toca nada.
 pub fn clear_tmp(dir: &Path) -> io::Result<usize> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "la carpeta temporal debe ser una carpeta real",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -1363,6 +1375,17 @@ pub fn clear_tmp(dir: &Path) -> io::Result<usize> {
         }
     }
     first_error.map_or(Ok(removed), Err)
+}
+
+/// Abre la tubería y, solo si salió bien, limpia `Dayana-tmp`: ya se sabe que no hay otro demonio
+/// que esté usando esa carpeta.
+pub fn open_then_clear<T>(
+    open: impl FnOnce() -> Result<T, StartError>,
+    clear: impl FnOnce(),
+) -> Result<T, StartError> {
+    let opened = open()?;
+    clear();
+    Ok(opened)
 }
 
 /// Quita una entrada sin seguir enlaces ni uniones: se borran ellos, nunca su destino.
@@ -1503,6 +1526,112 @@ mod tests {
         assert_eq!(
             std::fs::read(outside.join("valioso.txt")).expect("sigue"),
             b"no me borres"
+        );
+    }
+
+    /// La raíz no se sigue: un enlace puesto EN `Dayana-tmp` haría vaciar su destino.
+    #[cfg(unix)]
+    #[test]
+    fn clear_tmp_refuses_a_symlink_as_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("fuera");
+        std::fs::create_dir(&outside).expect("fuera");
+        std::fs::write(outside.join("valioso.txt"), b"no me borres").expect("archivo");
+        let dir = tmp.path().join("Dayana-tmp");
+        std::os::unix::fs::symlink(&outside, &dir).expect("enlace");
+        let err = clear_tmp(&dir).expect_err("no limpia un enlace");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside.join("valioso.txt").is_file(), "el destino sigue");
+        assert!(dir.symlink_metadata().is_ok(), "el enlace sigue");
+    }
+
+    #[test]
+    fn clear_tmp_refuses_a_file_as_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("Dayana-tmp");
+        std::fs::write(&dir, b"x").expect("archivo");
+        let err = clear_tmp(&dir).expect_err("no es una carpeta");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dir.is_file(), "no se toca");
+    }
+
+    /// Wine no crea uniones: solo en el PC real.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: unión NTFS (mklink /J)"]
+    #[allow(clippy::disallowed_methods)] // `mklink` es de la prueba, sin `reaper` (no hay demonio)
+    fn clear_tmp_refuses_an_ntfs_junction_as_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("fuera");
+        std::fs::create_dir(&outside).expect("fuera");
+        std::fs::write(outside.join("valioso.txt"), b"no me borres").expect("archivo");
+        let dir = tmp.path().join("Dayana-tmp");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&dir)
+            .arg(&outside)
+            .output()
+            .expect("mklink");
+        assert!(status.status.success(), "mklink /J falló");
+        let err = clear_tmp(&dir).expect_err("no limpia una unión");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside.join("valioso.txt").is_file(), "el destino sigue");
+    }
+
+    /// La limpieza va DESPUÉS de crear la tubería (ya no hay otro demonio) y solo si salió bien.
+    #[test]
+    fn open_then_clear_cleans_only_after_a_successful_open() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let ok = open_then_clear(
+            || {
+                log.borrow_mut().push("abre");
+                Ok(7)
+            },
+            || log.borrow_mut().push("limpia"),
+        );
+        assert_eq!(ok.expect("abre"), 7);
+        assert_eq!(*log.borrow(), ["abre", "limpia"]);
+
+        log.borrow_mut().clear();
+        let failed = open_then_clear(
+            || -> Result<(), StartError> {
+                log.borrow_mut().push("abre");
+                Err(StartError::Stopped("otro demonio"))
+            },
+            || log.borrow_mut().push("limpia"),
+        );
+        assert!(failed.is_err());
+        assert_eq!(*log.borrow(), ["abre"], "sin tubería no se limpia");
+    }
+
+    /// `prepare()` ya no limpia: el único sitio es `serve`, tras abrir la tubería. Solo se mira el
+    /// código de producción (`main_windows.rs` no tiene módulo de pruebas).
+    #[test]
+    fn windows_main_cleans_tmp_only_after_opening_the_pipe() {
+        let src = include_str!("main_windows.rs");
+        let prepare = src
+            .split(concat!("fn ", "prepare()"))
+            .nth(1)
+            .and_then(|rest| rest.split(concat!("fn ", "install_policy")).next())
+            .expect("prepare existe");
+        assert!(
+            !prepare.contains(concat!("clear", "_tmp")),
+            "prepare no limpia"
+        );
+        let serve = src
+            .split(concat!("async fn ", "serve("))
+            .nth(1)
+            .expect("serve existe");
+        let open = serve
+            .find(concat!("open_then", "_clear("))
+            .expect("serve abre y limpia");
+        let pipe = serve
+            .find(concat!("open_", "pipe(exe)"))
+            .expect("abre la tubería");
+        assert!(open < pipe, "la tubería se abre dentro de open_then_clear");
+        assert!(
+            src.matches(concat!("clear", "_tmp(")).count() == 1,
+            "una sola llamada a clear_tmp en producción"
         );
     }
 
