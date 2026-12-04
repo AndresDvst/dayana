@@ -13,10 +13,10 @@ use crate::exec::{CmdMode, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
-use crate::redact::hide_secrets;
 use crate::tools::command::utf8;
 use crate::tools::fs::{PrepareError, REOPEN};
 use crate::tools::system::{check, in_scope, launcher_env, prepare, spec, var_of};
+use crate::tools::validate::{clean_title, is_folder_name, is_session_id};
 use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
@@ -38,8 +38,6 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const MAX_SESSIONS: usize = 10;
 /// Bytes que se leen de cada `.jsonl`.
 pub(crate) const MAX_READ: usize = 64 * 1024;
-/// Caracteres del primer mensaje que se enseñan.
-pub(crate) const MAX_TITLE_CHARS: usize = 120;
 /// Candidatos que se enseñan cuando un nombre es ambiguo.
 pub(crate) const MAX_CANDIDATES: usize = 5;
 /// Profundidad máxima de la búsqueda de un nombre bajo `~` (los hijos de `~` son 1).
@@ -120,17 +118,6 @@ fn resolve_with(
             folder: resolved(folder)?,
         },
     }))
-}
-
-/// ¿Vale como nombre de carpeta (D1)? Un solo componente, sin `/`, control ni bidi, que no es `.`
-/// ni `..` ni está en blanco, de 255 bytes como mucho. Lo usan `parse` y [`resolve`].
-pub(crate) fn is_folder_name(text: &str) -> bool {
-    !(text.trim().is_empty()
-        || text == "."
-        || text == ".."
-        || text.len() > 255
-        || text.contains('/')
-        || text.chars().any(dayana_common::is_control_or_bidi))
 }
 
 /// La única carpeta llamada `name` bajo `~`, a [`MAX_DEPTH`] niveles como mucho, sin entrar en las
@@ -395,17 +382,6 @@ pub fn encode_folder(folder: &Path) -> String {
     out
 }
 
-/// ¿Tiene forma de UUID (8-4-4-4-12 hexadecimal)? (D8).
-pub(crate) fn is_session_id(text: &str) -> bool {
-    const PARTS: [usize; 5] = [8, 4, 4, 4, 12];
-    let groups: Vec<&str> = text.split('-').collect();
-    groups.len() == PARTS.len()
-        && groups
-            .iter()
-            .zip(PARTS)
-            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 /// El texto sin sanear del primer mensaje del usuario en el comienzo de un `.jsonl` (D7). `None` si
 /// no hay ninguno. La última línea se ignora si quedó cortada; las mal formadas, también.
 pub(crate) fn first_user_message(head: &[u8]) -> Option<String> {
@@ -441,28 +417,6 @@ fn user_text(line: &Value) -> Option<String> {
     };
     let start = text.trim_start();
     (!start.is_empty() && !start.starts_with('<')).then_some(text)
-}
-
-/// Saneado de un título (D6): los espacios y saltos de línea, como un espacio; sin lo que no se ve o
-/// engaña (control, bidi, ancho cero, etiquetas: `is_unsafe_char`); secretos a `***` y
-/// [`MAX_TITLE_CHARS`] caracteres como mucho.
-pub(crate) fn clean_title(text: &str) -> String {
-    // Antes de cortar: un secreto que cruza el corte se oculta entero.
-    let hidden = hide_secrets(text);
-    // Se quitan, no se marcan: una ristra de etiquetas no debe gastarse el título en `�`.
-    let flat: String = hidden
-        .chars()
-        .filter_map(|c| {
-            if c.is_whitespace() {
-                Some(' ')
-            } else if is_unsafe_char(c) {
-                None
-            } else {
-                Some(c)
-            }
-        })
-        .collect();
-    flat.trim().chars().take(MAX_TITLE_CHARS).collect()
 }
 
 /// «hace un momento», «hace 5 min», «hace 3 h», «hace 2 días» (D7).
@@ -1010,35 +964,6 @@ mod tests {
         );
     }
 
-    // ---- forma de UUID (D8) ----
-
-    #[test]
-    fn solo_un_uuid_hexadecimal_es_un_id_de_sesion() {
-        for ok in [
-            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
-            "00000000-0000-0000-0000-000000000000",
-            "0B9E5A52-7C1D-4F4E-9A3B-1C2D3E4F5A6B",
-        ] {
-            assert!(is_session_id(ok), "{ok}");
-        }
-        for bad in [
-            "",
-            "abc",
-            "-b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
-            "--help",
-            "0b9e5a527c1d4f4e9a3b1c2d3e4f5a6b",
-            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6",
-            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6bb",
-            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6g",
-            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b\n",
-            " 0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
-            "../9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
-            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6٠",
-        ] {
-            assert!(!is_session_id(bad), "{bad:?}");
-        }
-    }
-
     // ---- primer mensaje (D7, D9) ----
 
     #[test]
@@ -1126,34 +1051,6 @@ mod tests {
         assert!(!title.chars().any(char::is_control), "{title:?}");
         // Los saltos de línea pasan a espacios: las dos líneas siguen separadas.
         assert!(title.contains("entrar segunda"), "{title:?}");
-    }
-
-    #[test]
-    fn el_titulo_tiene_120_caracteres_como_mucho() {
-        assert_eq!(clean_title(&"a".repeat(120)), "a".repeat(120));
-        assert_eq!(clean_title(&"a".repeat(121)).chars().count(), 120);
-        // Cuenta caracteres, no bytes, y no parte un carácter.
-        assert_eq!(clean_title(&"ñ".repeat(200)).chars().count(), 120);
-        assert_eq!(clean_title("hola"), "hola");
-    }
-
-    #[test]
-    fn un_secreto_no_sobrevive_al_recorte() {
-        // El valor empieza antes del corte y acaba después: se oculta antes de cortar.
-        let text = format!("{} token=SECRETO-LARGO-{}", "a".repeat(100), "z".repeat(50));
-        let title = clean_title(&text);
-        assert!(!title.contains("SECRETO"), "{title:?}");
-    }
-
-    // Ronda 1 (SEC M3): lo que no se ve tampoco llega en el título.
-    #[test]
-    fn el_titulo_no_lleva_etiquetas_ni_caracteres_de_ancho_cero() {
-        let title = clean_title("ho\u{E0041}\u{E0042}la\u{200B} mun\u{2060}do\u{FEFF}");
-        assert_eq!(title, "hola mundo");
-        assert!(
-            !title.chars().any(dayana_common::is_unsafe_char),
-            "{title:?}"
-        );
     }
 
     // ---- antigüedad (D7) ----

@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 dayana-common = { path = "../dayana-common" }
-dayana-voice = { path = "../dayana-voice" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # La URL data: de las imágenes (base64 estándar) y el state y el PKCE de --calendar-login
@@ -33,6 +32,8 @@ similar = { version = "3.2.1", default-features = false, features = ["text"] }
 
 # Solo de Linux (ADR-62): Windows tendrá las suyas en W-02a, W-02b y W-04.
 [target.'cfg(target_os = "linux")'.dependencies]
+# La voz es de Linux hasta W-09a.
+dayana-voice = { path = "../dayana-voice" }
 # Ejecutor tokio y servidor D-Bus (ADR-02); el mismo ejecutor en dayana-ui.
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service"] }
 # getuid y setrlimit(RLIMIT_CORE) sin unsafe; también lo trae zbus; pidfd_open y pidfd_send_signal

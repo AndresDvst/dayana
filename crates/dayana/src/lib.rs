@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod agent;
 pub mod alerts;
 pub mod calendar;
+#[cfg(target_os = "linux")]
 pub mod calendar_login;
 pub mod daemon;
 pub mod drive;
@@ -10,6 +11,7 @@ pub mod exec;
 pub mod gmail;
 pub mod google;
 pub mod logging;
+#[cfg(target_os = "linux")]
 pub mod meet;
 pub mod platform;
 pub mod policy;
@@ -17,11 +19,15 @@ pub mod providers;
 pub mod redact;
 #[cfg(test)]
 pub(crate) mod test_net;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_pipe;
 pub mod tools;
+#[cfg(target_os = "linux")]
 pub mod voice;
+#[cfg(target_os = "linux")]
 pub mod voices;
+#[cfg(all(test, windows))]
+mod windows_stubs_tests;
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("Dayana solo se compila para Linux y Windows; macOS llegará más adelante.");

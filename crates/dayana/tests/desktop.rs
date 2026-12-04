@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F2-U13: escritorio (fondo, webs, apps y portapapeles). Programas falsos en un `TempDir`,
 //! `FakeRunner`, carpetas de `.desktop` y `home` también en `TempDir`, y un `lookup` inyectado: nunca

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use dayana_common::{is_control_or_bidi, is_unsafe_char};
 
-use super::claude_code::clean_title;
 use super::mail::is_address;
+use super::validate::clean_title;
 use super::{Args, ToolError};
 
 /// Tope de `query`, en caracteres.

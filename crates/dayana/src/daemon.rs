@@ -1,10 +1,15 @@
 //! Arranque del demonio sin D-Bus (F1-U09a): comprobaciones previas, cola de peticiones y trabajador.
 
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::fs::{DirBuilder, Permissions};
+#[cfg(target_os = "linux")]
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -27,7 +32,21 @@ use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
 use crate::google::GoogleApp;
 use crate::providers::Router;
-use crate::voice::voice_loop::DictateError;
+
+/// Por qué un dictado no dio texto (PN4b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictateError {
+    /// No se pudo abrir: la voz no está en reposo, hay Meet, una aprobación o ya se dicta.
+    Busy,
+    /// Algo lo cortó (`Cancel`, bloqueo, Meet, silencio, «Dayana», micrófono, aprobación).
+    Cancelled,
+    /// No se oyó voz en el plazo o el Whisper no sacó texto.
+    NothingHeard,
+    /// No hay voz: no arrancó, se paró o su controlador ya no está.
+    Unavailable,
+    /// El Whisper falló o no respondió a tiempo.
+    Failed,
+}
 
 /// Peticiones pendientes como máximo (arquitectura §5.3).
 pub const QUEUE_CAP: usize = 4;
@@ -374,6 +393,7 @@ impl VoiceLink {
     }
 
     /// El controlador de voz: recoge la respuesta a decir y la vacía del enlace (CC-01, privacidad).
+    #[cfg(target_os = "linux")]
     pub(crate) fn take_say_reply(&self) -> Option<String> {
         // Sin aviso si ya estaba vacío: `send_replace` avisa siempre y el bucle giraría (AR-02).
         let mut taken = None;
@@ -391,16 +411,19 @@ impl VoiceLink {
     }
 
     /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
+    #[cfg(target_os = "linux")]
     pub(crate) fn finish_preview(&self) {
         self.previewing.store(false, Ordering::Release);
     }
 
     /// Un receptor de las peticiones de dictado (PN4b): el controlador de voz lo pide al arrancar.
+    #[cfg(target_os = "linux")]
     pub(crate) fn dictations(&self) -> watch::Receiver<Option<DictationSlot>> {
         self.dictation.subscribe()
     }
 
     /// Un receptor del aviso de «quien dictaba se fue».
+    #[cfg(target_os = "linux")]
     pub(crate) fn dictation_cancels(&self) -> watch::Receiver<()> {
         self.dictation_cancel.subscribe()
     }
@@ -900,6 +923,7 @@ pub enum StartError {
     AlreadyRunning,
     /// Cualquier otro fallo al conectar con el bus de sesión.
     #[error("no se pudo conectar con el bus de sesión: {0}")]
+    #[cfg(target_os = "linux")]
     Bus(#[source] zbus::Error),
     /// `current_exe()`: sin él no se puede reconocer a `dayana-ui`.
     #[error("no se pudo leer la ruta del ejecutable del demonio: {0}")]
@@ -907,6 +931,7 @@ pub enum StartError {
     /// `PR_SET_CHILD_SUBREAPER` falló: sin él un `dayana-ui` suelto podría hacerse pasar por la
     /// ventana (R-21, RF-05), así que el demonio no arranca.
     #[error("no se pudo declarar al demonio recolector de procesos huérfanos (subreaper): {0}")]
+    #[cfg(target_os = "linux")]
     Subreaper(#[source] std::io::Error),
     #[error("no se pudieron instalar los manejadores de SIGTERM/SIGINT/SIGCHLD: {0}")]
     Signals(#[source] std::io::Error),
@@ -1063,6 +1088,7 @@ pub fn refuse_root(uid: u32) -> Result<(), StartError> {
 
 /// Al arrancar (MB-08b): `models_dir` en 0700 y sin `.part` de descargas que murieron con el demonio.
 /// Nunca falla: cada paso que no sale se registra y se sigue (sin voces, Piper ya avisa al hablar).
+#[cfg(target_os = "linux")]
 pub fn prepare_models_dir(models_dir: &Path) {
     if let Err(e) = ensure_private_dir(models_dir) {
         tracing::warn!("voces: {e}");
@@ -1075,6 +1101,7 @@ pub fn prepare_models_dir(models_dir: &Path) {
 }
 
 /// Crea la carpeta si falta y la deja con modo 0700 (aunque ya existiera con otro).
+#[cfg(target_os = "linux")]
 pub fn ensure_private_dir(path: &Path) -> Result<(), StartError> {
     let dir = |source| StartError::Dir {
         path: path.to_path_buf(),
@@ -1104,8 +1131,10 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StartError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(target_os = "linux")]
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).expect("metadata").permissions().mode() & 0o7777
     }
@@ -1128,6 +1157,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn check_home_accepts_absolute() {
         assert_eq!(
@@ -1142,6 +1172,7 @@ mod tests {
         assert!(refuse_root(1000).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ensure_private_dir_creates_with_0700() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -1150,6 +1181,7 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ensure_private_dir_tightens_existing_0755() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -1160,6 +1192,7 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ensure_private_dir_rejects_a_symlink_and_leaves_its_target_alone() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -1175,6 +1208,7 @@ mod tests {
         assert_eq!(mode(&target), 0o755);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ensure_private_dir_rejects_a_file() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -1203,6 +1237,7 @@ mod tests {
         assert_eq!(*mutex.lock().expect("ya no está envenenado"), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn start_error_never_leaks_key_text_and_exits_with_2() {
         use dayana_common::secrets::Secrets;
@@ -1216,6 +1251,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn subreaper_failure_exits_with_2() {
         let err = StartError::Subreaper(std::io::Error::other("prctl falló"));

@@ -441,4 +441,47 @@ mod tests {
             Risk::Deny(APP_OFF)
         );
     }
+
+    /// RF-05 en cualquier plataforma (corre en Linux y en Wine): lo crítico se clasifica como tal. La
+    /// matriz completa vive en `tests/security.rs`, que es solo de Linux.
+    #[test]
+    fn lo_critico_se_clasifica_igual_en_todas_las_plataformas() {
+        use crate::tools::{CommandLine, SystemAction};
+        let home = tempfile::tempdir().expect("tempdir de pruebas");
+        let env = PolicyEnv::for_tests(home.path(), 4242);
+        let file = home.path().join("a.txt");
+        let cmd = |c: &str| {
+            Action::Command(CommandLine {
+                command: c.into(),
+                why: "probar".into(),
+            })
+        };
+        let cases = [
+            (
+                Action::System(SystemAction::Poweroff),
+                Risk::Confirm(Reason::Power),
+            ),
+            (
+                Action::System(SystemAction::Reboot),
+                Risk::Confirm(Reason::Power),
+            ),
+            (
+                Action::System(SystemAction::Logout),
+                Risk::Confirm(Reason::Power),
+            ),
+            (
+                Action::Fs(FsAction::Trash { path: file.clone() }),
+                Risk::Confirm(Reason::Delete),
+            ),
+            (
+                Action::Fs(FsAction::write(file, "x")),
+                Risk::Confirm(Reason::WriteFile),
+            ),
+            (cmd("sudo ls"), Risk::Confirm(Reason::Sudo)),
+            (cmd("apt install x y"), Risk::Confirm(Reason::Install)),
+        ];
+        for (action, want) in cases {
+            assert_eq!(classify(&action, &env), want, "{action:?}");
+        }
+    }
 }

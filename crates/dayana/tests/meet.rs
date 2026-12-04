@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F5-U07: núcleo de Meet sin cablear (RF-07.13, RF-02.1c, CC-01, R-4, R-47). Sin `pw-record` ni

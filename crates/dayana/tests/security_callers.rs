@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F4-U09 (RF-05.4, RNF-04, R-22, R-36, P-26, ADR-28): quién llama, definido en positivo. Island,

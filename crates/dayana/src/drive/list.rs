@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::Drive;
 use crate::exec::ToolOutput;
 use crate::google::{GoogleError, read_capped};
-use crate::tools::media::clean_field;
+use crate::tools::validate::clean_field;
 use crate::tools::{DriveId, done};
 
 /// Tope de la respuesta de `files.list`.

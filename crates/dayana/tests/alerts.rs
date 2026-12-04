@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F5-U01 (RF-08.11, ADR-32, ADR-36, F3.6): los avisos de la isla, el arranque degradado y los avisos

@@ -335,6 +335,8 @@ fn pb(s: &str) -> PathBuf {
 }
 
 /// Una acción con sus argumentos mínimos (sin `action`) y lo que debe salir.
+// shortcut: solo lo usan pruebas de Linux (rutas `/home/...`); quitar el `allow` al portarlas a Windows.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Case {
     tool: &'static str,
     action: Option<&'static str>,
@@ -351,6 +353,8 @@ fn case(tool: &'static str, action: Option<&'static str>, args: Value, expected:
     }
 }
 
+// shortcut: solo lo usan pruebas de Linux (rutas `/home/...`); quitar el `allow` al portarlas a Windows.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Case {
     /// Los argumentos tal como los manda el modelo: los mínimos más `action`.
     fn wire(&self) -> Value {
@@ -858,6 +862,7 @@ fn con_todo_apagado_solo_queda_el_nucleo() {
     assert!(sin_musica.contains(&("desktop".to_string(), Some("open_url".to_string()))));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cada_accion_de_specs_se_analiza_con_sus_argumentos_minimos() {
     for c in cases() {
@@ -870,6 +875,7 @@ fn cada_accion_de_specs_se_analiza_con_sus_argumentos_minimos() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Claves que lee la acción de la fila: sus obligatorias, `action` y las opcionales de `notes.add`.
 fn leidas(c: &Case) -> Vec<String> {
     let mut v = c.required();
@@ -896,6 +902,7 @@ fn leidas(c: &Case) -> Vec<String> {
     v
 }
 
+#[cfg(target_os = "linux")]
 /// Propiedades del esquema de la herramienta que la acción de la fila no lee.
 fn sobrantes_del_esquema(c: &Case) -> Vec<String> {
     let leidas = leidas(c);
@@ -906,6 +913,7 @@ fn sobrantes_del_esquema(c: &Case) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 /// MA-01 (error 17): una clave con valor que la acción no lee es un error y no se ejecuta nada.
 #[test]
 fn las_claves_de_mas_dan_error_salvo_en_run_command() {
@@ -925,6 +933,7 @@ fn las_claves_de_mas_dan_error_salvo_en_run_command() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_propiedad_del_esquema_que_la_accion_no_lee_da_error() {
     let mut probadas = 0;
@@ -967,6 +976,7 @@ fn una_clave_sobrante_larga_se_corta_a_40_caracteres() {
     assert!(!msg.contains(&"k".repeat(41)), "{msg}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_clave_de_mas_vacia_cuenta_como_ausente() {
     for c in cases().into_iter().filter(|c| c.tool != "run_command") {
@@ -988,6 +998,7 @@ fn una_clave_de_mas_vacia_cuenta_como_ausente() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn en_las_claves_que_la_accion_lee_lo_vacio_sigue_valiendo() {
     let w = parse(
@@ -1071,6 +1082,7 @@ fn youtube_acepta_500_caracteres_y_rechaza_501_vacio_control_bidi_y_claves_de_ma
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_parametro_obligatorio_que_falta_da_error_con_su_nombre() {
     let mut probadas = 0;
@@ -1091,6 +1103,7 @@ fn un_parametro_obligatorio_que_falta_da_error_con_su_nombre() {
     assert!(probadas >= 25, "solo {probadas} parámetros probados");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_parametro_en_null_cuenta_como_ausente() {
     for c in cases() {
@@ -1103,6 +1116,7 @@ fn un_parametro_en_null_cuenta_como_ausente() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_tipo_equivocado_da_error_con_el_nombre_del_parametro() {
     for c in cases() {
@@ -1269,6 +1283,7 @@ fn nunca_se_rellena_un_valor_por_defecto() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn la_tilde_se_expande_contra_el_home_del_entorno() {
     let leer = |p: &str| parse("fs", &json!({ "action": "read", "path": p }));
@@ -1304,6 +1319,7 @@ fn la_tilde_se_expande_contra_el_home_del_entorno() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn la_tilde_se_expande_en_path_dest_wallpaper_y_folder() {
     assert_eq!(
@@ -1345,6 +1361,7 @@ fn la_tilde_se_expande_en_path_dest_wallpaper_y_folder() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_ruta_relativa_da_error_en_cada_parametro_de_ruta() {
     for malo in [
@@ -1414,6 +1431,7 @@ fn remind_at_es_opcional_pero_si_viene_debe_ser_texto() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn el_texto_de_los_parametros_se_conserva_tal_cual() {
     // Unicode, emojis y caracteres de SQL o de shell: parse no los toca ni los rechaza.
@@ -1437,6 +1455,7 @@ fn el_texto_de_los_parametros_se_conserva_tal_cual() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parse_no_toca_el_disco_ni_normaliza_las_rutas_absolutas() {
     // La ruta no existe y se devuelve igual; las rutas protegidas las mira `classify`.
@@ -1451,6 +1470,7 @@ fn parse_no_toca_el_disco_ni_normaliza_las_rutas_absolutas() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_nombre_vacio_o_solo_con_espacios_da_error_y_un_contenido_vacio_no() {
     const IDENT: [&str; 7] = [
@@ -1492,6 +1512,7 @@ fn un_nombre_vacio_o_solo_con_espacios_da_error_y_un_contenido_vacio_no() {
     assert_eq!(probadas, 15);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_ruta_con_nul_control_o_bidi_da_error() {
     for malo in [
@@ -1530,6 +1551,7 @@ fn una_ruta_con_nul_control_o_bidi_da_error() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_contenido_de_write_de_mas_del_tope_da_error_y_el_tope_justo_no() {
     let write = |n: usize| json!({ "action": "write", "path": "/srv/a", "content": "a".repeat(n) });
@@ -1557,6 +1579,7 @@ fn folder_of(action: &str, folder: &str) -> Result<FolderRef, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_carpeta_que_empieza_por_barra_o_tilde_es_una_ruta() {
     for action in ["new", "continue", "list_sessions"] {
@@ -1629,6 +1652,7 @@ fn un_nombre_de_carpeta_invalido_da_error_con_folder() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn resume_exige_un_session_id_con_forma_de_uuid() {
     let resume = |id: &str| {
@@ -1901,10 +1925,10 @@ fn open_app_rechaza_control_y_bidi_en_name() {
         }
     }
     // `close_app` va a la isla por D-Bus: también con tope de largo (M5 de la G2 de F4-U04).
-    let largo = "a".repeat(desktop::MAX_APP_NAME + 1);
+    let largo = "a".repeat(validate::MAX_APP_NAME + 1);
     let msg = err_of("desktop", &json!({ "action": "close_app", "name": largo }));
     assert!(msg.contains("`name`"), "{msg}");
-    let justo = "a".repeat(desktop::MAX_APP_NAME);
+    let justo = "a".repeat(validate::MAX_APP_NAME);
     assert_eq!(
         desktop(json!({ "action": "close_app", "name": justo.clone() })),
         Ok(Action::Desktop(DesktopAction::CloseApp { name: justo }))
@@ -1974,6 +1998,7 @@ async fn blocking_da_el_resultado_si_acaba_y_no_lanza_nada_ya_cancelado() {
 
 // ---------------------------------------------------------------- AR-04a: qué llegó y dónde va
 
+#[cfg(target_os = "linux")]
 #[test]
 fn missing_key_error_names_the_keys_that_arrived() {
     let msg = err_of(
@@ -1986,6 +2011,7 @@ fn missing_key_error_names_the_keys_that_arrived() {
     assert!(!msg.contains("hola secreto"), "{msg}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_write_without_content_says_content_goes_in_content() {
     let msg = err_of(
@@ -1998,6 +2024,7 @@ fn fs_write_without_content_says_content_goes_in_content() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn empty_values_do_not_count_as_arrived_keys() {
     let msg = err_of(
@@ -2110,6 +2137,7 @@ fn described_raw(tool: &str, action: &str) -> Option<BTreeSet<String>> {
     })
 }
 
+#[cfg(target_os = "linux")]
 /// Las claves que el analizador lee para la acción: se provoca `reject_unread` con una clave
 /// inventada y se lee la lista «Valen: …» del error.
 fn parser_keys(c: &Case) -> BTreeSet<String> {
@@ -2126,6 +2154,7 @@ fn parser_keys(c: &Case) -> BTreeSet<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn flat_tool_descriptions_list_the_keys_each_action_reads() {
     let flat: Vec<Case> = cases()
@@ -2176,6 +2205,7 @@ fn fs_description_puts_content_and_not_query_in_the_write_group() {
     assert!(!write.contains("query"), "{write:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shown_keys_in_missing_error_are_sanitized_and_capped() {
     let key = format!("\u{202e}{}", "k".repeat(59));

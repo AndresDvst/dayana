@@ -820,13 +820,7 @@ async fn status_de_una_posicion_enfriada_da_el_tiempo_restante() {
 // M6: `from_config` empareja `build` con `config.providers()` por posición.
 #[test]
 fn from_config_da_una_posicion_por_proveedor_en_orden() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("secrets.toml");
-    std::fs::write(&path, "").expect("escribir");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    let secrets = Secrets::load(&path).expect("secretos vacíos");
+    let secrets = Secrets::default();
     let config = Config::parse(
         r#"
 [[providers]]
