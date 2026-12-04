@@ -341,6 +341,7 @@ impl Conversation {
     /// «Adjuntar» (PN4c): el diálogo de archivos con los filtros de [`FILE_FILTERS`]. Solo se
     /// guarda la ruta: el contenido lo lee el demonio, con su política de rutas.
     fn pick_attach(self: &Rc<Self>) {
+        // El diálogo abre con el primer filtro de `FILE_FILTERS`, «Todo lo admitido» (AR-24).
         let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
         for f in FILE_FILTERS {
             let filter = gtk::FileFilter::new();
