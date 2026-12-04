@@ -218,7 +218,7 @@ mod tests {
 
     /// La isla manda estos números (`model.js`); el demonio los lee aquí.
     const MODEL_JS: &str =
-        include_str!("../../../../extension/dayana@andresdvst.github.io/model.js");
+        include_str!("../../../../../../extension/dayana@andresdvst.github.io/model.js");
 
     /// `(nombre, valor)` de cada `export const CLOSE_<nombre> = <valor>;` de `model.js`.
     fn close_constants() -> Vec<(String, u32)> {

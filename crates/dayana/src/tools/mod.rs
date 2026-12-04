@@ -12,17 +12,15 @@ mod specs;
 #[cfg(test)]
 mod tests;
 
-pub mod claude_code;
 pub mod command;
-pub mod desktop;
 pub mod drive;
 pub mod fs;
 pub mod mail;
-pub mod media;
-pub mod net;
 pub mod notes;
 pub mod process;
-pub mod system;
+
+#[cfg(target_os = "linux")]
+pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};
 
 use actions::fingerprint;
 pub use actions::{

@@ -8,7 +8,7 @@ use std::time::Duration;
 use zbus::export::futures_core::Stream;
 use zbus::proxy::CacheProperties;
 
-use super::{AlertStore, Level};
+use crate::alerts::{AlertStore, Level};
 /// Por debajo de este porcentaje, en batería, se avisa.
 const BATTERY_LOW: f64 = 30.0;
 /// Por debajo de este, un segundo aviso: batería crítica (D3 del cierre de F5).
