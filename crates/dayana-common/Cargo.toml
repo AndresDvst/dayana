@@ -12,6 +12,8 @@ workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 thiserror = "2"
+# W-05 (D4): el protocolo de la tubería de Windows, un JSON por línea (`pipe`); ya está en el árbol por el demonio.
+serde_json = "1"
 # Solo `warn!` de `save_config` (F5-U04, M2 de la G2); ya está en el árbol por el demonio.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "hooks"] }

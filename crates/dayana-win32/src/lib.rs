@@ -9,6 +9,8 @@
 )]
 
 pub mod input_guard;
+#[cfg(test)]
+mod pipe_tests;
 pub mod window_style;
 
 use std::ffi::{OsStr, OsString, c_void};
