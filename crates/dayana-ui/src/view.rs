@@ -462,8 +462,10 @@ pub fn note_too_long(title: &str, body: &str) -> Option<String> {
     }
 }
 
+mod accent;
 mod settings;
 mod voice;
+pub use accent::*;
 pub use settings::*;
 pub use voice::*;
 

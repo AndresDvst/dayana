@@ -21,6 +21,7 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
+use dayana_common::accent::Accent;
 use dayana_common::config::{
     App, AppsOff, LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, is_voice_name,
 };
@@ -145,6 +146,8 @@ pub struct Service {
     voices: Option<(Arc<crate::voices::Voices>, String)>,
     /// `[ui] island_position` (RF-06.12): la propiedad `IslandPosition`. La pone `with_island_position`.
     island_position: IslandPosition,
+    /// `[ui] accent` (RF-06.9): la propiedad `Accent`. La pone `with_accent`.
+    accent: Accent,
     /// `VoiceCatalog` de uno en uno: un bucle de llamadas no apila conexiones TLS.
     catalog_gate: tokio::sync::Mutex<()>,
     /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
@@ -466,6 +469,13 @@ impl Service {
     #[zbus(property)]
     fn island_position(&self) -> String {
         self.island_position.as_str().to_owned()
+    }
+
+    /// `system` o `#RRGGBB` (RF-06.9).
+    // shortcut: sin PropertiesChanged porque ReloadConfig hace exec; si algún día se recarga sin exec, emitir la señal.
+    #[zbus(property)]
+    fn accent(&self) -> String {
+        self.accent.as_config_str()
     }
 
     #[zbus(property)]
@@ -955,6 +965,7 @@ impl Service {
             forges: tokio::sync::Mutex::new(()),
             voices: None,
             island_position: IslandPosition::Top,
+            accent: Accent::default(),
             catalog_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_google_urls: None,
@@ -1010,6 +1021,13 @@ impl Service {
     #[must_use]
     pub fn with_island_position(mut self, position: IslandPosition) -> Self {
         self.island_position = position;
+        self
+    }
+
+    /// Con el acento de `[ui] accent` (RF-06.9).
+    #[must_use]
+    pub fn with_accent(mut self, accent: Accent) -> Self {
+        self.accent = accent;
         self
     }
 
@@ -1961,6 +1979,11 @@ mod next_meeting_tests;
 #[cfg(test)]
 #[path = "dbus_island_tests.rs"]
 mod island_tests;
+
+// W-P5: la propiedad `Accent`.
+#[cfg(test)]
+#[path = "dbus_accent_tests.rs"]
+mod accent_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]

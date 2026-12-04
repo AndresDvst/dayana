@@ -1,0 +1,20 @@
+# Acento que se usa de verdad sobre un fondo (W-P5, RF-06.9 y RF-06.4): accent_for de dayana-common y accentFor de model.js.
+# Comentarios: las líneas que empiezan por «# » (almohadilla y espacio); un dato empieza por «#» y un dígito o letra hexadecimal. Columnas, separadas por tabulador, todas #RRGGBB en mayúsculas: <fondo> <acento pedido> <acento esperado>.
+# Algoritmo: si contraste(acento, fondo) >= 4,5 no cambia. Si no, se mezcla hacia blanco (si contraste(blanco, fondo) >= contraste(negro, fondo)) o hacia negro,
+# en pasos k = 1..20 de un 5 %: canal = (canal*(20-k) + destino*k + 10) / 20, con división entera; gana el primer k que llega a 4,5.
+# Contraste de WCAG 2: luminancia relativa con el umbral 0.04045 del sRGB y (L1+0.05)/(L2+0.05), L1 la mayor.
+#0E0E10	#A78BFA	#A78BFA
+#0E0E10	#3584E4	#3584E4
+#0E0E10	#1E3A8A	#6D7FB3
+#FFFFFF	#FACC15	#8A700C
+#FFFFFF	#A78BFA	#7D68BC
+#F5F5F5	#3584E4	#2D70C2
+#000000	#000000	#808080
+#FFFFFF	#FFFFFF	#737373
+#FFFFFF	#000000	#000000
+# Justo en el límite sobre #0E0E10: #7B7B7B llega a 4,556 (no cambia) y #7A7A7A se queda en 4,493 (primer paso, k = 1).
+#0E0E10	#7B7B7B	#7B7B7B
+#0E0E10	#7A7A7A	#818181
+# Casi empate entre blanco y negro sobre un gris medio: #757575 da 4,608 con el blanco y 4,558 con el negro (gana el blanco); #767676 da 4,542 y 4,623 (gana el negro).
+#757575	#9A9AB0	#FFFFFF
+#767676	#9A9AB0	#000000

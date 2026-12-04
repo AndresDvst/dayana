@@ -15,7 +15,7 @@
 **Comandos de la G1:**
 - **G1-L** (G1 completa de Linux, ADR-71): `cargo fmt --all -- --check` · `cargo clippy --all-targets --all-features -- -D warnings` · `cargo test --workspace` (con el **mismo número de pruebas que antes o más**) · `cargo deny check` · `grep -rn "allow(unsafe_code)" crates` (solo las excepciones de ADR-22, las pruebas con `set_var` y, desde W-03, `crates/dayana-win32/src/lib.rs`).
   - **+banco:** `cargo test -p dayana-voice --features bench`, si la unidad toca `dayana-voice`.
-  - **+gjs:** `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que salen las cinco líneas «todo bien» (con `gjs -m tests/*.test.js` solo corre el primero), si toca `dayana-ui` o `extension/`.
+  - **+gjs:** `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que sale una línea «todo bien» por cada archivo `tests/*.test.js` (seis desde W-P5) (con `gjs -m tests/*.test.js` solo corre el primero), si toca `dayana-ui` o `extension/`.
 - **G1-W:**
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu --target-dir target/win -- -D warnings`;
   - `cargo build --target x86_64-pc-windows-gnu --target-dir target/win -p dayana` (más `-p dayana-win-ui` desde W-06b);
@@ -376,6 +376,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** `cargo build -p dayana-win-ui --target …-gnu` en verde; `cargo deny check` en verde con la excepción acotada; la comprobación con `objdump` en verde.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-win-ui`). **G2:** RR, SFH, PTA, **SEC** (dependencias nuevas y aprobaciones).
 - **Depende de:** W-05 y W-06a. **G3:** M-RAM, y S5 en G3-E1.
+- **Reasignada a E4** (orquestadora, 2026-12-04), para aliviar el camino crítico de E1. Se hace con dobles de la tubería y se entrega cuando W-05 esté en `main`.
 
 ### M-RAM · Medida de la RAM en el PC (R-138), no es código
 - Se hace en el PC, con los binarios de W-06b:
@@ -527,6 +528,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + G1-W. **G2:** ShR (PowerShell), **SEC**, SFH, PTA; RR por `--detect`.
 - **Depende de:** W-04 (y W-06b, para copiar `dayana-win-ui.exe`). **Tiene que estar en `main` antes de G3-E1.** **G3:** S15 en G3-E1.
 - **De la prueba real de W-07s (2026-12-04):** `icacls /deny "*<MARKER_SID>:…"` **no se aplica** (el SID no corresponde a ninguna cuenta: «no se efectuó ninguna asignación…»). Las ACE del marcador se ponen con `Set-Acl` y `System.Security.Principal.SecurityIdentifier` (o con SDDL), y se leen de vuelta con `(Get-Acl).Sddl` para comprobarlas.
+- **Cambio de orden (orquestadora, 2026-12-04):** W-13a (`dayana --detect`, E4) va **antes** que W-08c y depende de W-04b. W-08c usa ese `--detect` y no trae uno mínimo propio.
 
 ### G3-E1 · G3 de la entrega 1, en el PC
 Se instala con `install.ps1` de W-08c (D-86).
@@ -783,7 +785,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - los nombres exactos de las claves de `--detect` (SO, escritorio y RAM), fijados y documentados. En Linux funciona **sin el demonio en marcha y sin configuración**, porque `install.sh` lo llama recién compilado, antes de escribir `config.toml`;
   - `--detect` da ya el veredicto `ram_advice` (`Ok` / `Warn4G` / `Confirm2G`), además de `total_mb`, para que `install.sh` no repita los umbrales;
   - la prueba de «salida estable» incluye Linux con `XDG_CURRENT_DESKTOP=GNOME` y con otro valor.
-
+- **Cambio de orden (orquestadora, 2026-12-04):** W-13a depende de **W-04b** (no de W-08c) y va antes que W-08c, que la usa. La lleva E4.
 
 ### W-13b · `install.ps1` completo
 - **Requisitos:** CC-05, RF-06.6 y RF-05 · ADR-66, ADR-67, ADR-68 y ADR-73 · D-84 (M8). **Riesgo:** RF-05.

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::accent::Accent;
 use crate::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
 use crate::island::IslandPosition;
 
@@ -567,6 +568,33 @@ fn apps_off<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AppsOff, D::Error>
 struct UiSection {
     #[serde(deserialize_with = "island_position")]
     island_position: IslandPosition,
+    #[serde(deserialize_with = "accent")]
+    accent: Accent,
+}
+
+impl UiSection {
+    /// Rescata cada clave de `[ui]` por separado, con la tolerancia de la lectura normal: un texto
+    /// que no se reconoce, o un tipo erróneo, es el valor por defecto de esa clave y no pierde la otra.
+    fn from_table(table: &toml::Table) -> UiSection {
+        UiSection {
+            island_position: rescue_key(table, "island_position", IslandPosition::parse),
+            accent: rescue_key(table, "accent", Accent::parse),
+        }
+    }
+}
+
+fn rescue_key<T: Default>(table: &toml::Table, key: &str, parse: fn(&str) -> Option<T>) -> T {
+    let Some(value) = table.get(key) else {
+        return T::default();
+    };
+    match value.as_str().and_then(parse) {
+        Some(parsed) => parsed,
+        None => {
+            // Sin el valor: podría ser algo pegado por error.
+            tracing::warn!("[ui] {key} no es válido: se usa el valor por defecto");
+            T::default()
+        }
+    }
 }
 
 /// A diferencia del resto de enums de la configuración, un texto desconocido no es error: ADR-76
@@ -584,6 +612,18 @@ fn island_position<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IslandPosit
     }
 }
 
+/// Como [`island_position`]: un texto que no es `system` ni `#RRGGBB` es el acento por defecto.
+fn accent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Accent, D::Error> {
+    match Accent::parse(&String::deserialize(d)?) {
+        Some(accent) => Ok(accent),
+        None => {
+            // Sin el valor: podría ser algo pegado por error.
+            tracing::warn!("[ui] accent no es system ni #RRGGBB: se usa el acento por defecto");
+            Ok(Accent::default())
+        }
+    }
+}
+
 /// Solo se construye con [`Config::parse`], así que siempre está validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -592,6 +632,7 @@ pub struct Config {
     alerts: AlertsConfig,
     apps_off: AppsOff,
     island_position: IslandPosition,
+    accent: Accent,
 }
 
 /// Forma del archivo antes de validar; privada para que nadie se salte la validación.
@@ -622,7 +663,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab; en [ui]: island_position)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab; en [ui]: island_position, accent)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -654,6 +695,7 @@ impl Config {
             alerts: raw.alerts,
             apps_off: raw.apps.off,
             island_position: raw.ui.island_position,
+            accent: raw.ui.accent,
         };
         if !(1..=3).contains(&config.providers.len()) {
             return Err(ConfigError::ProviderCount(config.providers.len()));
@@ -703,6 +745,11 @@ impl Config {
     /// `[ui] island_position`; `Top` si no está o no se reconoce.
     pub fn island_position(&self) -> IslandPosition {
         self.island_position
+    }
+
+    /// `[ui] accent`; el de por defecto si no está o no se reconoce.
+    pub fn accent(&self) -> Accent {
+        self.accent
     }
 
     /// De 1 a 3 entradas, en orden de prioridad.
@@ -849,7 +896,8 @@ pub fn save_config(
         voice,
         alerts: None,
         apps_off: None,
-        ui: None,
+        island_position: None,
+        accent: None,
     }
     .save(path)
 }
@@ -864,7 +912,11 @@ pub struct ConfigDraft<'a> {
     pub alerts: Option<&'a AlertsConfig>,
     pub apps_off: Option<AppsOff>,
     /// `[ui] island_position`: `None` conserva el del archivo; `Some(Top)` lo deja sin `[ui]`.
-    pub ui: Option<IslandPosition>,
+    pub island_position: Option<IslandPosition>,
+    /// `[ui] accent`, con la misma semántica que `island_position`: `None` conserva el del archivo.
+    /// Sin la clave, el acento es el de la plataforma ([`Accent::platform_default`]), y ese no se
+    /// escribe.
+    pub accent: Option<Accent>,
 }
 
 impl ConfigDraft<'_> {
@@ -933,29 +985,44 @@ impl ConfigDraft<'_> {
                 .off
             }
         };
-        // Con `None`, un valor desconocido ya se leyó como `top` y se guarda normalizado, sin `[ui]`
-        // (ADR-76). Si `[ui]` gana más claves, esto hay que rehacerlo: hoy solo guarda la posición.
-        let island = match (self.ui, &previous_ok) {
-            (Some(island), _) => island,
-            (None, Some(config)) => config.island_position(),
-            (None, None) => {
-                kept_section(
-                    exists,
-                    previous_text,
-                    "ui",
-                    UiSection::default(),
-                    "se guarda con la isla arriba",
-                )
-                .island_position
-            }
+        // Con `None`, un valor desconocido ya se leyó como el de por defecto y se guarda normalizado.
+        // Solo si hace falta y una vez: el rescate avisa por el registro.
+        let rescued = (previous_ok.is_none()
+            && (self.island_position.is_none() || self.accent.is_none()))
+        .then(|| {
+            UiSection::from_table(&kept_section(
+                exists,
+                previous_text,
+                "ui",
+                toml::Table::new(),
+                "se guarda con los valores de [ui] por defecto",
+            ))
+        });
+        // Con `rescued == None` y sin archivo válido, `island_position` y `accent` son `Some`:
+        // el valor por defecto no se alcanza.
+        let island = match (self.island_position, &previous_ok, &rescued) {
+            (Some(island), _, _) => island,
+            (None, Some(config), _) => config.island_position(),
+            (None, None, rescued) => rescued
+                .as_ref()
+                .map_or_else(Default::default, |u| u.island_position),
+        };
+        let accent = match (self.accent, &previous_ok, &rescued) {
+            (Some(accent), _, _) => accent,
+            (None, Some(config), _) => config.accent(),
+            (None, None, rescued) => rescued.as_ref().map_or_else(Default::default, |u| u.accent),
         };
         let mut text = render_full(providers, voice, &alerts, apps_off)?;
-        // Como `[apps]`, solo si no es lo de por defecto; fuera de `render_full` para no cambiar su firma.
+        // Como `[apps]`, solo con las claves que no son las de por defecto, y con una sola cabecera.
+        let mut ui = String::new();
         if island != IslandPosition::default() {
-            text.push_str(&format!(
-                "\n[ui]\nisland_position = \"{}\"\n",
-                island.as_str()
-            ));
+            ui.push_str(&format!("island_position = \"{}\"\n", island.as_str()));
+        }
+        if accent != Accent::default() {
+            ui.push_str(&format!("accent = \"{}\"\n", accent.as_config_str()));
+        }
+        if !ui.is_empty() {
+            text.push_str(&format!("\n[ui]\n{ui}"));
         }
         let back = Config::parse(&text)?;
         // Red de seguridad: hoy `render` y `parse` son inversas (lo prueba `settings_write.rs`) y no
@@ -965,6 +1032,7 @@ impl ConfigDraft<'_> {
             || back.alerts() != &alerts
             || back.apps_off() != apps_off
             || back.island_position() != island
+            || back.accent() != accent
         {
             return Err(SaveConfigError::Mismatch);
         }
