@@ -16,7 +16,7 @@ use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, L
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
-    WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
     WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
     WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
-    WTS_SESSION_LOGON,
+    WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 
 use crate::{last_error, with_api};
@@ -45,14 +45,16 @@ pub enum SessionLock {
     Unlocked,
 }
 
-/// `SessionFlags` de `WTSINFOEX_LEVEL1_W`: `WTS_SESSIONSTATE_LOCK` (0) → `Locked`,
-/// `WTS_SESSIONSTATE_UNLOCK` (1) → `Unlocked`; cualquier otro valor (también `-1`, UNKNOWN) → `Unknown`.
+/// `SessionState` y `SessionFlags` de `WTSINFOEX_LEVEL1_W`: `WTS_SESSIONSTATE_LOCK` (0) → `Locked`;
+/// `WTS_SESSIONSTATE_UNLOCK` (1) → `Unlocked` solo con la sesión activa (`WTSActive`), porque una
+/// sesión desconectada puede seguir diciendo «desbloqueada»; si no está activa, `Unknown`. Cualquier
+/// otro valor (también `-1`, UNKNOWN) → `Unknown`.
 /// (En Windows 7 y Server 2008 R2 los valores van al revés; no son objetivo, Windows 10 y 11.)
 #[must_use]
-pub fn lock_from_session_flags(flags: i32) -> SessionLock {
+pub fn lock_from_session_info(state: i32, flags: i32) -> SessionLock {
     match u32::try_from(flags) {
         Ok(WTS_SESSIONSTATE_LOCK) => SessionLock::Locked,
-        Ok(WTS_SESSIONSTATE_UNLOCK) => SessionLock::Unlocked,
+        Ok(WTS_SESSIONSTATE_UNLOCK) if state == WTSActive => SessionLock::Unlocked,
         _ => SessionLock::Unknown,
     }
 }
@@ -92,14 +94,53 @@ pub(crate) fn disconnect_mark_change(code: usize) -> Option<bool> {
     }
 }
 
-/// Lo que se emite tras una reconsulta: con la marca puesta, `Unknown` sin llamar a WTS; si no,
-/// lo que diga WTS, y `Unknown` si la consulta falla (nunca un `Unlocked` inventado).
+/// ¿Este aviso cambia la marca de «sesión bloqueada»? `Some(true)` la pone (7), `Some(false)` la
+/// quita (8, y 1, 3 y 5, que reconectan) y `None` la deja como está.
+pub(crate) fn locked_mark_change(code: usize) -> Option<bool> {
+    match u32::try_from(code) {
+        Ok(WTS_SESSION_LOCK) => Some(true),
+        Ok(WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_LOGON) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Marcas del hilo de la ventana. Solo las cambian avisos de WTS dentro del `wndproc`, así que otro
+/// proceso no las puede quitar con un `WM_REQUERY` propio.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Marks {
+    /// Un 7 sin su 8: los `SessionFlags` pueden ir por detrás del aviso.
+    pub(crate) locked: bool,
+    /// Un 2, 4 o 6 sin su 1, 3 o 5: WTS puede seguir diciendo «desbloqueada».
+    pub(crate) disconnected: bool,
+}
+
+impl Marks {
+    /// Las marcas tras un aviso `WM_WTSSESSION_CHANGE` con ese `wParam`.
+    pub(crate) fn after(mut self, code: usize) -> Marks {
+        if let Some(m) = disconnect_mark_change(code) {
+            self.disconnected = m;
+        }
+        if let Some(m) = locked_mark_change(code) {
+            self.locked = m;
+        }
+        self
+    }
+}
+
+/// Lo que se emite tras una reconsulta, sin llamar a WTS si hay marcas: desconectada (gana) →
+/// `Unknown`, bloqueada → `Locked`; si no, lo que diga WTS, y `Unknown` si la consulta falla
+/// (nunca un `Unlocked` inventado).
 pub(crate) fn state_after_requery(
-    disconnected: bool,
+    marks: Marks,
     query: impl FnOnce() -> io::Result<SessionLock>,
 ) -> SessionLock {
-    if disconnected {
+    if marks.disconnected {
         return SessionLock::Unknown;
+    }
+    if marks.locked {
+        return SessionLock::Locked;
     }
     // El error no se pierde: se traduce en el estado más prudente, que es el que lee la voz.
     query().unwrap_or(SessionLock::Unknown)
@@ -165,8 +206,11 @@ pub fn current_session_lock() -> io::Result<SessionLock> {
         ));
     }
     // SAFETY: con `Level == 1` la unión contiene `WTSINFOEX_LEVEL1_W`.
-    let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
-    Ok(lock_from_session_flags(flags))
+    let level1 = unsafe { info.Data.WTSInfoExLevel1 };
+    Ok(lock_from_session_info(
+        level1.SessionState,
+        level1.SessionFlags,
+    ))
 }
 
 /// El aviso que recibe cada cambio.
@@ -177,9 +221,8 @@ thread_local! {
     static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
     /// «Parada pedida por `Drop`», para que el `wndproc` distinga un `WM_CLOSE` propio de uno ajeno.
     static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-    /// «Sesión desconectada o cerrada»: solo la cambian avisos de WTS dentro del `wndproc`, así que
-    /// otro proceso no la puede quitar con un `WM_REQUERY` propio.
-    static DISCONNECTED: Cell<bool> = const { Cell::new(false) };
+    /// Marcas de «bloqueada» y «desconectada»; ver `Marks`.
+    static MARKS: Cell<Marks> = const { Cell::new(Marks { locked: false, disconnected: false }) };
 }
 
 fn stop_requested() -> bool {
@@ -190,10 +233,10 @@ fn stop_requested() -> bool {
     })
 }
 
-/// Pregunta a WTS y emite lo que diga, salvo con la sesión marcada como desconectada.
+/// Pregunta a WTS y emite lo que diga, salvo con alguna marca puesta.
 fn requery_and_emit() {
     emit(state_after_requery(
-        DISCONNECTED.with(Cell::get),
+        MARKS.with(Cell::get),
         current_session_lock,
     ));
 }
@@ -212,9 +255,7 @@ fn emit(state: SessionLock) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_WTSSESSION_CHANGE => {
-            if let Some(mark) = disconnect_mark_change(wparam) {
-                DISCONNECTED.with(|d| d.set(mark));
-            }
+            MARKS.with(|m| m.set(m.get().after(wparam)));
             match reaction_to_session_change(wparam) {
                 ChangeReaction::EmitLocked => emit(SessionLock::Locked),
                 ChangeReaction::EmitUnknown => emit(SessionLock::Unknown),
@@ -448,20 +489,33 @@ mod tests {
     // --- Puras (también corren en Wine) ---
 
     #[test]
-    fn flags_de_sesion_a_estado() {
-        assert_eq!(lock_from_session_flags(0), SessionLock::Locked);
-        assert_eq!(lock_from_session_flags(1), SessionLock::Unlocked);
-    }
-
-    #[test]
-    fn flags_desconocidos_fallan_cerrado() {
-        // -1 es WTS_SESSIONSTATE_UNKNOWN; el resto no existe: nunca `Unlocked`.
-        for flags in [-1, 2, 3, 255, i32::MAX, i32::MIN] {
+    fn solo_la_sesion_activa_con_flags_unlock_es_unlocked() {
+        // SessionState 0 a 9 (WTSActive, Connected, ConnectQuery, Shadow, Disconnected, Idle,
+        // Listen, Reset, Down, Init) y uno fuera de rango.
+        for state in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1, i32::MAX, i32::MIN] {
             assert_eq!(
-                lock_from_session_flags(flags),
-                SessionLock::Unknown,
-                "{flags}"
+                lock_from_session_info(state, 0),
+                SessionLock::Locked,
+                "LOCK con estado {state}"
             );
+            let unlock = if state == 0 {
+                SessionLock::Unlocked
+            } else {
+                SessionLock::Unknown
+            };
+            assert_eq!(
+                lock_from_session_info(state, 1),
+                unlock,
+                "UNLOCK con estado {state}"
+            );
+            // -1 es WTS_SESSIONSTATE_UNKNOWN; el resto no existe: nunca `Unlocked`.
+            for flags in [-1, 2, 3, 255, i32::MAX, i32::MIN] {
+                assert_eq!(
+                    lock_from_session_info(state, flags),
+                    SessionLock::Unknown,
+                    "flags {flags} con estado {state}"
+                );
+            }
         }
     }
 
@@ -505,6 +559,7 @@ mod tests {
                 "{code}"
             );
             assert_eq!(disconnect_mark_change(code), None, "{code}");
+            assert_eq!(locked_mark_change(code), None, "{code}");
         }
     }
 
@@ -522,11 +577,51 @@ mod tests {
     }
 
     #[test]
-    fn con_la_marca_puesta_la_reconsulta_es_unknown_sin_llamar_a_wts() {
-        let s = state_after_requery(true, || panic!("no debe consultar a WTS"));
-        assert_eq!(s, SessionLock::Unknown);
-        let s = state_after_requery(true, || Ok(SessionLock::Unlocked));
-        assert_eq!(s, SessionLock::Unknown);
+    fn la_marca_de_bloqueada_la_pone_el_7_y_la_quitan_8_1_3_y_5() {
+        assert_eq!(locked_mark_change(7), Some(true));
+        for code in [8, 1, 3, 5] {
+            assert_eq!(locked_mark_change(code), Some(false), "{code}");
+        }
+        for code in [0, 2, 4, 6, 9, 10, 11, 12, u32::MAX as usize] {
+            assert_eq!(locked_mark_change(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn las_marcas_siguen_a_los_avisos() {
+        let m = Marks::default().after(7);
+        assert_eq!((m.locked, m.disconnected), (true, false));
+        // Un aviso sin efecto en las marcas no las toca.
+        assert_eq!(m.after(9), m);
+        let m = m.after(6);
+        assert_eq!((m.locked, m.disconnected), (true, true));
+        // Reconectar quita las dos; el 8 solo la de bloqueada.
+        assert_eq!(m.after(5), Marks::default());
+        assert!(m.after(8).disconnected);
+        assert!(!m.after(8).locked);
+    }
+
+    #[test]
+    fn con_alguna_marca_la_reconsulta_no_llama_a_wts() {
+        let locked = Marks {
+            locked: true,
+            disconnected: false,
+        };
+        let s = state_after_requery(locked, || panic!("no debe consultar a WTS"));
+        assert_eq!(s, SessionLock::Locked);
+        let s = state_after_requery(locked, || Ok(SessionLock::Unlocked));
+        assert_eq!(s, SessionLock::Locked);
+
+        for locked in [false, true] {
+            let marks = Marks {
+                locked,
+                disconnected: true,
+            };
+            let s = state_after_requery(marks, || panic!("no debe consultar a WTS"));
+            assert_eq!(s, SessionLock::Unknown, "bloqueada {locked}");
+            let s = state_after_requery(marks, || Ok(SessionLock::Unlocked));
+            assert_eq!(s, SessionLock::Unknown, "bloqueada {locked}");
+        }
     }
 
     #[test]
@@ -536,9 +631,9 @@ mod tests {
             SessionLock::Unlocked,
             SessionLock::Unknown,
         ] {
-            assert_eq!(state_after_requery(false, || Ok(st)), st);
+            assert_eq!(state_after_requery(Marks::default(), || Ok(st)), st);
         }
-        let s = state_after_requery(false, || Err(io::Error::other("WTS falló")));
+        let s = state_after_requery(Marks::default(), || Err(io::Error::other("WTS falló")));
         assert_eq!(s, SessionLock::Unknown);
     }
 
@@ -659,6 +754,48 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unknown);
         send(&w, WM_WTSSESSION_CHANGE, 8);
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unknown);
+    }
+
+    /// Encola `WM_REQUERY` con `PostMessageW`, como haría otro proceso del mismo usuario.
+    fn post_requery(w: &SessionLockWatcher) {
+        // SAFETY: `hwnd` es la ventana viva del vigilante.
+        assert_ne!(unsafe { PostMessageW(w.hwnd as HWND, WM_REQUERY, 0, 0) }, 0);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_requery_tras_un_7_no_da_unlocked() {
+        let (w, rx) = start_watcher();
+        send(&w, WM_WTSSESSION_CHANGE, 7);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Locked);
+        // Con la marca de bloqueada, la reconsulta no pregunta a WTS (que podría ir por detrás).
+        post_requery(&w);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Locked);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_8_tras_un_7_quita_la_marca_y_reconsulta() {
+        let (w, rx) = start_watcher();
+        send(&w, WM_WTSSESSION_CHANGE, 7);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Locked);
+        send(&w, WM_WTSSESSION_CHANGE, 8);
+        // En una sesión normal, WTS dice `Unlocked`.
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unlocked);
+        post_requery(&w);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unlocked);
+    }
+
+    #[test]
+    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_5_falso_tras_el_6_da_lo_que_dice_wts_con_la_sesion_activa() {
+        // La sesión de la prueba sí está activa, así que `Unlocked` es lo correcto. El ataque con la
+        // sesión de verdad desconectada (`SessionState` no activo → `Unknown`) solo se ve en la G3.
+        let (w, rx) = start_watcher();
+        send(&w, WM_WTSSESSION_CHANGE, 6);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unknown);
+        send(&w, WM_WTSSESSION_CHANGE, 5);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unlocked);
     }
 
     #[test]
