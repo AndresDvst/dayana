@@ -12,7 +12,7 @@ use toml::Spanned;
 use crate::config::{
     ProviderKind, ReadError, line_at, line_note, read_small_file, toml_error_line,
 };
-use crate::fsutil::{Written, write_atomic};
+use crate::fsutil::{FileAccess, Written, write_atomic};
 
 // shortcut: sin zeroize, el texto de la clave queda en memoria hasta que se libera; el demonio pone RLIMIT_CORE=0 (sin volcados); la memoria sigue siendo legible por ptrace del mismo usuario, fuera del modelo de amenazas §10.1.
 /// Clave de API. `Debug` imprime `***`; no implementa `Display`.
@@ -331,7 +331,7 @@ fn rewrite(path: &Path, change: impl FnOnce(&mut Secrets)) -> Result<Written, Sa
     };
     change(&mut secrets);
     let text = secrets.render();
-    write_atomic(path, text.as_bytes(), 0o600, |tmp| {
+    write_atomic(path, text.as_bytes(), FileAccess::Private, |tmp| {
         // El mensaje de `SecretsError` no lleva valores: puede ir en el `io::Error`.
         let written = Secrets::load(tmp).map_err(|e| std::io::Error::other(e.to_string()))?;
         // Las mismas claves que se querían (las de antes con el cambio), ni una más ni una menos.

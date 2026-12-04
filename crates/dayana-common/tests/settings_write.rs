@@ -5,7 +5,7 @@
 //!
 //! Contrato fijado (RED; los nombres de los tipos de error los decide el implementador, las
 //! pruebas solo exigen `Debug` + `Display` en ellos):
-//! - `fsutil::write_atomic(&Path, &[u8], mode: u32, before_rename: impl FnOnce(&Path) -> io::Result<()>)
+//! - `fsutil::write_atomic(&Path, &[u8], access: FileAccess, before_rename: impl FnOnce(&Path) -> io::Result<()>)
 //!   -> io::Result<()>`; el temporal es `.<nombre>.<pid>.tmp` en la misma carpeta.
 //! - `SttChoice::name() -> &'static str` (`groq`, `local`, `nvidia`, `openrouter`).
 //! - `config::render(&[ProviderConfig], &VoiceConfig) -> Result<String, RenderError>` con
@@ -42,7 +42,7 @@ use dayana_common::config::{
     read_small_file, render, save_config,
 };
 use dayana_common::dbus_api::DayanaProxy;
-use dayana_common::fsutil::{Written, write_atomic};
+use dayana_common::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
 use dayana_common::secrets::{
     ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, remove_google,
     save_google_since, save_key,
@@ -110,18 +110,62 @@ fn voice(stt: &str, whisper: &str, piper: &str) -> VoiceConfig {
 fn write_atomic_new_file_is_600() {
     let d = dir();
     let p = d.path().join("a.toml");
-    write_atomic(&p, b"hola", 0o600, |_| Ok(())).expect("escribe");
+    write_atomic(&p, b"hola", FileAccess::Private, |_| Ok(())).expect("escribe");
     assert_eq!(fs::read(&p).expect("leer"), b"hola");
     assert_eq!(mode(&p), 0o600);
     assert_eq!(names(d.path()), ["a.toml"], "sin temporal");
 }
 
 #[test]
-fn write_atomic_uses_the_given_mode() {
+fn write_atomic_normal_is_644() {
     let d = dir();
     let p = d.path().join("a.toml");
-    write_atomic(&p, b"x", 0o640, |_| Ok(())).expect("escribe");
-    assert_eq!(mode(&p), 0o640);
+    write_atomic(&p, b"x", FileAccess::Normal, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&p), 0o644);
+}
+
+#[test]
+fn write_atomic_private_and_normal_fix_the_mode_when_replacing() {
+    // El modo del archivo de antes no se hereda: lo manda el acceso pedido, en los dos sentidos.
+    let d = dir();
+    let p = d.path().join("a.toml");
+    fs::write(&p, "viejo").expect("previo");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).expect("chmod");
+    write_atomic(&p, b"x", FileAccess::Private, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&p), 0o600);
+    write_atomic(&p, b"y", FileAccess::Normal, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&p), 0o644);
+    assert_eq!(fs::read(&p).expect("leer"), b"y");
+}
+
+#[test]
+fn copy_atomic_copies_with_the_requested_access() {
+    let d = dir();
+    let from = d.path().join("origen.toml");
+    fs::write(&from, "contenido").expect("origen");
+    fs::set_permissions(&from, fs::Permissions::from_mode(0o666)).expect("chmod");
+    let private = d.path().join("privado.toml");
+    copy_atomic(&from, &private, FileAccess::Private).expect("copia");
+    assert_eq!(fs::read(&private).expect("leer"), b"contenido");
+    assert_eq!(mode(&private), 0o600);
+    let normal = d.path().join("normal.toml");
+    copy_atomic(&from, &normal, FileAccess::Normal).expect("copia");
+    assert_eq!(fs::read(&normal).expect("leer"), b"contenido");
+    assert_eq!(mode(&normal), 0o644);
+    assert_eq!(names(d.path()).len(), 3, "sin temporales");
+}
+
+#[test]
+fn copy_atomic_private_fixes_the_mode_of_an_existing_destination() {
+    let d = dir();
+    let from = d.path().join("origen.toml");
+    fs::write(&from, "nuevo").expect("origen");
+    let to = d.path().join("destino.toml");
+    fs::write(&to, "viejo").expect("previo");
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o644)).expect("chmod");
+    copy_atomic(&from, &to, FileAccess::Private).expect("copia");
+    assert_eq!(mode(&to), 0o600);
+    assert_eq!(fs::read(&to).expect("leer"), b"nuevo");
 }
 
 #[test]
@@ -129,7 +173,7 @@ fn write_atomic_replaces_content() {
     let d = dir();
     let p = d.path().join("a.toml");
     fs::write(&p, "viejo").expect("previo");
-    write_atomic(&p, b"nuevo", 0o600, |_| Ok(())).expect("escribe");
+    write_atomic(&p, b"nuevo", FileAccess::Private, |_| Ok(())).expect("escribe");
     assert_eq!(fs::read(&p).expect("leer"), b"nuevo");
     assert_eq!(mode(&p), 0o600);
     assert_eq!(names(d.path()), ["a.toml"]);
@@ -142,7 +186,7 @@ fn write_atomic_refuses_a_symlink_and_leaves_the_target_intact() {
     fs::write(&target, "intacto").expect("previo");
     let link = d.path().join("link.toml");
     symlink(&target, &link).expect("symlink");
-    assert!(write_atomic(&link, b"nuevo", 0o600, |_| Ok(())).is_err());
+    assert!(write_atomic(&link, b"nuevo", FileAccess::Private, |_| Ok(())).is_err());
     assert_eq!(fs::read(&target).expect("leer"), b"intacto");
     assert!(fs::symlink_metadata(&link).expect("meta").is_symlink());
     assert_eq!(names(d.path()), ["link.toml", "real.toml"], "sin temporal");
@@ -153,7 +197,7 @@ fn write_atomic_refuses_a_directory() {
     let d = dir();
     let sub = d.path().join("carpeta");
     fs::create_dir(&sub).expect("mkdir");
-    assert!(write_atomic(&sub, b"x", 0o600, |_| Ok(())).is_err());
+    assert!(write_atomic(&sub, b"x", FileAccess::Private, |_| Ok(())).is_err());
     assert!(sub.is_dir());
     assert_eq!(names(d.path()), ["carpeta"]);
 }
@@ -169,7 +213,7 @@ fn write_atomic_in_a_read_only_directory_fails_and_keeps_the_original() {
         fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
         return;
     }
-    let res = write_atomic(&p, b"nuevo", 0o600, |_| Ok(()));
+    let res = write_atomic(&p, b"nuevo", FileAccess::Private, |_| Ok(()));
     fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
     assert!(res.is_err());
     assert_eq!(fs::read(&p).expect("leer"), b"original");
@@ -182,7 +226,7 @@ fn write_atomic_failing_hook_skips_rename_and_cleans_up() {
     let p = d.path().join("a.toml");
     fs::write(&p, "original").expect("previo");
     let parent = d.path().to_path_buf();
-    let res = write_atomic(&p, b"nuevo", 0o600, |tmp| {
+    let res = write_atomic(&p, b"nuevo", FileAccess::Private, |tmp| {
         assert_eq!(tmp.parent(), Some(parent.as_path()), "misma carpeta");
         assert_eq!(
             fs::read(tmp).expect("el temporal ya tiene el contenido"),
@@ -199,7 +243,9 @@ fn write_atomic_failing_hook_skips_rename_and_cleans_up() {
 fn write_atomic_failing_hook_on_a_new_file_leaves_nothing() {
     let d = dir();
     let p = d.path().join("nuevo.toml");
-    let res = write_atomic(&p, b"x", 0o600, |_| Err(io::Error::other("no")));
+    let res = write_atomic(&p, b"x", FileAccess::Private, |_| {
+        Err(io::Error::other("no"))
+    });
     assert!(res.is_err());
     assert!(names(d.path()).is_empty());
 }
@@ -484,7 +530,7 @@ fn secrets_render_follows_provider_order_and_round_trips() {
     }
     let d = dir();
     let p = d.path().join("secrets.toml");
-    write_atomic(&p, text.as_bytes(), 0o600, |_| Ok(())).expect("escribe");
+    write_atomic(&p, text.as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
     let back = Secrets::load(&p).expect("carga");
     for kind in ProviderKind::ALL {
         assert_eq!(
@@ -681,7 +727,7 @@ async fn reload_config_takes_no_arguments(proxy: &DayanaProxy<'_>) -> zbus::Resu
 fn write_atomic_reports_the_directory_sync_when_it_works() {
     let d = dir();
     let p = d.path().join("a.toml");
-    let w = write_atomic(&p, b"x", 0o600, |_| Ok(())).expect("escribe");
+    let w = write_atomic(&p, b"x", FileAccess::Private, |_| Ok(())).expect("escribe");
     assert!(w.dir_synced, "en un TempDir la carpeta se sincroniza");
 }
 
@@ -694,7 +740,7 @@ fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     fs::write(&p, "original").expect("previo");
     let planted = d.path().join(&tmp_name);
     fs::write(&planted, "ajeno").expect("plantado");
-    assert!(write_atomic(&p, b"nuevo", 0o600, |_| Ok(())).is_err());
+    assert!(write_atomic(&p, b"nuevo", FileAccess::Private, |_| Ok(())).is_err());
     assert_eq!(fs::read(&p).expect("leer"), b"original");
     assert_eq!(fs::read(&planted).expect("sigue"), b"ajeno", "no se borra");
     // Como enlace a una «víctima».
@@ -703,7 +749,7 @@ fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     let victim = d.path().join("victima");
     fs::write(&victim, "intacta").expect("víctima");
     symlink(&victim, d.path().join(&tmp_name)).expect("enlace plantado");
-    assert!(write_atomic(&p, b"nuevo", 0o600, |_| Ok(())).is_err());
+    assert!(write_atomic(&p, b"nuevo", FileAccess::Private, |_| Ok(())).is_err());
     assert_eq!(fs::read(&victim).expect("leer"), b"intacta");
     assert!(
         fs::symlink_metadata(d.path().join(&tmp_name))
@@ -713,12 +759,51 @@ fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
     assert!(!p.exists());
 }
 
-#[test]
-fn write_atomic_sets_the_exact_mode_even_past_the_umask() {
+/// Escribe con los dos accesos y exige el modo exacto, sea cual sea la `umask` del proceso.
+fn assert_exact_modes() {
     let d = dir();
-    let p = d.path().join("a.toml");
-    write_atomic(&p, b"x", 0o666, |_| Ok(())).expect("escribe");
-    assert_eq!(mode(&p), 0o666, "la umask no recorta el modo pedido");
+    // Con umask 0277 la carpeta nace con 0500: la umask solo debe afectar al archivo que se prueba.
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod de la carpeta");
+    let private = d.path().join("privado.toml");
+    write_atomic(&private, b"x", FileAccess::Private, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&private), 0o600, "la umask no recorta Private");
+    let normal = d.path().join("normal.toml");
+    write_atomic(&normal, b"x", FileAccess::Normal, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&normal), 0o644, "la umask no recorta Normal");
+}
+
+/// Con `umask 0277` el `open` deja 0o400 en los dos (quita el bit de escritura del dueño), así
+/// que solo el `fchmod` posterior da 0o600 y 0o644. Con la `umask` de siempre (022), 0o644 saldría
+/// solo y la prueba no vería si falta el `fchmod`. Como no hay `libc` ni `unsafe`, la `umask` se
+/// fija en un hijo: el mismo binario de pruebas relanzado por `sh`, sin tocar a las demás pruebas.
+#[test]
+#[allow(clippy::disallowed_methods)] // el hijo es el propio binario de pruebas, sin `reaper`
+fn write_atomic_sets_the_exact_mode_even_past_the_umask() {
+    const CHILD: &str = "DAYANA_TEST_UMASK_CHILD";
+    const NAME: &str = "write_atomic_sets_the_exact_mode_even_past_the_umask";
+    if std::env::var_os(CHILD).is_some() {
+        assert_exact_modes();
+        return;
+    }
+    assert_exact_modes();
+    let exe = std::env::current_exe().expect("ejecutable de pruebas");
+    let out = std::process::Command::new("sh")
+        .args(["-c", "umask 0277 && exec \"$0\" \"$@\""])
+        .arg(&exe)
+        .args(["--exact", NAME, "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .expect("lanza el hijo");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "falló con umask 0277:\n{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("1 passed"),
+        "el hijo no corrió la prueba:\n{text}"
+    );
 }
 
 #[test]
@@ -726,7 +811,7 @@ fn write_atomic_says_when_the_temp_file_could_not_be_removed() {
     let d = dir();
     let p = d.path().join("a.toml");
     let probe_dir = d.path().to_path_buf();
-    let res = write_atomic(&p, b"x", 0o600, |_| {
+    let res = write_atomic(&p, b"x", FileAccess::Private, |_| {
         fs::set_permissions(&probe_dir, fs::Permissions::from_mode(0o500))?;
         Err(io::Error::other("rechazado"))
     });
@@ -916,7 +1001,7 @@ fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
     assert_eq!(s.render(), format!("groq = \"gsk_fake-1\"\n{GCAL}"));
     // Ida y vuelta por el disco.
     let out = d.path().join("otra.toml");
-    write_atomic(&out, s.render().as_bytes(), 0o600, |_| Ok(())).expect("escribe");
+    write_atomic(&out, s.render().as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
     let back = Secrets::load(&out).expect("recarga");
     assert_eq!(back.google(), s.google());
     assert_eq!(back.render(), s.render());
