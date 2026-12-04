@@ -762,6 +762,10 @@ pub enum KnownFolder {
     Documents,
     /// La carpeta personal del usuario (`Paths.home`).
     Profile,
+    /// `%ProgramData%` (W-07b T3: la política de rutas la necesita resuelta por el shell, no por el entorno).
+    ProgramData,
+    /// `%ProgramFiles%` (W-07b T3: el PATH del sistema incluye `Git\cmd`).
+    ProgramFiles,
 }
 
 /// La memoria que reservó el shell: se libera con `CoTaskMemFree`, también si la llamada falló.
@@ -785,6 +789,12 @@ pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
         KnownFolder::LocalAppData => FOLDERID_LocalAppData,
         KnownFolder::Documents => FOLDERID_Documents,
         KnownFolder::Profile => FOLDERID_Profile,
+        // RED de W-07b T3: sin implementar, hasta que las pruebas de `known_folder` los pidan.
+        KnownFolder::ProgramData | KnownFolder::ProgramFiles => {
+            return Err(io::Error::other(
+                "W-07b T3: carpeta conocida sin implementar",
+            ));
+        }
     };
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del
@@ -1409,7 +1419,8 @@ pub fn system_cmd_exe() -> io::Result<PathBuf> {
 }
 
 /// `%SystemRoot%\System32` por `GetSystemDirectoryW`, con los mismos fallos cerrados que `system_cmd_exe`.
-fn system_dir() -> io::Result<PathBuf> {
+/// Pública desde W-07b T3: `KnownFolders` de la política la necesita (nunca `%SystemRoot%` del entorno).
+pub fn system_dir() -> io::Result<PathBuf> {
     // `MAX_PATH`: la carpeta del sistema nunca es más larga; si lo fuera, es un error y no se recorta.
     let mut buf = [0u16; 260];
     let cap = to_u32(buf.len())?;
@@ -6959,6 +6970,42 @@ mod tests {
         }
         // La carpeta personal existe siempre; Documents y las de AppData las crea el primer uso.
         assert!(paths[3].is_dir(), "{:?}", paths[3]);
+    }
+
+    /// W-07b T3 (RED): `ProgramData` y `ProgramFiles` salen del shell, existen, son absolutas, sin
+    /// prefijo extendido y distintas entre sí y de las demás. Fallan hasta implementar los dos casos.
+    #[test]
+    fn program_data_and_program_files_are_absolute_existing_and_distinct() {
+        let data = known_folder(KnownFolder::ProgramData).expect("ProgramData");
+        let files = known_folder(KnownFolder::ProgramFiles).expect("ProgramFiles");
+        for p in [&data, &files] {
+            assert!(p.is_absolute(), "{p:?}");
+            assert!(!p.to_string_lossy().starts_with(r"\\?\"), "{p:?}");
+            assert!(p.is_dir(), "{p:?}");
+        }
+        assert_ne!(data, files);
+        for other in [
+            KnownFolder::Profile,
+            KnownFolder::RoamingAppData,
+            KnownFolder::LocalAppData,
+        ] {
+            let other = known_folder(other).expect("carpeta conocida");
+            assert_ne!(data, other);
+            assert_ne!(files, other);
+        }
+    }
+
+    /// W-07b T3: `system_dir` es pública, es una carpeta absoluta y `cmd.exe` cuelga de ella (la misma
+    /// ruta que `system_cmd_exe`). Ya pasa con solo hacerla `pub`: guarda que nadie la cambie.
+    #[test]
+    fn system_dir_is_public_absolute_and_holds_cmd_exe() {
+        let dir = system_dir().expect("GetSystemDirectoryW");
+        assert!(dir.is_absolute() && dir.is_dir(), "{dir:?}");
+        assert_eq!(
+            system_cmd_exe().expect("cmd.exe"),
+            dir.join("cmd.exe"),
+            "system_cmd_exe es system_dir + cmd.exe"
+        );
     }
 
     // DLL y administrador

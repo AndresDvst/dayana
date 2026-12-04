@@ -1055,6 +1055,13 @@ pub enum StartError {
     /// comprobar. El motivo no lleva datos personales más allá de la ruta.
     #[error("la ruta {} no es segura o no se pudo comprobar: {source}", path.display())]
     InsecureAcl { path: PathBuf, source: io::Error },
+    /// W-07b T3: no se pudo proteger el proceso o el escritorio del usuario contra los hijos de la
+    /// barrera. Falla cerrado: sin esa protección, `run_command` no tendría barrera.
+    #[error("no se pudo proteger {step} de los comandos: {source}")]
+    Protect {
+        step: &'static str,
+        source: io::Error,
+    },
 }
 
 /// Código de salida de un arranque fallido (el mismo para todo `StartError`).
@@ -1210,6 +1217,17 @@ pub fn refuse_elevated(elevated: io::Result<bool>) -> Result<(), StartError> {
         Ok(true) => Err(StartError::Elevated),
         Err(e) => Err(StartError::Token(e)),
     }
+}
+
+/// W-07b T3: lo primero del arranque, antes de crear el *runtime* de tokio: `own` es
+/// `dayana_win32::protect_own_process` y `desktop`, `protect_interactive_desktop` (se reciben para poder
+/// probar el orden sin Windows). Se llama a `own` y, solo si salió bien, a `desktop`. El primer fallo
+/// aborta el arranque con `StartError::Protect` (`step` = `el proceso` o `el escritorio`) y NO se sigue.
+pub fn protect_process(
+    _own: impl FnOnce() -> io::Result<()>,
+    _desktop: impl FnOnce() -> io::Result<()>,
+) -> Result<(), StartError> {
+    todo!("W-07b T3: own, luego desktop, y el primer fallo aborta")
 }
 
 /// D-95, antes de cargar nada: la carpeta del exe, `data_dir`, `config_dir` y, si existen,
