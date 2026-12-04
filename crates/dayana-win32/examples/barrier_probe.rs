@@ -32,7 +32,8 @@ mod imp {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use dayana_win32::{
-        MARKER_SID, create_private_file, file_dacl_sddl, restricted_spawn, system_cmd_exe,
+        MARKER_SID, create_private_dir, create_private_file, file_dacl_sddl, restricted_spawn,
+        system_cmd_exe,
     };
 
     /// Tiempo máximo por prueba (`winget` puede tardar).
@@ -50,7 +51,13 @@ mod imp {
     impl Drop for Cleanup {
         fn drop(&mut self) {
             for path in &self.0 {
-                match std::fs::remove_file(path) {
+                // Las carpetas privadas de la prueba están vacías.
+                let removed = if path.is_dir() {
+                    std::fs::remove_dir(path)
+                } else {
+                    std::fs::remove_file(path)
+                };
+                match removed {
                     Ok(()) => {}
                     // Un `del` con permiso (el control) ya lo borró.
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -299,6 +306,40 @@ mod imp {
             ),
             "distinto de 0 y la DACL igual que antes",
             matches!(code, Ok(c) if c != 0) && same,
+        );
+        println!(
+            "  (mira en pantalla que el mensaje de cmd es \"Acceso denegado\"/\"Access is denied\"; la salida del hijo no se captura hasta W-07b)"
+        );
+
+        // #78: la carpeta privada tampoco deja cambiar su DACL con la barrera (el dueño ya no tiene WRITE_DAC).
+        let private_dir = dir.join(format!("dayana-barrier-dir-{}-{nanos}", std::process::id()));
+        create_private_dir(&private_dir)?;
+        cleanup.0.push(private_dir.clone());
+        let dir_before = file_dacl_sddl(&private_dir);
+        let code = run_cmd(
+            &cmd,
+            &[
+                OsStr::new("icacls"),
+                private_dir.as_os_str(),
+                OsStr::new("/grant"),
+                OsStr::new("*S-1-1-0:(OI)(CI)F"),
+            ],
+        );
+        let dir_after = file_dacl_sddl(&private_dir);
+        let dir_same = matches!((&dir_before, &dir_after), (Ok(a), Ok(b)) if a == b);
+        report.row(
+            "carpeta privada: cambiar la DACL con la barrera (icacls)",
+            &format!(
+                "{}, la DACL {}",
+                shown(&code),
+                if dir_same {
+                    "no cambió"
+                } else {
+                    "CAMBIÓ o no se pudo leer"
+                }
+            ),
+            "distinto de 0 y la DACL igual que antes",
+            matches!(code, Ok(c) if c != 0) && dir_same,
         );
         println!(
             "  (mira en pantalla que el mensaje de cmd es \"Acceso denegado\"/\"Access is denied\"; la salida del hijo no se captura hasta W-07b)"

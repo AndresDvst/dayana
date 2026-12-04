@@ -219,4 +219,15 @@ mod tests {
         let sessions = media_sessions().expect("SMTC");
         assert!(sessions.iter().all(|s| !s.app_id.is_empty()));
     }
+
+    #[test]
+    #[ignore = "lista las sesiones reales de SMTC (solo lectura); se comprueba en el PC"]
+    fn media_sessions_survive_20_reads_each_on_a_new_thread() {
+        for _ in 0..20 {
+            std::thread::spawn(media_sessions)
+                .join()
+                .expect("el hilo no debe caerse")
+                .expect("SMTC");
+        }
+    }
 }

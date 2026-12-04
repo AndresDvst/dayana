@@ -124,6 +124,12 @@
     - sin detalle en la pantalla de bloqueo (solo «Dayana tiene un aviso»).
 
     Un *toast* nunca aprueba.
+
+    **(Ajustado en W-08b, 2026-12-04):**
+    - el *toast* se hace con el crate `windows` 0.62 (WinRT: `XmlDocument` y `ToastNotificationManager`), en lugar de `tauri-winrt-notification`, porque no añade ningún crate al `Cargo.lock`;
+    - el XML lo genera la función pura `dayana::tray::toast_xml`;
+    - con la sesión bloqueada, según `WTSQuerySessionInformationW`, o si la consulta falla, el texto es «Dayana tiene un aviso»;
+    - el AUMID `dayana::tray::AUMID` lo registra el instalador (W-13b-1) en `HKCU\Software\Classes\AppUserModelId\io.github.andresdvst.Dayana`, con `DisplayName` e `IconUri`.
   - **Narrador:** AccessKit da los nombres, y la isla anuncia los cambios de estado con una región *live*.
 - **Descartado:**
   - la isla bajo demanda (el mantenedor quiere la isla siempre visible, D-79);
