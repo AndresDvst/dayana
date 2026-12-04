@@ -4,6 +4,9 @@
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
 // Las pruebas sin `cfg` corren en todas las plataformas; las de Linux llevan su `#[cfg(target_os = "linux")]`.
+// Las comunes prueban la tabla común (la lógica de `classify` y `authorize` con las carpetas que les da
+// `env_at`): no son cobertura de Windows. Su protección propia (AppData, Credentials, la carpeta de
+// configuración real) se prueba en W-07a (#36).
 mod common;
 use common::policy_env::env_at;
 #[cfg(target_os = "linux")]
@@ -45,17 +48,22 @@ use tokio_util::sync::CancellationToken;
 const DAEMON_PID: u32 = 4242;
 
 fn env(tainted: bool) -> PolicyEnv {
-    PolicyEnv {
+    let e = PolicyEnv {
         tainted,
         ..env_at(p("/home/prueba"), DAEMON_PID)
-    }
+    };
+    // Control: con una carpeta personal que no fuera absoluta, las tablas darían `Deny` por eso.
+    assert!(e.home.is_absolute(), "{:?}", e.home);
+    e
 }
 
 /// `/home/prueba` es la carpeta personal de las tablas. En Windows no es una ruta absoluta y `paths`
 /// daría `Never` a todo, así que se traduce a `C:\prueba`.
 fn p(s: &str) -> PathBuf {
     #[cfg(windows)]
-    if let Some(rest) = s.strip_prefix("/home/prueba") {
+    if let Some(rest) = s.strip_prefix("/home/prueba")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
         return PathBuf::from(r"C:\prueba").join(rest.trim_start_matches('/'));
     }
     PathBuf::from(s)
@@ -611,8 +619,6 @@ fn la_contaminacion_del_entorno_cambia_el_resultado_de_authorize() {
 
 // ---- Rutas protegidas (F2-U02) ----
 
-// Las pruebas comunes de rutas prueban que la tabla común no se rompe; la protección propia de
-// Windows (AppData, Credentials…) se prueba en W-07a.
 /// Un `home` de prueba en un `TempDir`. Nada fuera de él.
 struct Home {
     _tmp: TempDir,
@@ -672,7 +678,6 @@ fn mv(path: PathBuf, dest: PathBuf) -> Action {
     Action::Fs(FsAction::Move { path, dest })
 }
 
-#[cfg(target_os = "linux")]
 fn search(path: PathBuf) -> Action {
     Action::Fs(FsAction::Search {
         path,
@@ -4267,7 +4272,6 @@ const EXECUTE: Risk = Risk::Confirm(Reason::Execute);
 #[cfg(target_os = "linux")]
 const INSTALL: Risk = Risk::Confirm(Reason::Install);
 
-#[cfg(target_os = "linux")]
 fn open_path(path: PathBuf) -> Action {
     Action::Desktop(DesktopAction::OpenPath { path })
 }
@@ -4314,7 +4318,6 @@ fn abrir_una_ruta_sensible_pide_confirmacion_y_nada_se_autoriza_sin_decision() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn abrir_secrets_toml_o_gcloud_esta_prohibido_incluso_con_la_ventana_sudo() {
     let h = home();
@@ -4445,7 +4448,6 @@ fn un_ejecutable_en_una_ruta_prohibida_sigue_prohibido() {
 // ---- MB-02 · Dayana no puede escribir su propia configuración (RF-05, RF-06.7, ADR-43) ----
 
 /// Nada de lo que escribe la configuración se autoriza, tampoco con la ventana normal ni la `sudo`.
-#[cfg(target_os = "linux")]
 fn assert_denied_even_approved(h: &Home, a: &Action, what: &str) {
     assert!(is_deny(h.risk(a)), "{what}: {:?}", h.risk(a));
     for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
@@ -4457,17 +4459,18 @@ fn assert_denied_even_approved(h: &Home, a: &Action, what: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn escribir_mover_copiar_borrar_o_crear_en_la_configuracion_se_niega_incluso_aprobado() {
     let h = home();
     let config = h.file(".config/dayana/config.toml");
     let origen = h.file("Documentos/a.txt");
+    #[cfg(target_os = "linux")]
     symlink(h.h(".config/dayana"), h.h("Documentos/atajo")).expect("symlink");
     for rel in [
         ".config/dayana/config.toml",
         ".config/dayana/nuevo.toml",
         ".config//dayana/config.toml",
+        #[cfg(target_os = "linux")]
         "Documentos/atajo/nuevo.toml",
     ] {
         let t = h.h(rel);
@@ -4490,7 +4493,6 @@ fn escribir_mover_copiar_borrar_o_crear_en_la_configuracion_se_niega_incluso_apr
     assert_eq!(h.risk(&copy(config, h.h("Documentos/copia"))), PROTECTED);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn leer_o_buscar_en_la_configuracion_sigue_pidiendo_confirmacion() {
     let h = home();
@@ -4752,7 +4754,6 @@ fn locate_sobre_la_configuracion_pide_confirmacion() {
 }
 
 /// ALTO-1 (a) en `fs`: borrar, mover o llenar un antepasado de la configuración se niega aprobado.
-#[cfg(target_os = "linux")]
 #[test]
 fn fs_sobre_un_antepasado_de_la_configuracion_se_niega_incluso_aprobado() {
     let h = home();
