@@ -322,6 +322,7 @@ mod tests {
 mod windows_tests {
     use super::*;
 
+    // Tiene que coincidir con la ruta de la prueba de abajo: el hijo la busca por este nombre.
     const TEST_NAME: &str =
         "vad::windows_tests::ort_lib_path_es_absoluta_y_esta_junto_al_ejecutable";
 
@@ -351,5 +352,20 @@ mod windows_tests {
             "{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn load_falla_en_windows_con_error_de_biblioteca_aunque_el_modelo_sea_bueno() {
+        // Hasta W-04c la biblioteca se rechaza antes de leer el modelo: `Library`, no `Model`.
+        let d = crate::vad::testing::TempDir::new("w-load");
+        let model = d.file("m.onnx", b"abc", 0);
+        let lib = d.file("onnxruntime.dll", b"x", 0);
+        let abc = crate::vad::testing::ABC_SHA;
+        for r in [Vad::load_with(&lib, &model, abc), Vad::load(&model)] {
+            let Err(VadError::Library(msg)) = r else {
+                panic!("debía ser VadError::Library: {r:?}");
+            };
+            assert!(msg.contains("W-04c"), "{msg}");
+        }
     }
 }

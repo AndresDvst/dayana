@@ -949,6 +949,16 @@ mod tests {
         assert_load_err(&d);
     }
 
+    // En Windows no hay modo 0664: la referencia mala es un `.wav` corrupto.
+    #[cfg(windows)]
+    #[test]
+    fn una_referencia_invalida_impide_cargar_aunque_haya_otras_buenas_en_windows() {
+        let d = TempDir::new("mezcla-w");
+        d.file("buena.wav", &good_wav(), 0);
+        d.file("mala.wav", b"esto no es un wav", 0);
+        assert_load_err(&d);
+    }
+
     #[test]
     fn load_falla_si_la_referencia_es_solo_silencio() {
         let d = TempDir::new("silencio");

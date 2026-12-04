@@ -588,6 +588,16 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Aceptación:** banco en verde; G1-W en verde; `grep -rn ORT_DYLIB_PATH crates` solo aparece en código de Linux o en esa prueba.
 - **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, **SEC** (dependencia nueva y DLL).
 - **Depende de:** G3-E1. **G3:** la activación con la voz real y la RAM en reposo con el micrófono abierto.
+- **Al construirla (E3, 2026-12-04), parte 1:** `dayana-voice` compila y pasa sus pruebas en Windows sin cambiar Linux. Se hizo antes de W-04c, por orden de la orquestadora; la LISTA espera a que W-04c esté en `main`.
+  - `rustix` pasa a `cfg(unix)`. `Owner` es el uid en Unix y una estructura vacía en Windows, sin inventar un uid.
+  - **`init_from` existe en `ort =2.0.0-rc.15`**: no hace falta `LoadLibraryExW`.
+  - `read_owned` en Windows abre con `FILE_FLAG_OPEN_REPARSE_POINT` y `FILE_SHARE_READ`, y decide sobre el descriptor abierto: rechaza puntos de reanálisis (enlaces, uniones y archivos de la nube sin descargar), lo que no sea un archivo regular y lo que pase del tope. Antes de abrir rechaza los flujos alternativos (`:`) y las rutas UNC o de dispositivo.
+  - `check_library` **falla cerrado** en Windows; `ort_lib_path()` es `onnxruntime.dll` junto a `current_exe()`, sin variables de entorno. El sha256 del modelo VAD sigue siendo obligatorio.
+- **Lo que la parte 2 (con W-04c) tiene que cerrar**, de la G2 de la parte 1:
+  - **el SID dueño** en `read_owned` (las referencias de voz no tienen sha256: hoy solo las protege la ACL del perfil). Decisión de la orquestadora: entra completo en W-09a, no como `shortcut:`;
+  - **al quitar el fallo cerrado de `check_library`:** la ACL de la DLL **y de su carpeta** (una carpeta del ejecutable que el usuario pueda escribir permite plantar la DLL); la versión, leída del recurso de versión, porque `LIB_PREFIX` y `version_in_name` son de Linux; y `SetDefaultDllDirectories` o `LOAD_LIBRARY_SEARCH_*` para las dependencias de la DLL;
+  - los componentes intermedios de la ruta (uniones en carpetas padre) solo los cubre la ACL del directorio: queda para la comprobación de W-04c;
+  - la prueba del enlace simbólico de Windows es `#[ignore]` (Wine no sigue enlaces): **se ejecuta en el PC con `--include-ignored` antes de cerrar** (`needs real test`).
 
 ### W-09b · `dayana-stt.exe`, `whisper-cli.exe` y `piper.exe` con barrera
 - **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 y ADR-67 · R-136 y R-146. **Riesgo:** RF-05 (barrera).

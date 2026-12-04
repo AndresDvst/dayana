@@ -115,8 +115,64 @@ fn open_checked(path: &Path, owner: Owner, max_bytes: u64) -> Result<File, Strin
     open_owned(path, owner, max_bytes).map(File::from)
 }
 
-/// Windows: abre el enlace mismo (sin seguirlo) y valida con los metadatos del descriptor abierto:
-/// ni punto de reanálisis ni nada que no sea un archivo regular, y de tamaño <= `max_bytes`.
+/// Windows: ruta de entrada. Rechaza, antes de abrir, un `:` en un componente (un flujo alternativo
+/// `archivo:flujo` tiene los atributos del archivo principal) y una ruta UNC o de dispositivo (abrirla
+/// provoca autenticación NTLM contra otro servidor). Solo valen las rutas locales (`C:\…`, `\\?\C:\…`)
+/// y las relativas. El mensaje lleva el nombre del archivo, no la ruta.
+#[cfg(windows)]
+fn check_path(path: &Path) -> Result<(), String> {
+    use std::path::{Component, Prefix};
+
+    let name = path
+        .file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
+    for component in path.components() {
+        match component {
+            Component::Prefix(p)
+                if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+            {
+                return Err(format!("«{name}»: solo se admiten rutas de un disco local"));
+            }
+            Component::Normal(c) if c.to_string_lossy().contains(':') => {
+                return Err(format!(
+                    "«{name}»: un «:» en el nombre (flujo alternativo) no vale"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Windows: lo que decide si un archivo ya abierto vale, con sus atributos, si es regular y su
+/// tamaño. Pura, para probarla sin crear enlaces.
+#[cfg(windows)]
+fn check_opened(
+    attributes: u32,
+    is_file: bool,
+    len: u64,
+    max_bytes: u64,
+    name: &str,
+) -> Result<(), String> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "«{name}»: no es un archivo regular: es un enlace, una unión o un archivo de la nube \
+             sin descargar (OneDrive); usa el archivo real y descargado"
+        ));
+    }
+    if !is_file {
+        return Err(format!("«{name}»: no es un archivo regular"));
+    }
+    if len > max_bytes {
+        return Err(format!("«{name}»: pasa de {max_bytes} bytes"));
+    }
+    Ok(())
+}
+
+/// Windows: abre el enlace mismo (sin seguirlo) y valida con los metadatos del descriptor abierto
+/// (`check_opened`): ni punto de reanálisis ni nada que no sea un archivo regular, y de tamaño <=
+/// `max_bytes`.
 // shortcut: sin comprobar el SID dueño en Windows; lo trae W-04c (ACL)
 #[cfg(windows)]
 fn open_checked(path: &Path, _owner: Owner, max_bytes: u64) -> Result<File, String> {
@@ -125,8 +181,8 @@ fn open_checked(path: &Path, _owner: Owner, max_bytes: u64) -> Result<File, Stri
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_SHARE_READ: u32 = 0x1;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+    check_path(path)?;
     let name = path
         .file_name()
         .map_or_else(|| "?".into(), |n| n.to_string_lossy());
@@ -140,16 +196,18 @@ fn open_checked(path: &Path, _owner: Owner, max_bytes: u64) -> Result<File, Stri
     let meta = file
         .metadata()
         .map_err(|e| fail(format!("no se pudo leer sus metadatos: {e}")))?;
-    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
-        return Err(fail("no es un archivo regular".into()));
-    }
-    if meta.len() > max_bytes {
-        return Err(fail(format!("pasa de {max_bytes} bytes")));
-    }
+    check_opened(
+        meta.file_attributes(),
+        meta.is_file(),
+        meta.len(),
+        max_bytes,
+        &name,
+    )?;
     Ok(file)
 }
 
-/// Lee los bytes de un archivo validado (`open_checked`). Sale de `read_model` (F3-U04a).
+/// Lee los bytes de un archivo validado (`open_checked`). Sale de `read_model` (F3-U04a). En Windows
+/// todavía no se comprueba el dueño (SID/ACL, W-04c): solo enlaces, tipo y tamaño.
 pub(crate) fn read_owned(path: &Path, owner: Owner, max_bytes: u64) -> Result<Vec<u8>, String> {
     let file = open_checked(path, owner, max_bytes)?;
     let name = path
@@ -524,7 +582,97 @@ mod windows_tests {
         let sub = d.0.join("carpeta.wav");
         fs::create_dir(&sub).unwrap();
         let msg = read_owned(&sub, current_owner(), 1000).unwrap_err();
+        // Hoy falla en `open` (sin FILE_FLAG_BACKUP_SEMANTICS); si cambiara, el texto lo delata.
+        assert!(
+            msg.contains("carpeta.wav") && msg.contains("no se pudo abrir"),
+            "{msg}"
+        );
         assert_error_without_path(&msg, &d);
+    }
+
+    #[test]
+    fn check_opened_acepta_un_archivo_regular_dentro_del_tope() {
+        assert!(check_opened(0x20, true, 3, 3, "a.wav").is_ok());
+        assert!(check_opened(0, true, 0, 0, "a.wav").is_ok());
+    }
+
+    #[test]
+    fn check_opened_rechaza_un_punto_de_reanalisis_aunque_parezca_regular() {
+        // 0x400 con `is_file` verdadero: un archivo de la nube o un enlace que se ve regular.
+        for attrs in [0x400, 0x420] {
+            let msg = check_opened(attrs, true, 3, 1000, "a.wav").unwrap_err();
+            assert!(
+                msg.contains("a.wav") && msg.contains("no es un archivo regular"),
+                "{msg}"
+            );
+            assert!(msg.contains("enlace") && msg.contains("OneDrive"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn check_opened_rechaza_lo_que_no_es_un_archivo_regular() {
+        let msg = check_opened(0x10, false, 0, 1000, "carpeta.wav").unwrap_err();
+        assert_eq!(msg, "«carpeta.wav»: no es un archivo regular");
+    }
+
+    #[test]
+    fn check_opened_rechaza_lo_que_pasa_del_tope() {
+        let msg = check_opened(0x20, true, 4, 3, "a.wav").unwrap_err();
+        assert_eq!(msg, "«a.wav»: pasa de 3 bytes");
+    }
+
+    #[test]
+    fn check_path_rechaza_un_flujo_alternativo_sin_la_ruta() {
+        for p in [
+            r"C:\datos\a.wav:flujo",
+            r"C:\datos\a.wav::$DATA",
+            r"a.wav:x",
+            r"C:\d:s\a.wav",
+        ] {
+            let msg = check_path(Path::new(p)).unwrap_err();
+            assert!(msg.contains("flujo alternativo"), "{p}: {msg}");
+            assert!(
+                !msg.contains(r"C:\datos"),
+                "la ruta no va en el mensaje: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_path_rechaza_unc_y_dispositivos_pero_no_discos_locales() {
+        for p in [
+            r"\\servidor\recurso\a.wav",
+            r"\\?\UNC\servidor\recurso\a.wav",
+            r"\\.\COM1",
+            r"\\?\Volume{1234}\a.wav",
+        ] {
+            let msg = check_path(Path::new(p)).unwrap_err();
+            assert!(msg.contains("disco local"), "{p}: {msg}");
+            assert!(
+                !msg.contains("servidor"),
+                "la ruta no va en el mensaje: {msg}"
+            );
+        }
+        for p in [
+            r"C:\datos\a.wav",
+            r"\\?\C:\datos\a.wav",
+            r"datos\a.wav",
+            "a.wav",
+        ] {
+            assert!(check_path(Path::new(p)).is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn read_owned_rechaza_una_ruta_unc_antes_de_abrir() {
+        // Sin tocar la red: `check_path` corta antes de `open`.
+        let msg = read_owned(
+            Path::new(r"\\servidor-que-no-existe\r\a.wav"),
+            current_owner(),
+            10,
+        )
+        .unwrap_err();
+        assert!(msg.contains("disco local"), "{msg}");
     }
 
     #[test]
