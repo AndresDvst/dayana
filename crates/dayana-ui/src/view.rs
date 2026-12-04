@@ -2,68 +2,15 @@
 //! muestra y qué se puede responder. Las pruebas están en `tests/window_view.rs`.
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, WireState};
-use dayana_common::is_unsafe_char;
 
 use crate::{ClientError, RUN_DELAY, one_line, run_enabled};
+
+// Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
+pub use dayana_common::ui_text::{CardKind, SCROLL_HINT, StateView, state_view, strip_unsafe};
 
 /// El texto que se puede enviar, sin los espacios de los bordes; `None` si queda vacío.
 pub fn sendable(text: &str) -> Option<&str> {
     Some(text.trim()).filter(|t| !t.is_empty())
-}
-
-/// Etiqueta y clase CSS de un valor de la propiedad `State`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateView {
-    pub label: String,
-    pub class: String,
-    /// El valor no está en la tabla: la ventana lo deja en el registro.
-    pub unknown: bool,
-}
-
-/// La misma tabla que la isla (`LABELS` de `model.js`). Un valor desconocido no se muestra: la
-/// clase nunca lleva texto de fuera.
-pub fn state_view(state: &str) -> StateView {
-    let (label, class) = match WireState::parse(state) {
-        Some(WireState::Idle) => ("Dayana", "dayana-idle"),
-        Some(WireState::Listening) => ("Escuchando", "dayana-listening"),
-        Some(WireState::Thinking) => ("Pensando", "dayana-thinking"),
-        Some(WireState::Approval) => ("Esperando aprobación", "dayana-approval"),
-        Some(WireState::Speaking) => ("Hablando", "dayana-speaking"),
-        Some(WireState::Muted) => ("Silenciada", "dayana-muted"),
-        Some(WireState::PausedLocked) => ("En pausa", "dayana-paused-locked"),
-        Some(WireState::Deaf) => ("Micrófono sin audio", "dayana-deaf"),
-        Some(WireState::VoiceOff) => ("Voz no disponible", "dayana-voice-off"),
-        None => ("Estado desconocido", "dayana-unknown"),
-    };
-    StateView {
-        label: label.to_owned(),
-        class: class.to_owned(),
-        unknown: class == "dayana-unknown",
-    }
-}
-
-/// Como [`strip_controls`], y además quita lo invisible de [`is_unsafe_char`] (ancho cero,
-/// selectores de variación, etiquetas…): nada puede esconderse en lo que se aprueba. Un espacio
-/// raro pasa a espacio normal, para no pegar palabras.
-pub fn strip_unsafe(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\n' | '\t' => Some(c),
-            c if !is_unsafe_char(c) => Some(c),
-            c if c.is_whitespace() => Some(' '),
-            _ => None,
-        })
-        .collect()
-}
-
-/// De qué tipo es la aprobación de una tarjeta.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardKind {
-    Normal,
-    /// Solo la contesta su ventana de administrador.
-    Sudo,
-    /// Un `kind` que esta versión no conoce: no se puede contestar (falla cerrado).
-    Unknown,
 }
 
 /// La tarjeta de una aprobación pendiente en la ventana (RF-05.4).
@@ -177,9 +124,6 @@ pub const SEEN_EPSILON: f64 = 1.0;
 pub fn seen_all(value: f64, page: f64, upper: f64) -> bool {
     page > 0.0 && value + page >= upper - SEEN_EPSILON
 }
-
-/// El aviso bajo el detalle mientras Aprobar espera a que se vea entero.
-pub const SCROLL_HINT: &str = "Hay más abajo: baja hasta el final para poder aprobar";
 
 /// Líneas enteras que enseña el detalle antes de desplazarse.
 pub const DETAIL_LINES: i32 = 10;

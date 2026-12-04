@@ -1,95 +1,13 @@
 //! La página Avisos de la ventana (MB-17b, ADR-47 §5, D-64): la misma regla que `alertsView` de
 //! la isla (`model.js`). Los casos compartidos están en `extension/…/tests/alerts_cases.tsv`.
 
-use dayana_common::{cut_chars, is_unsafe_char};
+use dayana_common::cut_chars;
 
 use crate::{one_line, strip_unsafe};
 use zbus::fdo;
 
-/// Caracteres de un aviso, el mismo tope que el demonio y `ALERT_MAX` de `model.js`.
-pub const ALERT_MAX: usize = 300;
-/// El mayor id que la isla lee sin perder precisión (`Number.isSafeInteger`).
-const MAX_SAFE_ID: u64 = (1 << 53) - 1;
-
-/// El nivel de un aviso; uno desconocido es `Info`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlertLevel {
-    Info,
-    Warn,
-}
-
-/// Una fila de la página: su id (el de Entendido), su nivel y el texto ya saneado.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlertItem {
-    pub id: u64,
-    pub level: AlertLevel,
-    pub label: String,
-}
-
-/// Lo que se muestra de la propiedad `Alerts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AlertsView {
-    /// Aún sin leer: sin demonio, cambiando de demonio o la lectura falló. No es «sin avisos».
-    Unavailable,
-    /// Alguna fila no era válida: no se muestra ninguna.
-    Malformed,
-    /// Las filas leídas, del más viejo al más nuevo; vacía es «sin avisos».
-    List(Vec<AlertItem>),
-}
-
-impl AlertsView {
-    /// Las filas que se ven (ninguna si no está [`AlertsView::List`]).
-    pub fn items(&self) -> &[AlertItem] {
-        match self {
-            AlertsView::List(items) => items,
-            AlertsView::Unavailable | AlertsView::Malformed => &[],
-        }
-    }
-
-    /// El número del contador; `None` si no hay filas.
-    pub fn badge(&self) -> Option<usize> {
-        let n = self.items().len();
-        (n > 0).then_some(n)
-    }
-
-    /// Alguno es `warn`: el contador va en ámbar.
-    pub fn warn(&self) -> bool {
-        self.items().iter().any(|i| i.level == AlertLevel::Warn)
-    }
-}
-
-/// `None` = aún sin leer ([`AlertsView::Unavailable`]). Todo o nada: un id 0, mayor que 2^53-1 o
-/// repetido da [`AlertsView::Malformed`]. Cada carácter de [`is_unsafe_char`] pasa a espacio y el
-/// texto queda en [`ALERT_MAX`] con «…».
-pub fn alerts_view(alerts: Option<&[(u64, String, String)]>) -> AlertsView {
-    let Some(rows) = alerts else {
-        return AlertsView::Unavailable;
-    };
-    let mut seen = std::collections::HashSet::new();
-    if !rows
-        .iter()
-        .all(|(id, _, _)| (1..=MAX_SAFE_ID).contains(id) && seen.insert(*id))
-    {
-        return AlertsView::Malformed;
-    }
-    AlertsView::List(
-        rows.iter()
-            .map(|(id, level, text)| AlertItem {
-                id: *id,
-                level: if level == "warn" {
-                    AlertLevel::Warn
-                } else {
-                    AlertLevel::Info
-                },
-                label: cut_chars(
-                    text.chars()
-                        .map(|c| if is_unsafe_char(c) { ' ' } else { c }),
-                    ALERT_MAX,
-                ),
-            })
-            .collect(),
-    )
-}
+// Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
+pub use dayana_common::ui_text::{ALERT_MAX, AlertItem, AlertLevel, AlertsView, alerts_view};
 
 /// El texto de la página sin filas.
 pub fn alerts_empty_text(view: &AlertsView) -> &'static str {

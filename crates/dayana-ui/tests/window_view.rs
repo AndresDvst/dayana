@@ -2931,7 +2931,7 @@ mod mb17a_g2 {
 // ======================================================================================
 // MB-17b (RF-06.1, D-64): la vista de Avisos de la ventana, igual que `alertsView` de la isla.
 //
-// CONTRATO (dayana-ui/src/view/alerts.rs, `mod alerts; pub use alerts::*;` en view.rs):
+// CONTRATO (dayana-ui/src/view/alerts.rs; hoy en `dayana_common::ui_text`, `mod alerts; pub use alerts::*;` en view.rs):
 //   pub const ALERT_MAX: usize = 300;                  // como ALERT_MAX de model.js
 //   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 //   pub enum AlertLevel { Info, Warn }                 // un nivel desconocido es Info
@@ -4112,7 +4112,7 @@ fn the_island_moods_are_exactly_the_wire_moods() {
 
 // ---------- MB-17c (RF-06.1, RF-05.4, ADR-47 §1, §4 y §6): Conversación del boceto ----------
 //
-// CONTRATO (funciones puras de `dayana-ui/src/view/conversation.rs`, re-exportadas por `dayana_ui`):
+// CONTRATO (funciones puras de `dayana-ui/src/view/conversation.rs` (parte hoy en `dayana_common::ui_text`), re-exportadas por `dayana_ui`):
 //   meeting_text(m: Option<&NextMeeting>, hhmm: &str) -> Option<String>
 //       `hhmm` ya viene formateado en hora local (la prueba no depende de la zona). `None` como
 //       entrada = la propiedad no existe (UnknownProperty, sin MB-17d) -> `None` = tarjeta oculta.

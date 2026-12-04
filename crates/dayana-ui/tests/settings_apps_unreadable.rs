@@ -80,6 +80,7 @@ fn save(
         voice: &voice,
         alerts: plan.alerts.as_ref(),
         apps_off: plan.apps_off,
+        ui: None,
     }
     .save(path)
     .map(|_| ())

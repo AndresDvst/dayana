@@ -1,5 +1,5 @@
-//! `config.toml`: `[[providers]]` (F1), `[voice]` (F3), `[alerts]` (F5-U04) y `[apps]` (MB-01)
-//! (arquitectura §6.5).
+//! `config.toml`: `[[providers]]` (F1), `[voice]` (F3), `[alerts]` (F5-U04), `[apps]` (MB-01) y
+//! `[ui]` (W-P8) (arquitectura §6.5).
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
+use crate::island::IslandPosition;
 
 /// Tope de lectura de `config.toml` y `secrets.toml`: uno real ocupa unos cientos de bytes.
 pub(crate) const MAX_FILE_LEN: u64 = 64 * 1024;
@@ -560,6 +561,29 @@ fn apps_off<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AppsOff, D::Error>
         .fold(AppsOff::default(), AppsOff::with))
 }
 
+/// Sección `[ui]` de `config.toml`; opcional (RF-06.12).
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct UiSection {
+    #[serde(deserialize_with = "island_position")]
+    island_position: IslandPosition,
+}
+
+/// A diferencia del resto de enums de la configuración, un texto desconocido no es error: ADR-76
+/// prefiere la isla arriba a un demonio que no arranca. Otro tipo (`= 3`) sí es error de toml.
+fn island_position<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IslandPosition, D::Error> {
+    match IslandPosition::parse(&String::deserialize(d)?) {
+        Some(position) => Ok(position),
+        None => {
+            // Sin el valor: podría ser algo pegado por error.
+            tracing::warn!(
+                "[ui] island_position no es top, right, bottom ni left: la isla va arriba"
+            );
+            Ok(IslandPosition::Top)
+        }
+    }
+}
+
 /// Solo se construye con [`Config::parse`], así que siempre está validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -567,6 +591,7 @@ pub struct Config {
     voice: VoiceConfig,
     alerts: AlertsConfig,
     apps_off: AppsOff,
+    island_position: IslandPosition,
 }
 
 /// Forma del archivo antes de validar; privada para que nadie se salte la validación.
@@ -580,6 +605,8 @@ struct RawConfig {
     alerts: AlertsConfig,
     #[serde(default)]
     apps: AppsSection,
+    #[serde(default)]
+    ui: UiSection,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -595,7 +622,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab; en [ui]: island_position)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -626,6 +653,7 @@ impl Config {
             voice: raw.voice,
             alerts: raw.alerts,
             apps_off: raw.apps.off,
+            island_position: raw.ui.island_position,
         };
         if !(1..=3).contains(&config.providers.len()) {
             return Err(ConfigError::ProviderCount(config.providers.len()));
@@ -670,6 +698,11 @@ impl Config {
     /// Las apps apagadas en `[apps] off`; ninguna si no está.
     pub fn apps_off(&self) -> AppsOff {
         self.apps_off
+    }
+
+    /// `[ui] island_position`; `Top` si no está o no se reconoce.
+    pub fn island_position(&self) -> IslandPosition {
+        self.island_position
     }
 
     /// De 1 a 3 entradas, en orden de prioridad.
@@ -816,6 +849,7 @@ pub fn save_config(
         voice,
         alerts: None,
         apps_off: None,
+        ui: None,
     }
     .save(path)
 }
@@ -829,6 +863,8 @@ pub struct ConfigDraft<'a> {
     pub voice: &'a VoiceConfig,
     pub alerts: Option<&'a AlertsConfig>,
     pub apps_off: Option<AppsOff>,
+    /// `[ui] island_position`: `None` conserva el del archivo; `Some(Top)` lo deja sin `[ui]`.
+    pub ui: Option<IslandPosition>,
 }
 
 impl ConfigDraft<'_> {
@@ -836,8 +872,8 @@ impl ConfigDraft<'_> {
     /// Antes, los bytes que había van a `config.toml.bak` (600), salvo que sean iguales a los
     /// nuevos o no sean un `config.toml` válido: así un guardado sin cambios o un archivo roto no
     /// pisan una copia buena. Uno que no es válido (o que pasa de 64 KiB) va antes a
-    /// `config.toml.ilegible` (600) y `Written::unreadable` lo dice; de él se rescatan `[alerts]` y
-    /// `[apps]` (R-65: si `[apps]` no se lee, todas apagadas).
+    /// `config.toml.ilegible` (600) y `Written::unreadable` lo dice; de él se rescatan `[alerts]`,
+    /// `[ui]` y `[apps]` (R-65: si `[apps]` no se lee, todas apagadas).
     pub fn save(&self, path: &Path) -> Result<Written, SaveConfigError> {
         let providers = self.providers;
         let voice = self.voice;
@@ -897,7 +933,30 @@ impl ConfigDraft<'_> {
                 .off
             }
         };
-        let text = render_full(providers, voice, &alerts, apps_off)?;
+        // Con `None`, un valor desconocido ya se leyó como `top` y se guarda normalizado, sin `[ui]`
+        // (ADR-76). Si `[ui]` gana más claves, esto hay que rehacerlo: hoy solo guarda la posición.
+        let island = match (self.ui, &previous_ok) {
+            (Some(island), _) => island,
+            (None, Some(config)) => config.island_position(),
+            (None, None) => {
+                kept_section(
+                    exists,
+                    previous_text,
+                    "ui",
+                    UiSection::default(),
+                    "se guarda con la isla arriba",
+                )
+                .island_position
+            }
+        };
+        let mut text = render_full(providers, voice, &alerts, apps_off)?;
+        // Como `[apps]`, solo si no es lo de por defecto; fuera de `render_full` para no cambiar su firma.
+        if island != IslandPosition::default() {
+            text.push_str(&format!(
+                "\n[ui]\nisland_position = \"{}\"\n",
+                island.as_str()
+            ));
+        }
         let back = Config::parse(&text)?;
         // Red de seguridad: hoy `render` y `parse` son inversas (lo prueba `settings_write.rs`) y no
         // se llega aquí; si un campo nuevo se olvidara en `render`, esto evita guardar otra cosa.
@@ -905,6 +964,7 @@ impl ConfigDraft<'_> {
             || back.voice() != voice
             || back.alerts() != &alerts
             || back.apps_off() != apps_off
+            || back.island_position() != island
         {
             return Err(SaveConfigError::Mismatch);
         }

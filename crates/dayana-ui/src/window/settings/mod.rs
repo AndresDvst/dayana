@@ -14,6 +14,7 @@ use adw::prelude::*;
 use dayana_common::config::{
     AlertsConfig, AppsOff, Config, ConfigError, ProviderConfig, ProviderKind, VoiceConfig,
 };
+use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_ui::{ReloadWait, SettingsSnapshot, can_add, can_add_repo, one_line, strip_unsafe};
 use tokio::sync::mpsc;
@@ -60,6 +61,8 @@ struct ReadConfig {
     providers: Vec<ProviderConfig>,
     voice: VoiceConfig,
     sections: Option<(AlertsConfig, AppsOff)>,
+    /// `Top` si el archivo no se pudo leer, como los demás campos.
+    island_position: IslandPosition,
     note: String,
 }
 
@@ -81,6 +84,8 @@ pub struct Settings {
     /// Apps muestra todas apagadas y Guardar escribe lo que se ve (R-65, `apps_merge`).
     sections_read: Cell<bool>,
     stt: adw::ComboRow,
+    /// «Posición de la isla», en Avisos (W-P8).
+    island: adw::ComboRow,
     stt_note: gtk::Label,
     piper: voice::Piper,
     message: gtk::Label,
@@ -112,6 +117,7 @@ impl Settings {
             .build();
         let (voice_group, stt, stt_note, piper) = voice::widgets();
         let (repos_group, add_repo) = alerts::widgets();
+        let (island_group, island) = alerts::island_widgets();
         // Junto a los botones (AR-10d): ocupa lo que sobra a su izquierda.
         let message = text("", &["caption"]);
         message.set_wrap(true);
@@ -134,6 +140,7 @@ impl Settings {
                 "Avisos",
                 &[
                     switches.group.upcast_ref(),
+                    island_group.upcast_ref(),
                     repos_group.upcast_ref(),
                     add_repo.upcast_ref(),
                 ],
@@ -177,6 +184,7 @@ impl Settings {
             account,
             sections_read: Cell::new(true),
             stt,
+            island,
             stt_note,
             piper,
             message,
@@ -262,6 +270,7 @@ impl Settings {
             providers,
             voice,
             sections,
+            island_position,
             note,
         } = self.read_config();
         self.set_sections(sections);
@@ -272,6 +281,7 @@ impl Settings {
             self.push_row(&blank());
         }
         self.set_stt(voice.stt);
+        self.set_island_position(island_position);
         let voice_note = self.set_voice(&voice);
         let original_threshold = voice.wake_threshold();
         *self.voice.borrow_mut() = voice;
@@ -298,6 +308,7 @@ impl Settings {
             providers: Vec::new(),
             voice: VoiceConfig::default(),
             sections,
+            island_position: IslandPosition::default(),
             note,
         };
         let Some(paths) = &self.paths else {
@@ -309,6 +320,7 @@ impl Settings {
                 providers: config.providers().to_vec(),
                 voice: config.voice().clone(),
                 sections: Some((config.alerts().clone(), config.apps_off())),
+                island_position: config.island_position(),
                 note: String::new(),
             },
             Err(ConfigError::Io { source, .. })
@@ -322,8 +334,8 @@ impl Settings {
                 None,
                 format!(
                     "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página \
-                     y las apps quedarán apagadas salvo las que enciendas en Apps; el archivo de ahora \
-                     se copia antes a config.toml.ilegible.",
+                     y las apps quedarán apagadas salvo las que enciendas en Apps (la posición de la isla se \
+                     conserva si no la cambias); el archivo de ahora se copia antes a config.toml.ilegible.",
                     one_line(&strip_unsafe(&e.to_string()))
                 ),
             ),
@@ -344,6 +356,7 @@ impl Settings {
             noise_scale,
             noise_w,
             wake_threshold: self.threshold_shown(),
+            island_position: self.island_position_choice(),
         }
     }
 

@@ -3,6 +3,7 @@
 import GLib from 'gi://GLib';
 import System from 'system';
 import {viewFor, poseFor, poseColor, transcriptText, UNTYPED_RECIPIENT_NOTICE} from '../model.js';
+import {islandOrigin, islandPositionFor, ISLAND_POSITIONS} from '../model.js';
 
 const dir = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const decoder = new TextDecoder();
@@ -51,6 +52,23 @@ check(wrong.length, 0, `la isla y unsafe_char_cases.tsv divergen: ${wrong.join('
 const untyped = cases('untyped_notice.tsv');
 check(untyped.length, 1, 'untyped_notice.tsv: una línea');
 check(UNTYPED_RECIPIENT_NOTICE, untyped[0][0], 'UNTYPED_RECIPIENT_NOTICE de la isla');
+
+// W-P8 (RF-06.12): la posición de la isla, la misma tabla que lee crates/dayana-common/tests/island_origin.rs.
+// islandOrigin(workArea{x,y,width,height}, size{width,height}, position) -> {x, y}.
+check(JSON.stringify(ISLAND_POSITIONS), JSON.stringify(cases('island_position_names.tsv').map(r => r[0])),
+    'ISLAND_POSITIONS y island_position_names.tsv');
+for (const raw of [undefined, null, '', 'bogus', 'TOP', 3])
+    check(islandPositionFor(raw), 'top', `islandPositionFor(${JSON.stringify(raw)})`);
+for (const name of ISLAND_POSITIONS)
+    check(islandPositionFor(name), name, `islandPositionFor('${name}')`);
+const originCases = cases('island_origin_cases.tsv');
+check(originCases.length, 29, 'island_origin_cases.tsv: 29 casos');
+for (const [position, wa, sz, want] of originCases) {
+    const [x, y, width, height] = wa.split(' ').map(Number);
+    const [w, h] = sz.split(' ').map(Number);
+    const got = islandOrigin({x, y, width, height}, {width: w, height: h}, islandPositionFor(position));
+    check(`${got.x} ${got.y}`, want, `islandOrigin ${position || '(vacío)'} ${wa} / ${sz}`);
+}
 
 if (failures > 0) {
     console.error(`${failures} fallos`);

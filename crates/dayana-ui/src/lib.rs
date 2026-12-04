@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use dayana_common::dbus_api::{
     ApprovalWire, DayanaProxy, KIND_NORMAL, KIND_SUDO, ROLE_ASSISTANT, ROLE_USER,
 };
-use dayana_common::is_control_or_bidi;
 
 /// Señal `Message` recibida del demonio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,14 +159,6 @@ pub fn reply_to<'a>(
     pick_reply(&messages[start..], owner, session).filter(|reply| !reply.trim().is_empty())
 }
 
-/// Quita los caracteres de [`is_control_or_bidi`] salvo `\n` y `\t`: el texto de fuera no puede
-/// mandar secuencias ANSI u OSC a la terminal ni cambiar con marcas bidi el orden visible.
-pub fn strip_controls(text: &str) -> String {
-    text.chars()
-        .filter(|c| !is_control_or_bidi(*c) || matches!(c, '\n' | '\t'))
-        .collect()
-}
-
 /// Lo que hace `--send` con un valor de la propiedad `Approval` (F4-U09, RF-05.4, P-26): solo
 /// avisa, nunca responde. Aprueban la isla, la ventana o la voz; un pty puede falsificar una TTY
 /// (R-22). Los textos son fijos: nada que venga del demonio llega a la terminal.
@@ -295,14 +286,6 @@ pub fn expiry_text(expires_at: i64, now: i64) -> String {
     format!("Caduca en {}:{:02}", left / 60, left % 60)
 }
 
-/// Como [`strip_controls`], y además `\n` y `\t` pasan a espacio.
-pub fn one_line(s: &str) -> String {
-    strip_controls(s)
-        .chars()
-        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
-        .collect()
-}
-
 /// Título de la sección de paquetes según el verbo (`install`, `remove`/`purge`) del comando.
 /// Mira el primer verbo tras el programa, como hace el demonio al sacar los paquetes; un
 /// programa que se llame como el verbo no cuenta.
@@ -330,6 +313,9 @@ pub fn packages_note(n: usize) -> String {
 pub fn is_own_sudo(id: u64, kind: &str, own: std::num::NonZeroU64) -> bool {
     id == own.get() && kind == KIND_SUDO
 }
+
+// Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
+pub use dayana_common::ui_text::{one_line, strip_controls};
 
 mod view;
 pub use view::*;

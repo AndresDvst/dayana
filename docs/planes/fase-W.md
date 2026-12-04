@@ -436,6 +436,9 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - **`cmd /c`:** `quote_arg` no cubre `%`, `^`, `&` ni `|`. Hacen falta pruebas de que `a&b` y `%X%` no se expanden, o se rechazan;
   - `kill()` con `TerminateJobObject`;
   - **`winget`:** el alias de `WindowsApps` (un *reparse point*) puede fallar con el error 1920 con el token restringido. Si falta algún SID (INTERACTIVE S-1-5-4 o LOCAL S-1-2-0), se ajusta la lista; **nunca se quita la restricción**.
+- **De la prueba real de W-07s (PC, 2026-12-04; detalle en el #30):**
+  - **Primer paso de W-07b:** `winget list` falla **solo con la barrera**, con 0x80090305 (`SEC_E_SECPKG_NOT_FOUND`) al actualizar las fuentes; sin la barrera da 0. Se hace una variante de la sonda que acepte SID extra **solo para la prueba**, y la orquestadora la lanza en el PC (`/IT`) con INTERACTIVE (S-1-5-4), LOCAL (S-1-2-0) y lo que haga falta, hasta dar con el conjunto mínimo. **Nunca se quita la restricción** ni se añaden SID con privilegios (Administradores, SYSTEM). Si no hay conjunto que funcione, `winget` queda como «no se puede ejecutar con la barrera» y se avisa al usuario.
+  - **`git` y los repositorios de `Administradores`** (creados desde una consola elevada): con el token restringido git da *dubious ownership*. Se documenta y el mensaje de error lo explica; no se añade el grupo de Administradores.
 
 ### W-08a · `--shell-op` (papelera y `open`) y `sudo` con UAC
 - **Requisitos:** RF-05.5, RF-05 (borrar y abrir) y RF-08.3 · ADR-66 y ADR-70 · R-133 · D-93. **Riesgo:** RF-05.
@@ -509,6 +512,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** el script es idempotente (ejecutarlo dos veces no cambia las ACL ni duplica entradas); un sha256 que no coincide aborta la fase 2 sin dejar binarios a medias.
 - **G1:** G1-L + G1-W. **G2:** ShR (PowerShell), **SEC**, SFH, PTA; RR por `--detect`.
 - **Depende de:** W-04 (y W-06b, para copiar `dayana-win-ui.exe`). **Tiene que estar en `main` antes de G3-E1.** **G3:** S15 en G3-E1.
+- **De la prueba real de W-07s (2026-12-04):** `icacls /deny "*<MARKER_SID>:…"` **no se aplica** (el SID no corresponde a ninguna cuenta: «no se efectuó ninguna asignación…»). Las ACE del marcador se ponen con `Set-Acl` y `System.Security.Principal.SecurityIdentifier` (o con SDDL), y se leen de vuelta con `(Get-Acl).Sddl` para comprobarlas.
 
 ### G3-E1 · G3 de la entrega 1, en el PC
 Se instala con `install.ps1` de W-08c (D-86).
