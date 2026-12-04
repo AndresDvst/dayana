@@ -135,6 +135,27 @@ mod windows {
         assert!(lines[6].1.starts_with("S-1-5-"), "{text}");
         assert_ne!(lines[5].1, lines[6].1, "{text}");
     }
+
+    /// W-08c: los SID salen del token, no del entorno (el instalador no puede fiarse de `USERNAME`).
+    #[test]
+    fn the_sids_do_not_depend_on_the_user_environment() {
+        let sids = |envs: &[(&str, &str)]| {
+            let out = run(&["--detect"], envs);
+            assert!(out.status.success(), "{:?} {}", out.status, stderr(&out));
+            let text = stdout(&out);
+            let lines = pairs(&text);
+            assert!(lines.len() >= 7, "{text}");
+            (lines[5].1.clone(), lines[6].1.clone())
+        };
+        let clean = sids(&[]);
+        let changed = sids(&[
+            ("USERNAME", "otra-persona"),
+            ("USERDOMAIN", "OTRO-DOMINIO"),
+            ("USERPROFILE", "C:\\Users\\otra-persona"),
+            ("USERDOMAIN_ROAMINGPROFILE", "OTRO-DOMINIO"),
+        ]);
+        assert_eq!(clean, changed);
+    }
 }
 
 /// `--detect` no admite nada más: lo rechaza `parse_daemon_args` como un error de uso.

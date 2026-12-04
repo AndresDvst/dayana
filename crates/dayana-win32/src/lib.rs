@@ -3127,4 +3127,17 @@ mod tests {
             "un punto de reanálisis no vale"
         );
     }
+
+    // #78: la misma plantilla en el instalador y en el demonio; si divergen, esta prueba falla.
+    #[test]
+    fn install_ps1_has_the_same_private_dir_sddl_template_as_the_daemon() {
+        let template = private_dir_sddl("{1}").replace(MARKER_SID, "{0}");
+        let line = format!("$PrivateDirSddl = '{template}'");
+        let script = include_str!("../../../install.ps1");
+        assert_eq!(
+            script.lines().filter(|l| l.trim() == line).count(),
+            1,
+            "install.ps1 debe tener exactamente una vez: {line}"
+        );
+    }
 }
