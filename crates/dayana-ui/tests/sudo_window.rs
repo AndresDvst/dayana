@@ -1,4 +1,5 @@
 //! F2-U12: partes puras de la ventana de `sudo` (RF-05.5). Sin GTK ni D-Bus.
+#![cfg(target_os = "linux")]
 
 use std::num::NonZeroU64;
 use std::time::Duration;

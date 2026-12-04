@@ -1,4 +1,5 @@
 //! F1-U10: partes puras del cliente de terminal (RF-08.4, RNF-04). Sin D-Bus real.
+#![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 

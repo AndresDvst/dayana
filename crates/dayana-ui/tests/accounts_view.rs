@@ -13,6 +13,7 @@
 //! - `AccountActions { connect, reconnect, disconnect: bool }` y `account_actions(state: &str)`.
 //! - `google_apps_to_request(off: AppsOff) -> Vec<&'static str>`: las apps de la sección Google
 //!   encendidas, por su `key` del demonio. `can_connect(&[&str]) -> bool`: vacío = no se puede.
+#![cfg(target_os = "linux")]
 
 use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::DayanaProxy;

@@ -8,15 +8,15 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #25 W-01a | Mover lo de Linux a platform/linux (dayana) | alta | — | 🔄 E1 |
-| #26 W-01b | Mover lo de Linux a platform/linux (voz, ui, stt) | alta | — | ⬜ E1 |
-| #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | ⬜ E1 |
-| #28 W-02b | Source sin AsFd | media | — | ⬜ E3 |
-| #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | ⬜ E2 |
-| #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | — | ⬜ E2 (la prueba del PC, la orquestadora por SSH) |
-| #31 W-04 | Demonio en Windows en modo texto | alta | — | ⬜ E1 |
+| #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | 🔄 E1 |
+| #28 W-02b | Source sin AsFd | media | — | 🔄 E3 |
+| #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | 🔄 E2 (entrega ya: trae main y LISTA) |
+| #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | — | 🔄 E2 (la prueba del PC, la orquestadora por SSH) |
+| #63 W-04a | dayana-common compila en Windows: Db, write_atomic, Secrets con DPAPI | alta | — | ⬜ E1 |
+| #64 W-04b | dayana compila en Windows: lo de Linux tras cfg con stubs que fallan cerrado | alta | — | ⬜ E1 |
+| #31 W-04c | Demonio de Windows en modo texto (`dayana --text`; lo crítico se deniega) | alta | — | ⬜ E1 |
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
-| #33 W-06a | Textos de la interfaz en dayana-common | media | — | ⬜ E3 |
+| #33 W-06a | Textos de la interfaz en dayana-common | media | — | 🔄 E3 |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | ⬜ E1 |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC) |
 | #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | ⬜ E2 |
@@ -39,7 +39,7 @@
 | #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | ⬜ E4 |
 | #6 PN-6 | La carita de Dayana como icono de la app | baja | — | ⬜ E3 |
 | #7 PN-7 | Icono del tipo de archivo en la burbuja del adjunto | baja | — | ⬜ E3 |
-| #23 PN-8 | Elegir en Ajustes la posición de la isla (arriba, derecha, abajo o izquierda) | media | — | ⬜ E4 |
+| #23 PN-8 | Elegir en Ajustes la posición de la isla (arriba, derecha, abajo o izquierda) | media | — | 🔄 E4 (trae main y entrega) |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
@@ -47,7 +47,7 @@
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
-| #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | — | ⏸ fusionado (4cac41b); falta el contacto |
+| #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | Correo corporativo para el código de conducta | ⏸ fusionado (4cac41b); falta el contacto |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 | | | |
 | #54 F6-G0 | Aprobar el plan del instalador de Linux y la duda D-F6-1 | media | Aprobar el plan | ⏸ |
 | #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⏸ espera el G0 (#54) |
