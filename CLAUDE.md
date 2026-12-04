@@ -253,8 +253,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 
 **Bucle de arreglos:**
 - Un hallazgo **CRÍTICO o ALTO bloquea**. Lo arregla el implementador y se repiten G1 y el revisor que lo encontró.
-- **MEDIO:** se arregla, o se justifica por escrito en el plan.
-- **BAJO:** opcional.
+- **MEDIO y BAJO no bloquean** (regla del mantenedor, 2026-12-04): no se arreglan dentro de la unidad. Se anotan en **un issue por unidad** («<unidad>: hallazgos MEDIO y BAJO de la G2»), con prioridad media o baja, y se trabajan más adelante.
 - **Máximo 3 rondas.** Si sigue bloqueado, se lo escalo al usuario.
 
 **G3 · Comprobaciones de requisitos:**
