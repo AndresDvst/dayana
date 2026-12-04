@@ -314,6 +314,10 @@ pub trait Dayana {
     #[zbus(property)]
     fn meet(&self) -> zbus::Result<(String, i64, u32)>;
 
+    /// `[ui] island_position` (RF-06.12): `top`, `right`, `bottom` o `left`; fija mientras vive el demonio.
+    #[zbus(property)]
+    fn island_position(&self) -> zbus::Result<String>;
+
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
 }
@@ -596,6 +600,24 @@ mod tests {
         assert!(
             !proxy.contains("zbus(name") && !proxy.contains("property(emits_changed_signal"),
             "los nombres salen del snake_case, sin renombrar"
+        );
+    }
+
+    /// W-P8 (RF-06.12), contrato de compilación: `IslandPosition` es una propiedad `s` del proxy.
+    #[allow(dead_code)]
+    async fn island_position_is_a_string(proxy: &DayanaProxy<'_>) -> zbus::Result<String> {
+        proxy.island_position().await
+    }
+
+    /// W-P8: el proxy lee la propiedad con el nombre que publica el demonio (`IslandPosition`), sin renombrar.
+    #[test]
+    fn the_proxy_uses_the_daemon_name_for_island_position() {
+        let src = include_str!("dbus_api.rs");
+        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
+        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
+        assert!(
+            proxy.contains("fn island_position(&self)"),
+            "falta island_position"
         );
     }
 

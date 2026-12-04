@@ -1573,7 +1573,7 @@ extension/dayana@andresdvst.github.io/
 - **Se recoloca** con `monitors-changed` y con `notify::width` (la píldora cambia de ancho según el estado).
 - **Solo el monitor principal.**
 - **Sin struts:** tapa ~200×30 px de las ventanas maximizadas, como en el mockup (R-44).
-- **Teclado:** `Main.ctrlAltTabManager.addGroup(actor, 'Dayana', 'audio-input-microphone-symbolic')` en `enable()` y `removeGroup` en `disable()`. Todos los botones llevan `can_focus` y `accessible_name`, y el estado se dice siempre con texto, no solo con color.
+- **Teclado:** `Main.ctrlAltTabManager.addGroup(actor, 'Dayana', APP_ICON)`, con `APP_ICON = 'io.github.andresdvst.Dayana'` (la carita, W-P6; el instalador la copia a `hicolor`) en `enable()` y `removeGroup` en `disable()`. Todos los botones llevan `can_focus` y `accessible_name`, y el estado se dice siempre con texto, no solo con color.
 
 **Comportamiento:**
 - **Pasar el ratón** → se despliega con `ease` (~300 ms, `EASE_OUT_BACK`). Al salir, se pliega a los 300 ms, salvo si hay una aprobación pendiente.

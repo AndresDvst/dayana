@@ -1,6 +1,6 @@
-// La píldora bajo la barra superior del monitor principal (F4.4, P-24 = B), su panel desplegable y
-// la tarjeta de aprobación. En reposo solo está el parpadeo del personaje (MB-14); los dos de la
-// tarjeta solo existen mientras hay una aprobación pendiente (F4.2).
+// La píldora en el área de trabajo del monitor principal, junto al borde de [ui] island_position
+// (F4.4, W-P8), su panel desplegable y la tarjeta de aprobación. En reposo solo está el parpadeo
+// del personaje (MB-14); los dos de la tarjeta solo existen mientras hay una aprobación pendiente (F4.2).
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
@@ -13,9 +13,11 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {ApprovalCard} from './card.js';
 import {Character} from './character.js';
 import {Daemon} from './daemon.js';
-import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, meetAction, meetErrorText, meetView, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
+import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, islandPlacement, meetAction, meetErrorText, meetView, nextIslandPosition, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
+// Nombre del tema, no una ruta: ctrlAltTab.js de GNOME 48 solo admite icon_name; lo instala el instalador.
+const APP_ICON = 'io.github.andresdvst.Dayana';
 const UNFOLD_MS = 300;
 const FOLD_DELAY_MS = 300;
 const FOLD_MS = 150;
@@ -34,6 +36,10 @@ export class Island {
         this._character = null;
         this._daemon = null;
         this._monitorsId = 0;
+        this._workareasId = 0;
+        // W-P8: [ui] island_position del demonio (IslandPosition).
+        this._position = 'top';
+        this._warnedPosition = false;
         this._signals = [];
         // Las de los «Entendido» de los avisos: se rehacen con la lista (F5-U02).
         this._alertSignals = [];
@@ -75,11 +81,14 @@ export class Island {
             // trackFullscreen: se oculta si el monitor principal tiene una ventana a pantalla completa.
             Main.layoutManager.addChrome(this._actor, {affectsInputRegion: true, trackFullscreen: true});
             this._inChrome = true;
+            this._applyPosition();
             // AR-16: el primer style_class, ya en el escenario (si no, St avisa de get_theme_node).
             this._update({state: null, owner: null});
-            Main.ctrlAltTabManager.addGroup(this._actor, 'Dayana', 'audio-input-microphone-symbolic');
+            Main.ctrlAltTabManager.addGroup(this._actor, 'Dayana', APP_ICON);
             this._inCtrlAltTab = true;
             this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._reposition());
+            // Es de MetaDisplay: Main.layoutManager no la tiene (lección ISLA48).
+            this._workareasId = global.display.connect('workareas-changed', () => this._reposition());
             this._reposition();
 
             this._daemon = new Daemon(props => this._update(props),
@@ -157,9 +166,10 @@ export class Island {
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
 
-        // AR-16: notify::width salta dentro de allocate; mover el actor ahí pide otro relayout
-        // («Can't update stage views»). Se coloca antes del siguiente redibujado, una vez.
-        this._connect(this._actor, 'notify::width', () => {
+        // AR-16: notify::width/height saltan dentro de allocate; mover el actor ahí pide otro relayout
+        // («Can't update stage views»). Se coloca antes del siguiente redibujado, una vez. El alto
+        // cuenta (W-P8): abajo o a un lado, el panel desplegado no debe salirse del área de trabajo.
+        const later = () => {
             if (this._laterId)
                 return;
             this._laterId = global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
@@ -167,7 +177,9 @@ export class Island {
                 this._reposition();
                 return GLib.SOURCE_REMOVE;
             });
-        });
+        };
+        this._connect(this._actor, 'notify::width', later);
+        this._connect(this._actor, 'notify::height', later);
         this._connect(this._actor, 'notify::hover', () => this._onHover());
         this._connect(this._actor, 'key-press-event', (_a, event) => this._onKey(event));
         this._connect(this._pill, 'clicked', () => this._openWindow());
@@ -203,6 +215,15 @@ export class Island {
 
     _update(props) {
         this._owner = props.owner ?? null;
+        const {position, unknown} = nextIslandPosition(this._position, props.islandPosition);
+        if (unknown && !this._warnedPosition)
+            console.warn('Dayana: IslandPosition desconocida; la isla va arriba');
+        this._warnedPosition = unknown;
+        if (position !== this._position) {
+            this._position = position;
+            this._applyPosition();
+            this._reposition();
+        }
         // Sin dueño o sin bus, lo que hubiera en la caché no vale: ni avisos ni aprobación (como el id 0).
         const live = !props.busError && props.owner !== null && props.owner !== undefined;
         this._heard = heardState(this._heard, live ? props.state : null);
@@ -646,6 +667,20 @@ export class Island {
         }
     }
 
+    // W-P8: el panel crece hacia dentro de la pantalla, encima de la píldora si la isla va abajo.
+    _applyPosition() {
+        const bottom = this._position === 'bottom';
+        if (bottom)
+            this._actor.set_child_below_sibling(this._panel, this._pill);
+        else
+            this._actor.set_child_above_sibling(this._panel, this._pill);
+        this._panel.set_pivot_point(0.5, bottom ? 1 : 0);
+        if (bottom)
+            this._actor.add_style_pseudo_class('bottom');
+        else
+            this._actor.remove_style_pseudo_class('bottom');
+    }
+
     _reposition() {
         // AR-16: fuera del escenario, Clutter avisa de un allocate espurio.
         if (!this._actor?.get_stage())
@@ -659,11 +694,15 @@ export class Island {
             return;
         }
         this._warnedNoMonitor = false;
-        // AR-16: el ancho natural no depende de la asignación; así se coloca también oculta
-        // (pantalla completa) o con un relayout pendiente, y el primer fotograma ya sale centrado.
+        // AR-16: el tamaño natural no depende de la asignación; así se coloca también oculta
+        // (pantalla completa) o con un relayout pendiente, y el primer fotograma ya sale en su sitio.
+        // La píldora queda anclada y el actor entero solo se mueve si no cabe: la tarjeta no se sale del área.
         const [, width] = this._actor.get_preferred_width(-1);
-        const x = monitor.x + Math.floor((monitor.width - width) / 2);
-        this._actor.set_position(x, monitor.y + Main.panel.height);
+        const [, height] = this._actor.get_preferred_height(width);
+        const [, pillHeight] = this._pill.get_preferred_height(width);
+        const area = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
+        const {x, y} = islandPlacement(area, {width, height: pillHeight}, {width, height}, this._position);
+        this._actor.set_position(x, y);
         // La misma regla que aplica la Shell a trackFullscreen (layout.js): mostrarla sin más
         // la sacaría encima de una ventana a pantalla completa al cambiar de ancho.
         this._actor.visible = !(global.window_group.visible && monitor.inFullscreen);
@@ -682,6 +721,9 @@ export class Island {
             if (this._monitorsId)
                 Main.layoutManager.disconnect(this._monitorsId);
             this._monitorsId = 0;
+            if (this._workareasId)
+                global.display.disconnect(this._workareasId);
+            this._workareasId = 0;
             for (const [obj, id] of this._signals)
                 obj.disconnect(id);
             this._signals = [];

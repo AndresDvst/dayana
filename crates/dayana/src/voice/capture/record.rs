@@ -7,6 +7,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -182,17 +183,42 @@ fn pw_record_env(
     pw_record(dirs, &get("XDG_RUNTIME_DIR")?)
 }
 
-/// Fuente de bytes con descriptor para `poll`: `Recorder` en producción, sockets en las pruebas.
-pub trait Source: Read + AsFd + Send {
+/// Fuente de bytes del hilo de captura: `Recorder` en producción, dobles en las pruebas.
+pub trait Source: Read + Send {
     /// Cómo salió el proceso detrás de la fuente, si lo hay y ya salió (solo para el registro).
     fn exit_status(&mut self) -> Option<ExitStatus> {
         None
     }
+
+    /// Espera hasta `timeout` a que haya datos o EOF: `Ok(true)` si los hay, `Ok(false)` si venció
+    /// el plazo. Obligatorio y sin valor por defecto: uno que no espere haría girar el bucle.
+    ///
+    /// Contrato para quien implemente una fuente (p. ej. la de WASAPI):
+    /// - `Ok(true)` quiere decir que el siguiente `read` avanza sin bloquear: da bytes, o 0 si es EOF.
+    /// - Sin datos hay que esperar y devolver `Ok(false)`: nunca `Ok(true)` seguido de `WouldBlock`
+    ///   en cada `read`, porque el bucle giraría sin descanso.
+    /// - `Interrupted` (EINTR) se devuelve tal cual; el bucle vuelve a llamar. Cualquier otro error
+    ///   mata la fuente.
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool>;
+}
+
+/// `poll` de un descriptor por lectura, para las fuentes que lo tienen (`Recorder`, sockets de prueba).
+pub fn poll_fd(fd: impl AsFd, timeout: Duration) -> io::Result<bool> {
+    let timeout = rustix::event::Timespec::try_from(timeout)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("plazo: {e}")))?;
+    let mut fds = [rustix::event::PollFd::new(
+        &fd,
+        rustix::event::PollFlags::IN,
+    )];
+    Ok(rustix::event::poll(&mut fds, Some(&timeout))? > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
 
     fn exe_in(dir: &std::path::Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -323,5 +349,44 @@ mod tests {
         assert!(err.to_string().contains("XDG_RUNTIME_DIR"), "{err}");
         let var = |name: &str| (name != "HOME").then(|| os("/x"));
         assert!(pw_record_env(&dirs, var).is_ok());
+    }
+
+    #[test]
+    fn poll_fd_con_datos_devuelve_true_enseguida() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        a.write_all(b"x").unwrap();
+        let t0 = Instant::now();
+        assert!(poll_fd(&b, Duration::from_secs(5)).unwrap());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "no debía esperar el plazo"
+        );
+    }
+
+    #[test]
+    fn poll_fd_sin_datos_espera_el_plazo_y_devuelve_false() {
+        let (_a, b) = UnixStream::pair().unwrap();
+        let t0 = Instant::now();
+        assert!(!poll_fd(&b, Duration::from_millis(50)).unwrap());
+        // Sin cota superior: la VPS va cargada.
+        assert!(
+            t0.elapsed() >= Duration::from_millis(45),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn poll_fd_con_el_otro_extremo_cerrado_es_eof_y_devuelve_true() {
+        let (a, b) = UnixStream::pair().unwrap();
+        drop(a);
+        assert!(poll_fd(&b, Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn poll_fd_con_un_plazo_que_no_cabe_es_invalid_input() {
+        let (_a, b) = UnixStream::pair().unwrap();
+        let err = poll_fd(&b, Duration::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -1,4 +1,5 @@
-# Color de cada estado, compartido por state_color (la ventana, crates/dayana-ui/tests/shared_cases.rs) y poseColor
+# Color de cada estado, compartido por state_color (la ventana: crates/dayana-ui/tests/shared_cases.rs y
+# dayana-common/tests/ui_text_island.rs) y poseColor
 # (la isla, tests/shared.test.js). Columnas: <estado><TAB><color del personaje><TAB><color del punto .dayana-dot en
 # window/style.css>. «-» es sin estado (sin conexión o conectando) y «bogus» un estado que no existe: gris.
 idle	#A78BFA	#A78BFA

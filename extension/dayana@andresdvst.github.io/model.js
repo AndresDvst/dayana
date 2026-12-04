@@ -339,9 +339,9 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
 }
 
 // La pista de voz de la tarjeta: el mismo texto y la misma regla que la ventana (`VOICE_HINT`,
-// `heard_state` y `voice_hint_visible` de crates/dayana-ui/src/view/conversation.rs; ADR-47 §6).
+// `heard_state` y `voice_hint_visible` de crates/dayana-common/src/ui_text.rs; ADR-47 §6).
 export const VOICE_HINT = 'Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»';
-// PN3 (ADR-60): la pista de desplazamiento. El mismo texto que crates/dayana-ui/src/view.rs (SCROLL_HINT).
+// PN3 (ADR-60): la pista de desplazamiento. El mismo texto que crates/dayana-common/src/ui_text.rs (SCROLL_HINT).
 export const SCROLL_HINT = 'Hay más abajo: baja hasta el final para poder aprobar';
 const HEARS = ['idle', 'listening', 'thinking', 'approval', 'speaking'];
 
@@ -393,8 +393,8 @@ export function approvalMalformed(approval) {
 }
 
 // seenAll (PN3, ADR-60): ¿se ha visto el final del detalle? page > 0 (hay desplazamiento medido) y
-// value + page >= upper - 1 (a 1 px del final cuenta). Sin medir (page 0) no; igual que seen_all en
-// crates/dayana-ui/src/view.rs:163.
+// value + page >= upper - 1 (a 1 px del final cuenta). Sin medir (page 0) no; igual que `seen_all` de
+// crates/dayana-ui/src/view.rs.
 export function seenAll(value, page, upper) {
     return page > 0 && value + page >= upper - 1;
 }
@@ -549,8 +549,8 @@ export function entranceFor(pose) {
 
 // Emociones de un golpe: `layers` cambia solo esas capas sobre la postura del estado, que vuelve al terminar.
 const CHEER = {...eyes('arc'), mouth: 'mouth-smile.svg', blush: 'blush.svg'};
-// Una prueba de Rust (`dayana-ui/tests/window_view.rs`) lee estas claves y las compara con
-// `WireMood::ALL`: mantén `const MOODS = {`, una clave por línea con 4 espacios y el cierre `};`.
+// Una prueba de Rust (`the_island_moods_are_exactly_the_wire_moods`, en `dayana-ui/tests/window_view.rs`) lee estas
+// claves y las compara con `WireMood::ALL`: mantén `const MOODS = {`, una clave por línea con 4 espacios y el cierre `};`.
 // `ms`: lo que dura (ADR-46); después vuelve la postura del estado.
 const MOODS = {
     happy: {ms: 600, layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
@@ -598,8 +598,8 @@ export function moodPlan(pose, opts, name) {
     return MOVING_POSES.includes(pose) && !NO_MOOD_POSES.includes(pose) ? mood : null;
 }
 
-// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de dayana-ui/src/view/
-// sidebar.rs): violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
+// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de
+// dayana-common/src/ui_text.rs): violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
 const ACCENT = '#A78BFA';
 const GRAY = '#A1A1AA';
 const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
@@ -635,4 +635,57 @@ export const CHARACTER_ACTOR_NAMES = Object.freeze(ACTOR_LAYERS.map(l => `dayana
 export function characterActorName(layer) {
     const i = typeof layer === 'string' ? ACTOR_LAYERS.indexOf(layer) : -1;
     return i < 0 ? null : CHARACTER_ACTOR_NAMES[i];
+}
+
+// W-P8 (RF-06.12, ADR-76): junto a qué borde va la isla. La copia en Rust es dayana_common::island;
+// las dos se comprueban con tests/island_origin_cases.tsv y tests/island_position_names.tsv.
+export const ISLAND_POSITIONS = Object.freeze(['top', 'right', 'bottom', 'left']);
+const ISLAND_MARGIN = 8;
+
+// Lo desconocido (o sin demonio) es 'top': la isla siempre tiene dónde ponerse.
+export function islandPositionFor(raw) {
+    return ISLAND_POSITIONS.includes(raw) ? raw : 'top';
+}
+
+// Esquina superior izquierda de la isla en el área de trabajo: a 8 px del borde elegido y centrada
+// (hacia abajo) en el otro eje; si no cabe con margen a los dos lados, al principio con el margen.
+export function islandOrigin(workArea, size, position) {
+    const fits = (room, len) => len + 2 * ISLAND_MARGIN <= room;
+    const center = (start, room, len) => fits(room, len) ? start + Math.floor((room - len) / 2) : start + ISLAND_MARGIN;
+    const {x, y, width, height} = workArea;
+    const cx = center(x, width, size.width);
+    const cy = center(y, height, size.height);
+    switch (position) {
+    case 'bottom':
+        return {x: cx, y: fits(height, size.height) ? y + height - size.height - ISLAND_MARGIN : y + ISLAND_MARGIN};
+    case 'left':
+        return {x: x + ISLAND_MARGIN, y: cy};
+    case 'right':
+        return {x: fits(width, size.width) ? x + width - size.width - ISLAND_MARGIN : x + ISLAND_MARGIN, y: cy};
+    default:
+        return {x: cx, y: y + ISLAND_MARGIN};
+    }
+}
+
+// Lo que llega en IslandPosition. Sin texto (null o undefined: el demonio aún no está o se está
+// reiniciando tras Ajustes → Aplicar), la isla no se mueve; un texto desconocido es 'top' y `unknown`.
+export function nextIslandPosition(current, raw) {
+    if (typeof raw !== 'string')
+        return {position: current, unknown: false};
+    return {position: islandPositionFor(raw), unknown: !ISLAND_POSITIONS.includes(raw)};
+}
+
+// Solo de la isla de GNOME: la píldora queda anclada donde la pone islandOrigin y el panel crece
+// hacia dentro de la pantalla (encima de la píldora en 'bottom'). El actor entero solo se desplaza
+// si no cabe en el área de trabajo, para que la tarjeta de aprobación (RF-05) nunca se salga.
+export function islandPlacement(workArea, pillSize, actorSize, position) {
+    const anchor = islandOrigin(workArea, {width: actorSize.width, height: pillSize.height}, position);
+    let y = position === 'bottom' ? anchor.y + pillSize.height - actorSize.height : anchor.y;
+    if (actorSize.height + 2 * ISLAND_MARGIN <= workArea.height) {
+        const top = workArea.y + ISLAND_MARGIN;
+        y = Math.min(Math.max(y, top), workArea.y + workArea.height - actorSize.height - ISLAND_MARGIN);
+    } else {
+        y = workArea.y + ISLAND_MARGIN;
+    }
+    return {x: anchor.x, y};
 }

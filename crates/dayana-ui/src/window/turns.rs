@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use adw::prelude::*;
 use dayana_common::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
 use dayana_ui::{
-    BubbleSide, bubble_side, bubble_visible, markdown_markup, one_line, skipped_text, strip_unsafe,
-    tool_line, turn_time,
+    AttachKind, BubbleSide, attach_a11y, attach_icon, attach_line, bubble_attachments, bubble_side,
+    bubble_visible, markdown_markup, one_line, skipped_text, strip_unsafe, tool_line, turn_time,
 };
 
 use super::character::avatar;
@@ -141,8 +141,15 @@ fn bubble_row(turn: &ShownTurn) -> gtk::Box {
         format!("{who} · {}", one_line(&strip_unsafe(&at)))
     };
     bubble.append(&padded(text(&head, &[&["caption-heading"], dim].concat())));
-    if !turn.text.is_empty() {
-        let clean = strip_unsafe(&turn.text);
+    let mut clean = strip_unsafe(&turn.text);
+    // shortcut: la línea del adjunto se reconoce por su prefijo, y un texto tecleado igual también
+    // saldría con icono (solo estético); pasar a un campo de ShownTurn si molesta.
+    let (attachments, rest) = bubble_attachments(turn.role, &clean);
+    for (kind, name) in attachments {
+        bubble.append(&attachment_row(kind, &name));
+    }
+    clean = rest;
+    if !clean.is_empty() {
         let body = text(&clean, &[]);
         // AR-09c: solo las respuestas de Dayana llevan negrita y código; las del usuario, tal cual.
         if turn.role == ShownRole::Assistant {
@@ -198,6 +205,28 @@ fn tool_row(tool: &ShownTool) -> gtk::Box {
     let label = text(&line, &["caption", "dim-label"]);
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    row.append(&label);
+    row
+}
+
+/// La fila de un adjunto en la burbuja del usuario (W-P7, RF-06.11): el icono de su clase, sin
+/// papel accesible para que Orca no lo lea doble, y la línea de siempre con su nombre accesible.
+fn attachment_row(kind: AttachKind, name: &str) -> gtk::Box {
+    let icon = gtk::Image::builder()
+        .icon_name(attach_icon(kind))
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let label = text(&attach_line(kind, name), &[]);
+    label.update_property(&[gtk::accessible::Property::Label(&attach_a11y(kind, name))]);
+    // Como el cuerpo de la burbuja: un nombre largo baja de línea en vez de ensanchar la burbuja.
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_hexpand(true);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(6);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    row.append(&icon);
     row.append(&label);
     row
 }

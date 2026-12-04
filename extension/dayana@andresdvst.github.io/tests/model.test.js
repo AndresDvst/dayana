@@ -19,6 +19,7 @@ import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
 import {meetView, meetErrorText, meetAction} from '../model.js';
 import {poseColor, poseFor} from '../model.js';
+import {islandPlacement, nextIslandPosition} from '../model.js';
 import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
@@ -1445,6 +1446,38 @@ for (const [name, raw, exp] of [
     assert(/^StartupNotify=true$/m.test(desktop), '.desktop: StartupNotify=true');
 }
 
+// W-P6 (PN-6, RF-06.10, ADR-74): el icono de la app es la carita, no un micrófono. Un solo origen,
+// data/icons/dayana.svg; la isla (ctrlAltTab) y el .desktop lo piden por nombre del tema, no por ruta.
+{
+    const root = [GLib.path_get_dirname(extDir), '..'];
+    const ICON = 'io.github.andresdvst.Dayana';
+    const svgPath = GLib.build_filenamev([...root, 'data', 'icons', 'dayana.svg']);
+    const svgExists = GLib.file_test(svgPath, GLib.FileTest.IS_REGULAR);
+    assert(svgExists, 'existe data/icons/dayana.svg');
+    if (svgExists) {
+        const svg = readText(svgPath);
+        assert(svg.includes('viewBox="10 12 80 80"'), 'dayana.svg: viewBox recentrado en el círculo (10 12 80 80)');
+        for (const n of [16, 32, 256]) {
+            try {
+                assertEq(GdkPixbuf.Pixbuf.new_from_file_at_size(svgPath, n, n).get_width(), n, `dayana.svg: carga a ${n} px`);
+            } catch (e) {
+                assert(false, `dayana.svg: no carga a ${n} px (${e.message})`);
+            }
+        }
+        // Mismos <path> que la carita de la isla, en el mismo orden: así las dos copias no se separan.
+        const paths = s => [...s.matchAll(/<path\b[^>]*>/g)].map(m => m[0]);
+        const avatar = readText(GLib.build_filenamev([extDir, 'character', 'avatar.svg']));
+        assert(paths(avatar).length === 3, 'character/avatar.svg: cuerpo y dos ojos');
+        assertEq(JSON.stringify(paths(svg)), JSON.stringify(paths(avatar)), 'dayana.svg: mismos <path> que character/avatar.svg');
+    }
+    const appIcon = srcOf['island.js'].match(/^const APP_ICON = '([^']+)';$/m)?.[1];
+    assertEq(appIcon, ICON, 'island.js: APP_ICON es el nombre del icono del tema');
+    assert(/addGroup\(this\._actor, 'Dayana', APP_ICON\)/.test(srcOf['island.js']), 'island.js: addGroup usa APP_ICON');
+    assert(!/addGroup\([^)]*audio-input-microphone-symbolic/.test(srcOf['island.js']), 'island.js: addGroup ya no usa el micrófono');
+    const desktop = readText(GLib.build_filenamev([...root, 'data', 'io.github.andresdvst.Dayana.Window.desktop']));
+    assertEq(desktop.match(/^Icon=(.*)$/m)?.[1], appIcon, '.desktop: Icon= es APP_ICON');
+}
+
 // MB-13 (RF-06.8, CC-11.2, ADR-46). Contrato de model.js (puro: sin import, azar ni reloj):
 //   Capas (13, lienzo 100x100, carpeta character/): arcL, arcR, body, blush, eyeL, eyeR, mouth, dot1, dot2,
 //   dot3, sparks, badge, z. Los arcos, puntos, destellos, insignia y «z» son `*-symbolic.svg` (St los recolorea
@@ -1868,6 +1901,53 @@ for (const [name, raw, exp] of [
     assertEq(accessibleNameFor(v), `Compartir. ${N} a@x.com`, 'A12b: nombre con aviso');
     assertEq(accessibleNameFor(w), 'Compartir', 'A12b: nombre sin aviso tras uno con aviso');
     assertEq(accessibleNameFor(many), `Compartir. ${many.warnLines.join('. ')}`, 'A12b: nombre con el recorte');
+}
+
+// W-P8 (RF-06.12): daemon.js lee la propiedad IslandPosition (s) y la entrega a la isla.
+{
+    const d = stripComments(srcOf['daemon.js']);
+    assertEq((d.match(/<property name="IslandPosition" type="s" access="read"\/>/g) ?? []).length, 1,
+        'daemon.js (W-P8): una propiedad IslandPosition (s, read) en el XML');
+    assert(/islandPosition:\s*this\._prop\('IslandPosition',\s*'s'\)/.test(d),
+        "daemon.js (W-P8): _emit() entrega islandPosition con this._prop('IslandPosition', 's')");
+}
+
+// W-P8 (G2): un reinicio del demonio (null/undefined) no mueve la isla; un texto desconocido es 'top'.
+for (const current of ['top', 'right', 'bottom', 'left']) {
+    for (const raw of [null, undefined, 3])
+        assertEq(JSON.stringify(nextIslandPosition(current, raw)), JSON.stringify({position: current, unknown: false}),
+            `nextIslandPosition(${current}, ${raw}) se queda`);
+    assertEq(JSON.stringify(nextIslandPosition(current, 'left')), JSON.stringify({position: 'left', unknown: false}),
+        `nextIslandPosition(${current}, 'left')`);
+    for (const raw of ['', 'bogus', 'TOP'])
+        assertEq(JSON.stringify(nextIslandPosition(current, raw)), JSON.stringify({position: 'top', unknown: true}),
+            `nextIslandPosition(${current}, ${JSON.stringify(raw)}) es top y desconocido`);
+}
+
+// W-P8 (G2): la píldora queda anclada y el panel crece hacia dentro; el actor solo se mueve si no cabe.
+{
+    const wa = {x: 0, y: 32, width: 1920, height: 1048};
+    const pill = {width: 400, height: 40};
+    const at = (position, height) => {
+        const p = islandPlacement(wa, pill, {width: 400, height}, position);
+        return `${p.x} ${p.y}`;
+    };
+    // Arriba: el panel crece hacia abajo y la y no cambia.
+    assertEq(at('top', 40), '760 40', 'top plegada');
+    assertEq(at('top', 300), '760 40', 'top desplegada: misma y');
+    // Abajo: el borde inferior del actor sigue a 8 px del área (1080 - 8) al crecer: la píldora no se mueve.
+    assertEq(at('bottom', 40), '760 1032', 'bottom plegada');
+    assertEq(at('bottom', 300), '760 772', 'bottom desplegada: el panel crece hacia arriba');
+    // A un lado, con un panel que cabe: la y es la de la píldora centrada.
+    assertEq(at('left', 40), '8 536', 'left plegada');
+    assertEq(at('left', 300), '8 536', 'left desplegada: misma y');
+    assertEq(at('right', 300), '1512 536', 'right desplegada: misma y');
+    // A un lado, con un panel que no cabe por abajo: sube lo justo (1080 - 8 - 600 = 472).
+    assertEq(at('right', 600), '1512 472', 'right: sube lo justo');
+    assertEq(at('left', 600), '8 472', 'left: sube lo justo');
+    // Más alto que el área: arriba del todo con el margen, en cualquier posición.
+    for (const position of ['top', 'right', 'bottom', 'left'])
+        assertEq(at(position, 1100).split(' ')[1], '40', `${position}: más alto que el área`);
 }
 
 if (failures > 0) {

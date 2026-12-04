@@ -4,13 +4,16 @@
 use std::path::Path;
 
 use dayana_common::db::{ShownRole, ShownTool, ShownTurn};
-use dayana_common::dbus_api::{MeetWire, NextMeeting, WireState};
+use dayana_common::dbus_api::{NextMeeting, WireState};
 
-use super::{CardKind, sendable};
+use super::sendable;
+
+// Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
+pub use dayana_common::ui_text::{VOICE_HINT, heard_state, voice_hint_visible};
 
 // La línea del adjunto vive en `dayana-common` porque `history.rs` la escribe en `ShownTurn.text`;
 // la ventana la usa igual para la burbuja provisional.
-pub use dayana_common::{AttachKind, attach_line};
+pub use dayana_common::{AttachKind, attach_a11y, attach_kind, attach_line, parse_attach_line};
 
 /// El texto de la tarjeta «Próxima reunión»; `None` (tarjeta oculta) si la propiedad no existe.
 /// `hhmm` es la hora de inicio ya en hora local. El título ya viene saneado por `Meeting::new` y
@@ -23,29 +26,6 @@ pub fn meeting_text(meeting: Option<&NextMeeting>, hhmm: &str) -> Option<String>
         NextMeeting::Disconnected => "Conecta Google Calendar en Ajustes".to_owned(),
         NextMeeting::Unknown => "No pude leer Calendar".to_owned(),
     })
-}
-
-/// La pista bajo los botones de la tarjeta de aprobación (ADR-47 §6).
-pub const VOICE_HINT: &str = "Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»";
-
-/// La pista solo si la voz oye ahora (`heard`, de [`heard_state`]), Meet se sabe y no graba ni
-/// termina, la tarjeta es `normal` y la voz puede contestarla (`voice_ok`; un correo no, CC-11.10).
-/// Lo que no se sabe la oculta: un `sudo`, un tipo desconocido o
-/// sin tarjeta, Meet sin leer o `Unknown`, y la voz silenciada, en pausa, sorda, apagada o sin leer.
-pub fn voice_hint_visible(
-    heard: Option<WireState>,
-    meet: Option<MeetWire>,
-    kind: Option<CardKind>,
-    voice_ok: bool,
-) -> bool {
-    use WireState::*;
-    voice_ok
-        && kind == Some(CardKind::Normal)
-        && meet.is_some_and(|m| m != MeetWire::Unknown && !m.is_active())
-        && matches!(
-            heard,
-            Some(Idle | Listening | Thinking | Approval | Speaking)
-        )
 }
 
 /// «Con voz» solo se ofrece si se sabe el estado y la voz no está apagada (MB-17e-u).
@@ -152,18 +132,6 @@ pub fn typing_visible(state: Option<&str>) -> bool {
     state == Some("thinking")
 }
 
-/// El último estado que dice algo de la voz. `Thinking` y `Approval` tapan a la voz en `State`
-/// (`combined` del demonio): con ellos se queda el anterior. Uno desconocido o ninguno no se sabe.
-// shortcut: silenciar desde la isla o por voz durante una aprobación no se ve (`State` sigue en
-// `approval`) y la pista queda hasta que acabe; Silenciar en la ventana sí la oculta. Se cierra
-// cuando el demonio publique el estado de la voz aparte.
-pub fn heard_state(previous: Option<WireState>, state: Option<&str>) -> Option<WireState> {
-    match state.and_then(WireState::parse) {
-        Some(WireState::Thinking | WireState::Approval) => previous,
-        other => other,
-    }
-}
-
 /// A qué lado va una burbuja.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BubbleSide {
@@ -180,17 +148,36 @@ pub fn bubble_side(role: ShownRole) -> BubbleSide {
     }
 }
 
-/// La clase de un archivo por su extensión (PN4c), solo para el chip: el demonio decide de verdad
-/// mirando el contenido. Imagen o PDF; texto si no.
-pub fn attach_kind(path: &Path) -> AttachKind {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif") => AttachKind::Image,
-        Some("pdf") => AttachKind::Pdf,
-        _ => AttachKind::File,
+/// El icono simbólico de Adwaita de cada clase de adjunto (W-P7, RF-06.11).
+pub fn attach_icon(kind: AttachKind) -> &'static str {
+    match kind {
+        AttachKind::File => "text-x-generic-symbolic",
+        AttachKind::Image => "image-x-generic-symbolic",
+        AttachKind::Pdf => "x-office-document-symbolic",
     }
+}
+
+/// Separa, en orden, las líneas de adjunto de una burbuja del usuario del resto del texto, que
+/// vuelve unido con saltos de línea (W-P7, RF-06.11). Solo el usuario lleva iconos: en un turno de
+/// Dayana la línea es texto del modelo y se queda como está.
+pub fn bubble_attachments(role: ShownRole, text: &str) -> (Vec<(AttachKind, String)>, String) {
+    if role != ShownRole::User {
+        return (Vec::new(), text.to_owned());
+    }
+    let mut attachments = Vec::new();
+    let mut rest = Vec::new();
+    for line in text.split('\n') {
+        match parse_attach_line(line) {
+            Some(a) => attachments.push(a),
+            None => rest.push(line),
+        }
+    }
+    let rest = rest.join("\n");
+    // Los saltos que quedan arriba son los de la línea quitada; sin adjuntos el texto no se toca.
+    if attachments.is_empty() {
+        return (attachments, rest);
+    }
+    (attachments, rest.trim_start_matches('\n').to_owned())
 }
 
 /// El nombre del archivo, sin la ruta (la ruta entera si no tiene).
@@ -1008,56 +995,6 @@ mod tests {
             ..call("desktop", "clipboard_write")
         };
         assert_eq!(tool_line(&clip).1, "Copió texto al portapapeles");
-    }
-
-    #[test]
-    fn voice_hint_visible_table() {
-        use CardKind::{Normal, Sudo, Unknown as Odd};
-        use MeetWire::*;
-        use WireState::*;
-        let n = Some(Normal);
-        // Visible: voz que oye, Meet conocido y quieto, tarjeta normal.
-        for heard in [Idle, Listening, Thinking, Approval, Speaking] {
-            for meet in [Off, Disabled] {
-                assert!(
-                    voice_hint_visible(Some(heard), Some(meet), n, true),
-                    "{heard:?} {meet:?}"
-                );
-            }
-        }
-        let hidden = [
-            (Some(Idle), Some(Recording), n, true),
-            (Some(Idle), Some(Finishing), n, true),
-            (Some(Idle), Some(MeetWire::Unknown), n, true),
-            (Some(Idle), None, n, true),
-            (Some(Idle), Some(Off), Some(Sudo), true),
-            (Some(Idle), Some(Off), Some(Odd), true),
-            (Some(Idle), Some(Off), None, true),
-            (Some(Muted), Some(Off), n, true),
-            (Some(PausedLocked), Some(Off), n, true),
-            (Some(Deaf), Some(Off), n, true),
-            (Some(VoiceOff), Some(Off), n, true),
-            (None, Some(Off), n, true),
-            (Some(Idle), Some(Off), n, false),
-            (Some(Approval), Some(Disabled), n, false),
-        ];
-        for (heard, meet, kind, voice_ok) in hidden {
-            assert!(
-                !voice_hint_visible(heard, meet, kind, voice_ok),
-                "{heard:?} {meet:?} {kind:?} {voice_ok}"
-            );
-        }
-    }
-
-    #[test]
-    fn heard_state_keeps_the_voice_under_thinking_and_approval() {
-        use WireState::*;
-        assert_eq!(heard_state(Some(Muted), Some("approval")), Some(Muted));
-        assert_eq!(heard_state(Some(Idle), Some("thinking")), Some(Idle));
-        assert_eq!(heard_state(None, Some("approval")), None);
-        assert_eq!(heard_state(Some(Idle), Some("muted")), Some(Muted));
-        assert_eq!(heard_state(Some(Idle), Some("algo-nuevo")), None);
-        assert_eq!(heard_state(Some(Idle), None), None);
     }
 
     #[test]

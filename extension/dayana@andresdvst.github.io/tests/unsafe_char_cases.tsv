@@ -1,6 +1,8 @@
-# Saneado de texto, compartido por dayana_common::is_unsafe_char (crates/dayana-ui/tests/shared_cases.rs) y UNSAFE/clean
+# Saneado de texto, compartido por dayana_common::is_unsafe_char (crates/dayana-ui/tests/shared_cases.rs y
+# dayana-common/tests/ui_text_island.rs) y UNSAFE/clean
 # de model.js (tests/shared.test.js). Dos clases de líneas:
-#  - «U+XXXX-U+YYYY<TAB>unsafe» (uno suelto es U+XXXX-U+XXXX): los rangos inseguros. TODO code point fuera de ellos (menos los sustitutos) es seguro;
+#  - «U+XXXX-U+YYYY<TAB>unsafe» (uno suelto es U+XXXX-U+XXXX): los rangos inseguros. TODO code point fuera de ellos
+#    (menos los sustitutos) es seguro;
 #    ambos lados recorren los 0x10FFFF y han de coincidir con esta lista.
 #  - «U+XXXX<TAB>safe|unsafe»: casos sueltos legibles.
 U+0000-U+001F	unsafe
