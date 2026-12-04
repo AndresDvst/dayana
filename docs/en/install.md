@@ -9,20 +9,12 @@
 ### Prerequisites
 
 ```bash
-# Install Rust first (if not already installed)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# System packages (Debian/Ubuntu)
+# System packages (Debian 13)
 sudo apt-get update && sudo apt-get install -y \
-  git \
-  libgtk-4-dev libadwaita-1-dev \
-  libpipewire-0.3-dev libspa-0.2-dev \
-  libdbus-1-dev libssl-dev \
-  pkg-config cmake clang libclang-dev \
-  gnome-shell-extension-prefs \
-  pipewire-audio-client-libraries \
-  wireplumber libwireplumber-0.4-dev \
-  wl-clipboard  # clipboard support (RF-08.8)
+  git curl build-essential pkg-config cmake clang libclang-dev \
+  libgtk-4-dev libadwaita-1-dev rustup \
+  pipewire-bin wireplumber wl-clipboard \
+  libonnxruntime1.21 poppler-utils
 ```
 
 > `rustup` installs the toolchain pinned in `rust-toolchain.toml` (currently **Rust 1.99.1**):
@@ -79,26 +71,26 @@ In Wayland it's necessary for GNOME to load the extension and the `.desktop` fil
    - Whisper provider (Local / Groq / NVIDIA / OpenRouter)
    - Piper voice (download from `rhasspy/piper-voices` catalog with verified hash)
    - "Dayana" sensitivity (threshold 0.30–0.95, default 0.55)
-4. In **Settings → Apps** connect Google Calendar, Gmail, Drive, GitHub, GitLab.
+4. In **Settings → Apps** connect your Google account and turn apps on or off (GitHub, GitLab, etc.).
 5. In **Settings → Alerts** add repositories to watch and choose if spoken alerts are enabled.
 
 ### 7. Local Whisper Model (if chosen)
 
-For local Whisper, download a quantized model (e.g., `ggml-small-q5_1.bin`) to `~/.local/share/dayana/models/`.
+If you use local Whisper, download a quantized model (default: `ggml-small-q5_1.bin`) to `~/.local/share/dayana/models/` (or `$XDG_DATA_HOME/dayana/models/`).
 
 ---
 
 ## Windows
 
-**In development (phase W).** Basic `install.ps1` exists, in development. No public installer yet.
+**In development (phase W).** There is a basic `install.ps1`, also in development; **there is no public installer**.
 
-The plan (`docs/planes/fase-W.md`) includes:
-- `install.ps1` in two phases: without elevation (HKCU, Run key, questions, ACEs of marker) and with single UAC (copy to `%ProgramFiles%\Dayana`, ACL, SHA256 verification).
-- Questions: 3 providers + API keys (not shown on screen), voice, auto-start.
-- Third-party downloads and models with fixed SHA256.
-- Complete uninstall (`install.ps1 --uninstall`).
+- The package is built from Linux with `scripts/build-windows.sh` (mingw-w64).
+- Run it from the package folder, in a non-elevated 64-bit PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
+- It asks for 3 providers and their models, the Whisper option, the API keys (not shown) and auto-start at login.
+- With a single UAC prompt it copies the program to `%ProgramFiles%\Dayana` and verifies its SHA256.
+- `-WhatIf` changes nothing; `-Uninstall` uninstalls.
 
-For development testing, compiled for Windows using `scripts/build-windows.sh` (mingw-w64 and Wine 10). Logic validated with Wine; security not validated in Wine.
+Logic is tested with Wine; security is not validated in Wine.
 
 ---
 

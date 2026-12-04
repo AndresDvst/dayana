@@ -1,0 +1,72 @@
+name: CLA
+
+# pull_request_target e issue_comment corren con el token del repositorio base aunque el PR venga
+# de un fork: por eso aquí no se hace checkout ni se ejecuta nada del PR.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  cla:
+    name: CLA
+    if: >-
+      github.repository == 'AndresDvst/dayana' &&
+      (github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+      (github.event.comment.body == 'recheck' ||
+      startsWith(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Todas las firmas van al mismo archivo, así que se escribe de una en una. Sin `queue: max`,
+    # GitHub cancela las ejecuciones pendientes y se perderían firmas.
+    concurrency:
+      group: cla-signatures
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: write # relanzar la comprobación fallida del PR cuando llega la firma
+      contents: write # guardar las firmas en la rama cla-signatures
+      pull-requests: write # leer los commits del PR y publicar el comentario
+    steps:
+      - name: Pedir y registrar la firma del CLA
+        # Fork mantenido de contributor-assistant/github-action, que está archivado.
+        uses: step-security/contributor-assistant-github-action@b9bd60bf1b766fa48dae03427059187137236239 # v2.6.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-document: https://github.com/AndresDvst/dayana/blob/main/CLA.md
+          path-to-signatures: signatures/version1/cla.json
+          # La rama tiene que existir antes del primer PR y no estar protegida.
+          branch: cla-signatures
+          # Los autores acabados en [bot] ya los excluye la propia acción.
+          allowlist: AndresDvst
+          # Al fijarla, la acción exige la frase exacta; sin esto acepta cualquier comentario que la contenga.
+          custom-pr-sign-comment: I have read the CLA Document and I hereby sign the CLA
+          # Bloquearía también los PR cerrados sin fusionar; la firma ya queda en el historial de la rama.
+          lock-pullrequest-aftermerge: false
+
+      # La acción da por bueno un commit cuyo correo no es de ninguna cuenta y solo mira los 100 primeros.
+      # Además no pide firma al mantenedor ni a los bots, y cualquiera puede firmar un commit con su
+      # correo noreply: esos commits solo valen en un PR que haya abierto esa misma cuenta.
+      - name: Rechazar commits que el CLA no puede comprobar
+        if: ${{ !cancelled() && github.event_name == 'pull_request_target' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          OPENER: ${{ github.event.pull_request.user.login }}
+          TOTAL: ${{ github.event.pull_request.commits }}
+        run: |
+          if [ "$TOTAL" -gt 100 ]; then
+            echo "::error::El PR tiene $TOTAL commits y el CLA solo comprueba 100. Divídelo o agrupa commits."
+            exit 1
+          fi
+          rechazados=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits?per_page=100" --jq '.[] | select(.author == null or (.author.login != env.OPENER and (.author.login == "AndresDvst" or (.author.login | endswith("[bot]"))))) | .sha')
+          if [ -n "$rechazados" ]; then
+            echo "::error::Hay commits cuyo autor no se puede comprobar: su correo no es de ninguna cuenta de GitHub, o figuran como del mantenedor o de un bot en un PR que abrió otra cuenta. Reescribe el autor con un correo de tu cuenta."
+            echo "$rechazados"
+            exit 1
+          fi
