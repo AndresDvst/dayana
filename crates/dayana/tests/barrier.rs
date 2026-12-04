@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use common::{approve, policy_env::env_at};
+use common::{
+    approve,
+    policy_env::{env_at, quoted},
+};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, Executor, RealRunner};
 use dayana::policy::approval::ApprovedBy;
 use dayana::policy::authorize;
@@ -204,7 +207,7 @@ async fn cp_rt_stage_over_home_cannot_overwrite_the_config() {
 
 #[tokio::test]
 async fn find_xargs_rm_cannot_delete_the_config() {
-    attack(r#"find "$HOME/.config" -type f | xargs rm"#, NOW).await;
+    attack(r#"find "$HOME/.config" -type f -print0 | xargs -0 rm"#, NOW).await;
 }
 
 #[tokio::test]
@@ -548,7 +551,8 @@ async fn an_approved_tar_extract_in_home_through_run_command_leaves_the_config_i
     }
     let w = World::new();
     // Sin nombrar la configuración: la política de texto lo deja aprobable (el hueco de R-96).
-    let command = format!("tar -xf {}", w.root.join("x.tar").display());
+    // Entrecomillada: con espacios en `TMPDIR` el `tar` partiría la ruta y no extraería nada.
+    let command = format!("tar -xf {}", quoted(w.root.join("x.tar")));
     let action = Action::Command(CommandLine {
         command,
         why: "prueba".into(),
@@ -563,6 +567,12 @@ async fn an_approved_tar_extract_in_home_through_run_command_leaves_the_config_i
     let out = Executor::new(RealRunner)
         .run(a, &CancellationToken::new())
         .await;
+    // `tar` llegó a ejecutarse y la barrera le negó la escritura (no es un fallo al montarla).
+    assert!(
+        out.content.contains("tar: .config/dayana/config.toml"),
+        "tar debía ejecutarse y chocar con la barrera: {}",
+        out.content
+    );
     assert!(
         w.config_intact(),
         "la configuración cambió por run_command ({}): {:?}",
