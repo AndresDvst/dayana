@@ -27,6 +27,7 @@ use dayana_common::config::{
 use dayana_common::dbus_api::{
     ApprovalWire, MeetWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
+use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
 
@@ -142,6 +143,8 @@ pub struct Service {
     /// Las voces de Piper (MB-08b) y la voz con la que arrancó el demonio. `None` = sin gestor: los
     /// tres métodos de voces dan `Failed`.
     voices: Option<(Arc<crate::voices::Voices>, String)>,
+    /// `[ui] island_position` (RF-06.12): la propiedad `IslandPosition`. La pone `with_island_position`.
+    island_position: IslandPosition,
     /// `VoiceCatalog` de uno en uno: un bucle de llamadas no apila conexiones TLS.
     catalog_gate: tokio::sync::Mutex<()>,
     /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
@@ -456,6 +459,13 @@ impl Service {
     #[zbus(property)]
     fn transcript(&self) -> String {
         self.voice.transcript().borrow().clone()
+    }
+
+    /// `top`, `right`, `bottom` o `left` (RF-06.12).
+    // shortcut: sin PropertiesChanged porque ReloadConfig hace exec; si algún día se recarga sin exec, emitir la señal.
+    #[zbus(property)]
+    fn island_position(&self) -> String {
+        self.island_position.as_str().to_owned()
     }
 
     #[zbus(property)]
@@ -944,6 +954,7 @@ impl Service {
             fresh_login: Mutex::new(None),
             forges: tokio::sync::Mutex::new(()),
             voices: None,
+            island_position: IslandPosition::Top,
             catalog_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_google_urls: None,
@@ -992,6 +1003,13 @@ impl Service {
     #[must_use]
     pub fn with_voices(mut self, voices: Arc<crate::voices::Voices>, running: String) -> Self {
         self.voices = Some((voices, running));
+        self
+    }
+
+    /// Con la posición de la isla de `[ui] island_position` (RF-06.12).
+    #[must_use]
+    pub fn with_island_position(mut self, position: IslandPosition) -> Self {
+        self.island_position = position;
         self
     }
 
@@ -1938,6 +1956,11 @@ mod mood_tests;
 #[cfg(test)]
 #[path = "dbus_next_meeting_tests.rs"]
 mod next_meeting_tests;
+
+// W-P8: la propiedad `IslandPosition`.
+#[cfg(test)]
+#[path = "dbus_island_tests.rs"]
+mod island_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]

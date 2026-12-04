@@ -65,6 +65,54 @@ if (enable === null)
 else if (!new RegExp(`\\bthrow\\s+${enable[1]}\\b`).test(enable[2]))
     fail('extension.js: el catch de enable() no vuelve a lanzar el error');
 
+// W-P8 (RF-06.12, ADR-76): la posición de la isla. island.js no se carga en la VPS (no hay St): se lee el código.
+{
+    const isl = read('island.js').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const head = isl.search(/^ {4}_reposition\(\) \{$/m);
+    if (head < 0) {
+        fail('island.js: no se encontró _reposition()');
+    } else {
+        const rest = isl.slice(head + 1);
+        const body = rest.slice(0, rest.search(/^ {4}\S.*\{$/m) > 0 ? rest.search(/^ {4}\S.*\{$/m) : rest.length);
+        if (!/islandPlacement\(/.test(body))
+            fail('island.js: _reposition() no usa islandPlacement() (la píldora anclada, el panel hacia dentro)');
+        if (!/this\._position/.test(body))
+            fail('island.js: _reposition() no usa this._position');
+        if (!/this\._pill\.get_preferred_height\(/.test(body))
+            fail('island.js: _reposition() no mide el alto de la píldora');
+        if (!/Main\.layoutManager\.getWorkAreaForMonitor\(/.test(body))
+            fail('island.js: _reposition() no usa getWorkAreaForMonitor (el área de trabajo, no el monitor entero)');
+        if (/Main\.panel\.height/.test(body))
+            fail('island.js: _reposition() sigue sumando Main.panel.height; el área de trabajo ya lo descuenta');
+    }
+    // Recoloca también al cambiar el alto (el panel desplegado cambia el tamaño del actor), diferido como el ancho.
+    if (!/_connect\(this\._actor,\s*'notify::height'/.test(isl))
+        fail("island.js: no recoloca con 'notify::height' del actor");
+    if ((isl.match(/Meta\.LaterType\.BEFORE_REDRAW/g) ?? []).length !== 1)
+        fail('island.js: el recolocado por ancho y alto comparte un solo BEFORE_REDRAW diferido');
+    // El cambio del área de trabajo: «workareas-changed» es de MetaDisplay (global.display), no de Main.layoutManager
+    // (conectarla ahí lanzaría «No signal» en enable() y la isla no aparecería: lección ISLA48).
+    if (/Main\.layoutManager\.connect\('workareas-changed'/.test(isl))
+        fail("island.js: 'workareas-changed' no es una señal de Main.layoutManager (es de global.display)");
+    if (!/this\._workareasId\s*=\s*global\.display\.connect\('workareas-changed'/.test(isl))
+        fail("island.js: no guarda en _workareasId la conexión a 'workareas-changed' de global.display");
+    if (!/this\._workareasId\s*=\s*0;/.test(isl))
+        fail('island.js: _workareasId no empieza en 0 (ni se pone a 0 al desconectar)');
+    const destroy = isl.slice(isl.search(/^ {4}destroy\(\) \{$/m));
+    if (!/if\s*\(this\._workareasId\)\s*global\.display\.disconnect\(this\._workareasId\)/.test(destroy))
+        fail('island.js: destroy() no desconecta _workareasId de global.display solo si no es 0');
+    if (!/nextIslandPosition\(this\._position,\s*props\.islandPosition\)/.test(isl))
+        fail('island.js: _update() no decide la posición con nextIslandPosition(this._position, props.islandPosition)');
+    // Abajo, el panel va encima de la píldora y se despliega desde abajo (pivote (0.5, 1)).
+    const apply = isl.slice(isl.search(/^ {4}_applyPosition\(\) \{$/m));
+    if (!/^ {4}_applyPosition\(\) \{$/m.test(isl))
+        fail('island.js: falta _applyPosition()');
+    else if (!/set_child_below_sibling\(this\._panel,\s*this\._pill\)/.test(apply) ||
+        !/set_child_above_sibling\(this\._panel,\s*this\._pill\)/.test(apply) ||
+        !/set_pivot_point\(0\.5,\s*bottom \? 1 : 0\)/.test(apply))
+        fail('island.js: _applyPosition() no pone el panel encima de la píldora (pivote abajo) en bottom');
+}
+
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);
     System.exit(1);

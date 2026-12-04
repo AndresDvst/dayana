@@ -18,6 +18,7 @@ const XML = `<node>
     <property name="Approval" type="(tsssxb)" access="read"/>
     <property name="Alerts" type="a(tss)" access="read"/>
     <property name="Meet" type="(sxu)" access="read"/>
+    <property name="IslandPosition" type="s" access="read"/>
     <method name="SetMuted">
       <arg name="muted" type="b" direction="in"/>
     </method>
@@ -127,6 +128,7 @@ export class Daemon {
                 // Los avisos del arranque llegan antes que la isla: van en la caché del proxy al conectar.
                 alerts: this._prop('Alerts', 'a(tss)'),
                 meet: this._prop('Meet', '(sxu)'),
+                islandPosition: this._prop('IslandPosition', 's'),
             });
         } catch (e) {
             console.warn(`Dayana: fallo al dibujar el estado: ${e.message}`);

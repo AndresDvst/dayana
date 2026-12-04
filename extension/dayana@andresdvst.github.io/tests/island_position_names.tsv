@@ -1,0 +1,6 @@
+# Los nombres válidos de [ui] island_position, uno por línea y en este orden: IslandPosition::ALL (Rust, W-P8),
+# ISLAND_POSITIONS de model.js y el selector de Ajustes. Cualquier otro texto se trata como «top».
+top
+right
+bottom
+left

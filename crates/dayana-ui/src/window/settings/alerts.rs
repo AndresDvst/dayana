@@ -5,9 +5,13 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::config::{AlertsConfig, AppsOff};
-use dayana_ui::{AlertSwitches, can_add_repo};
+use dayana_common::island::IslandPosition;
+use dayana_ui::{
+    AlertSwitches, ISLAND_POSITIONS, can_add_repo, island_position_at, island_position_index,
+};
 
 use super::{Settings, entry, icon_button, text};
+use crate::warn;
 
 /// Los widgets de un repositorio vigilado: el texto tal cual y su botón de quitar.
 pub(super) struct RepoRow {
@@ -115,6 +119,8 @@ impl Settings {
         let read = self.read_config();
         if read.sections.is_some() {
             self.set_sections(read.sections);
+            // Lo que haya en el archivo ahora, para que `loaded` no quede en `Top` si decía otra.
+            self.set_island_position(read.island_position);
             return None;
         }
         self.sections_read.set(false);
@@ -183,5 +189,32 @@ impl Settings {
                 .update_property(&[gtk::accessible::Property::Label(&remove)]);
         }
         self.add_repo.set_sensitive(can_add_repo(repos.len()));
+    }
+}
+
+/// El grupo «Isla» de Avisos con el selector de su borde (W-P8, RF-06.12).
+pub(super) fn island_widgets() -> (adw::PreferencesGroup, adw::ComboRow) {
+    let row = super::combo(
+        "Posición de la isla",
+        &ISLAND_POSITIONS.map(|(_, l)| l),
+        island_position_index(IslandPosition::default()),
+    );
+    let group = adw::PreferencesGroup::builder().title("Isla").build();
+    group.add(&row);
+    (group, row)
+}
+
+impl Settings {
+    /// La posición elegida; con un desplegable sin elección, la ya cargada (no se escribe nada que
+    /// nadie eligió) y un aviso.
+    pub(super) fn island_position_choice(&self) -> IslandPosition {
+        island_position_at(self.island.selected()).unwrap_or_else(|| {
+            warn("Ajustes: el desplegable de la isla no tiene elección; se deja la cargada");
+            self.loaded.borrow().island_position
+        })
+    }
+
+    pub(super) fn set_island_position(&self, position: IslandPosition) {
+        self.island.set_selected(island_position_index(position));
     }
 }
