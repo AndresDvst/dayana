@@ -45,6 +45,10 @@ rustix = { version = "1", default-features = false, features = ["process", "std"
 # llamadas al sistema (`unsafe`) viven en el crate, de los autores de Landlock; sin features.
 landlock = "0.4.7"
 
+# Solo de Windows (ADR-72): el `unsafe` de Win32 vive en este crate; ya está en el workspace.
+[target.'cfg(windows)'.dependencies]
+dayana-win32 = { path = "../dayana-win32" }
+
 [features]
 # Solo pruebas: `RealRunner::run_with_signal`, para simular un grupo que no se puede matar (M2). La
 # activa la dependencia de desarrollo sobre el propio paquete; el binario de producción no la lleva.
