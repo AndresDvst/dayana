@@ -170,8 +170,7 @@ impl Settings {
             alerts: plan.alerts.as_ref(),
             apps_off: plan.apps_off,
             island_position: dayana_ui::island_position_to_save(&self.loaded.borrow(), now),
-            // El selector de acento llega en la tanda 2 de W-P5: hasta entonces se conserva el del archivo.
-            accent: None,
+            accent: dayana_ui::accent_to_save(&self.loaded.borrow(), now),
         };
         let written = draft.save(&paths.config_file).map_err(|e| {
             format!(

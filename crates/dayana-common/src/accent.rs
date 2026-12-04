@@ -94,6 +94,13 @@ pub fn accent_for(bg: Rgb, accent: Rgb) -> Rgb {
     best
 }
 
+/// El violeta de Dayana: el acento fuera de Windows y el que se usa si el sistema no da ninguno.
+pub const VIOLET: Rgb = Rgb {
+    r: 0xA7,
+    g: 0x8B,
+    b: 0xFA,
+};
+
 /// `[ui] accent`: el color del sistema (solo Windows lo sigue de verdad) o uno fijo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
@@ -119,11 +126,16 @@ impl Accent {
         if windows {
             Accent::System
         } else {
-            Accent::Color(Rgb {
-                r: 0xA7,
-                g: 0x8B,
-                b: 0xFA,
-            })
+            Accent::Color(VIOLET)
+        }
+    }
+
+    /// El color que se pinta: el fijo, o el del sistema (`system`) y, sin él, el violeta de Dayana.
+    #[must_use]
+    pub fn resolve(self, system: Option<Rgb>) -> Rgb {
+        match self {
+            Accent::Color(rgb) => rgb,
+            Accent::System => system.unwrap_or(VIOLET),
         }
     }
 

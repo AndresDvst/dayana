@@ -192,3 +192,26 @@ fn the_default_accent_is_the_one_of_the_platform() {
     assert_eq!(Accent::platform_default(false), violet);
     assert_eq!(Accent::default(), Accent::platform_default(cfg!(windows)));
 }
+
+// ---------- W-P5 tanda 2: `Accent::resolve` ----------
+//
+// Contrato nuevo: `Accent::resolve(self, system: Option<Rgb>) -> Rgb`. Un color fijo gana siempre;
+// `System` toma el del sistema y, si no hay (Linux, o no se pudo leer), el violeta de Dayana.
+
+#[test]
+fn resolve_a_fixed_color_ignores_the_system_one() {
+    let blue = rgb(0x35, 0x84, 0xE4);
+    assert_eq!(Accent::Color(blue).resolve(None), blue);
+    assert_eq!(Accent::Color(blue).resolve(Some(rgb(1, 2, 3))), blue);
+}
+
+#[test]
+fn resolve_system_takes_the_system_color_or_falls_back_to_violet() {
+    let violet = rgb(0xA7, 0x8B, 0xFA);
+    assert_eq!(
+        Accent::System.resolve(Some(rgb(0x12, 0x34, 0x56))),
+        rgb(0x12, 0x34, 0x56)
+    );
+    assert_eq!(Accent::System.resolve(None), violet);
+    assert_eq!(violet, hex("#A78BFA"));
+}

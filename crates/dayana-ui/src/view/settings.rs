@@ -1,5 +1,6 @@
 //! Las partes puras de la página Ajustes (F4-U08b, F4.6): textos y reglas, sin GTK.
 
+use dayana_common::accent::{Accent, Rgb, VIOLET};
 use dayana_common::island::IslandPosition;
 
 use crate::{ClientError, one_line, strip_unsafe};
@@ -288,6 +289,8 @@ pub struct SettingsSnapshot {
     pub wake_threshold: Option<f32>,
     /// El borde de la isla en la pestaña Avisos (W-P8, RF-06.12).
     pub island_position: IslandPosition,
+    /// El color de acento en Ajustes (W-P5, RF-06.9).
+    pub accent: Accent,
 }
 
 /// Las opciones de `[ui] island_position`, en el orden de `IslandPosition::ALL` y del desplegable.
@@ -324,6 +327,49 @@ pub fn island_position_to_save(
     now: &SettingsSnapshot,
 ) -> Option<IslandPosition> {
     (loaded.island_position != now.island_position).then_some(now.island_position)
+}
+
+/// Las opciones de `[ui] accent`, en el orden del desplegable: el del sistema y cinco fijos.
+pub const ACCENTS: [(Accent, &str); 6] = [
+    (Accent::System, "Del sistema"),
+    (Accent::Color(VIOLET), "Violeta"),
+    (Accent::Color(rgb(0x35, 0x84, 0xE4)), "Azul"),
+    (Accent::Color(rgb(0x3A, 0x94, 0x4A)), "Verde"),
+    (Accent::Color(rgb(0xED, 0x5B, 0x00)), "Naranja"),
+    (Accent::Color(rgb(0xD5, 0x61, 0x99)), "Rosa"),
+];
+
+const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb { r, g, b }
+}
+
+/// El índice de `accent` en [`ACCENTS`]; `None` si es un `#RRGGBB` que la lista no tiene.
+pub fn accent_index(accent: Accent) -> Option<u32> {
+    ACCENTS
+        .iter()
+        .position(|(a, _)| *a == accent)
+        .and_then(|i| u32::try_from(i).ok())
+}
+
+/// El acento del índice `index` del desplegable; `None` fuera de la lista (también con
+/// `GTK_INVALID_LIST_POSITION`).
+pub fn accent_at(index: u32) -> Option<Accent> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| ACCENTS.get(i))
+        .map(|(a, _)| *a)
+}
+
+/// El acento de la fila `selected`; sin elección válida (un `#RRGGBB` del archivo que la lista no
+/// trae, o `GTK_INVALID_LIST_POSITION`), el `loaded`: no se escribe nada que nadie eligió.
+pub fn accent_choice(selected: u32, loaded: Accent) -> Accent {
+    accent_at(selected).unwrap_or(loaded)
+}
+
+/// Lo que Guardar pasa a `ConfigDraft::accent`: `None` si no se tocó el selector (se conserva lo que
+/// haya en el archivo), `Some(now.accent)` si cambió.
+pub fn accent_to_save(loaded: &SettingsSnapshot, now: &SettingsSnapshot) -> Option<Accent> {
+    (loaded.accent != now.accent).then_some(now.accent)
 }
 
 /// Los interruptores de `[alerts]`.
