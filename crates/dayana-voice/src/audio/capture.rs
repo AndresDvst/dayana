@@ -135,6 +135,23 @@ impl CaptureBuffer {
     }
 }
 
+/// Qué se captura. El micrófono conserva su vigilancia de «dispositivo muerto»; un loopback no la tiene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTarget {
+    Microphone,
+    /// Solo el audio de este proceso y los suyos (por PID).
+    App(u32),
+    /// Todo lo que suena por la salida por defecto.
+    WholeSystem,
+}
+
+/// Cuánto se espera sin eventos antes de dar el dispositivo por muerto: el micro, 2 s; un loopback,
+/// nunca (en silencio no hay eventos).
+#[must_use]
+pub fn idle_limit(_target: CaptureTarget) -> Option<Duration> {
+    unimplemented!("W-12a tanda A: idle_limit")
+}
+
 /// Muestras de la cola de la fuente real: ~2 s a 16 kHz (128 KB), para respetar CC-01.
 #[cfg(windows)]
 const QUEUE_SAMPLES: usize = 2 * CAPTURE_RATE as usize;
@@ -195,6 +212,17 @@ impl WasapiSource {
                 ))
             }
         }
+    }
+
+    /// Captura solo el audio del proceso `pid` (y sus hijos), a 16 kHz mono f32. Error claro si el PID
+    /// no existe o Windows es anterior al build 20348.
+    pub fn open_app_loopback(_pid: u32) -> io::Result<WasapiSource> {
+        unimplemented!("W-12a tanda A: open_app_loopback")
+    }
+
+    /// Captura todo lo que suena por la salida por defecto, a 16 kHz mono f32. No da eventos en silencio.
+    pub fn open_system_loopback() -> io::Result<WasapiSource> {
+        unimplemented!("W-12a tanda A: open_system_loopback")
     }
 
     /// Igual que `Source::wait_readable`.
@@ -533,6 +561,18 @@ mod tests {
         assert_eq!(drain(&b), le(&[3.0, 4.0, 5.0])[2..]);
     }
 
+    // --- Qué vigilar según lo que se captura (W-12a) ---
+
+    #[test]
+    fn only_the_microphone_has_an_idle_limit() {
+        assert_eq!(
+            idle_limit(CaptureTarget::Microphone),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(idle_limit(CaptureTarget::App(1234)), None);
+        assert_eq!(idle_limit(CaptureTarget::WholeSystem), None);
+    }
+
     // --- Wine (sin audio real) ---
 
     #[cfg(windows)]
@@ -595,5 +635,115 @@ mod tests {
             t.elapsed() < Duration::from_secs(2),
             "Drop cierra y espera al hilo"
         );
+    }
+
+    // --- PC real: loopbacks (W-12a; sin elevar) ---
+
+    /// Abre, espera 3 s sin que suene nada y cierra: ninguna espera da `Err`. 5 veces seguidas en el
+    /// mismo hilo y 3 en hilos nuevos (la lección de W-12b: la segunda apertura es la que se cae).
+    #[cfg(windows)]
+    fn survives_silence(open: fn() -> io::Result<WasapiSource>) {
+        use std::io::Read;
+        fn once(open: fn() -> io::Result<WasapiSource>) {
+            let mut s = open().unwrap();
+            let start = Instant::now();
+            let mut buf = [0u8; 4096];
+            while start.elapsed() < Duration::from_secs(3) {
+                if s.wait_readable(Duration::from_millis(200)).unwrap() {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n <= buf.len());
+                }
+            }
+            drop(s);
+        }
+        for _ in 0..5 {
+            once(open);
+        }
+        for _ in 0..3 {
+            thread::spawn(move || once(open)).join().unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: abre el loopback de todo el sistema 8 veces, 3 s cada una"]
+    fn system_loopback_survives_silence() {
+        survives_silence(WasapiSource::open_system_loopback);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: abre el loopback del propio proceso 8 veces, 3 s cada una"]
+    fn app_loopback_of_own_process_survives_silence() {
+        survives_silence(|| WasapiSource::open_app_loopback(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: reproduce 2 s de un tono de 440 Hz por la salida por defecto"]
+    fn app_loopback_captures_own_tone_at_16k() {
+        use std::io::Read;
+        use std::sync::Arc;
+
+        use super::super::player::WasapiPlayer;
+
+        let rate = 22_050u32;
+        let seconds = 2usize;
+        let pcm: Vec<u8> = (0..rate as usize * seconds)
+            .flat_map(|n| {
+                let t = n as f32 / rate as f32;
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.3;
+                ((v * f32::from(i16::MAX)) as i16).to_le_bytes()
+            })
+            .collect();
+        let mut s = WasapiSource::open_app_loopback(std::process::id()).unwrap();
+        let player = Arc::new(WasapiPlayer::new(pcm, rate));
+        let p = Arc::clone(&player);
+        let playing = thread::spawn(move || p.play());
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Se lee mientras suena y un poco más, para vaciar lo que quede en la cola.
+        let mut tail = None;
+        while tail.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(300)) {
+            if playing.is_finished() && tail.is_none() {
+                tail = Some(Instant::now());
+            }
+            if s.wait_readable(Duration::from_millis(100)).unwrap() {
+                let n = s.read(&mut buf).unwrap();
+                bytes.extend_from_slice(&buf[..n]);
+            }
+        }
+        playing.join().unwrap().unwrap();
+        assert_eq!(bytes.len() % SAMPLE_BYTES, 0, "muestras enteras");
+        let samples: Vec<f32> = bytes
+            .as_chunks::<SAMPLE_BYTES>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert!(samples.iter().any(|v| v.abs() > 0.0), "hay señal capturada");
+        // 16 kHz mono: 2 s de tono son unas 32 000 muestras (±20 %).
+        let expected = CAPTURE_RATE as usize * seconds;
+        assert!(
+            (expected * 8 / 10..=expected * 12 / 10).contains(&samples.len()),
+            "{} muestras para {} esperadas",
+            samples.len(),
+            expected
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: pide el loopback de un PID que no existe, 3 veces"]
+    fn app_loopback_of_missing_pid_fails_fast() {
+        for _ in 0..3 {
+            let t = Instant::now();
+            assert!(WasapiSource::open_app_loopback(0xFFFF_FFF0).is_err());
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "tarda {:?}",
+                t.elapsed()
+            );
+        }
     }
 }
