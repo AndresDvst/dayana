@@ -1,5 +1,5 @@
 //! `config.toml`: `[[providers]]` (F1), `[voice]` (F3), `[alerts]` (F5-U04), `[apps]` (MB-01) y
-//! `[ui]` (W-P8) (arquitectura §6.5).
+//! `[ui]` (W-P8) y `[ram]` (W-13a) (arquitectura §6.5).
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::accent::Accent;
 use crate::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
 use crate::island::IslandPosition;
+use crate::ram::DEFAULT_TOPE_MB;
 
 /// Tope de lectura de `config.toml` y `secrets.toml`: uno real ocupa unos cientos de bytes.
 pub(crate) const MAX_FILE_LEN: u64 = 64 * 1024;
@@ -448,6 +449,27 @@ impl Default for AlertsConfig {
     }
 }
 
+/// Sección `[ram]` de `config.toml`; opcional (W-13a, ADR-73). Aquí no se valida el rango de
+/// `tope_mb`, porque no se sabe la RAM: lo hace `ram::checked_tope` donde se usa.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RamConfig {
+    /// Informativa: la escribe el instalador (ADR-73). La validación del tope usa la RAM leída con
+    /// `read_ram`, no esta.
+    pub total_mb: Option<u64>,
+    /// El tope de memoria en MB. No se valida aquí: validar siempre con `ram::tope_note`/`checked_tope`.
+    pub tope_mb: u64,
+}
+
+impl Default for RamConfig {
+    fn default() -> RamConfig {
+        RamConfig {
+            total_mb: None,
+            tope_mb: DEFAULT_TOPE_MB,
+        }
+    }
+}
+
 fn watch_repos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WatchRepo>, D::Error> {
     let repos = Vec::<WatchRepo>::deserialize(d)?;
     if repos.len() > MAX_WATCH_REPOS {
@@ -630,6 +652,7 @@ pub struct Config {
     providers: Vec<ProviderConfig>,
     voice: VoiceConfig,
     alerts: AlertsConfig,
+    ram: RamConfig,
     apps_off: AppsOff,
     island_position: IslandPosition,
     accent: Accent,
@@ -644,6 +667,8 @@ struct RawConfig {
     voice: VoiceConfig,
     #[serde(default)]
     alerts: AlertsConfig,
+    #[serde(default)]
+    ram: RamConfig,
     #[serde(default)]
     apps: AppsSection,
     #[serde(default)]
@@ -663,7 +688,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab; en [ui]: island_position, accent)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab; en [ui]: island_position, accent; en [ram]: total_mb, tope_mb)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -693,6 +718,7 @@ impl Config {
             providers: raw.providers,
             voice: raw.voice,
             alerts: raw.alerts,
+            ram: raw.ram,
             apps_off: raw.apps.off,
             island_position: raw.ui.island_position,
             accent: raw.ui.accent,
@@ -735,6 +761,11 @@ impl Config {
     /// La sección `[alerts]`; vacía si no está.
     pub fn alerts(&self) -> &AlertsConfig {
         &self.alerts
+    }
+
+    /// La sección `[ram]`; la de por defecto si no está.
+    pub fn ram(&self) -> &RamConfig {
+        &self.ram
     }
 
     /// Las apps apagadas en `[apps] off`; ninguna si no está.
@@ -1013,6 +1044,28 @@ impl ConfigDraft<'_> {
             (None, None, rescued) => rescued.as_ref().map_or_else(Default::default, |u| u.accent),
         };
         let mut text = render_full(providers, voice, &alerts, apps_off)?;
+        // `[ram]` se conserva como `[alerts]` (sin campo en el borrador) y solo se escribe si difiere
+        // de lo de por defecto.
+        let ram = match &previous_ok {
+            Some(config) => config.ram().clone(),
+            None => kept_section(
+                exists,
+                previous_text,
+                "ram",
+                RamConfig::default(),
+                "se guarda con los valores de [ram] por defecto",
+            ),
+        };
+        let mut ram_keys = String::new();
+        if let Some(total) = ram.total_mb {
+            ram_keys.push_str(&format!("total_mb = {total}\n"));
+        }
+        if ram.tope_mb != DEFAULT_TOPE_MB {
+            ram_keys.push_str(&format!("tope_mb = {}\n", ram.tope_mb));
+        }
+        if !ram_keys.is_empty() {
+            text.push_str(&format!("\n[ram]\n{ram_keys}"));
+        }
         // Como `[apps]`, solo con las claves que no son las de por defecto, y con una sola cabecera.
         let mut ui = String::new();
         if island != IslandPosition::default() {
@@ -1030,6 +1083,7 @@ impl ConfigDraft<'_> {
         if back.providers() != providers
             || back.voice() != voice
             || back.alerts() != &alerts
+            || back.ram() != &ram
             || back.apps_off() != apps_off
             || back.island_position() != island
             || back.accent() != accent

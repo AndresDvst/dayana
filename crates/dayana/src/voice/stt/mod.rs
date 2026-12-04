@@ -48,6 +48,10 @@ pub enum SttError {
     /// fallo de Whisper.
     #[error("el Whisper local está ocupado")]
     Busy,
+    /// Quedan menos de `WHISPER_NEED_MB` de RAM: no se carga el Whisper local (W-13a). No enfría ni
+    /// manda el audio a ningún remoto.
+    #[error("no hay memoria para Whisper local")]
+    NoMemory,
 }
 
 /// Un solo «cancelado»: el del proveedor es el mismo que el del usuario.

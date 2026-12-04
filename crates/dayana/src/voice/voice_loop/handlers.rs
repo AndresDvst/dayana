@@ -20,6 +20,10 @@ pub(super) fn on_heard(
             tracing::warn!("la orden de voz no se transcribió: Meet tiene el Whisper local");
             return speak(lp, now, MEET_WHISPER_BUSY.to_string());
         }
+        Err(SttError::NoMemory) => {
+            tracing::warn!("la orden de voz no se transcribió: sin memoria para el Whisper local");
+            return speak(lp, now, NO_MEMORY.to_string());
+        }
         Err(e) => {
             tracing::warn!(error = %e, "la voz no pudo transcribir");
             // Demasiado largo o cancelado por el usuario: no hay nada que repetir en voz alta.
