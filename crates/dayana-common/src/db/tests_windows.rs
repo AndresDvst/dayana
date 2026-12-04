@@ -48,7 +48,16 @@ fn a_directory_is_rejected_as_insecure() {
     let path = path_in(&dir);
     std::fs::create_dir(&path).expect("preparar");
     let r = Db::open(&path);
-    assert!(matches!(r, Err(DbError::InsecureFile { .. })), "{r:?}");
+    assert!(
+        matches!(&r, Err(DbError::InsecureFile { reason, .. }) if reason == "es un directorio"),
+        "{r:?}"
+    );
+    // `open_existing` no abre el archivo, pero da el mismo motivo.
+    let r = Db::open_existing(&path);
+    assert!(
+        matches!(&r, Err(DbError::InsecureFile { reason, .. }) if reason == "es un directorio"),
+        "{r:?}"
+    );
 }
 
 #[test]

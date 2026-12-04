@@ -49,8 +49,6 @@ use dayana_common::fsutil::{FileAccess, Written, write_atomic};
 use dayana_common::secrets::{
     ApiKey, GoogleCreds, Secrets, is_valid_key, remove_google, save_google_since, save_key,
 };
-// Solo los usan las pruebas de secretos en claro (`cfg(unix)`: en Windows el archivo va con DPAPI).
-#[cfg(unix)]
 use dayana_common::secrets::{SaveKeyError, SecretsError};
 use tempfile::TempDir;
 
@@ -545,30 +543,45 @@ fn secrets_render_follows_provider_order_and_round_trips() {
         assert!(pos >= last, "fuera de orden: {}", kind.name());
         last = pos;
     }
-    // `secrets.toml` en claro solo se lee en Unix: en Windows va sellado con DPAPI.
-    #[cfg(unix)]
-    {
-        let d = dir();
-        let p = d.path().join("secrets.toml");
-        write_atomic(&p, text.as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
-        let back = Secrets::load(&p).expect("carga");
-        for kind in ProviderKind::ALL {
-            assert_eq!(
-                back.get(kind).map(ApiKey::expose),
-                Some(format!("clave-{}", kind.name()).as_str())
-            );
-        }
+    let d = dir();
+    let p = secrets_file(&d, &text, 0o600);
+    let back = Secrets::load(&p).expect("carga");
+    for kind in ProviderKind::ALL {
+        assert_eq!(
+            back.get(kind).map(ApiKey::expose),
+            Some(format!("clave-{}", kind.name()).as_str())
+        );
     }
 }
 
 // ---------------------------------------------------------------- save_key
 
-#[cfg(unix)]
+/// Deja `secrets.toml` como lo dejaría Dayana: en claro con ese modo en Unix; en Windows no hay modo y
+/// el contenido va sellado con DPAPI (ADR-67).
+#[cfg_attr(windows, allow(unused_variables))]
 fn secrets_file(d: &TempDir, contenido: &str, modo: u32) -> PathBuf {
     let p = d.path().join("secrets.toml");
-    fs::write(&p, contenido).expect("previo");
-    fs::set_permissions(&p, fs::Permissions::from_mode(modo)).expect("chmod");
+    #[cfg(unix)]
+    {
+        fs::write(&p, contenido).expect("previo");
+        fs::set_permissions(&p, fs::Permissions::from_mode(modo)).expect("chmod");
+    }
+    #[cfg(windows)]
+    fs::write(
+        &p,
+        dayana_win32::dpapi_protect(contenido.as_bytes()).expect("sellar"),
+    )
+    .expect("previo");
     p
+}
+
+/// El contenido del archivo de secretos ya sin sellar (en Unix es el propio archivo).
+fn read_plain(p: &Path) -> String {
+    #[cfg(unix)]
+    return fs::read_to_string(p).expect("leer");
+    #[cfg(windows)]
+    String::from_utf8(dayana_win32::dpapi_unprotect(&fs::read(p).expect("leer")).expect("desellar"))
+        .expect("utf-8")
 }
 
 #[test]
@@ -586,7 +599,6 @@ fn save_key_creates_the_file_in_600_when_missing() {
     assert_eq!(names(d.path()), ["secrets.toml"], "sin .bak ni temporal");
 }
 
-#[cfg(unix)]
 #[test]
 fn save_key_keeps_other_entries_even_if_not_in_providers() {
     // `groq` la usa el Whisper aunque Groq no esté entre los proveedores.
@@ -606,10 +618,10 @@ fn save_key_keeps_other_entries_even_if_not_in_providers() {
         s.get(ProviderKind::Nvidia).map(ApiKey::expose),
         Some("nv-123")
     );
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
 }
 
-#[cfg(unix)]
 #[test]
 fn save_key_replaces_only_its_own_entry() {
     let d = dir();
@@ -635,7 +647,6 @@ fn save_key_accepts_underscore() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
     for malo in ["SECRETO 1", "SECRETO\"1", "SECRETOñ1", "", "SECRETO\n1"] {
@@ -647,10 +658,7 @@ fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
             "{malo:?} filtrado: {}",
             shown(&e)
         );
-        assert_eq!(
-            fs::read_to_string(&p).expect("leer"),
-            "groq = \"previa-1\"\n"
-        );
+        assert_eq!(read_plain(&p), "groq = \"previa-1\"\n");
         assert_eq!(names(d.path()), ["secrets.toml"]);
 
         let d = dir();
@@ -946,7 +954,6 @@ fn a_broken_previous_config_does_not_overwrite_a_good_bak() {
     assert_eq!(names(d.path()), ["config.toml", "config.toml.ilegible"]);
 }
 
-#[cfg(unix)]
 #[test]
 fn save_key_writes_exactly_the_expected_keys() {
     let d = dir();
@@ -990,7 +997,6 @@ fn wake_threshold_round_trips_through_save_config() {
 
 // ---------------------------------------------------------------- F5-U05a: gcal_*
 
-#[cfg(unix)]
 const GCAL: &str = "gcal_client_id = \"123-abc.apps.googleusercontent.com\"\ngcal_secret = \"GOCSPX-fake_secret\"\ngcal_refresh = \"1//0gFAKE_refresh-token\"\n";
 
 fn creds(id: &str, secret: &str, refresh: &str) -> GoogleCreds {
@@ -1005,7 +1011,6 @@ fn expose(c: &GoogleCreds) -> [&str; 3] {
     [c.client_id.expose(), c.secret.expose(), c.refresh.expose()]
 }
 
-#[cfg(unix)]
 #[test]
 fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
     let d = dir();
@@ -1037,14 +1042,12 @@ fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
     // Orden: proveedores primero y luego gcal_client_id, gcal_secret, gcal_refresh.
     assert_eq!(s.render(), format!("groq = \"gsk_fake-1\"\n{GCAL}"));
     // Ida y vuelta por el disco.
-    let out = d.path().join("otra.toml");
-    write_atomic(&out, s.render().as_bytes(), FileAccess::Private, |_| Ok(())).expect("escribe");
+    let out = secrets_file(&d, &s.render(), 0o600);
     let back = Secrets::load(&out).expect("recarga");
     assert_eq!(back.google(), s.google());
     assert_eq!(back.render(), s.render());
 }
 
-#[cfg(unix)]
 #[test]
 fn google_is_all_or_nothing_and_provider_keys_survive() {
     let lines: Vec<&str> = GCAL.lines().collect();
@@ -1066,7 +1069,6 @@ fn google_is_all_or_nothing_and_provider_keys_survive() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn an_incomplete_gcal_trio_is_not_lost_when_another_key_is_saved() {
     // Decisión 6 del orquestador: `google()` es `None`, pero las `gcal_*` que hay se conservan.
@@ -1082,10 +1084,7 @@ fn an_incomplete_gcal_trio_is_not_lost_when_another_key_is_saved() {
         "el filtro del registro también la conoce"
     );
     save_key(&p, ProviderKind::Groq, "gsk_fake-1").expect("guarda");
-    assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
-        format!("groq = \"gsk_fake-1\"\n{only_id}")
-    );
+    assert_eq!(read_plain(&p), format!("groq = \"gsk_fake-1\"\n{only_id}"));
     let s = Secrets::load(&p).expect("recarga");
     assert!(s.google().is_none());
     // Y al completar el trío, la parcial se sustituye entera.
@@ -1112,12 +1111,12 @@ fn set_google_makes_google_available_and_render_writes_it() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn save_google_keeps_every_other_entry_and_leaves_600() {
     let d = dir();
     let p = secrets_file(&d, "groq = \"groq-clave-1\"\nopenai = \"oa-1\"\n", 0o600);
     save_google_since(&p, creds("id-1", "sec_1", "1//ref_1"), SINCE).expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -1156,7 +1155,6 @@ fn save_google_creates_the_file_in_600_when_missing() {
     assert!(Secrets::load(&p).expect("carga").google().is_some());
 }
 
-#[cfg(unix)]
 #[test]
 fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_file() {
     let previo = "groq = \"previa-1\"\n";
@@ -1170,7 +1168,7 @@ fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_fil
                 save_google_since(&p, creds(v[0], v[1], v[2]), SINCE).expect_err("debía fallar");
             assert!(matches!(e, SaveKeyError::BadKey), "{malo:?}/{pos}: {e:?}");
             assert!(!shown(&e).contains("SECRETO"), "filtrado: {}", shown(&e));
-            assert_eq!(fs::read_to_string(&p).expect("leer"), previo);
+            assert_eq!(read_plain(&p), previo);
             assert_eq!(names(d.path()), ["secrets.toml"]);
         }
     }
@@ -1208,7 +1206,6 @@ fn gcal_values_with_underscore_and_slash_survive_save_and_load() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn gcal_errors_and_debug_never_show_a_value() {
     // Un valor mal copiado en una gcal_*: el error dice cuál es, no qué contiene.
@@ -1261,10 +1258,8 @@ fn gcal_errors_and_debug_never_show_a_value() {
 //   Es parcial si falta una parte del cliente o hay `gcal_refresh` sin el cliente entero.
 
 const SINCE: u64 = 1_794_754_800;
-#[cfg(unix)]
 const CLIENT: &str = "gcal_client_id = \"123-abc.apps.googleusercontent.com\"\ngcal_secret = \"GOCSPX-fake_secret\"\n";
 
-#[cfg(unix)]
 #[test]
 fn gcal_since_is_a_valid_name_outside_keys_and_not_partial() {
     let d = dir();
@@ -1286,7 +1281,6 @@ fn gcal_since_is_a_valid_name_outside_keys_and_not_partial() {
     assert!(s.google().is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_gcal_since_that_is_not_a_number_reads_as_none_without_error() {
     let d = dir();
@@ -1297,7 +1291,6 @@ fn a_gcal_since_that_is_not_a_number_reads_as_none_without_error() {
     assert!(!s.has_partial_google());
 }
 
-#[cfg(unix)]
 #[test]
 fn render_writes_gcal_since_last_and_save_key_keeps_it() {
     let d = dir();
@@ -1310,12 +1303,12 @@ fn render_writes_gcal_since_last_and_save_key_keeps_it() {
     assert!(s.google().is_some());
 }
 
-#[cfg(unix)]
 #[test]
 fn save_google_since_writes_the_trio_and_the_date_in_600() {
     let d = dir();
     let p = secrets_file(&d, "groq = \"gsk_fake-1\"\n", 0o600);
     save_google_since(&p, creds("id-1", "sec_1", "1//ref_1"), SINCE).expect("guarda");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -1329,13 +1322,12 @@ fn save_google_since_writes_the_trio_and_the_date_in_600() {
     );
     assert_eq!(names(d.path()), ["secrets.toml"], "sin temporales");
     // Un valor malo no toca el archivo.
-    let before = fs::read_to_string(&p).expect("leer");
+    let before = read_plain(&p);
     let e = save_google_since(&p, creds("SECRETO 1", "b", "c"), SINCE).expect_err("malo");
     assert!(matches!(e, SaveKeyError::BadKey), "{e:?}");
-    assert_eq!(fs::read_to_string(&p).expect("leer"), before);
+    assert_eq!(read_plain(&p), before);
 }
 
-#[cfg(unix)]
 #[test]
 fn remove_google_drops_refresh_and_since_but_keeps_the_client_and_the_rest() {
     let d = dir();
@@ -1345,9 +1337,10 @@ fn remove_google_drops_refresh_and_since_but_keeps_the_client_and_the_rest() {
         0o600,
     );
     remove_google(&p).expect("borra");
+    #[cfg(unix)]
     assert_eq!(mode(&p), 0o600);
     assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
+        read_plain(&p),
         format!("openai = \"oa-1\"\ngroq = \"gsk_fake-1\"\n{CLIENT}")
     );
     let s = Secrets::load(&p).expect("recarga");
@@ -1363,7 +1356,7 @@ fn remove_google_drops_refresh_and_since_but_keeps_the_client_and_the_rest() {
     // Idempotente: volver a desconectar no falla ni cambia nada.
     remove_google(&p).expect("otra vez");
     assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
+        read_plain(&p),
         format!("openai = \"oa-1\"\ngroq = \"gsk_fake-1\"\n{CLIENT}")
     );
 }
@@ -1389,7 +1382,6 @@ fn remove_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     assert_eq!(mode(&p), 0o644);
 }
 
-#[cfg(unix)]
 #[test]
 fn the_client_alone_is_disconnected_not_partial() {
     let d = dir();
@@ -1402,13 +1394,9 @@ fn the_client_alone_is_disconnected_not_partial() {
     assert_eq!(s.keys().count(), 2);
     // Se reescribe tal cual al guardar otra clave.
     save_key(&p, ProviderKind::Groq, "gsk_fake-1").expect("guarda");
-    assert_eq!(
-        fs::read_to_string(&p).expect("leer"),
-        format!("groq = \"gsk_fake-1\"\n{CLIENT}")
-    );
+    assert_eq!(read_plain(&p), format!("groq = \"gsk_fake-1\"\n{CLIENT}"));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_missing_part_of_the_client_or_a_refresh_without_it_is_partial() {
     let lines: Vec<&str> = GCAL.lines().collect(); // [id, secret, refresh]

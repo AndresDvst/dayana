@@ -299,7 +299,7 @@ fn relative_path_is_rejected_before_touching_disk() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "`:` y `?` no valen en un nombre de archivo de Windows y la ruta se rechaza a propósito; en Windows lo cubre a_relative_path_is_still_rejected"
+    ignore = "`:` y `?` no valen en un nombre de archivo de Windows y la ruta se rechaza a propósito; en Windows lo cubre relative_path_is_rejected_before_touching_disk"
 )]
 fn absolute_path_with_uri_like_name_is_a_real_file() {
     let dir = TempDir::new().unwrap();

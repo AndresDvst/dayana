@@ -674,7 +674,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas:** los modelos de las vistas (puros) con datos de prueba de SQLite.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA.
 - **Depende de:** M-RAM aceptable y W-10a (comparten `dayana-win-ui`). **G3:** el Narrador.
-- **De W-04a (2026-12-04):** `tests/localtime.rs::local_times_in_three_zones` se ignora en Windows, porque `TZ` con nombres IANA es de glibc. Esta unidad, o la de recordatorios que use la hora local en Windows, añade su prueba equivalente con la zona de Windows.
+- **De W-04a (2026-12-04):** `tests/localtime.rs::local_times_in_three_zones` y, desde el #66, `db::tests::reminders_follow_the_time_zone_of_the_process` (la hora local de los recordatorios, `localtime` de SQLite) se ignoran en Windows, porque `TZ` con nombres IANA es de glibc. Esta unidad, o la de recordatorios que use la hora local en Windows, añade su prueba equivalente con la zona de Windows.
 
 ### W-11b · Ventana Slint: acciones, ajustes, PN-5, PN-7 y el selector de PN-8
 - **Requisitos:** RF-06.7, RF-08.3 y PN-5/PN-7/PN-8 (RF-06.9, RF-06.11 y RF-06.12) · ADR-63, ADR-73, ADR-74 y ADR-76. **Riesgo:** medio (configuración).

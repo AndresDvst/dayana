@@ -472,6 +472,7 @@ mod tests {
     }
 
     // `Secrets::load` en Windows pasa por DPAPI y estos archivos van en claro: se carga con la identidad.
+    // `PLATFORM` (DPAPI) se prueba en `codec_tests` y en `settings_write`.
     fn cargar(ruta: &Path) -> Result<Secrets, SecretsError> {
         #[cfg(unix)]
         return Secrets::load(ruta);

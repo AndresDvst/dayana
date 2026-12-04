@@ -230,6 +230,13 @@ fn prepare_file(path: &Path) -> Result<(), DbError> {
             "la ruta no tiene carpeta o el nombre no es UTF-8",
         )));
     };
+    // `CreateFile` sobre una carpeta da acceso denegado (sin BACKUP_SEMANTICS): el tipo se mira antes
+    // de abrir, con el mismo motivo que en `open_existing`. Si no existe, se crea como siempre.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return check_private_file(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
     match dayana_win32::create_private_file_named(dir, name) {
         Ok((file, _)) => {
             drop(file);
