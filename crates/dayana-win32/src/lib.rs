@@ -76,7 +76,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Pipes::{CreatePipe, GetNamedPipeClientProcessId};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
-    GetProcessWindowStation, SetProcessWindowStation,
+    GetProcessWindowStation, GetUserObjectInformationW, SetProcessWindowStation, UOI_NAME,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -2182,8 +2182,8 @@ trait FullSys: BarrierSys {
     fn limit_job(&self, job: &Self::Job) -> io::Result<()>;
     /// `JOB_UI_RESTRICTIONS`.
     fn restrict_job_ui(&self, job: &Self::Job) -> io::Result<()>;
-    /// `CreateWindowStationW` propia del hijo, con nombre al azar y una DACL mínima: así `OpenDesktop`
-    /// y `OpenInputDesktop` del hijo no actúan sobre `WinSta0`, la estación del usuario.
+    /// `CreateWindowStationW` propia del hijo, con nombre nulo (lo forma el sistema) y una DACL mínima:
+    /// así `OpenDesktop` y `OpenInputDesktop` del hijo no actúan sobre `WinSta0`, la estación del usuario.
     fn create_window_station(&self) -> io::Result<Self::Station>;
     /// `CreateDesktopW` con `desktop_name` al azar, DENTRO de `station`. El proceso vuelve a su
     /// estación de siempre aunque falle.
@@ -2303,27 +2303,57 @@ const DESKTOP_RIGHTS: u32 = 0x0002_00C7;
 /// `CREATEDESKTOP`, `READSCREEN`, `ACCESSCLIPBOARD`, `EXITWINDOWS` ni `WRITEATTRIBUTES`.
 const STATION_RIGHTS: u32 = 0x0002_0022;
 
+/// Derechos del USUARIO sobre la estación: `STATION_RIGHTS` y `WINSTA_CREATEDESKTOP` (`0x08`). El segundo
+/// hijo que reabre la misma estación (nombre nulo = una por sesión de inicio) necesita crear su escritorio
+/// dentro. Que el hijo, con el usuario entre sus SID restrictivos, también lo tenga en SU estación es
+/// aceptable: `JOB_OBJECT_UILIMIT_DESKTOP` del *job* le impide `CreateDesktop`.
+const STATION_USER_RIGHTS: u32 = STATION_RIGHTS | 0x0000_0008;
+
+/// Acceso que pide el creador (y quien reabre): solo lo necesario, `READ_CONTROL` (`0x20000`),
+/// `WINSTA_READATTRIBUTES` (`0x02`, para `UOI_NAME`) y `WINSTA_CREATEDESKTOP` (`0x08`), no `GENERIC_ALL`.
+const STATION_CREATOR_ACCESS: u32 = 0x0002_0000 | 0x0000_0002 | 0x0000_0008;
+
 /// Estación de ventanas propia del hijo (`CreateWindowStationW`); `CloseWindowStation` al soltarla. El
 /// *handle* se guarda como `usize` para que `BarrierChild` siga siendo `Send`.
 #[derive(Debug)]
 struct RealStation {
     raw: usize,
-    /// Nombre (`dayana-ws-…`), para `lpDesktop`.
+    /// Nombre que le dio el sistema (`Service-0x…-…$`), para `lpDesktop`.
     name: String,
+}
+
+/// Envuelve un fallo al crear la estación con un mensaje claro: no se lanza nada (falla cerrado).
+fn station_error(e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("no se pudo crear la estación de ventanas propia de la barrera: {e}"),
+    )
 }
 
 impl Drop for RealStation {
     fn drop(&mut self) {
         // SAFETY: `raw` es un `HWINSTA` que devolvió `CreateWindowStationW` y que nadie más cierra; el
-        // proceso ya no la tiene como estación propia (`StationSwap` volvió a la de antes). El valor se
-        // descarta porque en `Drop` no hay a quién informar.
+        // proceso ya no la tiene como estación propia (`StationSwap` volvió a la de antes). Cierra solo
+        // este *handle*: si el sistema devolvió una estación compartida con otro hijo vivo, esa sigue
+        // abierta mientras el otro tenga el suyo (cuenta de referencias). El valor se descarta porque
+        // en `Drop` no hay a quién informar.
         unsafe { CloseWindowStation(self.raw as HANDLE) };
     }
 }
 
-/// Nombre de la estación de ventanas del hijo: `dayana-ws-` y los 8 bytes al azar en hexadecimal.
-fn station_name(random: [u8; 8]) -> String {
-    format!("dayana-ws-{}", hex(&random))
+/// `UOI_NAME` de un escritorio o una estación de ventanas.
+fn user_object_name(handle: HANDLE) -> io::Result<String> {
+    let mut buf = [0u16; 256];
+    let mut needed = 0u32;
+    // SAFETY: `handle` es un objeto de `user32` válido; `buf` mide 512 bytes y vive durante la llamada.
+    let ok = unsafe {
+        GetUserObjectInformationW(handle, UOI_NAME, buf.as_mut_ptr().cast(), 512, &mut needed)
+    };
+    if ok == 0 {
+        return Err(last_error("GetUserObjectInformationW"));
+    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Ok(String::from_utf16_lossy(&buf[..len]))
 }
 
 /// Pone otra estación de ventanas como la del proceso y, al soltarla, vuelve a la de antes: `CreateDesktopW`
@@ -2559,31 +2589,41 @@ impl FullSys for RealSys {
     }
 
     fn create_window_station(&self) -> io::Result<RealStation> {
-        let name = station_name(random_bytes::<8>()?);
-        let wide = to_wide(OsStr::new(&name))?;
         // Solo el usuario, SYSTEM y el SID de inicio de sesión, con los derechos de `STATION_RIGHTS`: el
         // token restringido se comprueba contra sus SID restrictivos y el usuario es también el normal.
         let token = open_own_token(TOKEN_QUERY)?;
         let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
         let sd = sddl_to_descriptor(&format!(
-            "D:(A;;{STATION_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon})"
-        ))?;
+            "D:(A;;{STATION_USER_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon})"
+        ))
+        .map_err(station_error)?;
         let attrs = SECURITY_ATTRIBUTES {
             nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
             lpSecurityDescriptor: sd.0,
             bInheritHandle: 0,
         };
-        // SAFETY: `wide` termina en NUL; `attrs` y su descriptor viven durante la llamada. El creador de
-        // un objeto nuevo recibe lo que pide (`GENERIC_ALL`) aunque la DACL sea más corta, y lo necesita
-        // para crear el escritorio dentro (`WINSTA_CREATEDESKTOP`).
-        let raw = unsafe { CreateWindowStationW(wide.as_ptr(), 0, GENERIC_ALL, &attrs) };
+        // Un usuario normal no puede crear una estación CON NOMBRE (Chromium, en su «alternate window
+        // station», y la documentación de `CreateWindowStationW`): con `lpwinsta = NULL` el sistema forma
+        // el nombre con el identificador de la sesión de inicio (`Service-0x…-…$`) y eso sí se permite.
+        // Con nombre nulo la estación es por sesión de inicio: si otro hijo sigue vivo, el sistema
+        // puede devolver ESA estación (`ERROR_ALREADY_EXISTS`) sin aplicar de nuevo la DACL. Vale: cada
+        // hijo tiene su propio escritorio `dayana-…` dentro, y `CloseWindowStation` solo cierra nuestro
+        // *handle*. Por eso se pide solo `STATION_CREATOR_ACCESS`, que la DACL da al usuario: así quien
+        // reabre la estación pasa la comprobación de acceso.
+        // SAFETY: `lpwinsta` nulo es válido; `attrs` y su descriptor viven durante la llamada. El
+        // creador de un objeto nuevo recibe lo que pide aunque la DACL sea más corta, y a quien lo
+        // reabre se le comprueba contra esa DACL, que cubre `STATION_CREATOR_ACCESS`.
+        let raw = unsafe { CreateWindowStationW(ptr::null(), 0, STATION_CREATOR_ACCESS, &attrs) };
         if raw.is_null() {
-            return Err(last_error("CreateWindowStationW"));
+            return Err(station_error(last_error("CreateWindowStationW")));
         }
-        Ok(RealStation {
+        // Se adopta ya: si leer el nombre falla, el `Drop` cierra el *handle*.
+        let mut station = RealStation {
             raw: raw as usize,
-            name,
-        })
+            name: String::new(),
+        };
+        station.name = user_object_name(raw).map_err(station_error)?;
+        Ok(station)
     }
 
     fn create_desktop(&self, station: &RealStation) -> io::Result<RealDesktop> {
@@ -4024,12 +4064,14 @@ mod tests {
     }
 
     #[test]
-    fn station_name_is_dayana_ws_dash_16_lowercase_hex_digits() {
-        assert_eq!(
-            station_name([0xAB, 0xCD, 0xEF, 0, 0xFF, 0x10, 0x20, 0x30]),
-            "dayana-ws-abcdef00ff102030"
+    fn station_error_says_what_failed_and_keeps_the_cause() {
+        let e = station_error(io::Error::from_raw_os_error(5));
+        assert!(
+            e.to_string()
+                .starts_with("no se pudo crear la estación de ventanas propia de la barrera: "),
+            "{e}"
         );
-        assert_ne!(station_name([0; 8]), station_name([1; 8]));
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
@@ -4668,7 +4710,7 @@ mod tests {
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
     use windows_sys::Win32::System::StationsAndDesktops::{
         DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, EnumWindowStationsW, GetThreadDesktop,
-        GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, OpenWindowStationW, UOI_NAME,
+        OpenDesktopW, OpenInputDesktop, OpenWindowStationW,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::core::PCWSTR;
@@ -4776,26 +4818,27 @@ mod tests {
     #[test]
     #[ignore = "enumerar las estaciones de ventanas solo da algo fiable en una sesión real de Windows (con SSH, la estación de servicio da acceso denegado); se comprueba en el PC (W-07b)"]
     fn real_barrier_child_gets_a_private_desktop_closed_with_it() {
-        // El escritorio vive dentro de una estación propia: si la estación desaparece, él también.
-        let ours = |names: &[String]| names.iter().filter(|n| n.starts_with("dayana-ws-")).count();
-        assert_eq!(
-            ours(&station_names()),
-            0,
-            "no debía haber estaciones previas"
-        );
+        // El escritorio vive dentro de una estación que el sistema nombra (`Service-0x…$`): la nuestra es
+        // la que aparece nueva mientras vive el hijo, y desaparece cuando se cierra.
+        let before = station_names();
+        let new_ones =
+            |names: &[String]| -> usize { names.iter().filter(|n| !before.contains(n)).count() };
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = cmd_spec(&["ping -n 30 127.0.0.1"], dir.path());
         let child = barrier_spawn(&spec).expect("barrier_spawn");
-        assert_eq!(
-            ours(&station_names()),
-            1,
-            "una estación privada mientras vive"
+        let during = station_names();
+        assert_eq!(new_ones(&during), 1, "una estación privada mientras vive");
+        assert!(
+            !during
+                .iter()
+                .any(|n| !before.contains(n) && n.eq_ignore_ascii_case("WinSta0")),
+            "la estación nueva no puede ser WinSta0"
         );
         drop(child);
         // La estación se destruye cuando el último handle se cierra y los procesos mueren.
         let mut left = 1;
         for _ in 0..50 {
-            left = ours(&station_names());
+            left = new_ones(&station_names());
             if left == 0 {
                 break;
             }
@@ -5393,23 +5436,8 @@ mod tests {
         }
     }
 
-    /// `UOI_NAME` de un escritorio o una estación de ventanas.
-    fn user_object_name(handle: HANDLE) -> io::Result<String> {
-        let mut buf = [0u16; 256];
-        let mut needed = 0u32;
-        // SAFETY: `handle` es un objeto de `user32` válido; `buf` mide 512 bytes y vive durante la llamada.
-        let ok = unsafe {
-            GetUserObjectInformationW(handle, UOI_NAME, buf.as_mut_ptr().cast(), 512, &mut needed)
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        Ok(String::from_utf16_lossy(&buf[..len]))
-    }
-
-    /// Sonda 2 (hija): la estación de ventanas del proceso se llama `dayana-ws-…` (y se escribe el nombre
-    /// del escritorio del hilo, que en Windows es `dayana-…`).
+    /// Sonda 2 (hija): la estación de ventanas del proceso NO es `WinSta0` (y se escribe el nombre del
+    /// escritorio del hilo, que en Windows es `dayana-…`).
     fn probe_desktop_name(strict: bool) -> i32 {
         // SAFETY: `GetThreadDesktop` solo lee el identificador del hilo; el handle es del sistema.
         let desk = unsafe { GetThreadDesktop(current_thread_id()) };
@@ -5432,7 +5460,9 @@ mod tests {
         eprintln!("estación del hijo: {station_name:?}; escritorio del hijo: {desk_name:?}");
         // Siempre se exige la estación propia (no `WinSta0`). El escritorio solo en modo `strict`
         // (el PC): Wine 10 deja al hijo en `Default` aunque `lpDesktop` nombre otro.
-        if station_name.starts_with("dayana-ws-") && (!strict || desk_name.starts_with("dayana-")) {
+        if !station_name.eq_ignore_ascii_case("WinSta0")
+            && (!strict || desk_name.starts_with("dayana-"))
+        {
             PROBE_DENIED
         } else {
             PROBE_ALLOWED
@@ -5748,6 +5778,80 @@ mod tests {
             run_probe_in(c, "winsta_escape", "")
         });
         assert!(failures.is_empty(), "el hijo llegó a WinSta0: {failures:?}");
+    }
+
+    /// Lanza `spec` y devuelve el hijo con la salida ya leyéndose en hilos, o por qué no se lanzó.
+    fn launch_labeled(
+        label: &str,
+        config: Config,
+        spec: &BarrierSpec,
+    ) -> Result<(BarrierChild, mpsc::Receiver<String>), String> {
+        let mut child = spawn_barrier_child(&config.sys(), spec)
+            .map_err(|e| format!("{}: el {label} no se lanzó: {e}", config.label()))?;
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        Ok((child, out))
+    }
+
+    #[test]
+    #[ignore = "se comprueba en el PC con --include-ignored (W-07b, SEC A1); relanza un proceso limpio"]
+    fn real_barrier_two_overlapping_children_both_start() {
+        if !clean_with_protect("tests::real_barrier_two_overlapping_children_both_start") {
+            return;
+        }
+        let mut failures = Vec::new();
+        for config in Config::ALL {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let one = launch_labeled(
+                "hijo 1 (ping)",
+                config,
+                &cmd_spec(&["ping -n 20 127.0.0.1"], dir.path()),
+            );
+            // Mientras vive el 1 (comparte la estación de la sesión), se lanza el 2.
+            let two = launch_labeled(
+                "hijo 2 (echo hola)",
+                config,
+                &cmd_spec(&["echo hola"], dir.path()),
+            );
+            match (&one, &two) {
+                (Ok(_), Ok((child, out))) => {
+                    let code = child.wait(Duration::from_secs(60));
+                    let text = out
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_default();
+                    if !matches!(code, Ok(0)) || text.trim() != "hola" {
+                        failures.push(format!(
+                            "{}: el hijo 2 dio {code:?} y {text:?}",
+                            config.label()
+                        ));
+                    }
+                }
+                (one, two) => {
+                    for failed in [one.as_ref().err(), two.as_ref().err()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        failures.push(failed.clone());
+                    }
+                }
+            }
+            if let Ok((child, _)) = &one
+                && let Err(e) = child.kill()
+            {
+                failures.push(format!(
+                    "{}: no se pudo matar al hijo 1: {e}",
+                    config.label()
+                ));
+            }
+            if let Ok((child, _)) = &two
+                && let Err(e) = child.kill()
+            {
+                failures.push(format!(
+                    "{}: no se pudo matar al hijo 2: {e}",
+                    config.label()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]
