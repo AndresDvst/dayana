@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! MB-18: el sonido corto que sube al EMPEZAR a escuchar y el que baja al DEJAR de escuchar
 //! (CC-11.15, CC-10.3, RF-05.4, CC-03.3). Tabla estado × evento → órdenes, como `voice_loop.rs`, y

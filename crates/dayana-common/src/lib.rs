@@ -1,5 +1,6 @@
 //! Código compartido por el demonio y la ventana: configuración, secretos, rutas, SQLite y tipos D-Bus.
 
+pub mod accent;
 pub mod config;
 pub mod db;
 pub mod dbus_api;
@@ -7,8 +8,10 @@ pub mod fsutil;
 pub mod island;
 pub mod localtime;
 pub mod paths;
+#[cfg(unix)]
 pub mod proc;
 pub mod secrets;
+pub mod sha256;
 pub mod ui_text;
 
 /// Caracteres de control (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los

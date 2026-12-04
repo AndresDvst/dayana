@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F2-U17: sesiones de Claude Code. Programas falsos en un `TempDir`, `FakeRunner` y una `home` también
 //! en `TempDir`: nunca se lee el `~/.claude` real ni se lanza `gnome-terminal` de verdad.

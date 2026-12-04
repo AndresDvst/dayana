@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F3-U06a: `parse_answer` decide una aprobación por voz (RF-05.4, ADR-25, F3.5 punto 5, CC-03.3).
 //! Regla: normalizado, como mucho 3 palabras, todas conocidas, y exactamente una clase

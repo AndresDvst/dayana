@@ -5,6 +5,7 @@
 //! Sin red: aquí solo hay disco, dentro de un `TempDir`.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -13,12 +14,19 @@ use tempfile::TempDir;
 
 use super::{DriveAction, DriveFolder, DriveId, DrivePlan, ShareRole};
 use crate::policy::approval::SHARE_NOTICE;
-use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
+#[cfg(target_os = "linux")]
+use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
+use crate::policy::approval::{DescribeError, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
+#[cfg(target_os = "linux")]
 use crate::policy::{Authorized, authorize};
 use crate::tools::Action;
-use crate::tools::fs::{PrepareError, create_download, prepare};
+#[cfg(target_os = "linux")]
+use crate::tools::fs::create_download;
+#[cfg(target_os = "linux")]
+use crate::tools::fs::{PrepareError, prepare};
 
+#[cfg(target_os = "linux")]
 const MIB: u64 = 1024 * 1024;
 
 fn env() -> PolicyEnv {
@@ -72,6 +80,7 @@ fn un_list_valido_se_analiza_con_query_y_carpeta_opcionales() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_upload_valido_se_analiza_sin_plan_y_con_la_ruta_expandida() {
     let got = parse(&json!({"action": "upload", "path": "~/Documentos/a.pdf"}));
@@ -85,6 +94,7 @@ fn un_upload_valido_se_analiza_sin_plan_y_con_la_ruta_expandida() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_download_valido_se_analiza_con_id_y_ruta_destino() {
     let got = parse(&json!({"action": "download", "id": "1aB_c-D", "path": "/home/prueba/x.pdf"}));
@@ -133,6 +143,7 @@ fn una_query_con_comillas_y_barras_vale_y_llega_tal_cual() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn folder_id_e_id_cumplen_el_patron_de_128_caracteres_ascii() {
     for ok in [id_of(1), id_of(128), "A-b_9".to_owned(), "root".to_owned()] {
@@ -166,6 +177,7 @@ fn folder_id_e_id_cumplen_el_patron_de_128_caracteres_ascii() {
 
 // ---------------------------------------------------------------- claves de más y faltas
 
+#[cfg(target_os = "linux")]
 #[test]
 fn upload_no_acepta_las_claves_de_otras_acciones() {
     let base = json!({"action": "upload", "path": "/home/prueba/a.pdf"});
@@ -249,6 +261,7 @@ impl Home {
         p
     }
 
+    #[cfg(target_os = "linux")]
     fn upload(&self, path: &Path) -> Action {
         Action::Drive(DriveAction::Upload {
             path: path.to_path_buf(),
@@ -257,16 +270,19 @@ impl Home {
         })
     }
 
+    #[cfg(target_os = "linux")]
     /// Lo que hace `gate` con lo que va a `Allow` o `Confirm`: preparar.
     fn prepared(&self, path: &Path) -> Result<Action, PrepareError> {
         prepare(self.upload(path), &self.env)
     }
 }
 
+#[cfg(target_os = "linux")]
 fn has_plan(a: &Action) -> bool {
     matches!(a, Action::Drive(DriveAction::Upload { plan: Some(_), .. }))
 }
 
+#[cfg(target_os = "linux")]
 fn granted() -> Option<Decision> {
     let id = ApprovalId::new(1).expect("1 no es 0");
     Some(Decision::Approved(Granted::for_tests(
@@ -277,6 +293,7 @@ fn granted() -> Option<Decision> {
 
 // ---------------------------------------------------------------- preparar la subida (fs::prepare)
 
+#[cfg(target_os = "linux")]
 #[test]
 fn preparar_un_archivo_normal_guarda_el_plan() {
     let h = home();
@@ -285,6 +302,7 @@ fn preparar_un_archivo_normal_guarda_el_plan() {
     assert!(has_plan(&got), "{got:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn el_archivo_de_25_mib_se_prepara_y_el_de_25_mib_mas_uno_no() {
     let h = home();
@@ -310,6 +328,7 @@ fn el_archivo_de_25_mib_se_prepara_y_el_de_25_mib_mas_uno_no() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_carpeta_un_enlace_y_un_fifo_no_se_suben() {
     let h = home();
@@ -333,6 +352,7 @@ fn una_carpeta_un_enlace_y_un_fifo_no_se_suben() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_ruta_never_no_se_prepara_y_una_protegida_si() {
     let h = home();
@@ -345,6 +365,7 @@ fn una_ruta_never_no_se_prepara_y_una_protegida_si() {
     assert!(has_plan(&got), "{got:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn preparar_no_toca_el_archivo() {
     let h = home();
@@ -435,6 +456,7 @@ fn download_es_confirm_writefile_y_un_destino_en_la_configuracion_se_niega() {
 
 // ---------------------------------------------------------------- texto de aprobación y voz
 
+#[cfg(target_os = "linux")]
 #[test]
 fn describir_una_subida_sin_preparar_da_not_prepared_y_preparada_enseña_archivo_y_tamano() {
     let h = home();
@@ -459,6 +481,7 @@ fn describir_una_subida_sin_preparar_da_not_prepared_y_preparada_enseña_archivo
     assert!(!detail.contains("Origen real:"), "{detail}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn si_la_ruta_real_es_otra_la_aprobacion_enseña_el_destino_real_sacado_del_plan() {
     let h = home();
@@ -475,6 +498,7 @@ fn si_la_ruta_real_es_otra_la_aprobacion_enseña_el_destino_real_sacado_del_plan
 
 // MC-04: el texto de una bajada ya necesita su plan (nombre y tamaño); lo prueban `drive_tests`.
 
+#[cfg(target_os = "linux")]
 /// CC-13.8 (sustituye a CC-11.13 en la voz): la ruta absoluta lleva `/`, que Piper no dice, así que
 /// subir solo se aprueba en la isla o la ventana.
 #[test]
@@ -500,6 +524,7 @@ fn el_texto_de_aprobacion_no_se_pide_para_listar() {
 
 // ---------------------------------------------------------------- el archivo nuevo de una bajada
 
+#[cfg(target_os = "linux")]
 fn download_auth(h: &Home, path: &Path) -> Authorized {
     let action = Action::Drive(DriveAction::Download {
         id: did("abc"),
@@ -509,6 +534,7 @@ fn download_auth(h: &Home, path: &Path) -> Authorized {
     authorize(action, &h.env, granted()).expect("aprobada")
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn crear_la_bajada_hace_un_archivo_nuevo_de_modo_0600() {
     let h = home();
@@ -522,6 +548,7 @@ fn crear_la_bajada_hace_un_archivo_nuevo_de_modo_0600() {
     assert_eq!(fs::read(&dest).expect("leer"), b"hola");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_destino_que_ya_existe_da_error_y_no_se_toca() {
     let h = home();
@@ -542,6 +569,7 @@ fn un_destino_que_ya_existe_da_error_y_no_se_toca() {
     assert!(!target.exists(), "el enlace no se siguió");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn quitar_la_bajada_borra_ese_archivo() {
     let h = home();
@@ -552,6 +580,7 @@ fn quitar_la_bajada_borra_ese_archivo() {
     assert!(!dest.exists());
 }
 
+#[cfg(target_os = "linux")]
 /// No se borra lo que otro haya puesto en su sitio: se compara `(dev, ino)`.
 #[test]
 fn quitar_la_bajada_no_borra_otro_archivo_que_ocupe_su_sitio() {
@@ -567,6 +596,7 @@ fn quitar_la_bajada_no_borra_otro_archivo_que_ocupe_su_sitio() {
 
 // ---------------------------------------------------------------- G2: enlaces de carpeta y voz
 
+#[cfg(target_os = "linux")]
 /// PT-A1: la ruta se clasifica por su destino real. Un enlace de carpeta hacia la configuración de
 /// Dayana no la abre ni para subir ni para bajar, ni aprobándolo.
 #[test]
@@ -590,6 +620,7 @@ fn un_enlace_de_carpeta_hacia_la_configuracion_se_niega_al_subir_y_al_bajar() {
     assert!(!h.h(".config/dayana/config.toml").exists());
 }
 
+#[cfg(target_os = "linux")]
 /// PT-A1: la rama de `prepare` en que la ruta real es protegida y no es la pedida: aprobar el enlace
 /// no vale para lo que hay detrás.
 #[test]
@@ -606,6 +637,7 @@ fn preparar_por_un_enlace_hacia_una_carpeta_protegida_se_niega() {
     );
 }
 
+#[cfg(target_os = "linux")]
 /// CC-13.8: una subida nunca se aprueba por voz, porque su ruta siempre es absoluta; la de un archivo
 /// protegido (REQUERIMIENTOS v0.34) tampoco. Solo isla o ventana.
 #[test]
@@ -619,6 +651,7 @@ fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
     assert!(!voice(&ready(&doc), Risk::Confirm(Reason::External)));
 }
 
+#[cfg(target_os = "linux")]
 /// TD-A: una bajada que se suelta sin `keep` (un `?`, un pánico, el futuro abortado) quita su archivo;
 /// con `keep`, se queda.
 #[test]
@@ -917,6 +950,7 @@ fn una_clave_sobrante_vacia_o_falsa_se_ignora_como_en_las_demas_acciones() {
     assert!(got.is_ok(), "{got:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn describir_sin_plan_da_not_prepared_para_las_cuatro_acciones_con_id() {
     let down = parse(&json!({"action": "download", "id": "abc", "path": "/home/prueba/x"}));
@@ -1278,6 +1312,7 @@ fn mover_se_describe_con_su_plan() {
 
 // ================================================================ MC-07: subir a una carpeta
 
+#[cfg(target_os = "linux")]
 #[test]
 fn upload_acepta_folder_id_root_o_un_id_valido_y_sin_el_va_a_la_raiz() {
     for (args, want) in [
@@ -1316,6 +1351,7 @@ fn upload_rechaza_una_carpeta_con_un_id_raro() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn la_aprobacion_de_subir_a_una_carpeta_enseña_el_destino_y_el_registro_lo_dice() {
     let h = home();
@@ -1363,6 +1399,7 @@ fn la_aprobacion_de_subir_a_una_carpeta_enseña_el_destino_y_el_registro_lo_dice
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn subir_una_ruta_protegida_a_una_carpeta_sigue_sin_aprobarse_por_voz() {
     let h = home();

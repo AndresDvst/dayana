@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F5-U01 (RF-08.11, ADR-32, ADR-36, F3.6): los avisos de la isla, el arranque degradado y los avisos
@@ -652,6 +653,42 @@ fn loaded_island_position_comes_from_ui_and_defaults_to_top() {
     let loaded = load_degraded(&h.paths);
     assert!(!loaded.warnings().is_empty());
     assert_eq!(loaded.island_position(), IslandPosition::Top);
+}
+
+#[test]
+fn loaded_accent_comes_from_ui_and_defaults_to_the_default_accent() {
+    // W-P5 (RF-06.9): `Loaded::accent() -> Accent`.
+    use dayana_common::accent::{Accent, Rgb};
+    let h = home();
+    write(&h.paths.secrets_file, "", 0o600);
+    write(
+        &h.paths.config_file,
+        &format!("{GOOD_CONFIG}\n[ui]\naccent = \"#3584E4\"\n"),
+        0o644,
+    );
+    assert_eq!(
+        load_degraded(&h.paths).accent(),
+        Accent::Color(Rgb {
+            r: 0x35,
+            g: 0x84,
+            b: 0xE4
+        })
+    );
+    write(
+        &h.paths.config_file,
+        &format!("{GOOD_CONFIG}\n[ui]\naccent = \"system\"\n"),
+        0o644,
+    );
+    assert_eq!(load_degraded(&h.paths).accent(), Accent::System);
+
+    write(&h.paths.config_file, GOOD_CONFIG, 0o644);
+    assert_eq!(load_degraded(&h.paths).accent(), Accent::default());
+
+    // Sin configuración válida (carga degradada): el valor por defecto.
+    write(&h.paths.config_file, "esto no es toml [", 0o644);
+    let loaded = load_degraded(&h.paths);
+    assert!(!loaded.warnings().is_empty());
+    assert_eq!(loaded.accent(), Accent::default());
 }
 
 #[test]

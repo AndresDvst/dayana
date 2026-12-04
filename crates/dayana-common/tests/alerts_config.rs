@@ -44,7 +44,8 @@ fn save_with(
         voice,
         alerts,
         apps_off: None,
-        ui: None,
+        island_position: None,
+        accent: None,
     }
     .save(path)
 }
@@ -460,7 +461,6 @@ fn save_with_none_behaves_like_save_config() {
 
 #[test]
 fn save_config_over_an_unreadable_file_keeps_a_copy_in_ilegible() {
-    use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().expect("tempdir");
     let path = d.path().join("config.toml");
     let broken = "[alerts]\nwatch_repos = ['github:a/b']\nroto = [[[\n";
@@ -468,8 +468,12 @@ fn save_config_over_an_unreadable_file_keeps_a_copy_in_ilegible() {
     save_config(&path, &[prov()], &VoiceConfig::default()).expect("guarda");
     let copy = d.path().join("config.toml.ilegible");
     assert_eq!(std::fs::read_to_string(&copy).expect("copia"), broken);
-    let mode = std::fs::metadata(&copy).expect("meta").permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&copy).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     // ADR-30 sigue igual: un archivo roto no va a `.bak`.
     assert!(!d.path().join("config.toml.bak").exists());
     // Ya legible: el siguiente guardado va a `.bak` y no toca la copia.
@@ -555,7 +559,8 @@ fn draft_save(
         voice: &VoiceConfig::default(),
         alerts,
         apps_off: apps,
-        ui: None,
+        island_position: None,
+        accent: None,
     }
     .save(path)
 }
@@ -738,7 +743,8 @@ fn draft_with_none_keeps_alerts_and_apps_of_the_file() {
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
-        ui: None,
+        island_position: None,
+        accent: None,
     }
     .save(&path)
     .expect("guarda");

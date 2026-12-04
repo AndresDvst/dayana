@@ -16,6 +16,8 @@ test = true
 required-features = ["bench"]
 
 [dependencies]
+# `sha256` (movido allí en W-06b) y el resto de lo compartido; ya está en el árbol por el demonio.
+dayana-common = { path = "../dayana-common" }
 # Lee las referencias WAV del detector propio (ADR-15 revisado); sin dependencias.
 hound = "3.5.1"
 # `Display` de `stt_wire::WireError`.

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! MB-08a (RF-06.7, RF-05): catálogo, descarga verificada y borrado de voces de Piper, sin D-Bus.
 //! El servidor es local (127.0.0.1) y de varias conexiones: `providers::test_server` es `cfg(test)`

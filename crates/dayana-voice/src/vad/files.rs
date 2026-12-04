@@ -12,7 +12,7 @@ use std::path::Path;
 use rustix::fs::{FileType, Mode, OFlags};
 
 use super::VadError;
-use super::sha256::sha256_hex;
+use dayana_common::sha256::sha256_hex;
 
 /// Dueño que se exige a un archivo: el uid en Unix. En Windows no se comprueba todavía (el SID y la
 /// ACL llegan con W-04c), así que no lleva nada; es un tipo y no `()` para no pasar unidades a mano.

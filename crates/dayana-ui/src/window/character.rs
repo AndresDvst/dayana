@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use dayana_ui::{character_classes, character_parts, compose_layers, state_color};
+use dayana_ui::{character_classes, character_color, character_parts, compose_layers};
 use gtk::{gdk, glib};
 
+use super::accent;
 use crate::warn;
 
 /// Tamaño en la barra lateral, en píxeles lógicos.
@@ -77,6 +78,14 @@ impl Character {
         if let Some(settings) = gtk::Settings::default() {
             settings.connect_gtk_enable_animations_notify(move |_| refresh());
         }
+        // Otro acento: las texturas guardadas llevan el color viejo.
+        let weak = Rc::downgrade(&character);
+        accent::subscribe(move || {
+            if let Some(c) = weak.upgrade() {
+                c.textures.borrow_mut().clear();
+                c.refresh();
+            }
+        });
         character.refresh();
         character
     }
@@ -124,8 +133,8 @@ impl Character {
         if layers.is_empty() || self.failed.get() {
             return None;
         }
-        let made = compose_layers(layers, state_color(state))
-            .map_err(|e| format!("el personaje tiene un color fuera de la tabla: {e:?}"))
+        let made = compose_layers(layers, &character_color(state, accent::current()))
+            .map_err(|e| format!("el color del personaje no es un #RRGGBB válido: {e:?}"))
             .and_then(|svg| rasterize(&svg, RASTER));
         match made {
             Ok(texture) => Some(texture),

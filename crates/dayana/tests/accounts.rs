@@ -22,26 +22,39 @@
 mod common;
 
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use common::fake_runner::FakeRunner;
+#[cfg(target_os = "linux")]
 use dayana::accounts::google_row as google_row_with;
-use dayana::accounts::{AccountRow, Forge, FreshLogin, forge_row};
+#[cfg(target_os = "linux")]
+use dayana::accounts::{AccountRow, FreshLogin};
+use dayana::accounts::{Forge, forge_row};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput};
 use dayana::google::GoogleApp;
-use dayana_common::config::{App, AppsOff};
+use dayana_common::config::App;
+#[cfg(target_os = "linux")]
+use dayana_common::config::AppsOff;
+#[cfg(target_os = "linux")]
 use dayana_common::secrets::Secrets;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
 const ID: &str = "123-abc.apps.googleusercontent.com";
+#[cfg(target_os = "linux")]
 const SECRET: &str = "GOCSPX-fake_secret";
+#[cfg(target_os = "linux")]
 const REFRESH: &str = "1//0gFAKE_refresh-token";
 const CAL: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
+#[cfg(target_os = "linux")]
 const OTHER: &str = "https://www.googleapis.com/auth/otro.permiso";
+#[cfg(target_os = "linux")]
 const SINCE: i64 = 1_700_000_000;
 
+#[cfg(target_os = "linux")]
 fn secrets(text: &str) -> (TempDir, Secrets) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("secrets.toml");
@@ -51,10 +64,12 @@ fn secrets(text: &str) -> (TempDir, Secrets) {
     (dir, loaded)
 }
 
+#[cfg(target_os = "linux")]
 fn client() -> String {
     format!("gcal_client_id = \"{ID}\"\ngcal_secret = \"{SECRET}\"\n")
 }
 
+#[cfg(target_os = "linux")]
 fn full() -> String {
     format!(
         "{}gcal_refresh = \"{REFRESH}\"\ngcal_since = \"{SINCE}\"\n",
@@ -62,6 +77,7 @@ fn full() -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
 /// La fila de Google como era con solo Calendar: Gmail y Drive apagadas (MC-02 y MC-03 las traen encendidas).
 fn google_row(
     s: &Secrets,
@@ -78,10 +94,12 @@ fn google_row(
     )
 }
 
+#[cfg(target_os = "linux")]
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
+#[cfg(target_os = "linux")]
 /// Un login nuevo con esos permisos (`None` = Google no los dijo).
 fn fresh(granted: Option<&[&str]>) -> FreshLogin {
     FreshLogin {
@@ -123,6 +141,7 @@ fn every_known_app_round_trips_through_its_key() {
 
 // ---------------------------------------------------------------- google_row
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_without_anything_is_disconnected_with_no_date() {
     let (_d, s) = secrets("");
@@ -131,12 +150,14 @@ fn google_without_anything_is_disconnected_with_no_date() {
     assert!(r.3.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_with_only_the_client_is_disconnected_not_partial() {
     let (_d, s) = secrets(&client());
     assert_eq!(row(&google_row(&s, false, None, None)).1, "disconnected");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_with_the_trio_is_connected_and_gives_since() {
     let (_d, s) = secrets(&full());
@@ -146,6 +167,7 @@ fn google_with_the_trio_is_connected_and_gives_since() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_trio_without_since_has_date_zero() {
     let text = format!("{}gcal_refresh = \"{REFRESH}\"\n", client());
@@ -156,6 +178,7 @@ fn google_trio_without_since_has_date_zero() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_with_an_incomplete_trio_is_partial() {
     // Hay refresh pero falta el secret: `has_partial_google`.
@@ -170,6 +193,7 @@ fn google_with_an_incomplete_trio_is_partial() {
     assert!(r.3.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_connected_but_missing_the_calendar_scope_is_partial() {
     let (_d, s) = secrets(&full());
@@ -183,12 +207,14 @@ fn google_connected_but_missing_the_calendar_scope_is_partial() {
     assert!(r.3.is_empty(), "un scope ajeno no se publica: {:?}", r.3);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_with_unknown_granted_scopes_stays_connected() {
     let (_d, s) = secrets(&full());
     assert_eq!(row(&google_row(&s, false, None, None)).1, "connected");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_granted_is_filtered_with_the_known_scopes_only() {
     let (_d, s) = secrets(&full());
@@ -202,12 +228,14 @@ fn google_granted_is_filtered_with_the_known_scopes_only() {
     assert_eq!(r.3, [CAL], "solo los scopes que Dayana conoce");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_revoked_without_a_new_login_is_expired() {
     let (_d, s) = secrets(&full());
     assert_eq!(row(&google_row(&s, true, None, None)).1, "expired");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_revoked_but_with_a_fresh_login_is_connected() {
     let (_d, s) = secrets(&full());
@@ -217,6 +245,7 @@ fn google_revoked_but_with_a_fresh_login_is_connected() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_revoked_but_cleared_from_disk_is_disconnected_not_expired() {
     // Tras `DisconnectGoogle` el compartido queda revocado y el disco, sin refresh.
@@ -224,6 +253,7 @@ fn google_revoked_but_cleared_from_disk_is_disconnected_not_expired() {
     assert_eq!(row(&google_row(&s, true, None, None)).1, "disconnected");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn google_row_never_contains_a_secret() {
     let (_d, s) = secrets(&full());
@@ -234,6 +264,7 @@ fn google_row_never_contains_a_secret() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fresh_login_with_calendar_hides_the_old_shared_scopes() {
     // G2 de MB-10b (SF-A1): el compartido es del token viejo, sin Calendar; el login nuevo sí lo dio.
@@ -247,6 +278,7 @@ fn a_fresh_login_with_calendar_hides_the_old_shared_scopes() {
     assert_eq!(row(&r).1, "connected");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fresh_login_without_calendar_is_partial() {
     let (_d, s) = secrets(&full());
@@ -256,6 +288,7 @@ fn a_fresh_login_without_calendar_is_partial() {
     assert!(r.3.is_empty(), "{:?}", r.3);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fresh_login_with_unknown_scopes_is_connected_even_if_the_shared_lacked_calendar() {
     let (_d, s) = secrets(&full());
@@ -503,11 +536,13 @@ fn gmail_pide_enviar_y_leer_y_las_demas_apps_uno_solo() {
     assert_eq!(GoogleApp::Drive.scopes(), [DRIVE]);
 }
 
+#[cfg(target_os = "linux")]
 fn row_with_apps(granted: &[&str], off: AppsOff) -> AccountRow {
     let (_d, s) = secrets(&full());
     google_row_with(&s, false, Some(&strings(granted)), None, off)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn partial_solo_cuenta_las_apps_de_google_encendidas() {
     // Drive apagada en todos: lo suyo se prueba aparte (`drive_*`).
@@ -541,6 +576,7 @@ fn partial_solo_cuenta_las_apps_de_google_encendidas() {
     assert_eq!(row(&row_with_apps(&[OTHER], todo_off)).1, "connected");
 }
 
+#[cfg(target_os = "linux")]
 /// MC-05: con solo `gmail.send` (la cuenta de antes de MC-05) o solo `gmail.readonly` falta un permiso
 /// de Gmail: reconectar.
 #[test]
@@ -561,6 +597,7 @@ fn con_gmail_encendida_y_un_solo_permiso_de_los_dos_la_fila_pide_reconectar() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// MC-06: quien se conectó con los dos permisos de MC-05 (enviar y leer) y no tiene `gmail.compose`
 /// ve «a medias» y reconecta; con Gmail apagada no cuenta.
 #[test]
@@ -580,6 +617,7 @@ fn con_enviar_y_leer_pero_sin_redactar_la_fila_pide_reconectar() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn con_permisos_desconocidos_sigue_conectada_aunque_gmail_este_encendida() {
     let (_d, s) = secrets(&full());
@@ -603,6 +641,7 @@ fn drive_pide_el_permiso_completo_y_se_llama_drive() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// MC-07: quien conectó con `drive.file` (antes de `drive`) vuelve a ver «permisos incompletos»: el
 /// permiso viejo no vale como el nuevo.
 #[test]
@@ -626,6 +665,7 @@ fn quien_concedio_drive_file_queda_con_permisos_incompletos_y_debe_reconectar() 
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn con_drive_encendida_falta_su_permiso_y_la_fila_pide_reconectar() {
     let todo_on = AppsOff::default();

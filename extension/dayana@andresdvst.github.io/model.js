@@ -47,14 +47,30 @@ export function buttonsFor(props) {
 }
 
 // Saneado de texto del bus: control, formato (bidi, ancho cero), separadores de línea y lo demás que
-// `is_unsafe_char` (crates/dayana-common/src/lib.rs) no deja pasar (rellenos invisibles, selectores de
-// variación, espacios raros) van a espacio normal, para no pegar palabras, invertir el texto ni esconder
-// nada. Recorta primero: un texto de MB no se recorre.
+// `is_unsafe_char` (crates/dayana-common/src/lib.rs) no deja pasar. Lo que es espacio en blanco (White_Space) pasa
+// a un espacio normal, para no pegar palabras; el resto (rellenos invisibles, selectores de variación…) se quita
+// solo con `drop` (como `strip_unsafe` de Rust: transcripción, título y detalle de la aprobación) y, sin él, también
+// va a espacio (como `field` y `alerts_view` de Rust). Recorta primero: un texto de MB no se recorre.
 const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u2800\u180B-\u180D\u180F\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
+// \s no: también coge U+FEFF y no es `char::is_whitespace`.
+const SPACE = /\p{White_Space}/u;
+const sanitize = (text, drop) => text.replace(UNSAFE, c => !drop || SPACE.test(c) ? ' ' : '');
 
-function clean(text, max) {
+// Los primeros `n` caracteres (unidades UTF-16); si el corte deja un sustituto alto final sin su par, se quita para
+// no pintar un sustituto suelto.
+function head(text, n) {
+    const part = text.slice(0, n);
+    const last = part.charCodeAt(part.length - 1);
+    return last >= 0xD800 && last <= 0xDBFF ? part.slice(0, -1) : part;
+}
+
+// El tope previo (2 * max) se mira sobre el original: si queda texto detrás, la elipsis sale aunque lo de delante
+// fueran invisibles que `drop` quita.
+// shortcut: el tope previo 2*max pone la elipsis aunque lo saneado quepa (Rust no); quitarlo si sanear el texto
+// entero no pesa en gnome-shell.
+function clean(text, max, drop = false) {
     const cut = text.length > 2 * max;
-    const chars = [...text.slice(0, 2 * max).replace(UNSAFE, ' ')];
+    const chars = [...sanitize(head(text, 2 * max), drop)];
     if (!cut && chars.length <= max)
         return chars.join('');
     return `${chars.slice(0, max - 1).join('')}…`;
@@ -121,7 +137,7 @@ export function animates(state) {
 const TRANSCRIPT_MAX = 500;
 
 export function transcriptText(text) {
-    return typeof text === 'string' ? clean(text, TRANSCRIPT_MAX) : '';
+    return typeof text === 'string' ? clean(text, TRANSCRIPT_MAX, true) : '';
 }
 
 // Todo lo que muestra el panel; island.js solo lo aplica.
@@ -247,25 +263,24 @@ export function meetErrorText(name, message) {
     return errorText(name, message);
 }
 
-// clean sin tope: solo sanea (UNSAFE -> espacio), sin recortar ni elipsis. Para cada línea del detalle.
-const cleanNoMax = text => [...text.replace(UNSAFE, ' ')].join('');
+// clean sin tope: solo sanea, sin recortar ni elipsis, y quita lo invisible como `strip_unsafe` de Rust. Para cada
+// línea del detalle.
+const cleanNoMax = text => [...sanitize(text, true)].join('');
 
 // detailText (PN3, ADR-60): el detalle entero, cada línea saneada con cleanNoMax (sin tope por línea).
 // El total se recorta a DETAIL_MAX con elipsis para no cargar la tarjeta. DETAIL_MAX cuenta unidades
 // UTF-16 (no code points): si el corte deja un sustituto alto final (0xD800-0xDBFF) sin su par, se
 // quita para no pintar un sustituto solitario. Por encima de DETAIL_MAX no se aprueba y va el aviso
-// (approvable), pero el texto sigue mostrándose (con elipsis) en el ScrollView.
+// (approvable), pero el texto sigue mostrándose (con elipsis) en el ScrollView. La elipsis sale siempre que el
+// original no cabe entero, aunque al quitar lo invisible lo que queda sí quepa.
+// Diferencias conocidas con Rust (`diff_lines`, view.rs: `.lines()` y `strip_unsafe`), anteriores a #65 y que no se
+// cambian: Rust conserva `\t` y parte solo por `\n` y `\r\n`; la isla pasa `\t` a espacio y parte también por `\r`,
+// U+2028 y U+2029.
 function detailText(detail) {
-    let scan = detail.slice(0, DETAIL_MAX + 1);
-    // DETAIL_MAX cuenta unidades UTF-16; si el corte deja un sustituto alto final, se quita.
-    if (scan.length > 0) {
-        const last = scan.charCodeAt(scan.length - 1);
-        if (last >= 0xD800 && last <= 0xDBFF)
-            scan = scan.slice(0, -1);
-    }
+    const scan = head(detail, DETAIL_MAX + 1);
     const lines = scan.split(/\r\n|[\r\n\u2028\u2029]/).map(l => cleanNoMax(l));
     let text = lines.join('\n');
-    if (text.length > DETAIL_MAX)
+    if (text.length > DETAIL_MAX || detail.length > DETAIL_MAX)
         text = `${[...text].slice(0, DETAIL_MAX - 1).join('')}…`;
     return text;
 }
@@ -313,7 +328,9 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
         typeof detail !== 'string' || typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) ||
         typeof voiceOk !== 'boolean')
         return null;
-    const common = {id, title: clean(title, TITLE_MAX), seenAt, expiresAt, voiceOk};
+    const common = {id, title: clean(title, TITLE_MAX, true), seenAt, expiresAt, voiceOk};
+    // Título y detalle: `one_line(strip_unsafe(..))` y `strip_unsafe` de Rust (approval_card). El comando de abajo y el
+    // error de Meet no tienen equivalente en Rust y siguen pasando todo a espacio.
     // Falla cerrado: solo 'normal' exacto tiene botones; sudo y lo desconocido, nunca.
     if (kind !== 'normal') {
         return {
@@ -506,7 +523,7 @@ const DISCONNECTED = ['disconnected', {body: 'body-outline.svg', ...eyes('dot')}
 
 const allLayers = partial => Object.fromEntries(CHARACTER_LAYERS.map(l => [l, partial[l] ?? null]));
 // hasOwn: una clase como «dayana-toString» no sale del prototipo.
-const lookup = (table, key) => typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : null;
+export const lookup = (table, key) => typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : null;
 // Copia: quien la reciba puede tocarla sin cambiar las tablas.
 const copy = x => x === null ? null : JSON.parse(JSON.stringify(x));
 
@@ -604,14 +621,85 @@ const ACCENT = '#A78BFA';
 const GRAY = '#A1A1AA';
 const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
 
-// El color con el que se tiñe la capa `layer` en la postura `pose`. Los destellos siempre en el acento.
-export function poseColor(pose, layer) {
-    if (layer === 'sparks')
-        return ACCENT;
-    return lookup(POSE_COLORS, pose) ?? GRAY;
+const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
+
+// W-P5 (RF-06.9, RF-06.4, ADR-74): copia de accent_for de dayana-common, comprobada con tests/accent_cases.tsv.
+const rgbOf = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+const hexOf = rgb => `#${rgb.map(c => c.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+const luminance = rgb => {
+    const [r, g, b] = rgb.map(c => {
+        const x = c / 255;
+        return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a, b) => {
+    const [la, lb] = [luminance(a), luminance(b)];
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+};
+const MIN_CONTRAST = 4.5;
+
+// El acento que se usa de verdad sobre `bg`: el pedido si llega a 4,5:1 y, si no, el primer paso del 5 %
+// hacia el blanco o el negro (el que más contrasta con el fondo) que llega. Los dos son #RRGGBB válidos.
+export function accentFor(bg, accent) {
+    const [b, a] = [rgbOf(bg), rgbOf(accent)];
+    if (contrast(a, b) >= MIN_CONTRAST)
+        return hexOf(a);
+    const target = contrast([255, 255, 255], b) >= contrast([0, 0, 0], b) ? 255 : 0;
+    let best = a;
+    for (let k = 1; k <= 20; k++) {
+        best = a.map(c => Math.floor((c * (20 - k) + target * k + 10) / 20));
+        if (contrast(best, b) >= MIN_CONTRAST)
+            break;
+    }
+    return hexOf(best);
 }
 
-const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
+// accent-color de org.gnome.desktop.interface -> la paleta de libadwaita.
+export const GNOME_ACCENTS = Object.freeze({
+    blue: '#3584E4', teal: '#2190A4', green: '#3A944A', yellow: '#C88800', orange: '#ED5B00',
+    red: '#E62D42', pink: '#D56199', purple: '#9141AC', slate: '#6F8396',
+});
+
+// Lo que llega en Accent: 'system' o #RRGGBB. Sin texto (el demonio aún no está), no cambia; lo demás es
+// `unknown` y se queda el actual.
+export function nextAccent(current, raw) {
+    if (raw === null || raw === undefined)
+        return {accent: current, unknown: false};
+    if (raw === 'system')
+        return {accent: raw, unknown: false};
+    if (isHexColor(raw))
+        return {accent: raw.toUpperCase(), unknown: false};
+    return {accent: current, unknown: true};
+}
+
+// El color que hay que poner encima del violeta de serie, o null: sin acento, con alto contraste (D-60) o
+// si el resuelto ya es el violeta. `systemHex` es el acento de GNOME ya en #RRGGBB (o null: cae al violeta).
+// Como accent_to_apply de view/accent.rs, comprobada con tests/accent_apply_cases.tsv.
+export function accentToApply(accent, highContrast, systemHex) {
+    if (typeof accent !== 'string' || highContrast)
+        return null;
+    const resolved = accent === 'system' ? (isHexColor(systemHex) ? systemHex : ACCENT) : accent;
+    return resolved === ACCENT ? null : resolved;
+}
+
+// El halo del personaje con el acento; null deja el de stylesheet.css. Solo sale de un #RRGGBB validado.
+export function glowStyle(accent) {
+    if (!isHexColor(accent))
+        return null;
+    const [r, g, b] = rgbOf(accent);
+    return `background-color: rgba(${r}, ${g}, ${b}, 0.18); box-shadow: 0 0 6px 2px rgba(${r}, ${g}, ${b}, 0.45);`;
+}
+
+// El color con el que se tiñe la capa `layer` en la postura `pose`. Los destellos siempre en el acento, que
+// (como el de las posturas activas) se aclara u oscurece hasta 4,5:1 sobre el #000 de la isla.
+export function poseColor(pose, layer, accent = null) {
+    const active = isHexColor(accent) ? accentFor('#000000', accent) : ACCENT;
+    const color = lookup(POSE_COLORS, pose);
+    if (layer === 'sparks')
+        return active;
+    return color === ACCENT ? active : color ?? GRAY;
+}
 
 // Plan B de R-64: la isla tiñe el SVG en memoria en vez de fiarse de que St recoloree un simbólico. Los
 // `*-symbolic.svg` usan el #bebebe de GTK; `currentColor` por si alguno lo trae. Solo entra un #RRGGBB.

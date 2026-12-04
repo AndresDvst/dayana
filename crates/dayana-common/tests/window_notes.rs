@@ -159,34 +159,42 @@ fn neither_connection_creates_the_database() {
 
 #[test]
 fn the_notes_writer_applies_the_same_checks_as_open_existing() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = dir();
     created(&dir);
-    let path = db_path(&dir);
 
     // Ruta relativa.
     assert!(matches!(
         Db::open_notes_writer(Path::new("dayana.db")),
         Err(DbError::RelativePath { .. })
     ));
-    // Modo 644.
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-    assert!(matches!(
-        Db::open_notes_writer(&path),
-        Err(DbError::InsecureFile { .. })
-    ));
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    // Enlace simbólico.
-    let link = dir.path().join("enlace.db");
-    std::os::unix::fs::symlink(&path, &link).expect("symlink");
-    assert!(matches!(
-        Db::open_notes_writer(&link),
-        Err(DbError::InsecureFile { .. })
-    ));
+    // Los modos y los enlaces simbólicos solo se comprueban en Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = db_path(&dir);
+        // Modo 644.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(matches!(
+            Db::open_notes_writer(&path),
+            Err(DbError::InsecureFile { .. })
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        // Enlace simbólico.
+        let link = dir.path().join("enlace.db");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(matches!(
+            Db::open_notes_writer(&link),
+            Err(DbError::InsecureFile { .. })
+        ));
+    }
     // Versión desconocida: archivo vacío hecho a mano, sin tocar.
     let empty = dir.path().join("vacia.db");
     std::fs::write(&empty, b"").expect("crear vacío");
-    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
     assert!(matches!(
         Db::open_notes_writer(&empty),
         Err(DbError::UnknownVersion(0))

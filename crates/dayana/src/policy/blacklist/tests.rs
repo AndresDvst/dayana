@@ -1,4 +1,6 @@
-use super::tables::{GUI, TABLE};
+#[cfg(target_os = "linux")]
+use super::tables::GUI;
+use super::tables::TABLE;
 use super::*;
 use std::collections::HashSet;
 
@@ -12,6 +14,7 @@ fn ningun_programa_esta_en_dos_filas_de_la_tabla() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_programa_con_pantalla_se_niega_y_si_nombra_la_configuracion_gana_la_ruta() {
     let env = PolicyEnv::for_tests("/home/prueba", 4242);
@@ -47,6 +50,7 @@ fn un_programa_con_pantalla_se_niega_y_si_nombra_la_configuracion_gana_la_ruta()
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_find_que_borra_o_ejecuta_en_la_configuracion_se_niega_y_el_que_lee_pregunta() {
     let dir = tempfile::TempDir::new().expect("TempDir");
@@ -80,6 +84,7 @@ fn un_config_dir_vacio_o_raiz_no_niega_todo_lo_que_no_se_analiza() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_programa_que_no_se_puede_resolver_pide_aprobacion() {
     let dir = tempfile::TempDir::new().expect("TempDir");
@@ -410,6 +415,7 @@ fn open_app_de_una_app_apagada_se_niega_por_su_nombre() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn snap_run_se_niega_como_flatpak_run_y_el_resto_de_snap_sigue_como_gestor() {
     let env = PolicyEnv::for_tests("/home/prueba", 4242);

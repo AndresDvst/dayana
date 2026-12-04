@@ -100,13 +100,13 @@ fn unsafe_chars_match_the_island() {
     let mut ranges = Vec::new();
     for c in &all {
         let unsafe_ = match c[1].as_str() {
-            "unsafe" => true,
+            "space" | "drop" => true,
             "safe" => false,
             other => panic!("{other}"),
         };
         match c[0].split_once('-') {
             Some((a, b)) => {
-                assert!(unsafe_, "un rango solo puede ser unsafe: {}", c[0]);
+                assert!(unsafe_, "un rango solo puede ser space o drop: {}", c[0]);
                 ranges.push((parse_cp(a), parse_cp(b)));
             }
             None => {

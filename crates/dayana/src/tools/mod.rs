@@ -11,17 +11,38 @@ mod parse;
 mod specs;
 #[cfg(test)]
 mod tests;
+pub(crate) mod validate;
 
 pub mod command;
 pub mod drive;
 pub mod fs;
 pub mod mail;
 pub mod notes;
+#[cfg(target_os = "linux")]
 pub mod process;
 
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};
 
+/// Claude Code en Windows: todavía no existe, así que `resolve` falla cerrado (RF-05).
+#[cfg(windows)]
+pub(crate) mod claude_code {
+    use super::Action;
+    use super::fs::PrepareError;
+    use crate::policy::risk::PolicyEnv;
+
+    /// Rechaza toda acción de Claude Code antes de preguntar al usuario; el resto pasa tal cual.
+    pub(crate) fn resolve(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError> {
+        match action {
+            Action::ClaudeCode(_) => Err(PrepareError::Refused(
+                "Claude Code aún no está disponible en Windows; no se ejecutó".to_owned(),
+            )),
+            other => Ok(other),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 use actions::fingerprint;
 pub use actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,
