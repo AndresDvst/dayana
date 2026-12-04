@@ -1347,7 +1347,8 @@ fn draft_none(path: &Path) -> Result<Written, dayana_common::config::SaveConfigE
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
-        ui: None,
+        island_position: None,
+        accent: None,
     }
     .save(path)
 }
@@ -1413,9 +1414,9 @@ fn written_and_keeps_unreadable_and_needs_both_syncs() {
 //
 // Contrato (RED): `Config::island_position() -> IslandPosition` (`dayana_common::island`); `[ui]
 // island_position = "top"|"right"|"bottom"|"left"`, `top` sin la sección; un texto desconocido es `top`
-// con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.ui: Option<IslandPosition>`
+// con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.island_position: Option<IslandPosition>`
 // (`None` conserva lo que hay en el archivo). Los `ConfigDraft { .. }` que ya existen (alerts_config.rs,
-// este archivo) ganan `ui: None`.
+// este archivo) ganan `island_position: None`.
 
 const W_P8_BASE: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n";
 
@@ -1519,7 +1520,8 @@ fn draft_ui(path: &Path, ui: Option<dayana_common::island::IslandPosition>) {
         voice: &VoiceConfig::default(),
         alerts: None,
         apps_off: None,
-        ui,
+        island_position: ui,
+        accent: None,
     }
     .save(path)
     .expect("guardar");
@@ -1550,4 +1552,276 @@ fn saving_from_settings_keeps_ui_unless_asked_to_change_it() {
         Config::parse(&text).expect("relee").island_position(),
         P::Left
     );
+}
+
+// ---------------------------------------------------------------- W-P5: [ui] accent (RF-06.9, ADR-74)
+//
+// Contrato (RED): `Config::accent() -> Accent` (`dayana_common::accent`); `[ui] accent = "system" |
+// "#RRGGBB"`, `Accent::default()` sin la clave; un texto que no es ninguno de los dos es el valor por
+// defecto con un `warn!` sin el valor; otro tipo es `ConfigError::Parse`. `ConfigDraft.accent:
+// Option<Accent>` con la semántica de `ui` (`None` conserva lo que hay en el archivo, también el de uno
+// ilegible; `Some(el de por defecto)` no lo escribe). `[ui]` solo se escribe si alguna de sus claves no
+// es la de por defecto. Los `ConfigDraft { .. }` que ya existen ganan `accent: None`.
+
+fn accent_of(ui: &str) -> dayana_common::accent::Accent {
+    Config::parse(&format!("{W_P8_BASE}{ui}"))
+        .expect("config válido")
+        .accent()
+}
+
+fn blue() -> dayana_common::accent::Accent {
+    dayana_common::accent::Accent::Color(dayana_common::accent::Rgb {
+        r: 0x35,
+        g: 0x84,
+        b: 0xE4,
+    })
+}
+
+#[test]
+fn ui_accent_is_read_and_defaults_to_the_default_accent() {
+    use dayana_common::accent::Accent;
+    assert_eq!(accent_of(""), Accent::default());
+    assert_eq!(accent_of("\n[ui]\n"), Accent::default());
+    assert_eq!(
+        accent_of("\n[ui]\nisland_position = \"left\"\n"),
+        Accent::default()
+    );
+    assert_eq!(accent_of("\n[ui]\naccent = \"system\"\n"), Accent::System);
+    assert_eq!(accent_of("\n[ui]\naccent = \"#3584E4\"\n"), blue());
+    assert_eq!(accent_of("\n[ui]\naccent = \"#3584e4\"\n"), blue());
+}
+
+#[test]
+fn ui_accent_and_island_position_are_independent() {
+    use dayana_common::island::IslandPosition;
+    let config = Config::parse(&format!(
+        "{W_P8_BASE}\n[ui]\nisland_position = \"left\"\naccent = \"system\"\n"
+    ))
+    .expect("config válido");
+    assert_eq!(config.island_position(), IslandPosition::Left);
+    assert_eq!(config.accent(), dayana_common::accent::Accent::System);
+}
+
+#[test]
+fn ui_accent_of_the_wrong_type_is_a_parse_error_and_the_message_names_the_key() {
+    use dayana_common::config::ConfigError;
+    let err = Config::parse(&format!("{W_P8_BASE}\n[ui]\naccent = 3\n")).expect_err("no es texto");
+    assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    let err =
+        Config::parse(&format!("{W_P8_BASE}\n[ui]\nrota = true\n")).expect_err("campo desconocido");
+    assert!(
+        err.to_string().contains("island_position, accent"),
+        "la lista de campos válidos de [ui] nombra accent: {err}"
+    );
+}
+
+#[test]
+fn an_invalid_accent_is_the_default_with_a_warning_that_does_not_quote_the_value() {
+    use dayana_common::accent::Accent;
+    // Véase la nota de `pin_dispatchers` en la prueba de `island_position`.
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    for bad in ["violeta-valor-unico", "#FFF", "#GGGGGG", "", "3584E4"] {
+        let log = Lines::default();
+        let got = tracing::subscriber::with_default(log.clone(), || {
+            accent_of(&format!("\n[ui]\naccent = \"{bad}\"\n"))
+        });
+        assert_eq!(got, Accent::default(), "{bad:?}");
+        let lines = log.0.lock().expect("registro").clone();
+        assert!(!lines.is_empty(), "{bad:?}: tiene que avisar con un warn!");
+        assert!(
+            lines.iter().all(|l| l.contains("accent")
+                && !l.contains(&format!("\"{bad}\""))
+                && (bad.is_empty() || !l.contains(bad))),
+            "el aviso nombra la clave y no cita el valor ({bad:?}): {lines:?}"
+        );
+    }
+    // Un valor válido, o sin la clave, no avisa.
+    for ui in [
+        "\n[ui]\naccent = \"system\"\n",
+        "\n[ui]\naccent = \"#3584E4\"\n",
+        "",
+    ] {
+        let quiet = Lines::default();
+        tracing::subscriber::with_default(quiet.clone(), || accent_of(ui));
+        let lines = quiet.0.lock().expect("registro").clone();
+        assert!(lines.is_empty(), "{ui:?} no avisa: {lines:?}");
+    }
+}
+
+fn draft_accent(
+    path: &Path,
+    ui: Option<dayana_common::island::IslandPosition>,
+    accent: Option<dayana_common::accent::Accent>,
+) {
+    dayana_common::config::ConfigDraft {
+        providers: &[prov(ProviderKind::Groq, "otro")],
+        voice: &VoiceConfig::default(),
+        alerts: None,
+        apps_off: None,
+        island_position: ui,
+        accent,
+    }
+    .save(path)
+    .expect("guardar");
+}
+
+#[test]
+fn saving_with_accent_none_keeps_the_accent_and_the_island_position_of_the_file() {
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    fs::write(
+        &path,
+        format!("{W_P8_BASE}\n[ui]\nisland_position = \"right\"\naccent = \"#3584E4\"\n"),
+    )
+    .expect("previo");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("relee");
+    assert_eq!(back.accent(), blue(), "None conserva el acento");
+    assert_eq!(back.island_position(), P::Right, "y la posición");
+    assert_eq!(
+        back.providers()[0].model,
+        "otro",
+        "y sí guardó los proveedores"
+    );
+    // Pedir solo uno conserva el otro.
+    draft_accent(&path, Some(P::Left), None);
+    let back = Config::load(&path).expect("relee");
+    assert_eq!((back.island_position(), back.accent()), (P::Left, blue()));
+    draft_accent(&path, None, Some(dayana_common::accent::Accent::System));
+    let back = Config::load(&path).expect("relee");
+    assert_eq!(
+        (back.island_position(), back.accent()),
+        (P::Left, dayana_common::accent::Accent::System)
+    );
+}
+
+#[test]
+fn saving_some_accent_writes_it_and_ui_has_both_keys_under_one_header() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    draft_accent(&path, Some(P::Left), Some(Accent::System));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert_eq!(text.matches("[ui]").count(), 1, "{text}");
+    assert!(text.contains("island_position = \"left\""), "{text}");
+    assert!(text.contains("accent = \"system\""), "{text}");
+    let back = Config::parse(&text).expect("relee");
+    assert_eq!(
+        (back.island_position(), back.accent()),
+        (P::Left, Accent::System)
+    );
+    draft_accent(&path, Some(P::Top), Some(blue()));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(text.contains("accent = \"#3584E4\""), "{text}");
+    assert!(
+        !text.contains("island_position"),
+        "la posición por defecto no se escribe: {text}"
+    );
+    assert_eq!(Config::parse(&text).expect("relee").accent(), blue());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn saving_the_default_accent_and_the_default_position_writes_no_ui() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // Sobre un archivo que sí tenía los dos.
+    fs::write(
+        &path,
+        format!("{W_P8_BASE}\n[ui]\nisland_position = \"right\"\naccent = \"system\"\n"),
+    )
+    .expect("previo");
+    draft_accent(&path, Some(P::Top), Some(Accent::default()));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(!text.contains("[ui]"), "{text}");
+    assert!(!text.contains("accent"), "{text}");
+    assert_eq!(
+        Config::parse(&text).expect("relee").accent(),
+        Accent::default()
+    );
+}
+
+#[test]
+fn an_unreadable_file_keeps_its_accent_when_saving_with_none() {
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // No se lee (clave desconocida en [alerts]) pero su `[ui]` es de fiar: se rescata entero.
+    fs::write(
+        &path,
+        "[alerts]\nbogus = 1\n\n[ui]\nisland_position = \"left\"\naccent = \"#3584E4\"\n",
+    )
+    .expect("previo ilegible");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("el nuevo se lee");
+    assert_eq!((back.island_position(), back.accent()), (P::Left, blue()));
+    assert!(d.path().join("config.toml.ilegible").exists());
+}
+
+#[test]
+fn saving_the_default_accent_over_a_system_accent_leaves_only_the_island_position() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    fs::write(&path, format!("{W_P8_BASE}\n[ui]\naccent = \"system\"\n")).expect("previo");
+    draft_accent(&path, Some(P::Left), Some(Accent::default()));
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(
+        text.ends_with("\n[ui]\nisland_position = \"left\"\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn saving_with_none_over_an_invalid_accent_writes_it_normalized() {
+    use dayana_common::accent::Accent;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // Un valor desconocido se lee como el de por defecto, y se guarda sin la clave.
+    fs::write(&path, format!("{W_P8_BASE}\n[ui]\naccent = \"violeta\"\n")).expect("previo");
+    draft_accent(&path, None, None);
+    let text = fs::read_to_string(&path).expect("leer");
+    assert!(
+        !text.contains("accent") && !text.contains("violeta"),
+        "{text}"
+    );
+    assert_eq!(
+        Config::load(&path).expect("relee").accent(),
+        Accent::default()
+    );
+}
+
+#[test]
+fn an_unreadable_file_rescues_each_ui_key_on_its_own() {
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition as P;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // `accent = 5` tiene un tipo erróneo: `left` se conserva y el acento es el de por defecto.
+    fs::write(
+        &path,
+        "[alerts]\nbogus = 1\n\n[ui]\nisland_position = \"left\"\naccent = 5\n",
+    )
+    .expect("previo ilegible");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("el nuevo se lee");
+    assert_eq!(
+        (back.island_position(), back.accent()),
+        (P::Left, Accent::default())
+    );
+    // Y al revés: una posición con un tipo erróneo no pierde un acento válido.
+    fs::write(
+        &path,
+        "[alerts]\nbogus = 1\n\n[ui]\nisland_position = 7\naccent = \"#3584E4\"\n",
+    )
+    .expect("previo ilegible");
+    draft_accent(&path, None, None);
+    let back = Config::load(&path).expect("el nuevo se lee");
+    assert_eq!((back.island_position(), back.accent()), (P::Top, blue()));
 }

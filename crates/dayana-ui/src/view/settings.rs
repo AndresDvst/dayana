@@ -317,7 +317,7 @@ pub fn island_position_at(index: u32) -> Option<IslandPosition> {
         .map(|(p, _)| *p)
 }
 
-/// Lo que Guardar pasa a `ConfigDraft::ui`: `None` si no se tocó el selector (se conserva lo que
+/// Lo que Guardar pasa a `ConfigDraft::island_position`: `None` si no se tocó el selector (se conserva lo que
 /// haya en el archivo, aunque otro lo cambiara), `Some(now.island_position)` si cambió (ADR-76).
 pub fn island_position_to_save(
     loaded: &SettingsSnapshot,
