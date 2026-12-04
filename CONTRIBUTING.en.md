@@ -14,6 +14,8 @@ Thanks for wanting to help. Before you start, read the [code of conduct](CODE_OF
 
 Nothing is worked on without an issue. Find an existing one or open a new one, and cite its number in the PR.
 
+The `#n` numbers in commits and documents from before publication belong to the original repository and do not match the issues here.
+
 Labels (in English):
 - `type:` bug, feature, design, docs, security, performance, chore, accessibility;
 - `status:` todo, in progress, in review, waiting, blocked (only one at a time);

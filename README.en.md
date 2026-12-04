@@ -26,4 +26,4 @@ Read [`CONTRIBUTING.en.md`](CONTRIBUTING.en.md), the [code of conduct](CODE_OF_C
 
 ## License
 
-GPL-3.0-or-later, with the attribution in [`NOTICE`](NOTICE): "Based on Dayana, by Andrés Campos (https://github.com/AndresDvst/Dayana-Agent)". Full text in [`LICENSE`](LICENSE).
+GPL-3.0-or-later, with the attribution in [`NOTICE`](NOTICE): "Based on Dayana, by Andrés Campos (https://github.com/AndresDvst/dayana)". Full text in [`LICENSE`](LICENSE).

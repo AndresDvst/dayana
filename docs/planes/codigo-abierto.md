@@ -75,4 +75,4 @@ El CLA o DCO se añade cuando se decida lo comercial.
 **Resueltas (2026-12-03):**
 - **Donaciones:** GitHub Sponsors, Ko-fi y PayPal. Los detalles se ven cuando se vaya a abrir el repositorio.
 - **Código de conducta:** Contributor Covenant 2.1.
-- **Atribución:** «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/Dayana-Agent)».
+- **Atribución:** «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/dayana)».
