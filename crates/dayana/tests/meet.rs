@@ -1436,6 +1436,27 @@ async fn a_whisper_failure_writes_a_failed_line_and_never_loses_silently() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_local_whisper_without_memory_loses_each_segment_without_retrying() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, spy) = fb_local(FakeTranscriber::new(vec![
+        Err(SttError::NoMemory),
+        Err(SttError::NoMemory),
+    ]));
+    let voice = [(20, 39), (100, 119)];
+    let session = Session::start(rig.deps(fb, Some(Feed::new(200, &voice)), None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| spy.calls() == 2 && rig.view().pending == 0).await;
+        settle().await;
+        rig.stop.cancel();
+    });
+    assert_eq!(spy.calls(), 2, "una vez por trozo, sin reintento");
+    assert_eq!((end.lost, end.untranscribed), (2, 0));
+    assert_eq!(body(&end.path).len(), 2, "una línea de fallo por trozo");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_busy_local_whisper_retries_the_segment_once_without_duplicating_it() {
     let rig = Rig::new("pw_dump_one.json");
     let (fb, spy) = fb_local(FakeTranscriber::new(vec![
