@@ -137,6 +137,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - RSS del demonio en reposo en la VPS igual al de antes de mover, ±1 MB (se mide antes y después en la misma VPS; los 17,9 MB de AR-18 son del PC).
 - **G1:** G1-L + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-00. **G3:** —.
 - **Va sola.**
+- **Desvío aceptado (E1, 2026-12-04):** no se crea `platform/linux/desktop/gnome/`. `gsettings`, el portal y `gnome-terminal` están dentro de `tools/desktop.rs`, `desktop/screenshot.rs` y `claude_code.rs`, y separarlos rompería el 90 % de similitud. El `poll` de `thread.rs` va tras `cfg(target_os = "linux")`, porque `rustix` es dependencia solo de Linux.
 
 ### W-01b · Mover sin cambiar en `dayana-voice`, `dayana-ui` y `dayana-stt`
 - **Requisitos:** ADR-62 y ADR-71. **Riesgo:** medio.
@@ -150,6 +151,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - el mismo número de pruebas, incluidas las 204 del banco;
   - `gjs` en verde.
 - **G1:** G1-L + banco + gjs + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-01a. **G3:** —. **Va sola.**
+- **Ajuste (E1, 2026-12-04):** `dayana-stt` no se toca: todo es de Linux, y su lado de Windows lo hace W-09b. En `dayana-ui` se pone el `cfg` sin mover archivos, porque la isla lee sus rutas.
 
 ### W-02a · Costuras de archivos y rutas
 - **Requisitos:** CC-03.5 y RF-05 (rutas sensibles) · ADR-68 y ADR-62. **Riesgo:** medio (secretos).
@@ -258,6 +260,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - las pruebas de proveedores y de la sesión pasan en Wine.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common -p dayana`). **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
+- **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
