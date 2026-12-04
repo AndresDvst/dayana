@@ -954,18 +954,21 @@ fn elapsed(now: SystemTime, mtime: i64) -> Duration {
 mod tests {
     use super::*;
 
-    const SIMPLE: &[u8] = include_bytes!("../../tests/fixtures/claude/simple_text.jsonl");
-    const BLOCKS: &[u8] = include_bytes!("../../tests/fixtures/claude/content_blocks.jsonl");
-    const WRAPPERS: &[u8] = include_bytes!("../../tests/fixtures/claude/meta_and_wrappers.jsonl");
+    const SIMPLE: &[u8] = include_bytes!("../../../../tests/fixtures/claude/simple_text.jsonl");
+    const BLOCKS: &[u8] = include_bytes!("../../../../tests/fixtures/claude/content_blocks.jsonl");
+    const WRAPPERS: &[u8] =
+        include_bytes!("../../../../tests/fixtures/claude/meta_and_wrappers.jsonl");
     const TOOL_RESULT: &[u8] =
-        include_bytes!("../../tests/fixtures/claude/tool_result_first.jsonl");
-    const MALFORMED: &[u8] = include_bytes!("../../tests/fixtures/claude/malformed_line.jsonl");
+        include_bytes!("../../../../tests/fixtures/claude/tool_result_first.jsonl");
+    const MALFORMED: &[u8] =
+        include_bytes!("../../../../tests/fixtures/claude/malformed_line.jsonl");
     const NO_NEWLINE: &[u8] =
-        include_bytes!("../../tests/fixtures/claude/no_trailing_newline.jsonl");
-    const TRUNCATED: &[u8] = include_bytes!("../../tests/fixtures/claude/truncated_tail.jsonl");
-    const NO_USER: &[u8] = include_bytes!("../../tests/fixtures/claude/no_user.jsonl");
+        include_bytes!("../../../../tests/fixtures/claude/no_trailing_newline.jsonl");
+    const TRUNCATED: &[u8] =
+        include_bytes!("../../../../tests/fixtures/claude/truncated_tail.jsonl");
+    const NO_USER: &[u8] = include_bytes!("../../../../tests/fixtures/claude/no_user.jsonl");
     const SECRETS: &[u8] =
-        include_bytes!("../../tests/fixtures/claude/hidden_token_and_control.jsonl");
+        include_bytes!("../../../../tests/fixtures/claude/hidden_token_and_control.jsonl");
 
     // ---- codificación de la carpeta (D3) ----
 

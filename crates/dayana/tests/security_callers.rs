@@ -358,7 +358,7 @@ async fn no_owner_error_or_timeout_anchors_nothing() {
 /// nivel (o el final del `impl`), sin el bloque `#[cfg(test)]` de `test_caller`, que no llega al
 /// binario y que se salta las credenciales a propósito.
 fn check_caller_body() -> String {
-    let src = include_str!("../src/dbus.rs");
+    let src = include_str!("../src/platform/linux/dbus.rs");
     let start = src
         .find("    async fn check_caller(")
         .expect("dbus.rs debe tener check_caller");

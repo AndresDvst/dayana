@@ -2281,7 +2281,14 @@ fn no_model_tool_or_executor_code_mentions_start_or_stop_meet() {
     let skip = src.join("policy/caller.rs");
     let mut files = Vec::new();
     // `voice/` también (PT M5 del cierre de F5): la voz solo lee `meet` como un `bool`.
-    for sub in ["tools", "exec.rs", "agent", "policy", "voice"] {
+    for sub in [
+        "tools",
+        "platform/linux/tools",
+        "exec.rs",
+        "agent",
+        "policy",
+        "voice",
+    ] {
         rs_files(&src.join(sub), &skip, &mut files);
     }
     assert!(

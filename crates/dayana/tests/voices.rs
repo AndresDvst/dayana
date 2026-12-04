@@ -1270,7 +1270,7 @@ fn ni_las_herramientas_ni_el_agente_ni_la_politica_nombran_voices() {
         }
     }
     let mut hits = Vec::new();
-    for sub in ["tools", "agent", "policy"] {
+    for sub in ["tools", "platform/linux/tools", "agent", "policy"] {
         let d = src.join(sub);
         assert!(d.is_dir(), "no existe {}", d.display());
         walk(&d, &mut hits);
