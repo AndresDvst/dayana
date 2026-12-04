@@ -45,7 +45,7 @@
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
-| #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | Revisar la vista previa y decir «publica» | 🔄 vista previa PRIVADA creada (AndresDvst/dayana, historia limpia, 1549 commits, gitleaks y búsquedas limpias); falta tu «publica» |
+| #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | Revisar el lote de issues; enviar la solicitud de Codex | 🔄 **PÚBLICO** (AndresDvst/dayana) ✅ · falta migrar los issues (lote en preparación), CLA obligatorio en main, archivar el privado y cambiar los origin |
 | #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | — | ✅ en main (falta solo la URL del instalador y las capturas reales) |
 | **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 y **aprobado en el G0 (#54)** | | | |
 | #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
