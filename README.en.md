@@ -312,11 +312,10 @@ Its target is ≤ 100 MB of RAM at rest. Whisper and Piper are loaded only durin
 
 Dayana is open source and made with time and care. If it is useful to you, you can help it go on:
 
-<!-- TODO: enlace de Andrés -->
 <p align="center">
-  <a href="#"><img src="https://img.shields.io/badge/GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support on GitHub Sponsors"></a>
-  <a href="#"><img src="https://img.shields.io/badge/Ko--fi-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Buy a coffee on Ko-fi"></a>
-  <a href="#"><img src="https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="Donate with PayPal"></a>
+  <a href="https://github.com/sponsors/AndresDvst"><img src="https://img.shields.io/badge/GitHub%20Sponsors-EA4AAA?style=for-the-badge" alt="Support on GitHub Sponsors"></a>
+  <a href="https://buymeacoffee.com/andrescampos"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge" alt="Buy me a coffee on Buy Me a Coffee"></a>
+  <a href="https://www.patreon.com/c/AndresCampos"><img src="https://img.shields.io/badge/Patreon-FF424D?style=for-the-badge" alt="Support on Patreon"></a>
 </p>
 
 It also helps to **give a ⭐**, tell others about the project or open an issue.

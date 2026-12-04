@@ -19,7 +19,7 @@
 - `mockup.html` se regenera a partir del borrador con un script del scratchpad; si cambia el borrador, hay que volver a pasarlo.
 
 ## Hay que rellenar
-- Enlaces de **GitHub Sponsors, Ko-fi, PayPal** y de **X, LinkedIn, YouTube, sitio web** (hoy `#`).
+- Enlaces de **X, LinkedIn, YouTube, sitio web** (hoy `#`). Las donaciones ya tienen los suyos.
 - `<url>` de `install.sh` e `install.ps1` cuando existan (hoy «Próximamente»).
 - **Capturas o GIF reales** de la isla y la ventana: reemplazar `demo-*.svg` (es una ilustración, no una captura).
 - Las ilustraciones están en `docs/assets/readme/`; el README real es el `README.md` de la raíz.

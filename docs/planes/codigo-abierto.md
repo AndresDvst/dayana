@@ -71,6 +71,6 @@ Ninguna abierta.
 **Resuelta (2026-12-04):** **CLA**, no DCO.
 
 **Resueltas (2026-12-03):**
-- **Donaciones:** GitHub Sponsors, Ko-fi y PayPal. Los detalles se ven cuando se vaya a abrir el repositorio.
+- **Donaciones** (cambiado el 2026-12-04): GitHub Sponsors, Buy Me a Coffee y Patreon; los enlaces, en [`.github/FUNDING.yml`](../../.github/FUNDING.yml).
 - **Código de conducta:** Contributor Covenant 2.1.
 - **Atribución:** «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/dayana)».
