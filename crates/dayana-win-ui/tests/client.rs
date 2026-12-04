@@ -509,21 +509,34 @@ fn the_first_message_has_to_be_a_prop() {
     }
 }
 
-/// W-10a: el demonio manda también el estado y el acento (son para la isla). La ventana los ignora: ni
-/// un error de protocolo (D7) ni un evento, el enlace sigue vivo y lo que llega después se entrega.
+/// W-10a: el demonio manda también el estado y el acento (son para la isla). Llegan como eventos, tal como
+/// vienen y sin validar, y NO son un error de protocolo (D7): el enlace sigue vivo, lo que llega después se
+/// entrega y se puede seguir escribiendo. Así la ventana, que los ignora, no se cierra.
 #[test]
-fn state_and_accent_props_are_ignored_and_the_link_stays_alive() {
+fn state_and_accent_props_are_events_and_the_link_stays_alive() {
     let rig = rig(SERVER_PID);
     let mut link = rig.connected();
     rig.say(&ServerMsg::Prop(Prop::State("thinking".to_owned())));
     rig.say(&ServerMsg::Prop(Prop::Accent("#A78BFA".to_owned())));
-    // Un estado que no es de esta versión tampoco rompe nada.
+    // Un estado que no es de esta versión tampoco rompe nada: llega tal cual.
     rig.say(&ServerMsg::Prop(Prop::State("levitating".to_owned())));
     rig.say(&ServerMsg::Prop(Prop::Approval(Some(wire()))));
     assert_eq!(
+        link.next_event().expect("el State"),
+        Event::State("thinking".to_owned())
+    );
+    assert_eq!(
+        link.next_event().expect("el Accent"),
+        Event::Accent("#A78BFA".to_owned())
+    );
+    assert_eq!(
+        link.next_event().expect("el State desconocido"),
+        Event::State("levitating".to_owned())
+    );
+    assert_eq!(
         link.next_event().expect("la Approval que llega después"),
         Event::Approval(Some(wire())),
-        "State y Accent no son un error ni un evento"
+        "State y Accent no son un error y no se comen lo que llega después"
     );
     // Sigue vivo: se puede escribir y contestan.
     let id = link.send_text("hola").expect("el enlace no se cerró");

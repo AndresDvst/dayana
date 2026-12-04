@@ -764,6 +764,8 @@ impl Session {
                     _ => self.error(&error),
                 }
             }
+            // El estado y el acento son de la isla (W-10a): la ventana no los pinta y sigue abierta.
+            Event::State(_) | Event::Accent(_) => {}
         }
     }
 

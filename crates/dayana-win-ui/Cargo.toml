@@ -30,6 +30,9 @@ slint = { version = "1.19.1", default-features = false, features = [
     "accessibility",
     # `HasWindowHandle` para sacar el HWND y pedir Mica a DWM.
     "raw-window-handle-06",
+    # Gancho de los atributos de la ventana de winit: la isla se crea sin activarse (W-10a, no roba el foco).
+    # Solo activa `dep:i-slint-backend-winit`, que `backend-winit` ya trae: sin crates nuevos.
+    "unstable-winit-030",
 ] }
 # Mismo crate que ya trae slint (0.6): hace falta el *trait* `HasWindowHandle` en el ámbito.
 raw-window-handle = { version = "0.6", default-features = false }

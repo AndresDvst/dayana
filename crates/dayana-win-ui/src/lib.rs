@@ -94,7 +94,7 @@ fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
         .flatten()
 }
 
-/// En W-06b solo arranca la ventana normal; el resto falla cerrado hasta su unidad.
+/// Arrancan la ventana normal y la isla (W-10a); el resto falla cerrado hasta su unidad.
 pub fn supported(mode: &Mode) -> Result<(), UsageError> {
     match mode {
         Mode::Window => Ok(()),
@@ -400,6 +400,11 @@ pub enum Event {
         ok: bool,
         error: Option<String>,
     },
+    /// El estado de Dayana (`Prop::State`), tal como llegó: puede ser uno que esta versión no conoce.
+    /// Es de la isla (W-10a); la ventana lo ignora, pero sin cerrarse.
+    State(String),
+    /// El acento (`Prop::Accent`), tal como llegó y sin validar. Es de la isla; la ventana lo ignora.
+    Accent(String),
 }
 
 /// La conexión con rol ya establecida con el demonio: existe solo si el servidor se comprobó.
@@ -460,6 +465,9 @@ pub fn start(
     }
 }
 
+pub mod island;
+pub use island::{IslandUpdate, IslandView, island_view, open_main_window, run_events};
+
 pub mod client;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
@@ -473,3 +481,7 @@ pub mod named_pipe;
 /// Ventana de Windows (W-06b, ADR-63): solo existe en Windows, donde está Slint.
 #[cfg(windows)]
 pub mod ui;
+
+/// La ventana Slint de la isla (W-10a, ADR-64): solo existe en Windows.
+#[cfg(windows)]
+pub mod ui_island;

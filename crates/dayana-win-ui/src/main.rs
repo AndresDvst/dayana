@@ -21,17 +21,20 @@ fn main() -> ExitCode {
 }
 
 /// Lanzada por el demonio (`--nonce-handle` y `--server-pid`): lee el *nonce*, comprueba al servidor,
-/// saluda y muestra la ventana. Desde Inicio (`--window` a secas): pide al demonio abrirla y sale.
+/// saluda y muestra la ventana o la isla (`--island`, W-10a). Desde Inicio (`--window` a secas): pide al demonio abrirla y sale.
 /// Un fallo se muestra sin el *nonce* ni lo recibido y sale con 1.
 #[cfg(windows)]
 fn launch(args: &Args) -> ExitCode {
+    use std::rc::Rc;
+
     use dayana_win_ui::{
-        Launch, LinkError, NONCE_TIMEOUT, PipeConnector, Start, read_nonce, start, ui,
+        Launch, LinkError, Mode, NONCE_TIMEOUT, PipeConnector, Start, read_nonce, start, ui,
+        ui_island,
     };
 
     let run = || -> Result<(), LinkError> {
         let sid = dayana_win32::current_user_sid().map_err(|_| LinkError::Closed)?;
-        let connector = PipeConnector::named(&dayana_common::pipe::pipe_name(&sid));
+        let connector = Rc::new(PipeConnector::named(&dayana_common::pipe::pipe_name(&sid)));
         let launch = match &args.launch {
             Some(l) => {
                 let handle =
@@ -45,8 +48,14 @@ fn launch(args: &Args) -> ExitCode {
             }
             None => None,
         };
-        match start(args.mode.clone(), launch, &connector)? {
-            Start::Show(link) => ui::run_session(link).map_err(|e| {
+        match start(args.mode.clone(), launch, &*connector)? {
+            Start::Show(link) => match args.mode {
+                // La isla: sin foco al crearse, y sale sola cuando el demonio cierra la tubería.
+                Mode::Island => ui_island::select_no_focus_backend()
+                    .and_then(|()| ui_island::run_island(link, connector)),
+                _ => ui::run_session(link),
+            }
+            .map_err(|e| {
                 eprintln!("dayana-win-ui: {e}");
                 LinkError::Closed
             }),
