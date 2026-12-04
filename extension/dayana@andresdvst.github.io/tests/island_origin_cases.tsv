@@ -1,4 +1,5 @@
-# Dónde pone la isla su esquina superior izquierda (W-P8, RF-06.12): island_origin de dayana-common y islandOrigin de model.js.
+# Dónde pone la isla su esquina superior izquierda (W-P8, RF-06.12): island_origin de dayana-common y islandOrigin de
+# model.js (los lee crates/dayana-common/tests/island_origin.rs).
 # Columnas, separadas por tabulador: <posición> <área de trabajo: x y w h> <tamaño de la isla: w h> <esperado: x y>.
 # Margen de 8 px; centrar redondea hacia abajo; si no cabe con margen a los dos lados, pega al borde con el margen.
 top	0 32 1920 1048	400 60	760 40

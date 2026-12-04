@@ -123,7 +123,8 @@ pub fn sanitize_line(text: &str, max: usize) -> String {
 
 /// Principio del aviso de un destinatario que el usuario no escribió (RF-05.12, A12/A12b). Lo pone
 /// el demonio delante de su parte del detalle; la ventana y la isla destacan esas líneas en rojo.
-/// La isla tiene su copia, comprobada con `crates/dayana-ui/tests/untyped_notice.tsv`.
+/// La isla tiene su copia, comprobada con
+/// `extension/dayana@andresdvst.github.io/tests/untyped_notice.tsv`.
 pub const UNTYPED_RECIPIENT_NOTICE: &str = "ATENCIÓN: esta dirección no la escribiste tú:";
 
 /// Marcos del resumen en el primer turno de la sesión compactada (ADR-08, ADR-59). El resumen va
