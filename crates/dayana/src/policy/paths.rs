@@ -113,6 +113,28 @@ const NEVER: [&str; 2] = [".config/dayana/secrets.toml", ".config/gcloud"];
 /// Enlaces que se siguen como mucho al resolver una ruta, igual que `MAXSYMLINKS` de Linux.
 const MAX_LINKS: u32 = 40;
 
+/// Las raíces protegidas, sin resolver ni tocar el disco: las tres tablas bajo `home` más las
+/// carpetas y el archivo de secretos de Dayana (incluidas `models_dir` y `tmp_dir`, hermanas de
+/// `Local\Dayana` en Windows). Las tablas `CONFIRM_*` y `NEVER` son las de Linux; W-07a añadirá
+/// las de Windows (Credentials, Vault, perfiles de navegadores…). Puede haber duplicados: se
+/// consulta con `starts_with`.
+// La usa W-07a (rutas protegidas de Windows).
+pub fn protected_roots(paths: &dayana_common::paths::Paths) -> Vec<PathBuf> {
+    CONFIRM_READ
+        .iter()
+        .chain(CONFIRM_WRITE.iter())
+        .chain(NEVER.iter())
+        .map(|rel| paths.home.join(rel))
+        .chain([
+            paths.config_dir.clone(),
+            paths.data_dir.clone(),
+            paths.models_dir.clone(),
+            paths.secrets_file.clone(),
+        ])
+        .chain(paths.tmp_dir.clone())
+        .collect()
+}
+
 /// Cómo se va a usar la ruta. `Write` cubre también crear, mover, copiar y borrar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -435,6 +457,7 @@ mod tests {
     use super::Access::{Read, Search, Write};
     use super::Protection::{Confirm, Free, Never};
     use super::*;
+    use dayana_common::paths::Paths;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -614,6 +637,110 @@ mod tests {
                 "{rel}/sub/a al leer"
             );
         }
+    }
+
+    /// Lo que `protected_roots` debe dar para `paths`, armado solo con las copias literales de
+    /// esta prueba (no con las constantes de producción): quitar una entrada de producción la
+    /// hace fallar. `NEVER` va escrito a mano.
+    fn expected_roots(paths: &Paths) -> std::collections::BTreeSet<PathBuf> {
+        let never = [".config/dayana/secrets.toml", ".config/gcloud"];
+        READ_PROTECTED
+            .iter()
+            .chain(WRITE_ONLY_PROTECTED.iter())
+            .chain(never.iter())
+            .map(|rel| paths.home.join(rel))
+            .chain([
+                paths.config_dir.clone(),
+                paths.data_dir.clone(),
+                paths.models_dir.clone(),
+                paths.secrets_file.clone(),
+            ])
+            .collect()
+    }
+
+    fn as_set(roots: Vec<PathBuf>) -> std::collections::BTreeSet<PathBuf> {
+        roots.into_iter().collect()
+    }
+
+    /// W-02a (N1, RF-05): la lista de raíces protegidas es la unión de las tres tablas más las
+    /// carpetas de Dayana; es lo que W-07a usará en Windows.
+    #[test]
+    fn protected_roots_es_la_union_de_las_tablas_y_las_carpetas_de_dayana() {
+        let paths = Paths::resolve(Path::new("/casa-de-mentira/ana"), None, None);
+        assert_eq!(
+            as_set(protected_roots(&paths)),
+            expected_roots(&paths),
+            "sobra o falta alguna raíz"
+        );
+    }
+
+    #[test]
+    fn protected_roots_de_windows_incluye_models_y_tmp() {
+        let paths = Paths::resolve_windows(Path::new("/H"), Path::new("/R"), Path::new("/L"));
+        let roots = as_set(protected_roots(&paths));
+        let Some(tmp) = paths.tmp_dir.clone() else {
+            panic!("en Windows hay tmp_dir");
+        };
+        for dir in [
+            &paths.models_dir,
+            &tmp,
+            &paths.data_dir,
+            &paths.config_dir,
+            &paths.secrets_file,
+        ] {
+            assert!(roots.contains(dir), "falta {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn protected_roots_incluye_cada_entrada_de_cada_tabla_bajo_home() {
+        let paths = Paths::resolve(Path::new("/casa-de-mentira/ana"), None, None);
+        let roots = as_set(protected_roots(&paths));
+        for rel in READ_PROTECTED
+            .iter()
+            .chain(WRITE_ONLY_PROTECTED.iter())
+            .chain([".config/dayana/secrets.toml", ".config/gcloud"].iter())
+        {
+            assert!(roots.contains(&paths.home.join(rel)), "falta {rel}");
+        }
+    }
+
+    #[test]
+    fn protected_roots_sigue_a_config_y_data_personalizados_fuera_de_config() {
+        let home = Path::new("/casa-de-mentira/ana");
+        let paths = Paths::resolve(
+            home,
+            Some(OsStr::new("/otro/cfg")),
+            Some(OsStr::new("/otro/datos")),
+        );
+        let roots = as_set(protected_roots(&paths));
+        assert_eq!(roots, expected_roots(&paths));
+        for dir in [&paths.config_dir, &paths.data_dir, &paths.secrets_file] {
+            assert!(roots.contains(dir), "falta {}", dir.display());
+        }
+        assert!(roots.contains(Path::new("/otro/cfg/dayana")));
+        assert!(roots.contains(Path::new("/otro/datos/dayana")));
+    }
+
+    #[test]
+    fn protected_roots_no_toca_el_disco_ni_resuelve_enlaces() {
+        // La carpeta personal no existe: una versión que canonicalizara fallaría o cambiaría rutas.
+        let home = Path::new("/no/existe/de/ninguna/manera");
+        assert!(!home.exists());
+        let paths = Paths::resolve(home, None, None);
+        assert_eq!(as_set(protected_roots(&paths)), expected_roots(&paths));
+        // Y con enlaces reales: la raíz es la ruta léxica, no el destino del enlace.
+        let f = fx();
+        let real = f.h("destino-real");
+        std::fs::create_dir_all(&real).expect("crear destino");
+        symlink(&real, f.h(".ssh")).expect("symlink");
+        let paths = Paths::resolve(&f.env.home, None, None);
+        let roots = protected_roots(&paths);
+        assert!(
+            roots.contains(&f.h(".ssh")),
+            "debe quedar el enlace, sin resolver"
+        );
+        assert!(!roots.contains(&real));
     }
 
     #[test]

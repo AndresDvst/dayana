@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::fsutil::{Written, copy_atomic, write_atomic};
+use crate::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
 use crate::island::IslandPosition;
 
 /// Tope de lectura de `config.toml` y `secrets.toml`: uno real ocupa unos cientos de bytes.
@@ -987,7 +987,8 @@ impl ConfigDraft<'_> {
                 } else {
                     (unreadable, true)
                 };
-                let written = write_atomic(&to, &previous, 0o600, |_| Ok(())).map_err(fail(&to))?;
+                let written = write_atomic(&to, &previous, FileAccess::Private, |_| Ok(()))
+                    .map_err(fail(&to))?;
                 Written {
                     unreadable,
                     ..written
@@ -996,7 +997,7 @@ impl ConfigDraft<'_> {
             // Sin leerlo entero en memoria.
             Previous::TooLarge => Written {
                 unreadable: true,
-                ..copy_atomic(path, &unreadable, 0o600).map_err(fail(&unreadable))?
+                ..copy_atomic(path, &unreadable, FileAccess::Private).map_err(fail(&unreadable))?
             },
             // `NotRegular`: no se abre (un FIFO bloquearía); `write_atomic` lo rechaza sin tocarlo.
             _ => Written {
@@ -1004,7 +1005,8 @@ impl ConfigDraft<'_> {
                 unreadable: false,
             },
         };
-        let written = write_atomic(path, text.as_bytes(), 0o600, |_| Ok(())).map_err(fail(path))?;
+        let written = write_atomic(path, text.as_bytes(), FileAccess::Private, |_| Ok(()))
+            .map_err(fail(path))?;
         Ok(copied.and(written))
     }
 }
