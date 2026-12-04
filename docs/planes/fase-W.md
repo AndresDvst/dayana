@@ -124,6 +124,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - `#[cfg(target_os="linux")]` en cada `mod`;
   - las dependencias `rustix`, `zbus` y `landlock` en `[target.'cfg(target_os="linux")'.dependencies]`;
   - `compile_error!` para cualquier SO que no sea Linux ni Windows.
+  - **`voice/` del crate `dayana`** (orquestadora, 2026-12-04, a partir del análisis de E3): a `platform/linux` van **solo** `Recorder` (`pw-record`, en `voice/capture/record.rs`) y `voice/lock.rs`. **Se quedan comunes** el trait `Source`, `FrameReader` (`frames.rs`), el bucle del detector (`thread.rs`) y `watchdog.rs`; si no compilan sin el `poll` de `rustix`, ese `use` queda tras `cfg(unix)` hasta W-02b. Un reexport en `voice::capture` conserva las rutas de `meet/*`, `voice/start.rs` y las pruebas.
 - **No entra:**
   - cambios de lógica;
   - ningún trait nuevo;
@@ -140,7 +141,6 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 ### W-01b · Mover sin cambiar en `dayana-voice`, `dayana-ui` y `dayana-stt`
 - **Requisitos:** ADR-62 y ADR-71. **Riesgo:** medio.
 - **Entra:**
-  - `voice/capture` y `voice/lock` → `platform/linux`;
   - `dayana-ui` (GTK) entero tras `cfg(target_os="linux")`: `gtk4` y `libadwaita` como dependencias de Linux, y un `main` vacío con un mensaje en los demás SO;
   - `dayana-stt`: solo el `cfg` de lo que dependa de Linux, si hay algo.
 - **No entra:** el trait `Source` (W-02b).
@@ -176,6 +176,8 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:** un doble de `Source` sin descriptor de archivo que pasa por el bucle del detector.
 - **Aceptación:** banco con 204 pruebas o más; RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
+- **También el `poll` de `meet/capture.rs`** (líneas 270-278 en `main` el 2026-12-04): espera sobre el fd de un `Source`, como `voice/capture/thread.rs`. Sale con el mismo cambio (E3, 2026-12-04).
+
 
 ### W-03 · Crate `dayana-win32`: reglas de `unsafe`, DPAPI, `final_path`, DACL al crear y `MARKER_SID`
 - **Requisitos:** RNF-04 y CC-03.5 · ADR-72, ADR-65, ADR-67 y ADR-68 · R-149 y R-150. **Riesgo:** alto.
