@@ -6,6 +6,7 @@
 //! vea habilitado es solo visual: al pulsar se decide de nuevo.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
@@ -22,8 +23,8 @@ use slint::{
 };
 
 use crate::{
-    Activation, ApprovalView, ApproveInput, REAL_INPUT_MAX_AGE, ScreenRect, focus_trusted, still,
-    track, window_unmoved,
+    Activation, ApprovalView, ApproveInput, Event, Link, LinkError, MessageRole,
+    REAL_INPUT_MAX_AGE, ScreenRect, focus_trusted, still, track, window_unmoved,
 };
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
@@ -35,7 +36,7 @@ mod view {
         #[edition = "1.19"]
         import { Button, LineEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
 
-        export struct Message { from-user: bool, text: string }
+        export struct Message { from-user: bool, is-error: bool, text: string }
 
         export component MainWindow inherits Window {
             title: "Dayana";
@@ -99,12 +100,12 @@ mod view {
                         background: m.from-user ? Palette.control-background : Palette.alternate-background;
                         border-radius: 6px;
                         accessible-role: text;
-                        accessible-label: (m.from-user ? "Tú: " : "Dayana: ") + m.text;
+                        accessible-label: (m.from-user ? "Tú: " : m.is-error ? "Error: " : "Dayana: ") + m.text;
 
                         VerticalLayout {
                             padding: 8px;
                             Text {
-                                text: (m.from-user ? "Tú: " : "Dayana: ") + m.text;
+                                text: (m.from-user ? "Tú: " : m.is-error ? "Error: " : "Dayana: ") + m.text;
                                 wrap: word-wrap;
                                 color: Palette.foreground;
                                 accessible-role: none;
@@ -259,6 +260,8 @@ const TICK: Duration = Duration::from_millis(100);
 pub enum Sender {
     User,
     Dayana,
+    /// Un fallo del turno o de la tubería, con otro rótulo.
+    Error,
 }
 
 /// Fallo de la ventana (sin pantalla, sin controlador gráfico…). `Display` va a mano para no añadir
@@ -316,6 +319,8 @@ struct CardState {
     no_hwnd_logged: bool,
     notice: Option<(Notice, Instant)>,
     was_enabled: bool,
+    /// Lo que dijo el servidor al rechazar el último `approve` de esta tarjeta (D9): texto fijo suyo.
+    server_error: Option<String>,
 }
 
 struct Shared {
@@ -397,6 +402,17 @@ impl DayanaWindow {
     /// tiene vista (no es `Normal` o no trae id): no se muestra nada y quien llama decide.
     #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
     pub fn show_approval(&self, wire: &ApprovalWire) -> bool {
+        self.show(wire, None)
+    }
+
+    /// Vuelve a mostrar una tarjeta que el servidor no aceptó al aprobar (D9): el retardo de «Aprobar»
+    /// empieza otra vez y el error se ve bajo el texto.
+    #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
+    pub fn show_approval_again(&self, wire: &ApprovalWire, error: &str) -> bool {
+        self.show(wire, Some(error.to_owned()))
+    }
+
+    fn show(&self, wire: &ApprovalWire, server_error: Option<String>) -> bool {
         // Solo para validar y leer lo que se pinta; la vista de verdad nace al verse la ventana.
         let Some(probe) = ApprovalView::new(wire, Instant::now()) else {
             return false;
@@ -418,6 +434,7 @@ impl DayanaWindow {
             no_hwnd_logged: false,
             notice: None,
             was_enabled: false,
+            server_error,
         });
         self.window.set_card_title(SharedString::from(&card.title));
         self.window.set_card_text(SharedString::from(&card.text));
@@ -442,12 +459,13 @@ impl DayanaWindow {
     pub fn push_message(&self, sender: Sender, text: &str) {
         self.messages.push(Message {
             from_user: sender == Sender::User,
+            is_error: sender == Sender::Error,
             text: SharedString::from(text),
         });
     }
 
     /// Muestra la ventana y corre hasta que se cierra.
-    pub fn run(self) -> Result<(), UiError> {
+    pub fn run(&self) -> Result<(), UiError> {
         self.window.show()?;
         // winit crea la ventana de verdad cuando arranca el bucle: el HWND aún no existe aquí.
         apply_backdrop_when_ready(self.window.as_weak(), 40);
@@ -602,6 +620,8 @@ fn tick(window: &MainWindow, shared: &Shared) {
 
     let note = if card.guard_failed || no_hwnd {
         NO_GUARD_NOTE
+    } else if let Some(error) = card.server_error.as_deref() {
+        error
     } else if !seen {
         SCROLL_HINT
     } else {
@@ -681,5 +701,161 @@ fn apply_backdrop_when_ready(window: Weak<MainWindow>, tries_left: u32) {
             });
         }
         None => eprintln!("dayana-win-ui: sin HWND, queda el color sólido"),
+    }
+}
+
+/// Todo lo de la sesión con el demonio que vive en el hilo de la interfaz.
+struct Session {
+    window: DayanaWindow,
+    link: RefCell<Box<dyn Link>>,
+    /// La aprobación que está en pantalla, para volver a mostrarla si el servidor rechaza un `approve`.
+    current: RefCell<Option<ApprovalWire>>,
+    /// Los `approve` pedidos y sin contestar: el `id` de la llamada y la tarjeta que se aprobó (D9).
+    approving: RefCell<HashMap<u64, ApprovalWire>>,
+}
+
+thread_local! {
+    /// Quién atiende los eventos del demonio; solo se toca en el hilo de la interfaz.
+    static HANDLER: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
+}
+
+impl Session {
+    fn error(&self, text: &str) {
+        self.window.push_message(Sender::Error, text);
+    }
+
+    fn on_event(&self, event: Event) {
+        match event {
+            Event::Approval(Some(wire)) => {
+                // La misma tarjeta otra vez (el servidor repite lo que ya se ve) no reinicia el retardo.
+                if self.current.borrow().as_ref() == Some(&wire) {
+                    return;
+                }
+                if self.window.show_approval(&wire) {
+                    *self.current.borrow_mut() = Some(wire);
+                } else {
+                    // Sin vista (no es una aprobación normal, D10): no se pinta nada ni se puede aprobar.
+                    self.window.hide_card();
+                    *self.current.borrow_mut() = None;
+                }
+            }
+            Event::Approval(None) => {
+                self.window.hide_card();
+                *self.current.borrow_mut() = None;
+            }
+            Event::Message { role, text } => {
+                let sender = match role {
+                    MessageRole::Assistant => Sender::Dayana,
+                    MessageRole::Error => Sender::Error,
+                };
+                self.window.push_message(sender, &text);
+            }
+            Event::Reply { id, ok, error } => {
+                let again = self.approving.borrow_mut().remove(&id);
+                if ok {
+                    return;
+                }
+                let error = error.unwrap_or_else(|| "Dayana no aceptó la petición.".to_owned());
+                // Un `approve` rechazado deja la aprobación pendiente: la tarjeta vuelve con el error.
+                match again {
+                    Some(wire) if self.window.show_approval_again(&wire, &error) => {
+                        *self.current.borrow_mut() = Some(wire);
+                    }
+                    _ => self.error(&error),
+                }
+            }
+        }
+    }
+
+    fn on_closed(&self, error: &LinkError) {
+        self.window.hide_card();
+        *self.current.borrow_mut() = None;
+        self.error(&error.to_string());
+    }
+}
+
+/// Muestra la ventana con el enlace ya comprobado y corre hasta que se cierra. La E/S es dúplex: otro
+/// hilo espera los eventos en su asa (`Link::reader`) y los pinta con `invoke_from_event_loop`; las
+/// llamadas salen desde aquí, sin esperar nunca a la tubería.
+pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
+    let initial = link.take_initial_approval();
+    let reader = link.reader();
+    let window = DayanaWindow::new()?;
+    let session = Rc::new(Session {
+        window,
+        link: RefCell::new(link),
+        current: RefCell::new(None),
+        approving: RefCell::new(HashMap::new()),
+    });
+    if let Some(wire) = initial {
+        session.on_event(Event::Approval(Some(wire)));
+    }
+
+    let s = session.clone();
+    session.window.on_send_text(move |text| {
+        s.window.push_message(Sender::User, &text);
+        if let Err(e) = s.link.borrow_mut().send_text(&text) {
+            s.error(&e.to_string());
+        }
+    });
+    let s = session.clone();
+    session.window.on_approve(move |id, digest, _activation| {
+        let sent = s.link.borrow_mut().approve(id, digest);
+        match sent {
+            Ok(call) => {
+                let wire = s.current.borrow().clone().filter(|w| w.id == id);
+                if let Some(wire) = wire {
+                    s.approving.borrow_mut().insert(call, wire);
+                }
+            }
+            Err(e) => s.error(&e.to_string()),
+        }
+    });
+    let s = session.clone();
+    session.window.on_reject(move |id| {
+        if let Err(e) = s.link.borrow_mut().reject(id) {
+            s.error(&e.to_string());
+        }
+    });
+
+    HANDLER.with(|h| *h.borrow_mut() = Some(session.clone()));
+    match reader {
+        Some(reader) => spawn_reader(reader),
+        None => session.error("No se pudo esperar a Dayana en segundo plano."),
+    }
+    let result = session.window.run();
+    // El hilo de eventos sigue esperando en la tubería: al terminar el proceso se cierra solo.
+    HANDLER.with(|h| *h.borrow_mut() = None);
+    result
+}
+
+/// El hilo que espera eventos. Cada uno pasa al hilo de la interfaz por `invoke_from_event_loop`; un
+/// fallo cierra el enlace y termina el hilo.
+fn spawn_reader(mut reader: Box<dyn Link + Send>) {
+    let spawned = std::thread::Builder::new()
+        .name("dayana-eventos".to_owned())
+        .spawn(move || {
+            loop {
+                let next = reader.next_event();
+                let failed = next.as_ref().err().cloned();
+                let delivered = slint::invoke_from_event_loop(move || {
+                    HANDLER.with(|h| {
+                        let Some(session) = h.borrow().clone() else {
+                            return;
+                        };
+                        match next {
+                            Ok(event) => session.on_event(event),
+                            Err(error) => session.on_closed(&error),
+                        }
+                    });
+                });
+                // Sin bucle de eventos (la ventana se cerró) o con un fallo, no hay más que esperar.
+                if failed.is_some() || delivered.is_err() {
+                    return;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("dayana-win-ui: no se pudo lanzar el hilo de eventos ({e})");
     }
 }

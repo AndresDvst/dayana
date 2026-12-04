@@ -313,3 +313,31 @@ fn nothing_is_approved_if_the_end_of_the_text_was_not_seen() {
     };
     assert_eq!(view.approve_with(shown + RUN_DELAY, &input), None);
 }
+
+/// W-06b (tanda C), D9: si el servidor rechaza un `approve` (`Reply { ok: false }`), la aprobación sigue
+/// pendiente y la tarjeta se vuelve a mostrar como nueva: el retardo de 1,5 s empieza otra vez, y el
+/// *digest* sigue siendo el de lo que se ve.
+#[test]
+fn a_card_shown_again_restarts_the_delay_and_keeps_the_same_digest() {
+    let shown = Instant::now();
+    let first = view(shown);
+    let again_at = shown + Duration::from_secs(10);
+    let again = first.shown_again(again_at);
+    // Con la ventana activa desde hace rato (para que solo cuente el retardo de la tarjeta).
+    let input = ApproveInput {
+        active_since: Some(shown),
+        ..good(shown)
+    };
+    // La primera ya podía aprobar; la repintada, no, hasta que pasen 1,5 s desde `again_at`.
+    assert_eq!(first.approve_with(again_at, &input), want(&first));
+    assert_eq!(again.approve_with(again_at, &input), None);
+    assert_eq!(
+        again.approve_with(again_at + RUN_DELAY - Duration::from_millis(1), &input),
+        None
+    );
+    assert_eq!(
+        again.approve_with(again_at + RUN_DELAY, &input),
+        want(&again)
+    );
+    assert_eq!(want(&again), want(&first), "es la misma tarjeta");
+}
