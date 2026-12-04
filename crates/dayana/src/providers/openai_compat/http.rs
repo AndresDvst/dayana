@@ -92,7 +92,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::agent::Part;
+    use crate::agent::{Part, Role};
     use crate::providers::http::{
         MAX_ERROR_BODY, MAX_OK_BODY, MSG_CONNECT, MSG_NETWORK, MSG_TIMEOUT, MSG_TLS, http_client,
         is_timeout,
@@ -670,6 +670,57 @@ mod tests {
         let content = turn.native().raw["content"].as_str().expect("content");
         assert!(content.contains(KEY), "{content}");
         assert!(!content.contains("***"), "{content}");
+    }
+
+    // AR-04 (H1, no regresión): DeepSeek devuelve `reasoning_content` junto a `tool_calls`; el
+    // mensaje se guarda en el nativo y se reenvía tal cual al mismo proveedor y modelo.
+    #[tokio::test]
+    async fn reasoning_content_con_tool_calls_se_reenvia_tal_cual_al_mismo_modelo() {
+        let body = br#"{"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","reasoning_content":"El usuario quiere una nota.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"notes","arguments":"{\"action\":\"add\",\"title\":\"comprar pan\"}"}}]}}]}"#;
+        let dir = TempDir::new().expect("tmp");
+        let (db, mut s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], body)).await;
+        let turn = provider(ProviderKind::Vertex, &base, LONG)
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect("Ok");
+        srv.await.expect("servidor");
+        let raw = turn.native().raw.clone();
+        assert_eq!(raw["reasoning_content"], "El usuario quiere una nota.");
+
+        s.push(
+            &db,
+            Role::Assistant,
+            turn.parts().to_vec(),
+            Some(turn.native().clone()),
+            "2026-11-04T10:00:01Z",
+        )
+        .expect("turno del asistente");
+        s.push(
+            &db,
+            Role::Tool,
+            vec![Part::ToolResult {
+                call_id: "call_1".into(),
+                content: "nota guardada (#1)".into(),
+                is_error: false,
+            }],
+            None,
+            "2026-11-04T10:00:02Z",
+        )
+        .expect("resultado");
+        let (base, srv) = serve(reply(200, vec![], RESP1.as_bytes())).await;
+        provider(ProviderKind::Vertex, &base, LONG)
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect("Ok");
+        let sent: Value = serde_json::from_slice(&srv.await.expect("servidor").body).expect("JSON");
+        let assistant: Vec<&Value> = sent["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistant, vec![&raw], "{sent}");
     }
 
     /// Un Vertex con clave `key` contra un servidor local; devuelve lo recibido.

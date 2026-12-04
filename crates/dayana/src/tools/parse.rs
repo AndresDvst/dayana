@@ -15,9 +15,9 @@ impl Action {
     /// Analiza los argumentos que manda el modelo (`tool` y `args`), sin tocar el disco.
     ///
     /// Exige los parámetros obligatorios con tipos estrictos, no rellena ningún valor por defecto y
-    /// expande `~` y `~/` contra `env.home`. Una ruta relativa es un error. `about_user` es opcional
-    /// y vale `false` si falta. Una clave con valor que la acción no lee es un error (ADR-38), salvo
-    /// en `run_command`, al que los modelos le mandan `action`.
+    /// expande `~` y `~/` contra `env.home`. Una ruta relativa es un error. En `notes.add`,
+    /// `about_user` vale `false` y `body` vale vacío si faltan. Una clave con valor que la acción
+    /// no lee es un error (ADR-38), salvo en `run_command`, al que los modelos le mandan `action`.
     pub fn parse(tool: &str, args: &Value, env: &PolicyEnv) -> Result<Action, ToolError> {
         let Some(map) = args.as_object() else {
             return Err(ToolError("los argumentos deben ser un objeto JSON".into()));
@@ -152,7 +152,7 @@ impl Args<'_> {
         }
         let hint = match self.ctx.as_str() {
             "fs.write" => Some("El texto va en `content`, no en otra clave"),
-            "notes.add" => Some("La nota va en `title` (título) y `body` (texto)"),
+            "notes.add" => Some("La nota va en `title` (título); el texto, si lo hay, en `body`"),
             "gmail.send" | "gmail.draft" => {
                 Some("El asunto va en `subject` y el texto del correo en `body`")
             }
@@ -441,7 +441,12 @@ fn note_action(a: &Args, action: &str) -> Result<NoteAction, ToolError> {
             }
             NoteAction::Add {
                 title: a.capped("title", a.ident("title")?, NOTE_TITLE_MAX)?,
-                body: a.capped("body", a.text("body")?, NOTE_BODY_MAX)?,
+                // Sin `body` la nota es solo su título (AR-04): vacío es el valor, no un fallo oculto.
+                body: a.capped(
+                    "body",
+                    a.opt_text("body")?.unwrap_or_default(),
+                    NOTE_BODY_MAX,
+                )?,
                 remind_at,
                 about_user: a.flag("about_user")?,
             }
