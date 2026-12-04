@@ -41,7 +41,18 @@ pub(crate) async fn run(
         DesktopAction::MediaPause => Some((MediaOrder::Pause, "Pausa")),
         DesktopAction::MediaNext => Some((MediaOrder::Next, "Siguiente")),
         DesktopAction::MediaPrev => Some((MediaOrder::Prev, "Anterior")),
-        _ => return unavailable(),
+        // Explícitas, para que una variante nueva no compile sin decidir qué hace aquí.
+        DesktopAction::Wallpaper { .. }
+        | DesktopAction::OpenPath { .. }
+        | DesktopAction::OpenUrl { .. }
+        | DesktopAction::WebSearch { .. }
+        | DesktopAction::Youtube { .. }
+        | DesktopAction::OpenApp { .. }
+        | DesktopAction::CloseApp { .. }
+        | DesktopAction::ListApps
+        | DesktopAction::ClipboardRead
+        | DesktopAction::ClipboardWrite { .. }
+        | DesktopAction::Screenshot => return unavailable(),
     };
     let Some(os) = os else {
         return unavailable();
@@ -80,11 +91,17 @@ pub(crate) async fn run(
     {
         Ok(Ok(true)) => done(Outcome::Ok, order_text(said, &label)),
         Ok(Ok(false)) => done(Outcome::Error, REFUSED),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => done(Outcome::Error, GONE),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => done(Outcome::Error, NOT_CONFIRMED),
         Ok(Err(e)) => {
-            tracing::warn!("media: falló la orden: {}", clean_field(&e.to_string()));
-            failed("enviar la orden al reproductor")
+            tracing::warn!(
+                kind = ?e.kind(),
+                "media: falló la orden: {}",
+                clean_field(&e.to_string())
+            );
+            match e.kind() {
+                io::ErrorKind::NotFound => done(Outcome::Error, GONE),
+                io::ErrorKind::TimedOut => done(Outcome::Error, NOT_CONFIRMED),
+                _ => failed("enviar la orden al reproductor"),
+            }
         }
         Err(out) => out,
     }

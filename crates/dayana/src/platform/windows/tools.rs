@@ -28,11 +28,14 @@ pub trait Os: Debug + Send + Sync + 'static {
     fn suspend(&self) -> io::Result<()>;
     fn end_session(&self, end: SessionEnd) -> io::Result<()>;
     fn speaker_volume(&self) -> io::Result<u8>;
+    /// `percent` ya viene validado (0..=100): `system::run` rechaza lo que pase de 100.
     fn set_speaker_volume(&self, percent: u8) -> io::Result<()>;
     fn step_speaker_volume(&self, step: VolumeStep) -> io::Result<u8>;
+    /// Devuelve el estado NUEVO: `true` = queda silenciado (como `dayana_win32::audio::toggle_speaker_mute`).
     fn toggle_speaker_mute(&self) -> io::Result<bool>;
     fn set_microphone_mute(&self, muted: bool) -> io::Result<()>;
     fn media_sessions(&self) -> io::Result<Vec<MediaSession>>;
+    /// `Ok(false)` si el reproductor rechazó la orden.
     fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool>;
 }
 
@@ -85,11 +88,11 @@ pub(super) fn failed(what: &str) -> ToolOutput {
 }
 
 /// Una llamada de [`Os`] en `spawn_blocking`. `cancelled` es `None` para una lectura y `Some(texto)` para
-/// una orden, que al cancelar pudo salir ya. Al cancelar se deja de esperar enseguida.
-// shortcut: sin plazo de gracia para las órdenes (Linux espera unos segundos a ver si salió): con el reloj
-// de tokio pausado un `spawn_blocking` en vuelo lo frena y las pruebas se colgarían; dar la gracia si en el PC
-// una orden cancelada acaba saliendo bien casi siempre. El `Err` externo es la respuesta ya hecha (cancelada o tarea rota); el interno, el
-/// error del sistema, para quien necesite distinguirlo.
+/// una orden, que al cancelar pudo salir ya. Al cancelar se deja de esperar enseguida. El `Err` externo es
+/// la respuesta ya hecha (cancelada o tarea rota); el interno, el error del sistema, para quien necesite
+/// distinguirlo.
+// shortcut: sin plazo de gracia para las órdenes (Linux espera unos segundos a ver si salió), porque con el
+// reloj de tokio pausado un `spawn_blocking` en vuelo lo frena; darla si en el PC una orden cancelada suele salir.
 pub(super) async fn raw<T: Send + 'static>(
     os: &Arc<dyn Os>,
     cancel: &CancellationToken,

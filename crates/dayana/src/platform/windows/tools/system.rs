@@ -2,12 +2,13 @@
 //! suspender, apagar, reiniciar y cerrar sesión, todo por [`Os`]. Al modelo le llegan textos fijos.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use super::{MAY_LAND, Os, call, net};
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
+use crate::tools::validate::clean_field;
 use crate::tools::{Action, SystemAction, done};
 use dayana_common::db::Outcome;
 use dayana_win32::audio::VolumeStep;
@@ -182,14 +183,42 @@ async fn step(os: &Arc<dyn Os>, cancel: &CancellationToken, step: VolumeStep) ->
 }
 
 /// Con el equipo dormido la llamada no vuelve: sin error tras [`SUSPEND_WAIT`], `Ok` y la suspensión sigue
-/// en su hilo. El plazo es de reloj real (un hilo dormido), no de tokio: con el reloj pausado de las
-/// pruebas, un `spawn_blocking` en vuelo impide que un temporizador de tokio venza.
+/// en su hilo. El plazo es de reloj real (`recv_timeout`), no de tokio, porque con el reloj pausado de las
+/// pruebas un `spawn_blocking` en vuelo impide que un temporizador de tokio venza.
 async fn suspend(os: &Arc<dyn Os>, cancel: &CancellationToken) -> ToolOutput {
-    let said = "suspendiendo el equipo";
-    let deadline = tokio::task::spawn_blocking(|| std::thread::sleep(SUSPEND_WAIT));
-    tokio::select! {
-        out = order(os, cancel, "suspender el equipo", said, Os::suspend) => out,
-        _ = deadline => done(Outcome::Ok, said),
+    let own = Arc::clone(os);
+    order(
+        os,
+        cancel,
+        "suspender el equipo",
+        "suspendiendo el equipo",
+        move |_| suspend_within_deadline(own),
+    )
+    .await
+}
+
+/// La orden va en un hilo propio y se espera su resultado hasta [`SUSPEND_WAIT`]: un error antes es
+/// error, y pasado el plazo se da por iniciada (el hilo registra él mismo un error tardío).
+fn suspend_within_deadline(os: Arc<dyn Os>) -> io::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("dayana-suspend".into())
+        .spawn(move || {
+            // Sin lector (ya pasó el plazo), el resultado vuelve en el error del envío.
+            if let Err(mpsc::SendError(Err(e))) = tx.send(os.suspend()) {
+                tracing::warn!(
+                    "system.suspend: la orden acabó con error tras el plazo: {}",
+                    clean_field(&e.to_string())
+                );
+            }
+        })?;
+    match rx.recv_timeout(SUSPEND_WAIT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        // El hilo murió sin dar resultado (pánico): nunca se cuenta como suspendido.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "el hilo de suspender terminó sin resultado",
+        )),
     }
 }
 

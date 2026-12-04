@@ -16,9 +16,10 @@
 //!   `toggle_speaker_mute`, `set_microphone_mute`, `media_sessions`, `media_send`), `struct RealOs` y
 //!   `Executor::with_os(Arc<dyn Os>)`. Sin `with_os`, todo da `NotExecuted`.
 //!
-//! Las pruebas de CC-12.4 con el reloj parado (`start_paused`) solo usan un `FakeOs` instantáneo o uno
-//! bloqueado a propósito: con `spawn_blocking` y el tiempo pausado, el reloj salta si el hilo tarda, y
-//! un plazo corto alrededor de una llamada instantánea podría vencer antes de tiempo.
+//! Con el reloj parado (`start_paused`), un `spawn_blocking` en vuelo impide que el reloj de tokio
+//! avance solo: un temporizador de tokio no vence mientras el hilo no vuelva. Por eso el plazo de
+//! `suspend` es de reloj real y estas pruebas solo avanzan el tiempo a mano (`advance`), con un
+//! `FakeOs` instantáneo o uno bloqueado a propósito.
 
 mod common;
 
@@ -69,7 +70,7 @@ struct FakeOs {
     unit: Result<(), ErrorKind>,
     sessions: Result<Vec<MediaSession>, ErrorKind>,
     send: Result<bool, ErrorKind>,
-    /// Si lo hay, `lock` y `suspend` esperan a que se suelte el otro extremo (o a 30 s).
+    /// Si lo hay, `lock`, `suspend` y `media_send` esperan a que se suelte el otro extremo (o a 30 s).
     gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -87,7 +88,7 @@ impl FakeOs {
         }
     }
 
-    /// Un `FakeOs` cuyo `lock` y `suspend` se quedan esperando hasta soltar el `Sender`.
+    /// Un `FakeOs` cuyo `lock`, `suspend` y `media_send` se quedan esperando hasta soltar el `Sender`.
     fn gated() -> (FakeOs, mpsc::Sender<()>) {
         let (tx, rx) = mpsc::channel();
         let os = FakeOs {
@@ -169,6 +170,7 @@ impl Os for FakeOs {
     }
     fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool> {
         self.note(format!("media_send({app_id}, {order:?})"));
+        self.hold();
         lift(&self.send)
     }
 }
@@ -389,6 +391,20 @@ async fn a_critical_session_action_asked_by_the_model_is_rejected_before_reachin
     }
 }
 
+/// Bloquear y suspender son `Allow`: por el turno real sí llegan al `FakeOs`, una vez cada uno.
+#[tokio::test]
+async fn lock_and_suspend_asked_by_the_model_reach_the_os_once_through_the_turn() {
+    for action in ["lock", "suspend"] {
+        let (rows, os_calls, launched) = ask_through_the_turn(action).await;
+        assert_eq!(os_calls, vec![action], "{action}");
+        assert_eq!(launched, 0, "{action}: no se lanza ningún proceso");
+        assert_eq!(rows.len(), 1, "{action}: {rows:?}");
+        let (tool, _, _, outcome) = &rows[0];
+        assert_eq!(tool, "system", "{action}");
+        assert_eq!(outcome, "ok", "{action}");
+    }
+}
+
 // ---- 2. Aprobadas: una sola llamada, con la orden correcta ----
 
 #[tokio::test]
@@ -432,40 +448,46 @@ async fn a_failed_session_action_is_an_error_without_the_system_detail() {
 // ---- 3. CC-12.4: bloquear o suspender repetido ----
 
 #[tokio::test(start_paused = true)]
-async fn a_lock_makes_the_next_lock_or_suspend_ask_until_ten_minutes_pass() {
-    for second in [SystemAction::Lock, SystemAction::Suspend] {
-        let os = Arc::new(FakeOs::new());
-        let ex = executor(&os);
-        assert!(!ex.recent().power_recently);
-        let first = run_free(&ex, sys(SystemAction::Lock)).await;
-        assert_eq!(first.outcome, Outcome::Ok, "{}", first.content);
-        assert_eq!(first.content, "pantalla bloqueada");
-        assert!(ex.recent().power_recently);
-        assert_eq!(
-            classify(&sys(second.clone()), &env_for(&ex)),
-            Risk::Confirm(Reason::Power),
-            "{second:?} tras bloquear"
-        );
-        assert!(
-            matches!(
-                authorize(sys(second.clone()), &env_for(&ex), None),
-                Err(Denied::NotAsked)
-            ),
-            "{second:?} tras bloquear"
-        );
-        tokio::time::advance(Duration::from_secs(599)).await;
-        assert!(
-            ex.recent().power_recently,
-            "a los 9 min 59 s sigue el plazo"
-        );
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(!ex.recent().power_recently);
-        assert_eq!(
-            classify(&sys(second.clone()), &env_for(&ex)),
-            Risk::Allow,
-            "{second:?} pasados 10 min"
-        );
-        assert_eq!(os.calls(), vec!["lock"], "solo el primero llegó al sistema");
+async fn a_lock_or_suspend_makes_the_next_lock_or_suspend_ask_until_ten_minutes_pass() {
+    for (first_action, name, said) in [
+        (SystemAction::Lock, "lock", "pantalla bloqueada"),
+        (SystemAction::Suspend, "suspend", "suspendiendo el equipo"),
+    ] {
+        for second in [SystemAction::Lock, SystemAction::Suspend] {
+            let os = Arc::new(FakeOs::new());
+            let ex = executor(&os);
+            assert!(!ex.recent().power_recently);
+            let first = run_free(&ex, sys(first_action.clone())).await;
+            assert_eq!(first.outcome, Outcome::Ok, "{}", first.content);
+            assert_eq!(first.content, said);
+            assert!(ex.recent().power_recently);
+            assert_eq!(
+                classify(&sys(second.clone()), &env_for(&ex)),
+                Risk::Confirm(Reason::Power),
+                "{second:?} tras {name}"
+            );
+            assert!(
+                matches!(
+                    authorize(sys(second.clone()), &env_for(&ex), None),
+                    Err(Denied::NotAsked)
+                ),
+                "{second:?} tras {name}"
+            );
+            tokio::time::advance(Duration::from_secs(599)).await;
+            assert!(
+                ex.recent().power_recently,
+                "a los 9 min 59 s sigue el plazo"
+            );
+            // Justo 10 min: el plazo es `< POWER_REPEAT`, así que ya no pide aprobación.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!ex.recent().power_recently, "a los 10 min exactos");
+            assert_eq!(
+                classify(&sys(second.clone()), &env_for(&ex)),
+                Risk::Allow,
+                "{second:?} pasados 10 min"
+            );
+            assert_eq!(os.calls(), vec![name], "solo el primero llegó al sistema");
+        }
     }
 }
 
@@ -507,6 +529,18 @@ async fn a_suspend_still_running_after_the_deadline_is_ok_and_counts() {
     drop(release);
 }
 
+/// Con tiempo real: la orden que termina bien antes del plazo es `Ok` y cuenta.
+#[tokio::test]
+async fn a_suspend_that_finishes_before_the_deadline_is_ok_and_counts() {
+    let os = Arc::new(FakeOs::new());
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(SystemAction::Suspend)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "suspendiendo el equipo");
+    assert_eq!(os.calls(), vec!["suspend"]);
+    assert!(ex.recent().power_recently);
+}
+
 /// Con tiempo real: un error antes del plazo es `Error` y no cuenta.
 #[tokio::test]
 async fn a_suspend_that_fails_before_the_deadline_is_an_error_and_does_not_count() {
@@ -524,27 +558,34 @@ async fn a_suspend_that_fails_before_the_deadline_is_an_error_and_does_not_count
 
 #[tokio::test(start_paused = true)]
 async fn an_order_cancelled_in_flight_says_it_may_have_reached_the_system() {
-    let (fake, release) = FakeOs::gated();
-    let os = Arc::new(fake);
-    let ex = executor(&os);
-    let cancel = CancellationToken::new();
-    let auth = authorize(sys(SystemAction::Lock), &env_for(&ex), None).expect("Allow");
-    let canceller = async {
-        // La orden ya salió hacia el sistema cuando llega el «para»; con tope, para que un fallo no cuelgue.
-        for _ in 0..5000 {
-            if !os.calls().is_empty() {
-                break;
+    for action in [SystemAction::Lock, SystemAction::Suspend] {
+        let (fake, release) = FakeOs::gated();
+        let os = Arc::new(fake);
+        let ex = executor(&os);
+        let cancel = CancellationToken::new();
+        let auth = authorize(sys(action.clone()), &env_for(&ex), None).expect("Allow");
+        let canceller = async {
+            // La orden ya salió hacia el sistema cuando llega el «para»; con tope, para que un fallo no cuelgue.
+            for _ in 0..5000 {
+                if !os.calls().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
             }
-            std::thread::sleep(Duration::from_millis(1));
-            tokio::task::yield_now().await;
-        }
-        cancel.cancel();
-    };
-    let (out, ()) = tokio::join!(ex.run(auth, &cancel), canceller);
-    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
-    assert_eq!(out.content, "cancelado; la orden pudo llegar a ejecutarse");
-    assert!(!ex.recent().power_recently, "lo cancelado no cuenta");
-    drop(release);
+            cancel.cancel();
+        };
+        let (out, ()) = tokio::join!(ex.run(auth, &cancel), canceller);
+        assert_eq!(
+            out.outcome,
+            Outcome::Cancelled,
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(out.content, "cancelado; la orden pudo llegar a ejecutarse");
+        assert!(!ex.recent().power_recently, "lo cancelado no cuenta");
+        drop(release);
+    }
 }
 
 #[tokio::test]
@@ -839,6 +880,37 @@ async fn a_refused_unconfirmed_or_vanished_order_is_an_error_with_its_own_text()
     assert!(out.content.contains("pudo llegar"), "{}", out.content);
     assert!(out.content.contains("media_status"), "{}", out.content);
     assert!(!out.content.contains(MARKER));
+}
+
+/// Una orden de música cancelada con la llamada en vuelo pudo llegar ya al reproductor.
+#[tokio::test(start_paused = true)]
+async fn a_music_order_cancelled_in_flight_says_it_may_have_reached_the_player() {
+    let (fake, release) = FakeOs::gated();
+    let os = Arc::new(FakeOs {
+        sessions: Ok(vec![session("Spotify.exe", "t", "a", MediaStatus::Playing)]),
+        ..fake
+    });
+    let ex = executor(&os);
+    let cancel = CancellationToken::new();
+    let auth = authorize(music(DesktopAction::MediaNext), &env_for(&ex), None).expect("Allow");
+    let canceller = async {
+        // Con tope, para que un fallo no cuelgue la prueba.
+        for _ in 0..5000 {
+            if os.calls().iter().any(|c| c.starts_with("media_send")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(ex.run(auth, &cancel), canceller);
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(
+        out.content,
+        "cancelado; la orden pudo llegar ya al reproductor"
+    );
+    drop(release);
 }
 
 #[tokio::test]
