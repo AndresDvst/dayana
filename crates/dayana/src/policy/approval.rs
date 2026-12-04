@@ -1777,18 +1777,18 @@ mod tests {
 
     #[test]
     fn the_a12_share_carries_the_notice_in_the_daemon_part() {
-        let typed = "comparte el informe con <correo del mantenedor>";
-        let t = untyped_text(&share_to("<correo del mantenedor>"), typed, "");
-        let line = format!("{UNTYPED_RECIPIENT_NOTICE} <correo del mantenedor>");
+        let typed = "comparte el informe con camposdemo@example.com";
+        let t = untyped_text(&share_to("fieldsdemo@example.com"), typed, "");
+        let line = format!("{UNTYPED_RECIPIENT_NOTICE} fieldsdemo@example.com");
         assert!(t.action.lines().any(|l| l == line), "{}", t.action);
         assert!(t.detail.contains(&line));
         assert!(!t.voice_ok());
         // Lo escrito tal cual: sin aviso, y la voz como sin A12.
-        let ok = untyped_text(&share_to("<correo del mantenedor>"), typed, "");
+        let ok = untyped_text(&share_to("camposdemo@example.com"), typed, "");
         assert!(!ok.detail.contains(UNTYPED_RECIPIENT_NOTICE));
         assert_eq!(
             ok.voice_ok(),
-            voice_ok_of(&share_to("<correo del mantenedor>"))
+            voice_ok_of(&share_to("camposdemo@example.com"))
         );
     }
 

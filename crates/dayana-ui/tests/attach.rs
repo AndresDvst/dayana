@@ -348,7 +348,8 @@ fn attach_name_is_the_file_name_without_the_path() {
 #[test]
 fn file_filters_and_attach_kind_agree() {
     // Lo que el diálogo ofrece como imagen o PDF, el chip lo trata igual (y el texto, como texto).
-    for filter in FILE_FILTERS {
+    // «Todo lo admitido» (AR-24) es la unión de los demás: se comprueba en su propia prueba.
+    for filter in FILE_FILTERS.iter().filter(|f| f.name != "Todo lo admitido") {
         let expected = match filter.name {
             "Imágenes" => AttachKind::Image,
             "Documentos PDF" => AttachKind::Pdf,
@@ -362,5 +363,47 @@ fn file_filters_and_attach_kind_agree() {
                 filter.name
             );
         }
+    }
+}
+
+/// AR-24: el portal de GNOME no deja cambiar de filtro, así que el primero (el que abre el
+/// diálogo) debe admitir todo lo que admiten los demás, PDF incluido.
+#[test]
+fn first_filter_admits_everything_the_others_admit() {
+    let first = FILE_FILTERS.first().expect("hay al menos un filtro");
+    for filter in FILE_FILTERS {
+        for suffix in filter.suffixes {
+            assert!(
+                first.suffixes.contains(suffix),
+                "el primer filtro ({}) no admite el sufijo «{suffix}» de «{}»",
+                first.name,
+                filter.name
+            );
+        }
+        for mime in filter.mimes {
+            assert!(
+                first.mimes.contains(mime),
+                "el primer filtro ({}) no admite el tipo «{mime}» de «{}»",
+                first.name,
+                filter.name
+            );
+        }
+    }
+    assert!(first.suffixes.contains(&"pdf"));
+    assert!(first.mimes.contains(&"application/pdf"));
+    assert_eq!(first.name, "Todo lo admitido");
+    // Y nada de más: cada sufijo y cada tipo del primero está en algún otro filtro.
+    let others = &FILE_FILTERS[1..];
+    for suffix in first.suffixes {
+        assert!(
+            others.iter().any(|f| f.suffixes.contains(suffix)),
+            "el primer filtro admite «{suffix}», que no está en ningún otro"
+        );
+    }
+    for mime in first.mimes {
+        assert!(
+            others.iter().any(|f| f.mimes.contains(mime)),
+            "el primer filtro admite «{mime}», que no está en ningún otro"
+        );
     }
 }

@@ -521,7 +521,7 @@ Anota en AR-15v: ✅ o ❌ en cada paso.
 
 Comprobar que `2d8a206` está en `main` y que el demonio y la ventana están reiniciados.
 
-1. «Comparte el informe con <correo del mantenedor>»: si el modelo cambia la dirección, la tarjeta de la isla y la de la ventana llevan el aviso y un «sí» por voz no la aprueba.
+1. «Comparte el informe con camposdemo@example.com»: si el modelo cambia la dirección, la tarjeta de la isla y la de la ventana llevan el aviso y un «sí» por voz no la aprueba.
 2. Con la dirección exacta, sin aviso.
 3. Dictada con «arroba» y «punto», sin aviso.
 4. Una dirección sacada de un correo leído: aviso.

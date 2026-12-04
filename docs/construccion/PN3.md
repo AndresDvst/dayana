@@ -4,7 +4,7 @@
 
 **Estado:** RED, GREEN y tres rondas de G2 ✅ en `main`; G1 de la isla ✅ en `main`. Comprobación C4 y G3 en el PC pendientes. Riesgo alto (RF-05): no se da por buena hasta la C4 y la G3.
 
-**Quién lo construyó:** opencode (sesión `ses_deb950b2fffe5TLbDQ1s3frPR8`, modelo GLM 5.2), encargado por Claude (sesión aa, CLAUDE.md §12). Su revisión interna no contó como puerta; las puertas G1 y G2 las pasó Claude.
+**Quién lo construyó:** opencode (modelo GLM 5.2), encargado por Claude (sesión aa, CLAUDE.md §12). Su revisión interna no contó como puerta; las puertas G1 y G2 las pasó Claude.
 
 ## Qué se construyó y por qué
 

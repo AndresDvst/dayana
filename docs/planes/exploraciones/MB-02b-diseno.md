@@ -215,12 +215,12 @@ Lo he diseñado leyendo el código y la documentación, sin ejecutar nada. El co
 Me salté medir el tiempo real de enumerar y lanzar, y no confirmé la versión del crate ni la lista exacta de sus dependencias: lo hacen la G1 y SEC. El riesgo que debes conocer es R-97: la barrera para la escritura directa, pero no un comando aprobado que pida a `systemd --user` ejecutar algo o que deje código para la próxima sesión.
 
 Archivos que he leído:
-- /home/<usuario>/Documentos/Proyecto Dayana/docs/arquitectura.md
-- /home/<usuario>/Documentos/Proyecto Dayana/docs/planes/mejoras-pc-plan.md
-- /home/<usuario>/Documentos/Proyecto Dayana/crates/dayana/src/exec.rs
-- /home/<usuario>/Documentos/Proyecto Dayana/crates/dayana/src/tools/command.rs
-- /home/<usuario>/Documentos/Proyecto Dayana/crates/dayana/src/policy/risk.rs
-- /home/<usuario>/Documentos/Proyecto Dayana/crates/dayana/src/policy/blacklist/mod.rs
-- /home/<usuario>/Documentos/Proyecto Dayana/crates/dayana/src/reaper.rs
-- /home/<usuario>/Documentos/Proyecto Dayana/crates/dayana/Cargo.toml
-- /home/<usuario>/Documentos/Proyecto Dayana/Cargo.lock
+- docs/arquitectura.md
+- docs/planes/mejoras-pc-plan.md
+- crates/dayana/src/exec.rs
+- crates/dayana/src/tools/command.rs
+- crates/dayana/src/policy/risk.rs
+- crates/dayana/src/policy/blacklist/mod.rs
+- crates/dayana/src/reaper.rs
+- crates/dayana/Cargo.toml
+- Cargo.lock

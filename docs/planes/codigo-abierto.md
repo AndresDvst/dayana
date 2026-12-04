@@ -52,9 +52,10 @@ El CLA o DCO se añade cuando se decida lo comercial.
 
 - **Auditar el historial**, que tiene 1 156 commits. Lo encontrado el 2026-12-03:
   - la IP de Tailscale en 2 archivos;
-  - `/home/<usuario>` en 8;
+  - la ruta de la carpeta personal en 8;
   - direcciones `@gmail.com` en 7, por revisar si son de Andrés o de pruebas;
   - ids de sesiones de opencode en las bitácoras y los planes (el «72» de antes contaba palabras como `uses_`).
+  - Quitados de los archivos actuales en el #21 (2026-12-04); queda el historial.
 
   Todo esto está en el #21.
   

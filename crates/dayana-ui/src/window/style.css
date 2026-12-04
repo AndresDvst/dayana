@@ -98,9 +98,11 @@ button.dayana-reject { background-color: #26262B; color: #F4F4F5; }
 .dayana-typing { padding: 12px 16px; border-radius: 20px 20px 20px 6px; }
 .dayana-typing-dots { font-size: 22px; }
 .dayana-typing-dot { opacity: 1; }
+/* 0% y 100% van por separado: GTK no admite listas de fotogramas con coma (AR-25). */
 @keyframes dayana-typing-blink {
-  0%, 100% { opacity: 0.3; }
+  0% { opacity: 0.3; }
   50% { opacity: 1; }
+  100% { opacity: 0.3; }
 }
 .dayana-typing-animated .dayana-typing-dot {
   animation: dayana-typing-blink 1200ms ease-in-out infinite;
