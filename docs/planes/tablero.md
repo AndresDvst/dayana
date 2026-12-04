@@ -8,7 +8,6 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⏸ En pausa. T2-T4: el fallo de win_real era de la prueba (enlaces duros de System32); falta la G1 y win_real en el PC |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⏸ En pausa. Parte 1: la revisión pidió cambios (detalle en privado); parte 2 en RED |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | ⏸ En pausa. Pasos 0-0c hechos, 24/24 en el PC; el paso 1, tras W-10a C; el resto, tras W-07b |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⏸ En pausa. Tanda A ✅ (G2 sin CRÍTICO; MEDIO/BAJO en #100); B1 (proceso --island) en RED a medias (wip); después B2 y C |
@@ -27,7 +26,7 @@
 | #82 | W-07b: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #83 | W-10b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
 | #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 parte en main (Refs, 28/28 en el PC); quedan hallazgos |
-| #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | — | ⬜ tras W-07b T2-T4 y antes de la G3 de Windows (decidido); primero la sonda en el PC |
+| #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | — | ⬜ ya desbloqueado (W-07b en main); primero la sonda en el PC |
 | #86 | W-09a 2b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #87 | W-12b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
 | #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |

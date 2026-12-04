@@ -339,7 +339,7 @@ fn is_program(word: &str) -> bool {
 }
 
 /// ¿Es `word` (por su `base`) programa de una app apagada en `off`?
-pub(super) fn word_off(word: &str, off: AppsOff) -> bool {
+pub(crate) fn word_off(word: &str, off: AppsOff) -> bool {
     PROGRAM_APPS
         .iter()
         .any(|(app, list)| off.is_off(*app) && listed(list, base(word)))
