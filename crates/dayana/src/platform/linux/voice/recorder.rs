@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::reaper::{self, Own};
-use crate::voice::capture::{REAP_LIMIT, RecordCommand, Source};
+use crate::voice::capture::{REAP_LIMIT, RecordCommand, Source, poll_fd};
 
 /// `pw-record` (o lo que haga de él) en marcha. Al soltarse mata al hijo y lo recoge (`std::process::Child`
 /// no tiene `kill_on_drop`); luego suelta el `Own`.
@@ -110,6 +110,10 @@ pub fn spawn_recorder(cmd: &RecordCommand) -> io::Result<Recorder> {
 }
 
 impl Source for Recorder {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.stdout, timeout)
+    }
+
     fn exit_status(&mut self) -> Option<ExitStatus> {
         // El EOF llega al cerrar el hijo su stdout, un instante antes de que salga: se le dan 50 ms.
         let end = Instant::now() + Duration::from_millis(50);
