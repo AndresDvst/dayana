@@ -342,6 +342,11 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Depende de:** W-04. **G3:** la seguridad de la tubería en G3-E1 (puntos S1 a S4).
 - **De W-03 (SEC, 2026-12-04):** la `D;;GA` del marcador en la DACL de la tubería se lee de vuelta en una prueba de Wine. Si no queda traducida, pasa a `FA`.
 - **De W-03 (E2, 2026-12-04):** `dayana_win32::final_path` devuelve una ruta, pero ADR-68 (M2) pide leer y escribir con el **mismo *handle*** de la normalización. Quien la use tiene que conservar ese *handle* y no volver a abrir por la ruta. Además, **las UNC se clasifican y se confirman ANTES de llamar a `final_path`**, porque abrir la ruta conecta por SMB y filtra NTLM.
+- **Ajustes (E1, aceptados por la orquestadora, 2026-12-04; ADR-65 corregido):**
+  - el *digest* es `shown_digest(approval_card(…))` = SHA-256(título ‖ 0x00 ‖ detalle), con el `sha256` de `dayana-common` (no BCrypt; no «comando ‖ explicación»);
+  - el *nonce* va **una vez** en `Hello{nonce}`, atado a la conexión (el PID del cliente es el PID lanzado con ese *nonce*); después, `Approve(id, digest)`. Hay una prueba de que un `Approve` sin `Hello` válido se rechaza;
+  - **el reparto:** el demonio (lanzar `--window` al recibir `OpenWindow`, `HANDLE_LIST`, la tabla de *nonce*s de un solo uso y el servidor) va en W-05; el cliente (leer el *nonce* heredado y `Hello`) va en la tanda C de W-06b (E4);
+  - la tabla de permisos (`Method`, `CallerClass`, `allowed`, `approver`) y `ApprovalId` pasan a `dayana-common`, con reexport; `PipeMsg` va con `serde_json`, que lo ve SEC; y hay un modo `--pipe`.
 
 ### W-06a · Textos y tablas de la interfaz en `dayana-common::ui_text`
 - **Requisitos:** RF-06 · ADR-63 (lección de AR-21). **Riesgo:** bajo.
@@ -533,6 +538,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Depende de:** W-04 (y W-06b, para copiar `dayana-win-ui.exe`). **Tiene que estar en `main` antes de G3-E1.** **G3:** S15 en G3-E1.
 - **De la prueba real de W-07s (2026-12-04):** `icacls /deny "*<MARKER_SID>:…"` **no se aplica** (el SID no corresponde a ninguna cuenta: «no se efectuó ninguna asignación…»). Las ACE del marcador se ponen con `Set-Acl` y `System.Security.Principal.SecurityIdentifier` (o con SDDL), y se leen de vuelta con `(Get-Acl).Sddl` para comprobarlas.
 - **Cambio de orden (orquestadora, 2026-12-04):** W-13a (`dayana --detect`, E4) va **antes** que W-08c y depende de W-04b. W-08c usa ese `--detect` y no trae uno mínimo propio.
+- **Reasignada a E4** (orquestadora, 2026-12-04), para que E1 siga con W-05. **Además:** el instalador detecta un UAC desactivado (`EnableLUA=0`) y avisa con claridad, porque sin UAC Dayana no arranca (W-04c, token elevado) y `sudo` se rechaza (D-93). Lo vimos en el PC del mantenedor.
 
 ### G3-E1 · G3 de la entrega 1, en el PC
 Se instala con `install.ps1` de W-08c (D-86).
@@ -598,6 +604,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Aceptación:** banco en verde; G1-W en verde; `grep -rn ORT_DYLIB_PATH crates` solo aparece en código de Linux o en esa prueba.
 - **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, **SEC** (dependencia nueva y DLL).
 - **Depende de:** G3-E1. **G3:** la activación con la voz real y la RAM en reposo con el micrófono abierto.
+- **Desvío aceptado (E3, 2026-12-04):** el trait `Source` vive en `dayana::voice`, que solo compila en Linux, y `dayana-voice` no puede implementarlo. `WasapiSource` da `Read` y `wait_readable` con la misma firma, y el `impl Source` de tres líneas entra en **W-09b**, cuando `voice` compile en Windows. La parte 2 va en dos tandas: 2a (`check_library` con el SID dueño, ACL de la DLL y de su carpeta, y versión por recurso) y 2b (`wasapi` 0.26, el reproductor y `ScreenSaver` con WTS).
 
 ### W-09b · `dayana-stt.exe`, `whisper-cli.exe` y `piper.exe` con barrera
 - **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 y ADR-67 · R-136 y R-146. **Riesgo:** RF-05 (barrera).
@@ -656,6 +663,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - más de 3 cierres en 60 s y bloquear o suspender repetido en menos de 10 min piden aprobación (CC-12.4, la misma tabla que en Linux).
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** SMTC con Spotify o el navegador; la batería.
+- **Desvío aceptado (E3, 2026-12-04):** `MediaPauser`/SMTC (pausar la música mientras Dayana habla, MA-06) pasa a **W-09b**, porque depende de `voice`. Las 5 órdenes de música sí entran. Suspender con `SetSuspendState` responde «suspendiendo» tras unos 2 s sin error, porque la llamada bloquea hasta que el equipo despierta. Las herramientas van tras un trait `Os` con `RealOs` (`Executor::with_os`); sin él, todo da `NotExecuted`.
 
 ### W-10c · Fondo, captura, cerrar procesos y `wt` + `claude`
 - **Requisitos:** RF-07 y RF-05 · ADR-70 (M5 y M6). **Riesgo:** RF-05.
@@ -739,6 +747,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas (seguridad):** las mismas excepciones de aprobación de CC-12.4 que en Linux.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** conectar y desconectar en el PC.
+- **Desvío aceptado (E3, 2026-12-04):** `bt_connect` y `bt_disconnect` dan un `Error` claro («Windows no permite conectar ni desconectar por nombre; hazlo desde Configuración»), porque no hay API pública para eso; no se inventan acciones de radio. `wifi_connect` solo es «petición aceptada» y se confirma con `wifi_list`, con un tope.
 
 ### W-12c · `pdftotext` en Windows
 - **Requisitos:** PN-3 (PDF de 32 KiB, CC-13.8) · ADR-69 (A7) y ADR-70 · D-81. **Riesgo:** medio.

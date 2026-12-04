@@ -5,12 +5,14 @@ pub mod callers;
 pub mod config;
 pub mod db;
 pub mod dbus_api;
+pub mod detect;
 pub mod fsutil;
 pub mod island;
 pub mod localtime;
 pub mod paths;
 #[cfg(unix)]
 pub mod proc;
+pub mod ram;
 pub mod secrets;
 pub mod sha256;
 pub mod ui_text;
