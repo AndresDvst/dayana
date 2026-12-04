@@ -662,6 +662,7 @@ Se instala con `install.ps1` de W-08c (D-86).
   - más de 3 cierres en 60 s y bloquear o suspender repetido en menos de 10 min piden aprobación (CC-12.4, la misma tabla que en Linux).
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** SMTC con Spotify o el navegador; la batería.
+- **Desvío aceptado (E3, 2026-12-04):** `MediaPauser`/SMTC (pausar la música mientras Dayana habla, MA-06) pasa a **W-09b**, porque depende de `voice`. Las 5 órdenes de música sí entran. Suspender con `SetSuspendState` responde «suspendiendo» tras unos 2 s sin error, porque la llamada bloquea hasta que el equipo despierta. Las herramientas van tras un trait `Os` con `RealOs` (`Executor::with_os`); sin él, todo da `NotExecuted`.
 
 ### W-10c · Fondo, captura, cerrar procesos y `wt` + `claude`
 - **Requisitos:** RF-07 y RF-05 · ADR-70 (M5 y M6). **Riesgo:** RF-05.
@@ -745,6 +746,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas (seguridad):** las mismas excepciones de aprobación de CC-12.4 que en Linux.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-04. **G3:** conectar y desconectar en el PC.
+- **Desvío aceptado (E3, 2026-12-04):** `bt_connect` y `bt_disconnect` dan un `Error` claro («Windows no permite conectar ni desconectar por nombre; hazlo desde Configuración»), porque no hay API pública para eso; no se inventan acciones de radio. `wifi_connect` solo es «petición aceptada» y se confirma con `wifi_list`, con un tope.
 
 ### W-12c · `pdftotext` en Windows
 - **Requisitos:** PN-3 (PDF de 32 KiB, CC-13.8) · ADR-69 (A7) y ADR-70 · D-81. **Riesgo:** medio.
