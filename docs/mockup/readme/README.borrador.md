@@ -322,6 +322,8 @@ También ayuda **dar una ⭐**, contar el proyecto o abrir un issue.
 
 **Sígueme:** [LinkedIn](https://www.linkedin.com/in/andrescamposg/) · [Instagram](https://www.instagram.com/andres.devback/) · [GitHub](https://github.com/AndresDvst)
 
+📧 **Contacto** (empresas y colaboraciones): [andresjcampos20@gmail.com](mailto:andresjcampos20@gmail.com)
+
 ## 🤝 Contribuir
 
 ¿Te apetece ayudar? Hay sitio para ti:

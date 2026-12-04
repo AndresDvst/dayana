@@ -73,4 +73,5 @@ Ninguna abierta.
 **Resueltas (2026-12-03):**
 - **Donaciones** (cambiado el 2026-12-04): GitHub Sponsors, Buy Me a Coffee y Patreon; los enlaces, en [`.github/FUNDING.yml`](../../.github/FUNDING.yml).
 - **Código de conducta:** Contributor Covenant 2.1.
+- **Contacto** (2026-12-04): correo de contacto (provisional; después, uno corporativo), en `CODE_OF_CONDUCT.md`, `SECURITY.md` y los README (para empresas y colaboraciones). Ya no bloquea la publicación: solo falta el visto bueno final de Andrés.
 - **Atribución:** «Basado en Dayana, de Andrés Campos (https://github.com/AndresDvst/dayana)».

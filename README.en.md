@@ -322,6 +322,8 @@ It also helps to **give a ⭐**, tell others about the project or open an issue.
 
 **Follow me:** [LinkedIn](https://www.linkedin.com/in/andrescamposg/) · [Instagram](https://www.instagram.com/andres.devback/) · [GitHub](https://github.com/AndresDvst)
 
+📧 **Contact** (business and partnerships): [andresjcampos20@gmail.com](mailto:andresjcampos20@gmail.com)
+
 ## 🤝 Contributing
 
 Fancy helping? There is room for you:
