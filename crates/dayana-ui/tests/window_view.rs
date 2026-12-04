@@ -1,4 +1,5 @@
 //! F4-U05a: vistas puras de la ventana de Dayana, sin GTK (RF-06.1, RF-05.4, O-1).
+#![cfg(target_os = "linux")]
 
 use std::time::Duration;
 

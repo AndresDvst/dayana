@@ -1,6 +1,7 @@
 //! AR-25: el CSS de la ventana no puede traer selectores de fotograma que GTK rechace.
 // shortcut: no carga el CSS con GTK porque la VPS no tiene pantalla (ni gtk4-broadwayd ni Xvfb),
 // cambiarlo por un `gtk::CssProvider` con `parsing-error` cuando haya un backend sin pantalla.
+#![cfg(target_os = "linux")]
 
 const CSS: &str = include_str!("../src/window/style.css");
 
