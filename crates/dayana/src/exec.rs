@@ -53,7 +53,6 @@ pub use real::RealRunner;
 #[cfg(windows)]
 mod real_windows;
 #[cfg(any(windows, test))]
-#[allow(dead_code)] // RED: el stub no lo usa; quitarlo cuando lo use `real_windows`
 mod supervise_win;
 #[cfg(windows)]
 pub use real_windows::RealRunner;

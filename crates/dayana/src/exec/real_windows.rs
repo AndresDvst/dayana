@@ -1,18 +1,21 @@
 //! El ejecutor real de Windows (W-07b, tanda 2): lanza con la barrera de `dayana-win32` y delega la
 //! supervisión en `supervise_win`. `read_only` (Landlock) no aplica aquí: la barrera de Windows
 //! (token restringido y *job*) ya protege la configuración de Dayana.
-//!
-//! RED: de momento es el stub de antes (falla cerrado sin lanzar nada); lo implementa el GREEN.
 
-use super::supervise_win::WinChild;
-use super::{CmdOutput, CmdSpec, CommandRunner};
-use dayana_win32::BarrierChild;
+use super::supervise_win::{CAP, MAX_DISCARD, WinChild, barrier_failed, supervise_with};
+use super::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
+use dayana_win32::{BarrierChild, BarrierSpec, barrier_spawn};
+use std::ffi::OsString;
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Lo que se anota mientras no se lance nada en Windows.
-const NO_PROCESSES: &str = "lanzar procesos aún no está disponible en Windows; no se ejecutó";
+/// Tope de `CaptureUpTo`, el mismo que en Linux (el cuerpo máximo de una respuesta de proveedor).
+const CAP_UP_TO_MAX: usize = crate::providers::http::MAX_OK_BODY;
+/// Lo que se anota si piden algo que la barrera de Windows todavía no sabe hacer; no se ejecuta nada.
+const UNSUPPORTED: &str = "las tuberías y los comandos sin capturar la salida aún no están \
+     disponibles en Windows; no se ejecutó nada";
 
 /// Ejecutor real de Windows. Solo lo llama `Executor`; no es una frontera de seguridad: lo es
 /// `Authorized`.
@@ -22,8 +25,6 @@ const NO_PROCESSES: &str = "lanzar procesos aún no está disponible en Windows;
 pub struct RealRunner;
 
 /// `BarrierChild` como `WinChild`: solo delega.
-// RED: lo usa `run` cuando se implemente.
-#[allow(dead_code)]
 struct Barrier(BarrierChild);
 
 impl WinChild for Barrier {
@@ -49,18 +50,59 @@ impl WinChild for Barrier {
 }
 
 impl CommandRunner for RealRunner {
-    async fn run(&self, _spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
-        CmdOutput {
+    async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
+        let mut out = CmdOutput {
             stdout: Vec::new(),
             stderr: Vec::new(),
             discarded_bytes: 0,
-            launch_error: Some(NO_PROCESSES.to_owned()),
+            launch_error: None,
             signal: None,
             exit_code: None,
             timed_out: false,
-            cancelled: cancel.is_cancelled(),
+            cancelled: false,
             left_running: false,
+        };
+        // Un turno ya cancelado no lanza nada: el comando podría tener efectos.
+        if cancel.is_cancelled() {
+            out.cancelled = true;
+            return out;
         }
+        if !spec.pipe.is_empty() || spec.mode == CmdMode::Detached {
+            out.launch_error = Some(UNSUPPORTED.to_owned());
+            return out;
+        }
+        let Some((exe, args)) = spec.argv.split_first() else {
+            out.launch_error = Some("argv vacío, no se lanzó nada".to_owned());
+            return out;
+        };
+        let (cap, limit) = match spec.mode {
+            CmdMode::CaptureUpTo(cap) => (cap.min(CAP_UP_TO_MAX), MAX_DISCARD),
+            // Lo aprobado puede estar modificando algo: no se corta por volumen.
+            CmdMode::Approved => (CAP, usize::MAX),
+            CmdMode::Capture | CmdMode::Detached => (CAP, MAX_DISCARD),
+        };
+        let CmdEnv::Clean(vars) = &spec.env;
+        let barrier = BarrierSpec {
+            exe: PathBuf::from(exe),
+            args: args.iter().map(OsString::from).collect(),
+            env: vars
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect(),
+            cwd: spec.workdir.clone(),
+        };
+        let child = match tokio::task::spawn_blocking(move || barrier_spawn(&barrier)).await {
+            Ok(Ok(child)) => child,
+            Ok(Err(e)) => {
+                out.launch_error = Some(barrier_failed(&e));
+                return out;
+            }
+            Err(e) => {
+                out.launch_error = Some(barrier_failed(&io::Error::other(e)));
+                return out;
+            }
+        };
+        supervise_with(Barrier(child), spec.timeout, (cap, limit), cancel).await
     }
 }
 
@@ -159,6 +201,34 @@ mod tests {
         assert_eq!(out.launch_error, None);
         assert!(out.stdout.is_empty(), "{:?}", out.stdout);
         assert_eq!(out.exit_code, None);
+    }
+
+    /// Windows todavía no soporta tuberías: falla cerrado sin lanzar nada.
+    #[tokio::test]
+    async fn a_pipeline_is_refused_without_running_anything() {
+        let mut s = cmd_echo();
+        s.pipe = vec![crate::exec::Stage {
+            argv: s.argv.clone(),
+            arg0: None,
+        }];
+        let out = RealRunner.run(s, &CancellationToken::new()).await;
+        let why = out.launch_error.unwrap_or_default();
+        assert!(
+            why.contains("tuberías") && why.contains("no se ejecutó"),
+            "{why:?}"
+        );
+        assert!(out.stdout.is_empty() && out.exit_code.is_none());
+    }
+
+    /// Ni `Detached`: no hay forma de soltar un hijo fuera de la barrera todavía.
+    #[tokio::test]
+    async fn a_detached_command_is_refused_without_running_anything() {
+        let mut s = cmd_echo();
+        s.mode = CmdMode::Detached;
+        let out = RealRunner.run(s, &CancellationToken::new()).await;
+        let why = out.launch_error.unwrap_or_default();
+        assert!(why.contains("no se ejecutó"), "{why:?}");
+        assert!(out.stdout.is_empty() && out.exit_code.is_none());
     }
 
     /// El plazo mata el *job*: `ping` largo no sobrevive y el resultado dice `timed_out`.

@@ -2,17 +2,33 @@
 //! doble de [`WinChild`]: lee stdout y stderr a la vez (recortados a `cap` bytes por canal), espera con
 //! plazo, y mata el árbol con `kill()` al vencer el plazo, al cancelar y siempre tras `wait` (un nieto
 //! puede tener las tuberías abiertas). Un fallo de `wait` o de `kill` nunca se da por «terminó bien».
-//!
-//! RED: de momento es un stub que no supervisa nada; lo implementa el GREEN.
 
 use super::CmdOutput;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 
 /// Bytes que se guardan de cada canal (el mismo valor que `CAP` de `exec/real.rs`, que es de Linux).
 // shortcut: duplicado para no tocar el ejecutor de Linux en la tanda 2; unificar en un sitio común.
 pub(super) const CAP: usize = 8192;
+/// Bytes descartados por canal a partir de los que se mata el árbol (un hijo no puede escribir sin fin).
+// shortcut: duplicado de `MAX_DISCARD` de `exec/real.rs`; unificar con `CAP`.
+pub(super) const MAX_DISCARD: usize = 64 << 20;
+/// Margen para que los lectores lleguen al EOF una vez muerto el árbol; pasado, se sueltan.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+/// Cuánto se espera al hijo tras matarlo por una cancelación; pasado, se da por «sigue vivo».
+const KILL_GRACE: Duration = Duration::from_secs(3);
+/// `STATUS_DLL_INIT_FAILED`: el proceso murió al arrancar, típico de un escritorio o token que no le valen.
+const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
+/// Lo que se anota si se paró el comando por volumen de salida.
+const FLOODED: &str = "salida demasiado grande: se paró el comando";
+const FLOODED_UNSTOPPABLE: &str = "salida demasiado grande y no se pudo parar el comando";
+const LEFT_RUNNING: &str = "el comando sigue en segundo plano: no se pudo parar";
+const DLL_INIT_FAILED: &str =
+    "el programa no pudo iniciarse dentro de la barrera (escritorio o token)";
 
 /// Un hijo ya lanzado, como lo ve la supervisión: es `BarrierChild` en Windows y un doble en las
 /// pruebas. `wait` y `kill` se llaman desde hilos distintos.
@@ -27,32 +43,239 @@ pub(super) trait WinChild: Send + Sync + 'static {
     fn kill(&self) -> io::Result<()>;
 }
 
+/// Lo leído de un canal. Se comparte con el hilo lector para no perder lo ya leído si hay que soltarlo.
+#[derive(Default)]
+struct Chan {
+    kept: Mutex<Vec<u8>>,
+    discarded: AtomicUsize,
+}
+
+/// Si algún lector pasó del tope de volumen y mató el árbol.
+#[derive(Default)]
+struct Flood {
+    flooded: AtomicBool,
+    kill_failed: AtomicBool,
+}
+
+/// Guarda hasta `cap` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
+/// tubería llena. Pasados `limit` descartados mata el árbol y deja de leer.
+fn read_capped<C: WinChild>(
+    mut pipe: Box<dyn Read + Send>,
+    chan: &Chan,
+    (cap, limit): (usize, usize),
+    child: &C,
+    flood: &Flood,
+) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let lost = {
+            let mut kept = chan.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let keep = cap.saturating_sub(kept.len()).min(n);
+            kept.extend_from_slice(&buf[..keep]);
+            n - keep
+        };
+        if lost == 0 {
+            continue;
+        }
+        let total = chan
+            .discarded
+            .fetch_add(lost, Ordering::SeqCst)
+            .saturating_add(lost);
+        if total > limit && !flood.flooded.swap(true, Ordering::SeqCst) {
+            if let Err(e) = child.kill() {
+                tracing::warn!("ejecutor: no se pudo matar al hijo inundado: {e}");
+                flood.kill_failed.store(true, Ordering::SeqCst);
+            }
+            return Ok(());
+        }
+    }
+}
+
 /// Supervisa `child` y devuelve su resultado. `timeout` es el plazo del comando; `cap`, los bytes que
 /// se guardan por canal (el resto se lee, se tira y se cuenta en `discarded_bytes`).
+#[cfg(test)]
 pub(super) async fn supervise<C: WinChild>(
     child: C,
-    _timeout: Duration,
-    _cap: usize,
-    _cancel: &CancellationToken,
+    timeout: Duration,
+    cap: usize,
+    cancel: &CancellationToken,
 ) -> CmdOutput {
-    drop(child);
-    CmdOutput {
+    supervise_with(child, timeout, (cap, MAX_DISCARD), cancel).await
+}
+
+/// Como `supervise`, con `limit` bytes descartados por canal a partir de los que se mata el árbol
+/// (`usize::MAX`: nunca; lo aprobado no se corta a medias por volumen).
+pub(super) async fn supervise_with<C: WinChild>(
+    mut child: C,
+    timeout: Duration,
+    (cap, limit): (usize, usize),
+    cancel: &CancellationToken,
+) -> CmdOutput {
+    let mut out = CmdOutput {
         stdout: Vec::new(),
         stderr: Vec::new(),
         discarded_bytes: 0,
-        launch_error: Some("RED: la supervisión de Windows aún no está implementada".to_owned()),
+        launch_error: None,
         signal: None,
         exit_code: None,
         timed_out: false,
         cancelled: false,
         left_running: false,
+    };
+    let pipes = [
+        ("stdout", child.take_stdout()),
+        ("stderr", child.take_stderr()),
+    ];
+    let child = Arc::new(child);
+    let flood = Arc::new(Flood::default());
+    let mut chans = Vec::new();
+    let mut readers: Vec<(&str, JoinHandle<io::Result<()>>)> = Vec::new();
+    for (name, pipe) in pipes {
+        let chan = Arc::new(Chan::default());
+        chans.push(Arc::clone(&chan));
+        if let Some(pipe) = pipe {
+            let (child, flood) = (Arc::clone(&child), Arc::clone(&flood));
+            readers.push((
+                name,
+                spawn_blocking(move || read_capped(pipe, &chan, (cap, limit), &*child, &flood)),
+            ));
+        }
     }
+
+    let mut waiter = {
+        let child = Arc::clone(&child);
+        spawn_blocking(move || child.wait(timeout))
+    };
+    let waited = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            out.cancelled = true;
+            None
+        }
+        r = &mut waiter => Some(r.unwrap_or_else(|e| Err(io::Error::other(e)))),
+    };
+    // Con o sin plazo, siempre se mata el árbol: un nieto puede seguir vivo con las tuberías abiertas.
+    let killed = child.kill();
+    let mut clean_exit = false;
+    match waited {
+        Some(Ok(code)) => {
+            clean_exit = true;
+            out.exit_code = Some(i32::from_ne_bytes(code.to_ne_bytes()));
+            if code == STATUS_DLL_INIT_FAILED {
+                note(&mut out.stderr, DLL_INIT_FAILED);
+            }
+        }
+        Some(Err(e)) if e.kind() == io::ErrorKind::TimedOut => out.timed_out = true,
+        Some(Err(e)) => note(
+            &mut out.stderr,
+            format!("error al esperar al proceso: {}", cause(&e)),
+        ),
+        None => {}
+    }
+    // Cancelado: el hijo debe salir ahora que está muerto; si no sale, sigue vivo.
+    if out.cancelled
+        && killed.is_ok()
+        && tokio::time::timeout(KILL_GRACE, &mut waiter).await.is_err()
+    {
+        out.left_running = true;
+        note(&mut out.stderr, LEFT_RUNNING);
+    }
+    if let Err(e) = &killed {
+        note(
+            &mut out.stderr,
+            format!("no se pudo matar el árbol de procesos: {}", cause(e)),
+        );
+        // Sin saber si sigue vivo, no se da por terminado salvo que `wait` diera su código.
+        out.left_running |= !clean_exit;
+    }
+
+    // Muerto el árbol, los lectores llegan al EOF; si algo los mantiene abiertos, se sueltan.
+    let drained = tokio::time::timeout(PIPE_GRACE, async {
+        let mut failures = Vec::new();
+        for (name, reader) in &mut readers {
+            match reader.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => failures.push(format!("error al leer {name}: {}", cause(&e))),
+                Err(e) => failures.push(format!("error al leer {name}: {e}")),
+            }
+        }
+        failures
+    })
+    .await;
+    match drained {
+        Ok(failures) => {
+            for why in failures {
+                note(&mut out.stderr, why);
+            }
+        }
+        Err(_elapsed) if killed.is_ok() => note(
+            &mut out.stderr,
+            "las tuberías siguen abiertas por un proceso fuera del árbol (no se pudo matar)",
+        ),
+        Err(_elapsed) => {}
+    }
+
+    if flood.flooded.load(Ordering::SeqCst) {
+        // El código 1 es el del `kill`, no el del comando.
+        out.exit_code = None;
+        if flood.kill_failed.load(Ordering::SeqCst) {
+            note(&mut out.stderr, FLOODED_UNSTOPPABLE);
+        } else {
+            note(&mut out.stderr, FLOODED);
+        }
+    }
+    let [stdout, stderr] = [&chans[0], &chans[1]].map(|c| {
+        c.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    });
+    out.discarded_bytes = chans.iter().fold(0usize, |sum, c| {
+        sum.saturating_add(c.discarded.load(Ordering::SeqCst))
+    });
+    out.stdout = stdout;
+    // Lo que escribió el proceso y, al final, los avisos de Dayana.
+    let notes = std::mem::take(&mut out.stderr);
+    out.stderr = stderr;
+    out.stderr.extend_from_slice(&notes);
+    out
+}
+
+/// Causa breve de un fallo del sistema, sin rutas ni `os error`: va tal cual al modelo.
+fn cause(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::NotFound => "no encontrado",
+        io::ErrorKind::PermissionDenied => "sin permiso",
+        io::ErrorKind::ArgumentListTooLong => "argumentos demasiado largos",
+        io::ErrorKind::InvalidInput => "argumento no válido",
+        // `ErrorKind` no es exhaustivo; el detalle queda en el registro.
+        _ => "fallo del sistema",
+    }
+}
+
+/// Registra un aviso en el log y lo deja en `notes`, en su propia línea (`dayana: …`).
+fn note(notes: &mut Vec<u8>, msg: impl std::fmt::Display) {
+    tracing::warn!("ejecutor: {msg}");
+    if !notes.is_empty() && !notes.ends_with(b"\n") {
+        notes.push(b'\n');
+    }
+    notes.extend_from_slice(format!("dayana: {msg}\n").as_bytes());
 }
 
 /// Lo que se anota (y llega al modelo) si la barrera no pudo lanzar el comando: la categoría del
 /// fallo, sin rutas ni `os error`, y que no se ejecutó nada (fallo cerrado).
-pub(super) fn barrier_failed(_e: &io::Error) -> String {
-    String::new()
+pub(super) fn barrier_failed(e: &io::Error) -> String {
+    tracing::warn!("ejecutor: la barrera de Windows no lanzó el comando: {e}");
+    format!(
+        "la barrera de seguridad no se pudo preparar ({}); no se ejecutó nada",
+        cause(e)
+    )
 }
 
 #[cfg(test)]
@@ -493,6 +716,68 @@ mod tests {
             stderr_text(&out)
         );
         assert_eq!(out.launch_error, None);
+    }
+
+    #[tokio::test]
+    async fn a_flood_over_max_discard_kills_the_tree_and_is_noted() {
+        // El hijo no sale solo (`Hang`): lo para el lector al pasar del tope, no el plazo.
+        let (fake, shared) = Fake::new(Wait::Hang);
+        let (out, _) = run(
+            fake.out(MAX_DISCARD + 2 * CAP),
+            LONG,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(shared.killed.load(Ordering::SeqCst));
+        assert!(!out.timed_out && !out.cancelled && !out.left_running);
+        // El código 1 es el del `kill`, no el del comando.
+        assert_eq!(out.exit_code, None);
+        assert!(out.discarded_bytes > MAX_DISCARD);
+        assert_eq!(out.stdout, expected(CAP));
+        assert!(
+            stderr_text(&out).contains("salida demasiado grande"),
+            "{}",
+            stderr_text(&out)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlimited_flood_limit_never_kills_for_volume() {
+        // `Approved`: sin tope de volumen (`usize::MAX`); solo manda el plazo. Con un tope finito de
+        // `CAP` el lector habría matado el árbol; aquí el único `kill` es el del plazo.
+        let (fake, shared) = Fake::new(Wait::Hang);
+        let out = supervise_with(
+            fake.out(10 * CAP),
+            Duration::from_millis(300),
+            (CAP, usize::MAX),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(out.timed_out);
+        assert_eq!(out.discarded_bytes, 9 * CAP);
+        assert_eq!(shared.kills.load(Ordering::SeqCst), 1);
+        assert!(!stderr_text(&out).contains("salida demasiado grande"));
+    }
+
+    #[tokio::test]
+    async fn status_dll_init_failed_gets_a_clear_note_and_keeps_the_code() {
+        let (fake, _) = Fake::new(Wait::Exit(0xC000_0142));
+        let (out, _) = run(fake, LONG, &CancellationToken::new()).await;
+        let wrapped = i32::from_ne_bytes(0xC000_0142_u32.to_ne_bytes());
+        assert_eq!(out.exit_code, Some(wrapped));
+        assert!(
+            stderr_text(&out).contains("dentro de la barrera"),
+            "{}",
+            stderr_text(&out)
+        );
+        assert!(stderr_text(&out).contains("dayana:"));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_exit_code_adds_no_note() {
+        let (fake, _) = Fake::new(Wait::Exit(3));
+        let (out, _) = run(fake, LONG, &CancellationToken::new()).await;
+        assert!(out.stderr.is_empty(), "{}", stderr_text(&out));
     }
 
     #[test]
