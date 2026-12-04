@@ -446,6 +446,50 @@ mod tests {
         );
     }
 
+    /// A6 (W-08a): en Windows, `open` no abre cualquier cosa sin preguntar. Solo corre en Windows (Wine):
+    /// el brazo de `classify` es `cfg(windows)`; las decisiones puras están en `windows::elevate`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_open_solo_abre_sin_preguntar_una_url_http() {
+        let dir = tempfile::tempdir().expect("tempdir de pruebas");
+        let env = PolicyEnv::for_tests(dir.path(), 4242);
+        let url = |u: &str| Action::Desktop(DesktopAction::OpenUrl { url: u.into() });
+        let path = |p: std::path::PathBuf| Action::Desktop(DesktopAction::OpenPath { path: p });
+        assert_eq!(classify(&url("https://example.com/a"), &env), Risk::Allow);
+        for bad in [
+            "file:///C:/x",
+            "ms-settings:",
+            "search-ms:query=x",
+            r"\\srv\x",
+        ] {
+            assert!(matches!(classify(&url(bad), &env), Risk::Deny(_)), "{bad}");
+        }
+        let long = format!("https://a.example/{}", "x".repeat(300));
+        assert!(matches!(classify(&url(&long), &env), Risk::Deny(_)));
+        // Con texto ajeno en la conversación, una URL válida sigue pidiendo aprobación (ADR-18).
+        let tainted = PolicyEnv {
+            tainted: true,
+            ..PolicyEnv::for_tests(dir.path(), 4242)
+        };
+        assert_eq!(
+            classify(&url("https://example.com/a"), &tainted),
+            Risk::Confirm(Reason::External)
+        );
+        // Una ruta local: un `.lnk` o un `.exe` piden aprobación; una foto, no.
+        assert_eq!(
+            classify(&path(dir.path().join("x.lnk")), &env),
+            Risk::Confirm(Reason::Execute)
+        );
+        assert_eq!(
+            classify(&path(dir.path().join("x.EXE")), &env),
+            Risk::Confirm(Reason::Execute)
+        );
+        assert_eq!(
+            classify(&path(dir.path().join("foto.png")), &env),
+            Risk::Allow
+        );
+    }
+
     /// RF-05 en cualquier plataforma (corre en Linux y en Wine): lo crítico se clasifica como tal. La
     /// matriz completa vive en `tests/security.rs`, que es solo de Linux.
     #[test]

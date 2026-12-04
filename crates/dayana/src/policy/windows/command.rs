@@ -1190,8 +1190,6 @@ mod tests {
         let install = Risk::Confirm(Reason::Install);
         all(
             &[
-                "winget install x",
-                "winget upgrade --all",
                 "choco install x",
                 "scoop install x",
                 "pip install x",
@@ -1200,6 +1198,46 @@ mod tests {
                 "msiexec /i x.msi",
             ],
             install,
+        );
+    }
+
+    /// W-08a (ADR-66): `winget` instala por UAC, con la ventana `--sudo`, y no por el flujo de `Install`.
+    #[test]
+    fn winget_instalar_actualizar_y_desinstalar_piden_sudo() {
+        all(
+            &[
+                "winget install x",
+                "winget upgrade --all",
+                "winget uninstall x",
+                "WINGET.EXE INSTALL x",
+                "winget Upgrade x",
+                r"C:\Apps\winget.exe install x",
+            ],
+            Risk::Confirm(Reason::Sudo),
+        );
+    }
+
+    /// La pareja de la anterior: lo de solo lectura de `winget` sigue sin preguntar, y los demás
+    /// gestores siguen en `Install` (el cambio es solo de `winget`).
+    #[test]
+    fn winget_de_solo_lectura_sigue_libre_y_los_otros_gestores_siguen_en_install() {
+        all(
+            &[
+                "winget list",
+                "winget search x",
+                "winget show x",
+                "WINGET.EXE LIST",
+            ],
+            Risk::Allow,
+        );
+        all(
+            &[
+                "choco install x",
+                "scoop install x",
+                "pip install x",
+                "msiexec /i x.msi",
+            ],
+            Risk::Confirm(Reason::Install),
         );
     }
 
@@ -1359,15 +1397,16 @@ mod tests {
     #[test]
     fn gana_el_peor_del_nombre_escrito_y_el_de_la_imagen() {
         let power = Risk::Confirm(Reason::Power);
-        let install = Risk::Confirm(Reason::Install);
+        let sudo = Risk::Confirm(Reason::Sudo);
         assert_eq!(
             risk_img("git status", Some(r"C:\Tools\shutdown.exe")),
             power
         );
         assert_eq!(risk_img("shutdown /s", Some(r"C:\Tools\git.exe")), power);
+        // La imagen es `winget`: instalar por ella pide UAC (W-08a), aunque el nombre escrito sea otro.
         assert_eq!(
             risk_img("x install y", Some(r"C:\Windows\System32\winget.exe")),
-            install
+            sudo
         );
     }
 
