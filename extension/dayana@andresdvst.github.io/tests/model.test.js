@@ -287,6 +287,10 @@ assertEq(transcriptText('niño ñandú ü'), 'niño ñandú ü', 'transcriptText
 const huge = transcriptText('z'.repeat(5_000_000));
 assertEq(huge, 'z'.repeat(499) + '…', 'texto de MB: recortado');
 assertEq(transcriptText('😀'.repeat(500)), '😀'.repeat(500), '500 emoji: intacto');
+// #65: «quitar» no deja un texto largo sin su elipsis; el tope previo se mira sobre el original, no sobre lo que queda.
+assertEq(transcriptText('\u200B'.repeat(1000) + 'texto'), '…', '1000 invisibles y texto detrás: termina en …');
+assertEq(transcriptText('a' + '\u200B'.repeat(1000) + 'texto'), 'a…', 'invisibles en medio y texto detrás: con …');
+assertEq(transcriptText('\u200B'.repeat(999) + 'a'), 'a', 'justo en el tope previo y cabe entero: sin …');
 
 // 17. providersMalformed: aviso de la isla.
 for (const [name, rows, exp] of [
@@ -421,8 +425,12 @@ const l10 = tryView(ap({3: nLines(10)}), T0, T0, '10 líneas');
 assertEq(l10?.detailText, nLines(10), '10 líneas: detailText entero (cabe en 16 KiB, sin elipsis)');
 assertEq(tryView(ap({3: ''}), T0, T0, 'detail vacío')?.detailText, '', 'detalle vacío: detailText ""');
 assertEq(tryView(ap({3: 'a\r\nb'}), T0, T0, 'CRLF')?.detailText, 'a\nb', 'CRLF parte líneas');
-assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.detailText, 'a b c', 'detalle: control/Cf -> espacio');
-assertEq(tryView(ap({2: 't‮x\ny'}), T0, T0, 'título')?.title, 't x y', 'título: control/Cf/salto -> espacio');
+// Manda `strip_unsafe` de Rust (approval_card, diff_lines): control y formato invisibles se quitan.
+assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.detailText, 'abc', 'detalle: control/Cf se quitan');
+assertEq(tryView(ap({3: 'a\u00A0b\u2000c\u3000d'}), T0, T0, 'espacios')?.detailText, 'a b c d',
+    'detalle: un espacio raro pasa a espacio, no pega palabras');
+// Manda `one_line(strip_unsafe(..))` de Rust: lo invisible se quita y el salto pasa a espacio.
+assertEq(tryView(ap({2: 't‮x\ny'}), T0, T0, 'título')?.title, 'tx y', 'título: Cf se quita, el salto va a espacio');
 const longT = tryView(ap({2: 'T'.repeat(200)}), T0, T0, 'título largo');
 assertEq([...longT.title].length, 80, 'título largo: 80 caracteres');
 assert(longT.title.endsWith('…'), 'título largo: termina en «…»');
