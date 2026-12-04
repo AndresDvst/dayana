@@ -826,6 +826,13 @@ Se instala con `install.ps1` de W-08c (D-86).
   - el `.desktop` usa `dayana.svg`.
 - **Pruebas:** `gjs` (el icono existe y se carga) y la prueba de la API de St.
 - **G1:** G1-L + gjs. **G2:** GSR, SFH, PTA. **Depende de:** W-01b. **G3:** Linux.
+- **Al construirla (E3, 2026-12-04):**
+  - GNOME Shell 48 solo acepta en `addGroup` un **nombre del tema** (`ctrlAltTab.js:30-45` y `:178-183`), así que la isla y el `.desktop` usan `io.github.andresdvst.Dayana`;
+  - el origen es `data/icons/dayana.svg`, con los `<path>` de `character/avatar.svg`;
+  - lo instala en `hicolor` el instalador, F6-U03b (#60).
+- **MEDIO de la G2 (SFH), justificado:** hasta que el instalador copie el icono, Ctrl+Alt+Tab y el lanzador muestran un icono genérico, sin aviso; antes salía el micrófono.
+  - No se añade código: el instalador ya tiene ese paso como criterio (`fase-6.md`, F6-U03b, y el #60), y hoy Linux solo se instala a mano.
+  - La unidad lleva `needs real test`.
 
 ### W-P7 · Icono del tipo de adjunto (común y GTK)
 - **Requisitos:** PN-7 (RF-06.11) · ADR-74. **Riesgo:** bajo.

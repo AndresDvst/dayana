@@ -1,5 +1,6 @@
 # Casos compartidos de providerText (la isla, model.test.js) y provider_line (la ventana, tests/window_view.rs
-# de dayana-ui, con el modelo vacío): MB-17a. Una línea por caso: <filas><TAB><esperado>.
+# de dayana-ui, con el modelo vacío, y `provider_line_matches_the_island_cases_without_model` de
+# dayana-common/tests/ui_text_island.rs): MB-17a. Una línea por caso: <filas><TAB><esperado>.
 # <filas>: «null» (aún sin leer), «[]» (sin proveedores) o filas separadas por «;», cada una «proveedor|modelo|estado».
 # \uXXXX en las filas es un escape (para no esconder invisibles en el archivo). Un esperado vacío se escribe "".
 null	""

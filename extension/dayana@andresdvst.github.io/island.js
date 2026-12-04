@@ -16,6 +16,8 @@ import {Daemon} from './daemon.js';
 import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, islandPlacement, meetAction, meetErrorText, meetView, nextIslandPosition, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
+// Nombre del tema, no una ruta: ctrlAltTab.js de GNOME 48 solo admite icon_name; lo instala el instalador.
+const APP_ICON = 'io.github.andresdvst.Dayana';
 const UNFOLD_MS = 300;
 const FOLD_DELAY_MS = 300;
 const FOLD_MS = 150;
@@ -82,7 +84,7 @@ export class Island {
             this._applyPosition();
             // AR-16: el primer style_class, ya en el escenario (si no, St avisa de get_theme_node).
             this._update({state: null, owner: null});
-            Main.ctrlAltTabManager.addGroup(this._actor, 'Dayana', 'audio-input-microphone-symbolic');
+            Main.ctrlAltTabManager.addGroup(this._actor, 'Dayana', APP_ICON);
             this._inCtrlAltTab = true;
             this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._reposition());
             // Es de MetaDisplay: Main.layoutManager no la tiene (lección ISLA48).

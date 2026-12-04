@@ -1,5 +1,6 @@
 # Casos compartidos de alertsView (la isla, model.test.js) y alerts_view (la ventana, tests/window_view.rs
-# de dayana-ui): MB-17b. Una línea por caso: <filas><TAB><esperado>.
+# de dayana-ui, y `alerts_view_matches_the_island_cases` de dayana-common/tests/ui_text_island.rs): MB-17b. Una línea
+# por caso: <filas><TAB><esperado>.
 # <filas>: «null» (aún sin leer), «[]» (sin avisos) o filas separadas por «;», cada una «id|nivel|texto».
 # <esperado>: «sin leer», «vacío», «ilegible» (todo o nada: ninguna fila, sin contador ni ámbar) o las filas que
 # se ven, separadas por «;», cada una «id|info o warn|texto mostrado». El contador es su número y el ámbar, si alguna
