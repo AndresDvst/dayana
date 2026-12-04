@@ -740,10 +740,10 @@ Se instala con `install.ps1` de W-08c (D-86).
 ### W-12a · Meet con *loopback* por proceso
 - **Requisitos:** RF-07.13, RF-06.5 y CC-01.3 · ADR-69 y ADR-68 (B2) · R-148. **Riesgo:** medio.
 - **Entra:**
-  - `Sink` con dos capturas: micrófono y `new_application_loopback_client(pid, true)`;
+  - dos capturas que implementan `Source`: el micrófono y `new_application_loopback_client(pid, true)`. El `Sink` (el `.md`) ordena los canales «Tú» y «Otros», sin sumar muestras;
   - el PID de la ventana que elija el usuario;
   - si no se puede, *loopback* de todo el sistema con aviso;
-  - Meet se inicia desde la isla o la ventana (**no desde la bandeja**, M10);
+  - Meet se inicia **solo desde la isla** (RF-06.5 y RF-07.13; ni la bandeja ni la ventana, M10);
   - **aviso de OneDrive (B2):** si `Documents\Reuniones` está bajo una carpeta de OneDrive, se avisa **una vez** de que las reuniones se suben a la nube.
 - **Pruebas:**
   - la mezcla y el aviso cuando se pasa a todo el sistema (con dobles);
