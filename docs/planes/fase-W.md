@@ -192,7 +192,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - funciones seguras:
     - `fn dpapi_protect(&[u8]) -> io::Result<Vec<u8>>` y `fn dpapi_unprotect(&[u8]) -> io::Result<Vec<u8>>`, con `CRYPTPROTECT_UI_FORBIDDEN` y la entropía fija (B1);
     - `fn final_path(&Path) -> io::Result<PathBuf>`;
-    - `fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)>`: `.tmp` con nombre aleatorio, `CREATE_NEW` y la DACL `D:P(D;;GA;;;<marcador>)(A;;GA;;;<usuario>)(A;;GA;;;SY)` en `SECURITY_ATTRIBUTES` al crear, **nunca después** (C1, R-150). La ACE `D` del marcador incluye `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`;
+    - `fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)>`: `.tmp` con nombre aleatorio, `CREATE_NEW` y la DACL `D:P(D;;FA;;;<marcador>)(A;;FA;;;<usuario>)(A;;FA;;;SY)(A;;;;;OW)` (`FA`, no `GA`, y OWNER RIGHTS sin derechos: W-03, SEC) en `SECURITY_ATTRIBUTES` al crear, **nunca después** (C1, R-150). La ACE `D` del marcador incluye `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`;
     - `fn current_user_sid() -> io::Result<String>`, sacado de `GetTokenInformation(TokenUser)`, nunca del entorno;
     - `fn pipe_client_exe(&NamedPipeServer) -> io::Result<(OwnedHandle, PathBuf)>`;
   - cada bloque `unsafe` con su comentario `// SAFETY:`; los *handles* en `OwnedHandle`;
@@ -231,7 +231,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:**
   - del camino de fallo: un doble que falla al crear el token, el *job* o la asignación → no se lanza nada y se devuelve `Err`;
   - la lista de SID tiene exactamente esos 7.
-- **Aceptación en el PC** (el mantenedor ejecuta `barrier_probe.exe`, con la ACE `(D;OICI;GA;;;<MARKER_SID>)` puesta a mano con `icacls` en la carpeta de prueba; el procedimiento va en `docs/construccion/W-07s.md`):
+- **Aceptación en el PC** (el mantenedor ejecuta `barrier_probe.exe`, con la ACE `(D;OICI;FA;;;<MARKER_SID>)` puesta a mano con `icacls` en la carpeta de prueba; el procedimiento va en `docs/construccion/W-07s.md`):
   - `type` del archivo privado → `ACCESS_DENIED`; borrarlo y cambiarle la DACL → `ACCESS_DENIED`;
   - `dir %USERPROFILE%`, `git status` y `winget list` → funcionan.
 - **Si falla:** **se paran W-07b, W-09b y W-12c**, y se escala. Se ajusta la lista de SID; nunca se quita la restricción (ADR-67).
@@ -261,6 +261,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common -p dayana`). **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
 - **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
+- **De W-03 (SEC, 2026-12-04):** la DACL de proceso `(D;;GA;;;<marcador>)` se lee de vuelta (`GetSecurityInfo`) en una prueba de Wine. Si la máscara no queda traducida a derechos de proceso, se pone explícita (`0x001FFFFF`).
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
@@ -296,6 +297,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** las pruebas de D-Bus de Linux, intactas; G1-Wine en verde.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
 - **Depende de:** W-04. **G3:** la seguridad de la tubería en G3-E1 (puntos S1 a S4).
+- **De W-03 (SEC, 2026-12-04):** la `D;;GA` del marcador en la DACL de la tubería se lee de vuelta en una prueba de Wine. Si no queda traducida, pasa a `FA`.
 
 ### W-06a · Textos y tablas de la interfaz en `dayana-common::ui_text`
 - **Requisitos:** RF-06 · ADR-63 (lección de AR-21). **Riesgo:** bajo.
@@ -453,7 +455,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - **`install.ps1`, fase 1, sin elevar:**
     - el SID del usuario y `MARKER_SID` salen de `dayana --detect` ejecutado **sin elevar**;
     - crea `RoamingAppData\Dayana`, `LocalAppData\Dayana`, `Dayana-models` y `Dayana-tmp`;
-    - pone las ACE del marcador: `(D;OICI;GA;;;<marcador>)` en `LocalAppData\Dayana` y `RoamingAppData\Dayana`; `(D;OICI;0x000D0156;;;<marcador>)` en `Dayana-models` (ronda 2); la de `Dayana-tmp`, según ADR-67;
+    - pone las ACE del marcador: `(D;OICI;FA;;;<marcador>)` en `LocalAppData\Dayana` y `RoamingAppData\Dayana` (`FA`, no `GA`), **y se decide y prueba la ACE de OWNER RIGHTS que heredan los archivos**, para que el dueño no conserve WRITE_DAC (W-03, SEC, 2026-12-04); `(D;OICI;0x000D0156;;;<marcador>)` en `Dayana-models` (ronda 2); la de `Dayana-tmp`, según ADR-67;
     - deniega la escritura al marcador en `HKCU\Environment` y en la clave Run de Dayana;
     - escribe la clave Run de HKCU;
   - **fase 2, elevada (un solo UAC), solo para `%ProgramFiles%\Dayana`:**
@@ -687,7 +689,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas:** con un doble de `CommandRunner`: el recorte a 32 KiB, el caso de que falte y el de que falle la barrera (no se lanza).
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, SEC.
 - **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1:
-  - el adjunto se copia a `Dayana-tmp\<aleatorio>\in.pdf`, con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`;
+  - el adjunto se copia a `Dayana-tmp\<aleatorio>\in.pdf`, con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;FA;;;<usuario>)(A;;;;;OW)`;
   - `pdftotext` escribe en stdout;
   - la copia se borra **siempre**, también por error o por tiempo límite, y el demonio vacía `Dayana-tmp` al arrancar;
   - si el binario lee el PDF por stdin, no hay copia (a confirmar).
