@@ -9,6 +9,7 @@
 //!   VoiceOps (Idle | Confirming(key) | Working) con `step(VoiceEvent) -> Option<VoiceEffect>`.
 //!   response_event(&str) -> VoiceEvent                   // solo «delete» confirma
 //!   catalog_notice(total, shown: usize) -> Option<&'static str>
+#![cfg(target_os = "linux")]
 
 use dayana_ui::{
     CatalogVoice, VoiceEffect, VoiceEvent, VoiceOps, catalog_error_text, catalog_notice,

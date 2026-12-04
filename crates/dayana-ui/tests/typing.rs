@@ -1,6 +1,7 @@
 //! PN1 (RF-06.1, PN.1): la burbuja «escribiendo» de la Conversación se ve solo mientras Dayana
 //! piensa, esto es, con `State = thinking`. CONTRATO en `dayana_ui`:
 //! `typing_visible(state: Option<&str>) -> bool`.
+#![cfg(target_os = "linux")]
 
 use dayana_ui::typing_visible;
 

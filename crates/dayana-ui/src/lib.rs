@@ -1,6 +1,9 @@
 //! Cliente de terminal `dayana-ui --send` (F1-U10, RF-08.4, RNF-04) y las partes puras, sin GTK,
 //! de la ventana `--sudo` (F2-U12, RF-05.5). Las de la ventana de Dayana están en `view`.
 
+// GTK y D-Bus de sesión solo existen aquí en Linux; en otros SO el crate queda vacío (ADR-62).
+#![cfg(target_os = "linux")]
+
 use std::path::{Path, PathBuf};
 
 use dayana_common::dbus_api::{

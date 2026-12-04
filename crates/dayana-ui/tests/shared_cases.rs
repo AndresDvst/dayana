@@ -1,6 +1,7 @@
 //! Casos compartidos con la isla (extension/…/tests/*.tsv): las mismas reglas, leídas por las pruebas de
 //! tests/shared.test.js, para que la copia en JS no diverja de la de Rust sin que nada falle.
 
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use dayana_common::dbus_api::WireState;

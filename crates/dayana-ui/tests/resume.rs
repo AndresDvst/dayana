@@ -2,6 +2,7 @@
 //! Pruebas PURAS: la lógica de la cadena y de los marcos vive en `dayana-common` y en
 //! `view/conversation.rs`, sin GTK.
 
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 #![allow(clippy::let_underscore_must_use)] // la limpieza de la carpeta temporal no importa
 

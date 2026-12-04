@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! AR-07 (RF-05, R-65): un `config.toml` ilegible + Guardar deja las apps como se ven (de partida,

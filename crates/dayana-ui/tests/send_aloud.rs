@@ -1,5 +1,6 @@
 //! MB-17e-u (RF-06.1, RF-08.4): «Con voz» solo se ofrece si la voz puede oír/hablar.
 //! CONTRATO en `dayana_ui`: aloud_visible(state: Option<WireState>) -> bool
+#![cfg(target_os = "linux")]
 
 use dayana_common::dbus_api::WireState::{self, *};
 use dayana_ui::aloud_visible;
