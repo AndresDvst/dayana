@@ -2,7 +2,7 @@
 
 Español: [CLA.md](CLA.md)
 
-> **Notice: legal advice is recommended before publishing.** This text is an adaptation and has not been reviewed by a lawyer.
+> **Notice: legal advice is recommended before accepting external contributions.** This text is an adaptation and has not been reviewed by a lawyer.
 
 Source template: [Apache Individual Contributor License Agreement (ICLA) v2.2](https://www.apache.org/licenses/icla.pdf), adapted to Dayana. This agreement is not from, nor endorsed by, the Apache Software Foundation.
 

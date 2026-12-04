@@ -8,7 +8,7 @@ The rest of the documentation is in Spanish.
 
 ## Status
 
-Dayana is multi-OS: Windows first, then Linux (with GNOME) and then macOS. Progress is tracked in these files (in Spanish): [`PROGRESO-GENERAL.md`](PROGRESO-GENERAL.md), [`PROGRESO-WINDOWS.md`](PROGRESO-WINDOWS.md), [`PROGRESO-LINUX.md`](PROGRESO-LINUX.md) and [`PROGRESO-MACOS.md`](PROGRESO-MACOS.md).
+Dayana is multi-OS: Windows first, then Linux (built in part: GNOME on Wayland; other desktops later) and then macOS. Progress is tracked in these files (in Spanish): [`PROGRESO-GENERAL.md`](PROGRESO-GENERAL.md), [`PROGRESO-WINDOWS.md`](PROGRESO-WINDOWS.md), [`PROGRESO-LINUX.md`](PROGRESO-LINUX.md) and [`PROGRESO-MACOS.md`](PROGRESO-MACOS.md).
 
 ## Build and verify
 

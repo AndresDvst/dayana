@@ -2,9 +2,9 @@
 
 English: [README.en.md](README.en.md)
 
-Dayana es un agente de IA personal que se controla por voz en el PC del usuario: Windows primero; Linux con GNOME en Wayland, ya construido; macOS después. La activación y la voz de respuesta se procesan en el propio equipo; el reconocimiento de voz puede ser local o remoto, según la configuración.
+Dayana es un agente de IA personal que se controla por voz en el PC del usuario: Windows primero; Linux, construido en parte: GNOME en Wayland; otros escritorios, más adelante (KDE Plasma, Hyprland, XFCE y Cinnamon); macOS después. La activación y la voz de respuesta se procesan en el propio equipo; el reconocimiento de voz puede ser local o remoto, según la configuración.
 
-**Estado:** Dayana es multi-SO: Windows primero, después Linux (con GNOME) y luego macOS. El progreso está en [`PROGRESO-GENERAL.md`](PROGRESO-GENERAL.md), [`PROGRESO-WINDOWS.md`](PROGRESO-WINDOWS.md), [`PROGRESO-LINUX.md`](PROGRESO-LINUX.md) y [`PROGRESO-MACOS.md`](PROGRESO-MACOS.md).
+**Estado:** Dayana es multi-SO: Windows primero, después Linux (construido en parte: GNOME en Wayland; otros escritorios, más adelante) y luego macOS. El progreso está en [`PROGRESO-GENERAL.md`](PROGRESO-GENERAL.md), [`PROGRESO-WINDOWS.md`](PROGRESO-WINDOWS.md), [`PROGRESO-LINUX.md`](PROGRESO-LINUX.md) y [`PROGRESO-MACOS.md`](PROGRESO-MACOS.md).
 
 ## Estructura
 
