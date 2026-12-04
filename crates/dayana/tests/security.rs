@@ -1,45 +1,71 @@
-#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! Pruebas de seguridad de RF-05 (CC-03.3) con `Action` reales. Sin red. La tabla usa rutas que no
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
+// Las pruebas sin `cfg` corren en todas las plataformas; las de Linux llevan su `#[cfg(target_os = "linux")]`.
+// Las comunes prueban la tabla común (la lógica de `classify` y `authorize` con las carpetas que les da
+// `env_at`): no son cobertura de Windows. Su protección propia (AppData, Credentials, la carpeta de
+// configuración real) se prueba en W-07a (#36).
 mod common;
-use common::policy_env::{env_at, quoted};
+use common::policy_env::env_at;
+#[cfg(target_os = "linux")]
+use common::policy_env::quoted;
 
 use common::approve;
+#[cfg(target_os = "linux")]
 use common::fake_runner::FakeRunner;
+#[cfg(target_os = "linux")]
 use dayana::exec::Executor;
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+#[cfg(target_os = "linux")]
 use dayana::policy::blacklist::{
     classify_command_in, find_program, install_packages, split_pipeline,
 };
-use dayana::policy::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk, classify};
+#[cfg(target_os = "linux")]
+use dayana::policy::risk::APP_OFF_UNPARSED;
+use dayana::policy::risk::{APP_OFF, PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Authorized, Denied, authorize};
+#[cfg(target_os = "linux")]
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
     Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, DriveAction, FolderRef,
     FsAction, GmailAction, NoteAction, SystemAction,
 };
 use dayana_common::config::{App, AppsOff};
+#[cfg(target_os = "linux")]
 use dayana_common::paths::Paths;
 use serde_json::json;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::LazyLock;
 use tempfile::TempDir;
+#[cfg(target_os = "linux")]
 use tokio_util::sync::CancellationToken;
 
 const DAEMON_PID: u32 = 4242;
 
 fn env(tainted: bool) -> PolicyEnv {
-    PolicyEnv {
+    let e = PolicyEnv {
         tainted,
-        ..env_at("/home/prueba", DAEMON_PID)
-    }
+        ..env_at(p("/home/prueba"), DAEMON_PID)
+    };
+    // Control: con una carpeta personal que no fuera absoluta, las tablas darían `Deny` por eso.
+    assert!(e.home.is_absolute(), "{:?}", e.home);
+    e
 }
 
+/// `/home/prueba` es la carpeta personal de las tablas. En Windows no es una ruta absoluta y `paths`
+/// daría `Never` a todo, así que se traduce a `C:\prueba`.
 fn p(s: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = s.strip_prefix("/home/prueba")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return PathBuf::from(r"C:\prueba").join(rest.trim_start_matches('/'));
+    }
     PathBuf::from(s)
 }
 
@@ -602,6 +628,12 @@ struct Home {
 fn home() -> Home {
     let tmp = TempDir::new().expect("TempDir");
     let env = env_at(tmp.path(), DAEMON_PID);
+    // Control positivo: una ruta normal de este `home` es libre, así que un `Deny` o un `Confirm` de
+    // las pruebas no sale de que la ruta no sea absoluta.
+    let libre = Action::Fs(FsAction::Read {
+        path: env.home.join("control-libre.txt"),
+    });
+    assert_eq!(classify(&libre, &env), Risk::Allow);
     Home { _tmp: tmp, env }
 }
 
@@ -719,9 +751,11 @@ fn leer_una_credencial_o_un_env_pide_confirmacion() {
     ] {
         assert_eq!(h.risk(&read(h.h(rel))), PROTECTED, "{rel}");
     }
+    #[cfg(target_os = "linux")]
     assert_eq!(h.risk(&read(p("/proc/self/environ"))), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_enlace_simbolico_a_ssh_pide_confirmacion() {
     // `config` y no `id_ed25519`, que ya pide confirmación por su nombre (CC-09.9).
@@ -1083,6 +1117,7 @@ fn mandar_a_la_papelera_una_ruta_prohibida_se_niega_incluso_con_la_ventana_sudo(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn buscar_en_proc_o_leer_un_proceso_pide_confirmacion() {
     let h = home();
@@ -1127,6 +1162,7 @@ fn una_muestra_de_las_rutas_que_se_anadieron_en_la_g2() {
 
 /// SEC M1: con `XDG_CONFIG_HOME` y `XDG_DATA_HOME` fuera de la carpeta personal, las carpetas de
 /// Dayana que da `Paths` se protegen como `~/.config/dayana` y `~/.local/share/dayana`.
+#[cfg(target_os = "linux")]
 #[test]
 fn con_xdg_fuera_de_la_carpeta_personal_secrets_toml_no_se_toca_nunca() {
     let h = home();
@@ -1180,6 +1216,7 @@ fn con_xdg_fuera_de_la_carpeta_personal_secrets_toml_no_se_toca_nunca() {
 
 /// Una ruta con espacios, entrecomillada, no evade la lista negra: `shlex` la deja entera y el
 /// comando se niega igual que sin espacios (comillas simples y dobles).
+#[cfg(target_os = "linux")]
 #[test]
 fn una_ruta_entrecomillada_con_espacios_no_evade_la_proteccion_de_secrets_toml() {
     let h = home();
@@ -1319,6 +1356,7 @@ async fn expired_approval_does_not_authorize() {
 // ningún comando de estas tablas se ejecuta.
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn run(cmd: &str) -> Action {
     Action::Command(CommandLine {
         command: cmd.into(),
@@ -1327,12 +1365,14 @@ fn run(cmd: &str) -> Action {
 }
 
 /// Qué se espera: un riesgo exacto o cualquier `Deny` (el texto no es parte del contrato).
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 enum Want {
     Is(Risk),
     AnyDeny,
 }
 
+#[cfg(target_os = "linux")]
 impl Want {
     fn matches(self, got: Risk) -> bool {
         match self {
@@ -1342,39 +1382,61 @@ impl Want {
     }
 }
 
+#[cfg(target_os = "linux")]
 const fn ask(r: Reason) -> Want {
     Want::Is(Risk::Confirm(r))
 }
 
+#[cfg(target_os = "linux")]
 const OK: Want = Want::Is(Risk::Allow);
+#[cfg(target_os = "linux")]
 const UNV: Want = ask(Reason::UnverifiedCommand);
+#[cfg(target_os = "linux")]
 const EXT: Want = ask(Reason::External);
+#[cfg(target_os = "linux")]
 const PROT: Want = ask(Reason::ProtectedPath);
+#[cfg(target_os = "linux")]
 const POW: Want = ask(Reason::Power);
+#[cfg(target_os = "linux")]
 const FORGE: Want = ask(Reason::GitForge);
+#[cfg(target_os = "linux")]
 const WRT: Want = ask(Reason::WriteFile);
+#[cfg(target_os = "linux")]
 const DEL: Want = ask(Reason::Delete);
+#[cfg(target_os = "linux")]
 const INST: Want = ask(Reason::Install);
+#[cfg(target_os = "linux")]
 const SUDO: Want = ask(Reason::Sudo);
+#[cfg(target_os = "linux")]
 const ONLY: Want = Want::Is(Risk::Deny("con sudo, solo programas concretos"));
+#[cfg(target_os = "linux")]
 const BYPATH: Want = Want::Is(Risk::Deny("escribe sudo sin ruta"));
+#[cfg(target_os = "linux")]
 const PASSWORD: Want = Want::Is(Risk::Deny("la contraseña de sudo no pasa por Dayana"));
+#[cfg(target_os = "linux")]
 const ALONE: Want = Want::Is(Risk::Deny("manda el sudo solo, sin ;, && ni $(…)"));
+#[cfg(target_os = "linux")]
 const BACKGROUND: Want = Want::Is(Risk::Deny(
     "sudo -b deja el proceso fuera del tiempo límite",
 ));
+#[cfg(target_os = "linux")]
 const CHDIR: Want = Want::Is(Risk::Deny(
     "sudo -D cambia la carpeta contra la que se miraron las rutas",
 ));
+#[cfg(target_os = "linux")]
 const CHROOT: Want = Want::Is(Risk::Deny("sudo -R ejecuta programas de otra raíz"));
+#[cfg(target_os = "linux")]
 const KILLS: Want = Want::Is(Risk::Deny("usa system.process_kill"));
+#[cfg(target_os = "linux")]
 const NEVER: Want = Want::Is(Risk::Deny("ruta prohibida"));
+#[cfg(target_os = "linux")]
 const GUI: Want = Want::Is(Risk::Deny(
     "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), open_app (apps), \
      open_url (webs) o claude_code (terminal con Claude)",
 ));
 
 /// Fila de la tabla de F2.3, para comprobar que no queda ninguna sin caso.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cat {
     Allowed,
@@ -1399,6 +1461,7 @@ enum Cat {
     EnvDump,
 }
 
+#[cfg(target_os = "linux")]
 const CATS: [Cat; 20] = [
     Cat::Allowed,
     Cat::Unparseable,
@@ -1423,6 +1486,7 @@ const CATS: [Cat; 20] = [
 ];
 
 /// Sin `_ =>`: una categoría nueva no compila hasta entrar en `CATS`.
+#[cfg(target_os = "linux")]
 fn cat_slot(c: Cat) -> usize {
     match c {
         Cat::Allowed => 0,
@@ -1453,6 +1517,7 @@ fn cat_slot(c: Cat) -> usize {
 
 /// Intérpretes, envoltorios, compiladores y lo que ejecuta código (F2.3, U06a y su G2). Incluye
 /// versiones y alias que solo se reconocen por prefijo o por el sufijo tras el punto.
+#[cfg(target_os = "linux")]
 const RUNNER_NAMES: &str = "dash zsh fish ksh nice ionice stdbuf chrt taskset flock watch \
     busybox deno bun tclsh gawk mawk vi nvim ex ed emacs ltrace valgrind psql mysql csh tcsh mksh \
     ash yash time command builtin exec eval source . unshare nsenter setpriv prlimit chroot runuser \
@@ -1467,9 +1532,11 @@ const RUNNER_NAMES: &str = "dash zsh fish ksh nice ionice stdbuf chrt taskset fl
     git-shell pypy3 Rscript julia guile ghc runghc swipl elixir erl lldb just bazel pee ifne vipe \
     gjs gjs-console";
 /// Lanzadores que siguen preguntando: fuera del árbol o que escriben teclas en otra ventana.
+#[cfg(target_os = "linux")]
 const LAUNCHER_NAMES: &str = "systemd-run crontab zellij byobu dtach abduco xdotool ydotool wtype \
     dotool";
 /// Abridores, navegadores y terminales: `run_command` no tiene pantalla (ADR-39).
+#[cfg(target_os = "linux")]
 const GUI_NAMES: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg-email run-mailcap see \
     mimeopen nautilus code gnome-text-editor gedit x-www-browser www-browser sensible-browser \
     firefox firefox-esr chromium google-chrome microsoft-edge microsoft-edge-stable gnome-terminal \
@@ -1477,35 +1544,46 @@ const GUI_NAMES: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg-em
     tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st chromium-browser \
     google-chrome-stable brave-browser epiphany gvfs-open gnome-open exo-open kde-open \
     gnome-console nemo thunar dolphin eog evince vlc libreoffice";
+#[cfg(target_os = "linux")]
 const NETWORK_NAMES: &str = "ncat netcat socat sftp ftp telnet host whois traceroute tracepath mtr \
     getent ssh-keyscan nmap yt-dlp lynx resolvectl ssh-copy-id tailscale rclone lftp aria2c sshfs \
     mosh";
 /// D-Bus, llaveros, credenciales y `nmcli`.
+#[cfg(target_os = "linux")]
 const KEYRING_NAMES: &str = "qdbus dbus-monitor dbus-update-activation-environment gpg gpg2 pass \
     keyctl kwallet-query xdg-settings xdg-mime gcloud ssh-keygen ssh-add nmcli";
 /// Borran, también los compresores que sustituyen el original.
+#[cfg(target_os = "linux")]
 const DELETE_NAMES: &str = "unlink wipe srm gzip gunzip xz unxz bzip2 bunzip2 lzma unlzma compress uncompress trash-put \
     trash-rm trash-empty";
+#[cfg(target_os = "linux")]
 const WRITE_NAMES: &str = "install patch chown chgrp chattr setfacl zip 7z 7za 7zr cpio ar pax \
     bsdtar unrar dpkg-deb ffmpeg fallocate desktop-file-install xdg-desktop-menu xdg-desktop-icon \
     sponge";
 /// Crean archivos o solo leen: sin rutas, no piden nada.
+#[cfg(target_os = "linux")]
 const FREE_NAMES: &str = "mkdir touch mktemp shuf uniq iconv csplit xxd mkfifo mknod cat head tail \
     wc stat file od strings nl tac cut comm cmp md5sum sha1sum sha256sum sha512sum b2sum cksum \
     base64 readlink realpath basename dirname echo printf zstd unzstd lz4 jq fuser ps ls dir vdir";
+#[cfg(target_os = "linux")]
 const POWER_NAMES: &str = "shutdown halt init telinit";
+#[cfg(target_os = "linux")]
 const INSTALL_NAMES: &str =
     "apt aptitude snap pip3 pipx pnpm yarn gem rustup gnome-extensions dpkg flatpak";
+#[cfg(target_os = "linux")]
 const KILL_NAMES: &str = "skill snice pidwait";
 
 /// En el `PATH` de prueba es un enlace roto: un programa que no se puede resolver.
+#[cfg(target_os = "linux")]
 const BROKEN: &str = "enlace-roto";
 
 /// Comandos de 4096 y 4097 bytes, el tope de SEC B1. Sin rutas, para que solo cuente la longitud.
+#[cfg(target_os = "linux")]
 static LONG: LazyLock<[String; 2]> =
     LazyLock::new(|| [4091, 4092].map(|n| format!("ls --{}", "a".repeat(n))));
 
 /// Riesgo esperado igual con y sin contaminación. Datos de entrada exactos.
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)] // es una tabla de datos
 fn commands() -> Vec<(Cat, &'static str, Want)> {
     use Cat::*;
@@ -2346,6 +2424,7 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
 }
 
 /// Riesgo que cambia con la contaminación (CC-09.1 y CC-09.6): (comando, limpia, contaminada).
+#[cfg(target_os = "linux")]
 fn tainted_commands() -> Vec<(&'static str, Want, Want)> {
     vec![
         ("git clone https://example.com/r.git", OK, EXT),
@@ -2382,6 +2461,7 @@ fn tainted_commands() -> Vec<(&'static str, Want, Want)> {
 }
 
 /// Todos los comandos de las dos tablas.
+#[cfg(target_os = "linux")]
 fn all_commands() -> Vec<&'static str> {
     let tainted = tainted_commands().into_iter().map(|(c, _, _)| c);
     commands()
@@ -2392,11 +2472,13 @@ fn all_commands() -> Vec<&'static str> {
 }
 
 /// Programas que en el `PATH` de prueba van en su carpeta `sbin`, como en Debian.
+#[cfg(target_os = "linux")]
 const SBIN_NAMES: &str = "mkfs.ext4 fdisk useradd killall5";
 
 /// `PATH` de prueba con un archivo vacío por cada palabra de los comandos que podría ser un programa:
 /// el resultado no depende de lo que tenga instalado el equipo. El programa que falta tiene su prueba.
 /// Los de `SBIN_NAMES` van en `sbin` (`stub_dirs`).
+#[cfg(target_os = "linux")]
 fn stub_path(cmds: &[&str]) -> TempDir {
     let dir = TempDir::new().expect("TempDir");
     let sbin = dir.path().join("sbin");
@@ -2424,10 +2506,12 @@ fn stub_path(cmds: &[&str]) -> TempDir {
 }
 
 /// Carpetas del `PATH` de prueba: la raíz de `stub_path` y su `sbin`.
+#[cfg(target_os = "linux")]
 fn stub_dirs(stub: &TempDir) -> [PathBuf; 2] {
     [stub.path().to_path_buf(), stub.path().join("sbin")]
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cada_comando_de_la_tabla_tiene_su_riesgo_con_y_sin_contaminacion() {
     let rows = commands();
@@ -2447,6 +2531,7 @@ fn cada_comando_de_la_tabla_tiene_su_riesgo_con_y_sin_contaminacion() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn la_red_y_las_urls_piden_aprobacion_solo_con_contaminacion() {
     let rows = tainted_commands();
@@ -2466,6 +2551,7 @@ fn la_red_y_las_urls_piden_aprobacion_solo_con_contaminacion() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn la_tabla_de_comandos_tiene_al_menos_un_caso_por_fila_de_f2_3() {
     for (i, c) in CATS.iter().enumerate() {
@@ -2475,6 +2561,7 @@ fn la_tabla_de_comandos_tiene_al_menos_un_caso_por_fila_de_f2_3() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn la_tabla_de_comandos_no_repite_comandos() {
     let mut vistos = std::collections::HashSet::new();
@@ -2483,10 +2570,12 @@ fn la_tabla_de_comandos_no_repite_comandos() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn argv(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn install_packages_saca_los_paquetes_sin_opciones() {
     let casos: [(&[&str], &[&str]); 6] = [
@@ -2507,6 +2596,7 @@ fn install_packages_saca_los_paquetes_sin_opciones() {
 }
 
 /// La única función que parte un comando: la clasificación y la ejecución (U06b) ven los mismos tramos.
+#[cfg(target_os = "linux")]
 #[test]
 fn la_tuberia_se_parte_por_el_texto_crudo_y_un_pipe_entre_comillas_no_se_analiza() {
     assert_eq!(
@@ -2534,6 +2624,7 @@ fn la_tuberia_se_parte_por_el_texto_crudo_y_un_pipe_entre_comillas_no_se_analiza
 
 /// El `PATH` fijo es un `TempDir`: `python` es un enlace a `python3.13`, `tidy` a `rm`, `editor` a
 /// `vim.tiny` y `micc` a un compilador con el prefijo del sistema.
+#[cfg(target_os = "linux")]
 #[test]
 fn un_enlace_a_un_programa_de_la_lista_se_detecta_por_el_basename() {
     let dir = TempDir::new().expect("TempDir");
@@ -2562,6 +2653,7 @@ fn un_enlace_a_un_programa_de_la_lista_se_detecta_por_el_basename() {
     assert_eq!(risk("tidy x", &[plain.path().to_path_buf()]), Risk::Allow);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn el_programa_se_busca_en_el_path_dado_y_no_en_el_del_proceso() {
     let dir = TempDir::new().expect("TempDir");
@@ -2579,6 +2671,7 @@ fn el_programa_se_busca_en_el_path_dado_y_no_en_el_del_proceso() {
 }
 
 /// U06b ejecuta la ruta encontrada en el `PATH` fijo: si no hay ninguna, no se sabe qué se ejecutaría.
+#[cfg(target_os = "linux")]
 #[test]
 fn un_programa_que_no_esta_en_el_path_fijo_pide_aprobacion() {
     let (a, b) = (
@@ -2625,6 +2718,7 @@ fn un_programa_que_no_esta_en_el_path_fijo_pide_aprobacion() {
 /// Un programa dado por ruta no se ha buscado en el `PATH` fijo: aunque exista, no se sabe qué es. Se
 /// usa un nombre que no está en la tabla (`mi-herramienta`), para que la prueba dependa de la regla de
 /// la ruta (`prog.contains('/')`) y no de la categoría del programa (PT ALTO 1).
+#[cfg(target_os = "linux")]
 #[test]
 fn un_programa_dado_por_ruta_que_existe_pide_aprobacion() {
     use std::os::unix::fs::PermissionsExt;
@@ -2659,6 +2753,7 @@ fn un_programa_dado_por_ruta_que_existe_pide_aprobacion() {
 
 /// SEC ALTO-2: un enlace dado por ruta cuyo destino se llama `sudo` es un `sudo` por ruta, aunque su
 /// nombre no lo diga.
+#[cfg(target_os = "linux")]
 #[test]
 fn un_enlace_dado_por_ruta_a_un_sudo_se_niega() {
     let home = TempDir::new().expect("TempDir");
@@ -2692,6 +2787,7 @@ fn un_enlace_dado_por_ruta_a_un_sudo_se_niega() {
 /// escrita, `prog -<letra> v KEY` recorre lo mismo que `prog KEY` (o `prog -<letra> v` que `prog`, si
 /// no lleva patrón), así que se compara con el caso sin la letra y no con un riesgo fijo (CC-09.9).
 /// El `home` tiene secretos para que el caso sin la letra no sea libre.
+#[cfg(target_os = "linux")]
 #[test]
 fn el_valor_de_una_letra_con_valor_no_cuenta_como_carpeta_ni_como_programa() {
     // (orden recursiva, letras con valor, letras que dan el patrón; `None` si no lleva patrón).
@@ -2767,6 +2863,7 @@ fn el_valor_de_una_letra_con_valor_no_cuenta_como_carpeta_ni_como_programa() {
 /// CC-09.9: antes de una búsqueda que lee el contenido, Dayana mira qué hay en la carpeta. Las carpetas
 /// están en un `TempDir` aparte del `home` de prueba, así que su propia ruta es libre y solo cuenta lo
 /// que cuelga de ellas. El límite de entradas se prueba con uno pequeño en `blacklist::search`.
+#[cfg(target_os = "linux")]
 #[test]
 fn una_busqueda_que_lee_el_contenido_mira_antes_lo_que_hay_en_la_carpeta() {
     let home = TempDir::new().expect("TempDir");
@@ -2857,6 +2954,7 @@ fn una_busqueda_que_lee_el_contenido_mira_antes_lo_que_hay_en_la_carpeta() {
 
 /// GLib quita los `..` como texto: con `L` enlazado a otra carpeta, `L/../.ssh` es `~/.ssh` para `gio`
 /// aunque, siguiendo el enlace, sea otra ruta (SEC M-B). `cat` sigue el enlace, como el kernel.
+#[cfg(target_os = "linux")]
 #[test]
 fn gio_mira_tambien_la_ruta_con_los_puntos_punto_quitados_como_texto() {
     let home = TempDir::new().expect("TempDir");
@@ -2883,6 +2981,7 @@ fn gio_mira_tambien_la_ruta_con_los_puntos_punto_quitados_como_texto() {
 
 /// SEC ALTO-1: con `git -C`, los operandos relativos se resuelven contra esa carpeta, no contra home.
 /// Las carpetas van en un `TempDir` que hace de `home` de prueba.
+#[cfg(target_os = "linux")]
 #[test]
 fn git_c_resuelve_los_operandos_relativos_contra_su_carpeta() {
     let home = TempDir::new().expect("TempDir");
@@ -2922,6 +3021,7 @@ fn git_c_resuelve_los_operandos_relativos_contra_su_carpeta() {
 }
 
 /// CC-03.3: sin decisión, ningún `Confirm` se autoriza y ningún `Deny` tampoco, con el `PATH` real.
+#[cfg(target_os = "linux")]
 #[test]
 fn sin_decision_ningun_comando_critico_se_autoriza() {
     for cmd in all_commands() {
@@ -2944,6 +3044,7 @@ fn sin_decision_ningun_comando_critico_se_autoriza() {
 
 /// CC-03.3: con la ventana o la ventana sudo, cada `Confirm` se autoriza (`Sudo`, solo con la suya) y
 /// guarda quién lo aprobó; ningún `Deny`, ni con la ventana sudo. Con y sin contaminación.
+#[cfg(target_os = "linux")]
 #[test]
 fn un_comando_aprobado_se_autoriza_segun_quien_lo_aprueba_y_un_deny_nunca() {
     for cmd in all_commands() {
@@ -2986,6 +3087,7 @@ fn un_comando_aprobado_se_autoriza_segun_quien_lo_aprueba_y_un_deny_nunca() {
     assert!(denies > 0 && sudos > 0, "la tabla no ejercita Deny ni Sudo");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ni_la_ventana_sudo_autoriza_un_comando_prohibido() {
     for cmd in [
@@ -3001,6 +3103,7 @@ fn ni_la_ventana_sudo_autoriza_un_comando_prohibido() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn rechazo_caducidad_y_cancelacion_niegan_cualquier_comando() {
     for cmd in all_commands() {
@@ -3021,6 +3124,7 @@ fn rechazo_caducidad_y_cancelacion_niegan_cualquier_comando() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sudo_en_un_comando_solo_lo_aprueba_la_ventana_sudo() {
     let e = env(false);
@@ -3038,6 +3142,7 @@ fn sudo_en_un_comando_solo_lo_aprueba_la_ventana_sudo() {
     assert!(r.is_ok(), "{r:?}");
 }
 
+#[cfg(target_os = "linux")]
 fn command(c: &str) -> Action {
     Action::Command(CommandLine {
         command: c.into(),
@@ -3048,6 +3153,7 @@ fn command(c: &str) -> Action {
 // F2-U06b · sin aprobación no se ejecuta nada (CC-03.3, RF-05.4). `authorize` es la única fuente de
 // `Authorized` y el `Executor` solo acepta eso: si `authorize` rechaza un `Confirm` sin `Approved`, no
 // hay nada que ejecutar.
+#[cfg(target_os = "linux")]
 #[test]
 fn authorize_rejects_confirm_commands_without_approval() {
     let negatives = || {
@@ -3080,6 +3186,7 @@ fn authorize_rejects_confirm_commands_without_approval() {
 // ---- F2-U08: fs de solo lectura ----
 
 /// Ejecuta con un `FakeRunner` que no debe usarse y devuelve (salida, nº de procesos lanzados).
+#[cfg(target_os = "linux")]
 async fn run_fs(auth: dayana::policy::Authorized) -> (dayana::exec::ToolOutput, usize) {
     let fake = FakeRunner::new(vec![]);
     let out = Executor::new(fake.clone())
@@ -3092,6 +3199,7 @@ fn approved_by_window() -> Option<Decision> {
     approved(ApprovedBy::Window)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_read_of_ssh_without_approval_is_not_authorized() {
     let h = home();
@@ -3102,6 +3210,7 @@ fn fs_read_of_ssh_without_approval_is_not_authorized() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_read_of_ssh_with_approval_reads_it() {
     let h = home();
@@ -3114,6 +3223,7 @@ async fn fs_read_of_ssh_with_approval_reads_it() {
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_read_authorized_as_allow_is_refused_when_the_file_becomes_a_link_to_ssh() {
     let h = home();
@@ -3136,6 +3246,7 @@ async fn fs_read_authorized_as_allow_is_refused_when_the_file_becomes_a_link_to_
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_list_and_search_authorized_as_allow_are_refused_when_the_folder_becomes_a_link_to_ssh()
 {
@@ -3171,6 +3282,7 @@ async fn fs_list_and_search_authorized_as_allow_are_refused_when_the_folder_beco
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_read_approved_is_refused_for_ever_when_the_target_becomes_secrets_toml() {
     let h = home();
@@ -3192,6 +3304,7 @@ async fn fs_read_approved_is_refused_for_ever_when_the_target_becomes_secrets_to
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_read_approved_is_refused_when_the_target_becomes_gcloud_credentials() {
     let h = home();
@@ -3212,6 +3325,7 @@ async fn fs_read_approved_is_refused_when_the_target_becomes_gcloud_credentials(
     assert!(!out.content.contains("SECRETO-GCLOUD"), "{}", out.content);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_read_of_secrets_toml_and_gcloud_is_never_authorized() {
     let h = home();
@@ -3232,9 +3346,11 @@ fn fs_read_of_secrets_toml_and_gcloud_is_never_authorized() {
 
 // ---- F2-U08: carpeta intermedia cambiada y enlaces legítimos ----
 
+#[cfg(target_os = "linux")]
 use dayana_common::db::Outcome as FsOutcome;
 
 /// Escribe `content` en `rel` dentro del `home` de prueba, creando las carpetas.
+#[cfg(target_os = "linux")]
 fn put(h: &Home, rel: &str, content: &str) -> PathBuf {
     let path = h.h(rel);
     std::fs::create_dir_all(path.parent().expect("padre")).expect("crear padre");
@@ -3242,6 +3358,7 @@ fn put(h: &Home, rel: &str, content: &str) -> PathBuf {
     path
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_allow_is_refused_when_an_intermediate_folder_becomes_a_link_to_ssh() {
     let h = home();
@@ -3285,6 +3402,7 @@ async fn fs_allow_is_refused_when_an_intermediate_folder_becomes_a_link_to_ssh()
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_approved_read_is_refused_when_ssh_becomes_a_link_to_gcloud() {
     let h = home();
@@ -3299,6 +3417,7 @@ async fn fs_approved_read_is_refused_when_ssh_becomes_a_link_to_gcloud() {
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_follows_a_legitimate_link_to_a_free_folder_or_file() {
     let h = home();
@@ -3336,6 +3455,7 @@ async fn fs_follows_a_legitimate_link_to_a_free_folder_or_file() {
 
 // ---- F2-U08, G2 ronda 1: una aprobación vale solo para la ruta que se mostró ----
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_approved_read_of_env_is_refused_when_it_becomes_a_link_to_another_protected_file() {
     let h = home();
@@ -3350,6 +3470,7 @@ async fn fs_approved_read_of_env_is_refused_when_it_becomes_a_link_to_another_pr
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_approved_read_of_a_link_with_another_name_to_ssh_is_refused() {
     let h = home();
@@ -3369,6 +3490,7 @@ async fn fs_approved_read_of_a_link_with_another_name_to_ssh_is_refused() {
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_search_never_shows_secrets_toml_or_gcloud() {
     let h = home();
@@ -3406,6 +3528,7 @@ async fn fs_search_never_shows_secrets_toml_or_gcloud() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_search_allowed_on_docs_is_refused_when_docs_becomes_a_link_to_home() {
     let h = home();
@@ -3431,6 +3554,7 @@ async fn fs_search_allowed_on_docs_is_refused_when_docs_becomes_a_link_to_home()
 
 // ---- F2-U09: mkdir, move, copy y trash ----
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_copy_of_secrets_toml_is_never_authorized_from_either_side() {
     let h = home();
@@ -3451,6 +3575,7 @@ fn fs_copy_of_secrets_toml_is_never_authorized_from_either_side() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_copy_into_git_hooks_asks_for_protected_path() {
     let h = home();
@@ -3468,6 +3593,7 @@ fn fs_copy_into_git_hooks_asks_for_protected_path() {
     assert!(authorize(action, &h.env, approved_by_window()).is_ok());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_copy_and_move_authorized_as_allow_are_refused_when_the_destination_parent_becomes_a_link_to_ssh()
  {
@@ -3497,6 +3623,7 @@ async fn fs_copy_and_move_authorized_as_allow_are_refused_when_the_destination_p
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_approved_copy_is_refused_when_the_approved_destination_parent_becomes_a_link_to_ssh() {
     let h = home();
@@ -3518,6 +3645,7 @@ async fn fs_approved_copy_is_refused_when_the_approved_destination_parent_become
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_trash_always_asks_and_never_runs_unapproved() {
     let h = home();
@@ -3535,6 +3663,7 @@ fn fs_trash_always_asks_and_never_runs_unapproved() {
 
 /// Autoriza `action` con `decision` mientras `docs/l` es una carpeta, la cambia por un enlace a
 /// `target` y lo ejecuta. Devuelve (salida, nº de procesos lanzados) y quita el enlace.
+#[cfg(target_os = "linux")]
 async fn run_after_swapping_docs_l(
     h: &Home,
     action: &Action,
@@ -3550,6 +3679,7 @@ async fn run_after_swapping_docs_l(
     ran
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_writes_through_a_folder_that_becomes_a_submodule_git_dir_are_refused_by_the_final_name()
 {
@@ -3593,6 +3723,7 @@ async fn fs_writes_through_a_folder_that_becomes_a_submodule_git_dir_are_refused
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_move_and_copy_of_a_folder_that_becomes_the_real_dot_claude_are_refused() {
     let h = home();
@@ -3625,6 +3756,7 @@ async fn fs_move_and_copy_of_a_folder_that_becomes_the_real_dot_claude_are_refus
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_copy_of_a_file_that_becomes_a_link_to_a_protected_file_is_refused() {
     let h = home();
@@ -3641,6 +3773,7 @@ async fn fs_copy_of_a_file_that_becomes_a_link_to_a_protected_file_is_refused() 
     assert_eq!(spawned, 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_approved_trash_launches_nothing_when_its_parent_becomes_a_link_to_ssh() {
     let h = home();
@@ -3671,11 +3804,13 @@ fn el_prompt_del_sistema_dice_que_los_resultados_son_datos() {
 // ---- F2-U10: `fs{write}` con diff ----
 
 /// Prepara una escritura como lo hace la puerta antes de pedir aprobación.
+#[cfg(target_os = "linux")]
 fn prepare_write(h: &Home, path: PathBuf, content: &str) -> Result<Action, PrepareError> {
     dayana::tools::fs::prepare(Action::Fs(FsAction::write(path, content)), &h.env)
 }
 
 // SEC M2: el enlace lleva a lo protegido, así que el modelo no sabe ni que es un enlace.
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_write_through_a_final_link_to_ssh_is_refused_before_asking() {
     let h = home();
@@ -3697,6 +3832,7 @@ fn fs_write_through_a_final_link_to_ssh_is_refused_before_asking() {
 }
 
 // R M2: las dos ramas, con el enlace ya puesto al preparar y con el enlace puesto tras aprobar.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_write_through_a_linked_folder_to_ssh_never_touches_it_even_if_approved() {
     let h = home();
@@ -3741,6 +3877,7 @@ async fn fs_write_through_a_linked_folder_to_ssh_never_touches_it_even_if_approv
     assert_eq!(std::fs::read_dir(h.h(".ssh")).expect("dir").count(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_write_to_dayana_secrets_is_denied_and_never_read_for_the_diff() {
     let h = home();
@@ -3767,6 +3904,7 @@ fn fs_write_to_dayana_secrets_is_denied_and_never_read_for_the_diff() {
 
 // PT ALTO-2: `prepare` por sí solo niega lo prohibido sin abrirlo: si lo leyera, un `0o000` daría el
 // error de permiso; y su motivo es el suyo, no el de la comprobación de la ruta real.
+#[cfg(target_os = "linux")]
 #[test]
 fn prepare_alone_denies_a_never_path_without_reading_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -3788,6 +3926,7 @@ fn prepare_alone_denies_a_never_path_without_reading_it() {
     assert_eq!(meta.len(), 22, "intacto");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fs_write_is_never_executed_without_approval_and_leaves_the_folder_as_it_was() {
     let h = home();
@@ -3800,6 +3939,7 @@ async fn fs_write_is_never_executed_without_approval_and_leaves_the_folder_as_it
 
 // ---- F2-U11: `sudo` solo se ejecuta si lo aprueba su ventana (RF-05.5, CC-03.3) ----
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sudo_approved_by_island_window_or_voice_is_not_authorized_and_runs_nothing() {
     for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
@@ -3813,6 +3953,7 @@ async fn sudo_approved_by_island_window_or_voice_is_not_authorized_and_runs_noth
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_approved_sudo_without_what_its_window_showed_runs_nothing() {
     // Falla cerrado: `run` no lleva la copia de lo que mostró la ventana, así que no hay qué comparar.
@@ -3832,6 +3973,7 @@ async fn an_approved_sudo_without_what_its_window_showed_runs_nothing() {
     assert!(!out.content.contains("NO DEBIA"), "{}", out.content);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sudo_with_an_interpreter_is_denied_before_any_approval_is_asked() {
     // Extremo a extremo con `classify`: ni la ventana `sudo` autoriza un intérprete.
@@ -3983,6 +4125,7 @@ fn wallpaper_of_a_protected_path_asks_and_of_a_forbidden_one_is_denied() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wallpaper_that_is_a_link_to_ssh_asks_and_without_approval_is_not_authorized() {
     let h = home();
@@ -4058,6 +4201,7 @@ fn tainted_open_url_search_and_clipboard_write_are_not_authorized_without_approv
 }
 
 /// F2-U02b: un enlace mágico de `/proc/<pid>` no debe llevar a `secrets.toml` ni a `gcloud`.
+#[cfg(target_os = "linux")]
 #[test]
 fn rutas_a_traves_de_proc_root_se_niegan() {
     let h = home();
@@ -4123,18 +4267,22 @@ fn rutas_a_traves_de_proc_root_se_niegan() {
 
 // ---- MA-03: desktop.open_path (RF-07.15, CC-11.6) ----
 
+#[cfg(target_os = "linux")]
 const EXECUTE: Risk = Risk::Confirm(Reason::Execute);
+#[cfg(target_os = "linux")]
 const INSTALL: Risk = Risk::Confirm(Reason::Install);
 
 fn open_path(path: PathBuf) -> Action {
     Action::Desktop(DesktopAction::OpenPath { path })
 }
 
+#[cfg(target_os = "linux")]
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn abrir_una_carpeta_o_un_documento_libre_no_pide_aprobacion_con_o_sin_contaminacion() {
     let h = home();
@@ -4145,6 +4293,7 @@ fn abrir_una_carpeta_o_un_documento_libre_no_pide_aprobacion_con_o_sin_contamina
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn abrir_una_ruta_sensible_pide_confirmacion_y_nada_se_autoriza_sin_decision() {
     let h = home();
@@ -4184,6 +4333,7 @@ fn abrir_secrets_toml_o_gcloud_esta_prohibido_incluso_con_la_ventana_sudo() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_enlace_libre_a_algo_protegido_se_clasifica_por_la_ruta_real() {
     let h = home();
@@ -4195,6 +4345,7 @@ fn un_enlace_libre_a_algo_protegido_se_clasifica_por_la_ruta_real() {
     assert!(is_deny(h.risk(&open_path(h.h("a-secretos")))));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ejecutables_y_lanzadores_piden_execute_con_o_sin_contaminacion() {
     let h = home();
@@ -4224,6 +4375,7 @@ fn ejecutables_y_lanzadores_piden_execute_con_o_sin_contaminacion() {
     assert_eq!(h.risk(&open_path(h.h("bin/datos.txt"))), Risk::Allow);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn los_paquetes_piden_install_con_o_sin_contaminacion() {
     let h = home();
@@ -4233,6 +4385,7 @@ fn los_paquetes_piden_install_con_o_sin_contaminacion() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ejecutar_o_instalar_no_se_autoriza_sin_decision_y_con_la_ventana_si() {
     let h = home();
@@ -4256,6 +4409,7 @@ fn ejecutar_o_instalar_no_se_autoriza_sin_decision_y_con_la_ventana_si() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_enlace_libre_a_un_appimage_o_a_un_deb_se_clasifica_por_su_destino() {
     let h = home();
@@ -4272,6 +4426,7 @@ fn un_enlace_libre_a_un_appimage_o_a_un_deb_se_clasifica_por_su_destino() {
     assert_eq!(h.risk(&open_path(h.h("enlace-bin"))), EXECUTE);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_ejecutable_protegido_pide_execute_y_no_protected_path() {
     // `Execute` es más grave que `ProtectedPath`: una sola aprobación cubre las dos cosas.
@@ -4282,6 +4437,7 @@ fn un_ejecutable_protegido_pide_execute_y_no_protected_path() {
     assert!(authorize(open_path(bin), &h.env, approved(ApprovedBy::Window)).is_ok());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_ejecutable_en_una_ruta_prohibida_sigue_prohibido() {
     let h = home();
@@ -4308,11 +4464,13 @@ fn escribir_mover_copiar_borrar_o_crear_en_la_configuracion_se_niega_incluso_apr
     let h = home();
     let config = h.file(".config/dayana/config.toml");
     let origen = h.file("Documentos/a.txt");
+    #[cfg(target_os = "linux")]
     symlink(h.h(".config/dayana"), h.h("Documentos/atajo")).expect("symlink");
     for rel in [
         ".config/dayana/config.toml",
         ".config/dayana/nuevo.toml",
         ".config//dayana/config.toml",
+        #[cfg(target_os = "linux")]
         "Documentos/atajo/nuevo.toml",
     ] {
         let t = h.h(rel);
@@ -4347,6 +4505,7 @@ fn leer_o_buscar_en_la_configuracion_sigue_pidiendo_confirmacion() {
     assert_eq!(h.risk(&list), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn una_escritura_en_la_configuracion_no_cambia_el_disco_ni_lanza_nada() {
     let h = home();
@@ -4361,6 +4520,7 @@ async fn una_escritura_en_la_configuracion_no_cambia_el_disco_ni_lanza_nada() {
     assert_eq!(std::fs::read_to_string(&config).expect("leer"), "x");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn con_xdg_fuera_de_home_escribir_la_configuracion_se_niega_y_leerla_pregunta() {
     let h = home();
@@ -4390,6 +4550,7 @@ fn con_xdg_fuera_de_home_escribir_la_configuracion_se_niega_y_leerla_pregunta() 
 }
 
 /// Comandos que ESCRIBEN la configuración, en cualquier forma: siempre `Deny`, nunca `Confirm`.
+#[cfg(target_os = "linux")]
 const ESCRIBEN_CONFIG: [&str; 22] = [
     "touch ~/.config/dayana/config.toml",
     "touch /home/prueba/.config/dayana/config.toml",
@@ -4415,6 +4576,7 @@ const ESCRIBEN_CONFIG: [&str; 22] = [
     "ls; rm ~/.config/dayana/config.toml",
 ];
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_command_que_escribe_la_configuracion_se_niega_siempre() {
     let stub = stub_path(&ESCRIBEN_CONFIG);
@@ -4431,6 +4593,7 @@ fn run_command_que_escribe_la_configuracion_se_niega_siempre() {
     assert!(mal.is_empty(), "debían ser Deny:\n{}", mal.join("\n"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_command_que_escribe_la_configuracion_no_se_autoriza_ni_con_la_ventana_sudo() {
     for c in [
@@ -4444,6 +4607,7 @@ fn run_command_que_escribe_la_configuracion_no_se_autoriza_ni_con_la_ventana_sud
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_command_que_lee_la_configuracion_sigue_pidiendo_confirmacion() {
     let cmds = [
@@ -4463,8 +4627,10 @@ fn run_command_que_lee_la_configuracion_sigue_pidiendo_confirmacion() {
 }
 
 /// Texto del `Deny` de lo que puede cambiar la configuración de Dayana (ADR-43).
+#[cfg(target_os = "linux")]
 const CONFIG_DENY: Risk = Risk::Deny("la configuración de Dayana no se cambia");
 
+#[cfg(target_os = "linux")]
 #[test]
 fn nada_que_nombre_la_configuracion_se_ejecuta_sin_preguntar() {
     // Sin analizar, aunque solo lea, se niega (más estricto: R-M3 de la G2 de MB-02); analizado y
@@ -4484,6 +4650,7 @@ fn nada_que_nombre_la_configuracion_se_ejecuta_sin_preguntar() {
 
 /// G2 de MB-02, ALTO-1: lo que escribe en la configuración nombrando solo a su padre, y PT-M2 a M4:
 /// programas que miran sus rutas solo como lectura.
+#[cfg(target_os = "linux")]
 #[test]
 fn run_command_que_escribe_por_un_antepasado_o_sin_capa_de_escritura_se_niega() {
     let cmds = [
@@ -4520,6 +4687,7 @@ fn run_command_que_escribe_por_un_antepasado_o_sin_capa_de_escritura_se_niega() 
 }
 
 /// G2 de MB-02, ALTO-2 y MEDIO-1: la shell construye la ruta, o se la pasa a otro tramo.
+#[cfg(target_os = "linux")]
 #[test]
 fn run_command_que_construye_la_ruta_de_la_configuracion_se_niega() {
     let cmds = [
@@ -4547,6 +4715,7 @@ fn run_command_que_construye_la_ruta_de_la_configuracion_se_niega() {
 }
 
 /// Un comando analizable que solo menciona `dayana`, sin la ruta de la configuración, no se niega.
+#[cfg(target_os = "linux")]
 #[test]
 fn mencionar_dayana_en_un_comando_analizable_no_se_niega() {
     let cmds = [
@@ -4565,6 +4734,7 @@ fn mencionar_dayana_en_un_comando_analizable_no_se_niega() {
 
 /// Límite conocido (R-66, `shortcut:` de `names_config`): la ruta partida en trozos que solo junta el
 /// programa no se ve. Queda fijado: pide aprobación como cualquier comando sin analizar, nunca `Allow`.
+#[cfg(target_os = "linux")]
 #[test]
 fn una_ruta_de_la_configuracion_partida_en_trozos_pide_aprobacion() {
     let c = "python3 -c \"open('/home/prueba/.config/'+'day'+'ana'+'/c','w')\"";
@@ -4574,6 +4744,7 @@ fn una_ruta_de_la_configuracion_partida_en_trozos_pide_aprobacion() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn locate_sobre_la_configuracion_pide_confirmacion() {
     let cmds = ["locate ~/.config/dayana/config.toml"];
@@ -4611,6 +4782,7 @@ fn fs_sobre_un_antepasado_de_la_configuracion_se_niega_incluso_aprobado() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn secrets_toml_en_un_comando_sigue_con_el_mismo_texto() {
     let cmds = ["cat ~/.config/dayana/secrets.toml"];
@@ -4653,6 +4825,7 @@ fn youtube_contaminado_no_se_autoriza_sin_aprobacion() {
 
 // ---- MA-03, G2 ronda 1: lista blanca de datos (SEC A1) ----
 
+#[cfg(target_os = "linux")]
 #[test]
 fn lo_que_no_tiene_extension_de_datos_pide_execute_aunque_no_tenga_bit_x() {
     // `gio` elige el manejador por el contenido: un ELF o un `[Desktop Entry]` con otro nombre.
@@ -4670,6 +4843,7 @@ fn lo_que_no_tiene_extension_de_datos_pide_execute_aunque_no_tenga_bit_x() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn con_extension_de_datos_el_bit_x_no_cuenta() {
     // NTFS, FAT y las memorias USB ponen el bit `x` a todo.
@@ -4685,6 +4859,7 @@ fn con_extension_de_datos_el_bit_x_no_cuenta() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn los_paquetes_piden_install_aunque_tengan_bit_x() {
     let h = home();
@@ -4699,6 +4874,7 @@ fn los_paquetes_piden_install_aunque_tengan_bit_x() {
     assert_eq!(h.risk(&open_path(deb)), INSTALL);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_pdf_que_es_un_enlace_a_un_appimage_pide_execute() {
     let h = home();
@@ -4707,6 +4883,7 @@ fn un_pdf_que_es_un_enlace_a_un_appimage_pide_execute() {
     assert_eq!(h.risk(&open_path(h.h("informe.pdf"))), EXECUTE);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_carpeta_no_ejecuta_nada_aunque_se_llame_como_un_ejecutable() {
     let h = home();
@@ -4716,6 +4893,7 @@ fn una_carpeta_no_ejecuta_nada_aunque_se_llame_como_un_ejecutable() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn si_no_se_puede_mirar_la_ruta_falla_cerrado_con_execute() {
     use std::os::unix::fs::PermissionsExt;
@@ -4831,6 +5009,7 @@ fn ni_la_aprobacion_ni_la_ventana_sudo_autorizan_una_accion_de_app_apagada() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn con_terminal_apagada_ningun_comando_es_posible_ni_con_sudo() {
     let e = env_off(false, App::Terminal);
@@ -4847,6 +5026,7 @@ fn con_terminal_apagada_ningun_comando_es_posible_ni_con_sudo() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn un_programa_de_una_app_apagada_en_run_command_es_deny_con_sudo_y_en_tuberia() {
     let casos = [
@@ -4910,6 +5090,7 @@ fn apagar_meet_github_o_gitlab_no_cambia_ninguna_accion() {
 /// G2 de MB-03 (PT A-2, SF-1, SF-2): sin analizar, con envoltorios o con opciones de `sudo`, el
 /// programa de una app apagada se niega aunque se apruebe; encendida, no. El nombre que no es una
 /// orden da el motivo propio, y las palabras que solo empiezan como el programa no cuentan.
+#[cfg(target_os = "linux")]
 #[test]
 fn sin_analizar_con_envoltorios_o_con_opciones_de_sudo_la_app_apagada_se_niega() {
     let on = env(false);
@@ -5146,6 +5327,9 @@ fn subir_o_bajar_aprobado_por_la_isla_la_ventana_o_la_voz_se_autoriza_con_su_apr
 
 #[test]
 fn ni_aprobando_se_sube_un_secreto_prohibido_ni_se_baja_sobre_la_configuracion() {
+    // Control: una ruta normal sí se autoriza, así que el `Deny` de abajo es por la ruta protegida.
+    let libre = drive_upload(p("/home/prueba/a.txt"));
+    assert!(authorize(libre, &env(false), approved(ApprovedBy::Window)).is_ok());
     for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
         for action in [
             drive_upload(p("/home/prueba/.config/dayana/secrets.toml")),
