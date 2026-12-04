@@ -267,8 +267,26 @@ pub struct AttachFilter {
     pub mimes: &'static [&'static str],
 }
 
-/// Los filtros de «Adjuntar» (ADR-61 punto 9): texto, imágenes y PDF.
+/// Los filtros de «Adjuntar» (ADR-61 punto 9): texto, imágenes y PDF. El primero, «Todo lo
+/// admitido», es la unión de los demás y abre el diálogo (AR-24): el portal de GNOME no deja
+/// cambiar de filtro, y sin él un PDF no se podía elegir.
 pub const FILE_FILTERS: &[AttachFilter] = &[
+    // Copia a mano de los de abajo; `first_filter_admits_everything_the_others_admit` vigila la deriva.
+    AttachFilter {
+        name: "Todo lo admitido",
+        suffixes: &[
+            "txt", "md", "log", "csv", "json", "toml", "rs", "sh", "png", "jpg", "jpeg", "webp",
+            "gif", "pdf",
+        ],
+        mimes: &[
+            "text/*",
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "application/pdf",
+        ],
+    },
     AttachFilter {
         name: "Texto",
         suffixes: &["txt", "md", "log", "csv", "json", "toml", "rs", "sh"],
