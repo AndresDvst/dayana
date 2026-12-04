@@ -66,6 +66,13 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_UI_WindowsAndMessaging",
     # WTSQuerySessionInformationW, WTSRegisterSessionNotification y WTSFreeMemory (¿sesión bloqueada?: `notify`, W-08b, y el vigilante `session_lock`, W-09a 2b).
     "Win32_System_RemoteDesktop",
+    # RegGetValueW con RRF_RT_REG_DWORD / REG_EXPAND_SZ y HKEY_LOCAL_MACHINE: `EnableLUA` y el PATH del
+    # sistema (`elevate`, W-08a).
+    "Win32_System_Registry",
+    # GetPackagesByPackageFamily y GetPackagePathByFullName: la carpeta real de `winget.exe` en
+    # `%ProgramFiles%\WindowsApps` (`elevate`, W-08a). ShellExecuteExW, SHQueryRecycleBinW y SEE_MASK_*
+    # ya salen de `Win32_UI_Shell`.
+    "Win32_Storage_Packaging_Appx",
 ] }
 
 # COM y WinRT (W-10b: `IAudioEndpointVolume` y SMTC; W-12b: `Windows.Devices.Radios`): nada de eso existe en
@@ -95,6 +102,10 @@ windows = { version = "0.62", default-features = false, features = [
     "UI_Notifications",
     # XmlDocument: el XML del toast (W-08b).
     "Data_Xml_Dom",
+    # IFileOperation, IShellItem y SHCreateItemFromParsingName: la papelera (`elevate::recycle`, W-08a).
+    "Win32_UI_Shell",
+    # Tipos comunes del shell que exigen las firmas de IFileOperation (W-08a).
+    "Win32_UI_Shell_Common",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.
