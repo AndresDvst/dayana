@@ -116,13 +116,19 @@ fn table() -> Vec<(Action, Expect)> {
     let file = || p("/home/prueba/a.txt");
     let dir = || p("/home/prueba/dir");
     let name = || "x".to_string();
+    // Fuera de Linux no hay `ls` en `SYSTEM_PATH` (#75): una orden sin analizar da UNV sin buscar el programa.
+    let (command, command_risk) = if cfg!(target_os = "linux") {
+        ("ls", ALLOW)
+    } else {
+        ("ls > x", always(Reason::UnverifiedCommand))
+    };
     vec![
         (
             Action::Command(CommandLine {
-                command: "ls".into(),
+                command: command.into(),
                 why: "ver".into(),
             }),
-            ALLOW,
+            command_risk,
         ),
         (
             Action::Fs(FsAction::Search {

@@ -3,13 +3,10 @@
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::fs::{DirBuilder, Permissions};
-#[cfg(target_os = "linux")]
-use std::io;
+use std::io::{self, BufRead, Write};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -25,6 +22,10 @@ use dayana_common::{cut_chars, is_unsafe_char};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use tracing::Level as LogLevel;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
 
 use crate::agent::session::Session;
 use crate::agent::turn::{Input, close_cut_turn};
@@ -32,6 +33,7 @@ use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
 use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
 use crate::google::GoogleApp;
+use crate::logging::RedactingMakeWriter;
 use crate::providers::Router;
 
 /// Por qué un dictado no dio texto (PN4b).
@@ -150,7 +152,9 @@ pub fn may_reload(state: State) -> bool {
 
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail] [drive]]")]
+#[error(
+    "uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail] [drive]] (en Windows: dayana --text)"
+)]
 pub struct UsageError;
 
 /// Qué hace el proceso según sus argumentos.
@@ -164,9 +168,11 @@ pub enum DaemonMode {
         json: Option<PathBuf>,
         apps: Vec<GoogleApp>,
     },
+    /// `--text` (W-04c): el demonio de Windows en modo texto, por la consola. En Linux no existe.
+    Text,
 }
 
-/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`,
+/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`, solo `--text`,
 /// `--google-login` con como mucho una ruta (no vacía ni con forma de opción) y nombres de apps, o
 /// el alias de siempre, `--calendar-login` con exactamente una ruta.
 pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
@@ -174,6 +180,7 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
     match args {
         [] => Ok(DaemonMode::Run { muted: false }),
         [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
+        [one] if one == "--text" => Ok(DaemonMode::Text),
         [flag, path] if flag == "--calendar-login" && is_path(path) => {
             Ok(DaemonMode::GoogleLogin {
                 json: Some(PathBuf::from(path)),
@@ -675,6 +682,104 @@ fn enqueue_full(
     Ok((rx, cancel))
 }
 
+/// Una línea para la consola: lo que dicen el modelo o los errores no debe poder mover el cursor ni
+/// escribir con secuencias de escape, así que se quita lo invisible y los controles (menos el salto
+/// y el tabulador). Va en una sola escritura, para que el redactor de claves de stderr no vea una
+/// clave partida en dos.
+pub fn write_console<W: Write>(w: &mut W, text: &str) -> io::Result<()> {
+    let safe: String = text
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !is_unsafe_char(*c))
+        .collect();
+    w.write_all(format!("{safe}\n").as_bytes())?;
+    w.flush()
+}
+
+/// El bucle del modo texto (W-04c): cada línea no vacía de `input` es un turno de texto; la respuesta
+/// va a `out` y un fallo del turno (o una línea que no se puede encolar o leer) a `err`, sin parar el
+/// bucle. Termina en el EOF, al pedir el cierre o si falla la lectura (`Err`). `input` se lee con
+/// `spawn_blocking`, porque tokio no tiene `io-std`; un hilo bloqueado esperando una línea no retrasa
+/// el cierre (lo recoge `shutdown_background` del runtime).
+// shortcut: una línea sin salto de línea se lee entera en memoria (hasta que el usuario la corte);
+// acotarla con `take` si algún día la entrada no es la consola del propio usuario.
+pub async fn serve_text<R, W, E>(
+    input: R,
+    out: &mut W,
+    err: &mut E,
+    tx: &mpsc::Sender<Request>,
+    shutdown: &CancellationToken,
+) -> io::Result<()>
+where
+    R: BufRead + Send + 'static,
+    W: Write,
+    E: Write,
+{
+    // `None` = una línea que no es UTF-8.
+    let (lines, mut lines_rx) = mpsc::channel::<io::Result<Option<String>>>(1);
+    tokio::task::spawn_blocking(move || {
+        let mut input = input;
+        loop {
+            let mut buf = Vec::new();
+            let line = match input.read_until(b'\n', &mut buf) {
+                Ok(0) => return,
+                // CC-03, `.ok()` justificado: una línea que no es UTF-8 no es un error de lectura; el
+                // bucle la avisa y sigue (`None`).
+                Ok(_) => Ok(String::from_utf8(buf).ok()),
+                // La consola de Windows con UTF-16 inválido da `InvalidData`: es una línea no válida,
+                // no el fin de la entrada. shortcut: si el error fuera permanente se avisaría sin
+                // parar; acotarlo si algún lector real lo hace.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+                Err(e) => Err(e),
+            };
+            let failed = line.is_err();
+            // Sin lector (el bucle terminó): no hay nadie a quien leer.
+            if lines.blocking_send(line).is_err() || failed {
+                return;
+            }
+        }
+    });
+    loop {
+        // `biased`: con el cierre pedido no se atiende nada más.
+        let line = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            line = lines_rx.recv() => match line {
+                Some(line) => line,
+                None => break,
+            },
+        };
+        let Some(line) = line? else {
+            write_console(err, "Línea ignorada: no es texto UTF-8.")?;
+            continue;
+        };
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let reply = match enqueue(tx, shutdown, text, false, TurnChannel::Text) {
+            Ok((reply, _cancel)) => reply,
+            Err(EnqueueError::Closed) => break,
+            Err(e) => {
+                write_console(err, &format!("No se pudo atender la línea: {e}."))?;
+                continue;
+            }
+        };
+        match reply.await {
+            Ok(Ok((_, answer))) => write_console(out, &answer)?,
+            Ok(Err(TurnError::Cancelled)) if shutdown.is_cancelled() => break,
+            Ok(Err(e)) => write_console(err, &e.to_string())?,
+            // El trabajador soltó la petición sin responder: con el cierre pedido es lo normal.
+            Err(_) if shutdown.is_cancelled() => break,
+            Err(_) => {
+                return Err(io::Error::other(
+                    "el trabajador de turnos terminó sin responder",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resuelve la cabeza de la cadena de `req.resume`, la valida y, si la voz la tenía, suelta la
 /// voz (orden segura, ADR-59 de PN.5). `None` si no se pide retomar (o si se pide `new_session`,
 /// que `dbus.rs` ya impide junto con `resume`, pero se defiende por si cambia). Un rechazo (no hay
@@ -940,6 +1045,16 @@ pub enum StartError {
     /// el gestor de servicios lo reinicie.
     #[error("Dayana se detuvo: {0}")]
     Stopped(&'static str),
+    /// El token del proceso está elevado (C8): como `Root` en Linux.
+    #[error("Dayana no se ejecuta como administrador.")]
+    Elevated,
+    /// No se pudo leer si el token está elevado: falla cerrado.
+    #[error("no se pudo comprobar si Dayana se ejecuta como administrador: {0}")]
+    Token(#[source] io::Error),
+    /// D-95: algo que Dayana carga o guarda lo puede escribir quien no es de confianza, o no se pudo
+    /// comprobar. El motivo no lleva datos personales más allá de la ruta.
+    #[error("la ruta {} no es segura o no se pudo comprobar: {source}", path.display())]
+    InsecureAcl { path: PathBuf, source: io::Error },
 }
 
 /// Código de salida de un arranque fallido (el mismo para todo `StartError`).
@@ -1086,6 +1201,64 @@ impl Loaded {
             alerts.push(Level::Warn, warning);
         }
     }
+}
+
+/// C8: el demonio no arranca con un token elevado, ni si no se puede saber (fallo cerrado).
+pub fn refuse_elevated(elevated: io::Result<bool>) -> Result<(), StartError> {
+    match elevated {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(StartError::Elevated),
+        Err(e) => Err(StartError::Token(e)),
+    }
+}
+
+/// D-95, antes de cargar nada: la carpeta del exe, `data_dir`, `config_dir` y, si existen,
+/// `dayana.db`, `secrets.bin` y `config.toml`, en ese orden y parando en el primero que falle.
+/// `check` es `dayana_win32::check_not_writable_by_others`; se recibe para poder probar el orden sin
+/// Windows.
+// shortcut: no se comprueban las carpetas padre de `exe_dir`, `data_dir` ni `config_dir`; lo hará el
+// instalador o una unidad posterior.
+pub fn check_startup_acls(
+    exe_dir: &Path,
+    paths: &Paths,
+    check: impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), StartError> {
+    let insecure = |path: &Path, source| StartError::InsecureAcl {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut targets = vec![exe_dir, &paths.data_dir, &paths.config_dir];
+    for file in [&paths.db_file, &paths.secrets_file, &paths.config_file] {
+        // `exists()` daría `false` ante un error de permisos y se saltaría la comprobación.
+        match file.try_exists() {
+            Ok(true) => targets.push(file),
+            Ok(false) => {}
+            Err(e) => return Err(insecure(file, e)),
+        }
+    }
+    targets
+        .into_iter()
+        .try_for_each(|path| check(path).map_err(|e| insecure(path, e)))
+}
+
+/// El registro hacia stderr con las claves ocultas (RF-05, CC-03): `DAYANA_DEBUG=1` activa DEBUG solo
+/// para los crates `dayana*`; hyper, reqwest y el resto siguen en INFO. Lo usan los dos `main`.
+pub fn init_logging(keys: impl IntoIterator<Item = String>) -> Result<(), TryInitError> {
+    let debug = std::env::var_os("DAYANA_DEBUG").is_some_and(|v| v == "1");
+    let level = if debug {
+        LogLevel::DEBUG
+    } else {
+        LogLevel::INFO
+    };
+    let targets = Targets::new()
+        .with_default(LogLevel::INFO)
+        .with_target("dayana", level);
+    tracing_subscriber::fmt()
+        .with_writer(RedactingMakeWriter::new(keys))
+        .with_max_level(level)
+        .finish()
+        .with(targets)
+        .try_init()
 }
 
 /// Rechaza el uid 0.

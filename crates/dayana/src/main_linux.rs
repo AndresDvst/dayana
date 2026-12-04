@@ -30,7 +30,6 @@ use dayana::drive::{self, Drive};
 use dayana::exec::{Executor, RealRunner};
 use dayana::gmail::{self, Gmail};
 use dayana::google::{GoogleApp, GoogleAuth, TOKEN_URL};
-use dayana::logging::RedactingMakeWriter;
 use dayana::meet;
 use dayana::meet::capture::pw_dump_spec;
 use dayana::meet::factory::Factory;
@@ -55,10 +54,6 @@ use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::Level;
-use tracing_subscriber::filter::Targets;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
 
@@ -72,6 +67,11 @@ pub(crate) fn main() -> ExitCode {
         Ok(DaemonMode::Run { muted }) => muted,
         Ok(DaemonMode::GoogleLogin { json, apps }) => {
             return run_google_login(json.as_deref(), &apps);
+        }
+        // El modo texto es de Windows: aquí se rechaza igual que un argumento desconocido.
+        Ok(DaemonMode::Text) => {
+            eprintln!("dayana: {}", daemon::UsageError);
+            return ExitCode::from(daemon::START_FAILED);
         }
         Err(e) => {
             eprintln!("dayana: {e}");
@@ -88,18 +88,7 @@ pub(crate) fn main() -> ExitCode {
     };
     // Después de cargar los secretos: el filtro necesita conocer las claves (ninguna si fallaron).
     let keys = loaded.secrets().keys().map(|k| k.expose().to_owned());
-    let debug = std::env::var_os("DAYANA_DEBUG").is_some_and(|v| v == "1");
-    let level = if debug { Level::DEBUG } else { Level::INFO };
-    // DEBUG solo para los crates `dayana*`; hyper, reqwest y el resto siguen en INFO.
-    let targets = Targets::new()
-        .with_default(Level::INFO)
-        .with_target("dayana", level);
-    let logger = tracing_subscriber::fmt()
-        .with_writer(RedactingMakeWriter::new(keys))
-        .with_max_level(level)
-        .finish()
-        .with(targets);
-    if let Err(e) = logger.try_init() {
+    if let Err(e) = daemon::init_logging(keys) {
         eprintln!("dayana: no se pudo iniciar el registro: {e}");
         return ExitCode::from(daemon::START_FAILED);
     }

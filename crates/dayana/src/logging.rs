@@ -91,6 +91,31 @@ impl<'a> MakeWriter<'a> for RedactingMakeWriter {
     }
 }
 
+/// stderr con las claves ocultas para lo que se escribe fuera del registro (el modo texto de
+/// Windows): cada `write` es un evento, como en el registro. Si stderr falla se descarta, igual que
+/// allí. Quien escribe debe hacerlo de una sola vez (`write_all`): una clave partida entre dos
+/// `write` no se ve.
+pub struct RedactedStderr(RedactingMakeWriter);
+
+impl RedactedStderr {
+    pub fn new(keys: impl IntoIterator<Item = String>) -> Self {
+        Self(RedactingMakeWriter::new(keys))
+    }
+}
+
+impl Write for RedactedStderr {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // El evento sale entero al soltar el writer; `RedactingWriter::write` no falla.
+        let mut writer = self.0.make_writer();
+        writer.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
