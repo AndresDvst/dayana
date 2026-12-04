@@ -8,6 +8,7 @@ pub mod localtime;
 pub mod paths;
 pub mod proc;
 pub mod secrets;
+pub mod ui_text;
 
 /// Caracteres de control (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los
 /// separadores de línea y de párrafo, que cambian el orden visible del texto o lo parten. Es lo que

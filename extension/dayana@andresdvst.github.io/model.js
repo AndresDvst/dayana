@@ -339,9 +339,9 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
 }
 
 // La pista de voz de la tarjeta: el mismo texto y la misma regla que la ventana (`VOICE_HINT`,
-// `heard_state` y `voice_hint_visible` de crates/dayana-ui/src/view/conversation.rs; ADR-47 §6).
+// `heard_state` y `voice_hint_visible` de crates/dayana-common/src/ui_text.rs; ADR-47 §6).
 export const VOICE_HINT = 'Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»';
-// PN3 (ADR-60): la pista de desplazamiento. El mismo texto que crates/dayana-ui/src/view.rs (SCROLL_HINT).
+// PN3 (ADR-60): la pista de desplazamiento. El mismo texto que crates/dayana-common/src/ui_text.rs (SCROLL_HINT).
 export const SCROLL_HINT = 'Hay más abajo: baja hasta el final para poder aprobar';
 const HEARS = ['idle', 'listening', 'thinking', 'approval', 'speaking'];
 
@@ -393,8 +393,8 @@ export function approvalMalformed(approval) {
 }
 
 // seenAll (PN3, ADR-60): ¿se ha visto el final del detalle? page > 0 (hay desplazamiento medido) y
-// value + page >= upper - 1 (a 1 px del final cuenta). Sin medir (page 0) no; igual que seen_all en
-// crates/dayana-ui/src/view.rs:163.
+// value + page >= upper - 1 (a 1 px del final cuenta). Sin medir (page 0) no; igual que `seen_all` de
+// crates/dayana-ui/src/view.rs.
 export function seenAll(value, page, upper) {
     return page > 0 && value + page >= upper - 1;
 }
@@ -598,8 +598,8 @@ export function moodPlan(pose, opts, name) {
     return MOVING_POSES.includes(pose) && !NO_MOOD_POSES.includes(pose) ? mood : null;
 }
 
-// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de dayana-ui/src/view/
-// sidebar.rs): violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
+// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de
+// dayana-common/src/ui_text.rs): violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
 const ACCENT = '#A78BFA';
 const GRAY = '#A1A1AA';
 const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
