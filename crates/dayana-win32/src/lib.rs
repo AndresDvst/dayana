@@ -10,13 +10,11 @@
 
 pub mod input_guard;
 mod pipe;
-#[cfg(test)]
-mod pipe_tests;
 pub mod window_style;
 
 pub use pipe::{
     Child, create_pipe_server, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl, process_creation_time,
-    same_image, spawn_child,
+    process_id, same_image, spawn_child,
 };
 
 use std::ffi::{OsStr, OsString, c_void};
@@ -3122,3 +3120,7 @@ mod tests {
         );
     }
 }
+
+// Al final: `dayana-common/tests/win32_token_elevation.rs` toma como producción lo anterior al primer `#[cfg(test)]`.
+#[cfg(test)]
+mod pipe_tests;

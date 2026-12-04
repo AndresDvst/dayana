@@ -17,8 +17,8 @@ use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessId,
+    GetProcessTimes, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
     UpdateProcThreadAttribute,
 };
@@ -84,6 +84,17 @@ pub fn process_creation_time(process: impl AsHandle) -> io::Result<u64> {
         return Err(last_error("GetProcessTimes"));
     }
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// PID del proceso de un *handle* (`GetProcessId`). Sirve para que PID y hora de creación salgan del
+/// mismo *handle* y no de dos lecturas distintas. El *handle* necesita `PROCESS_QUERY_LIMITED_INFORMATION`.
+pub fn process_id(process: impl AsHandle) -> io::Result<u32> {
+    // SAFETY: el *handle* lo presta `process`; la llamada no toca memoria y da 0 si falla.
+    let pid = unsafe { GetProcessId(process.as_handle().as_raw_handle()) };
+    if pid == 0 {
+        return Err(last_error("GetProcessId"));
+    }
+    Ok(pid)
 }
 
 /// ¿Son la misma ruta, sin distinguir mayúsculas (`CompareStringOrdinal(…, TRUE)`, ADR-68)? Falla

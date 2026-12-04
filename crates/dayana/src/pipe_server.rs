@@ -419,5 +419,8 @@ fn pending_for(
     Ok((id, by, view))
 }
 
+#[cfg(windows)]
+pub mod os;
+
 #[cfg(test)]
 mod tests;

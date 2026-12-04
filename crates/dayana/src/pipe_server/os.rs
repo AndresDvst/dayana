@@ -1,0 +1,320 @@
+//! W-05 (#32, RNF-04, ADR-65): la parte de `pipe_server` que solo existe en Windows. La tubería real
+//! como [`Transport`], lo que el sistema dice de cada cliente, el lanzador de la ventana con su
+//! *nonce* y el bucle que acepta conexiones. La política (qué se concede a quién) está en el módulo
+//! padre y se prueba en Linux con dobles; aquí solo se enchufa a Win32.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::os::windows::io::{AsHandle, AsRawHandle};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dayana_common::pipe::{MAX_LINE, NonceRole};
+use dayana_win32::{
+    Child, create_pipe_server, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
+    same_image, spawn_child,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    ClientInfo, Closed, ConnLimit, Ctx, MAX_CONNECTIONS, NonceTable, Transport, handle_connection,
+};
+use crate::daemon::{Request, TurnSlot, lock_recovering};
+use crate::policy::approval::Approvals;
+
+/// Una conexión de la tubería como líneas. Lo leído y aún no entregado vive en `buf`, así que
+/// `read_line` se puede cancelar (lo usan un `select!` y un plazo) sin perder bytes.
+pub struct PipeTransport {
+    pipe: NamedPipeServer,
+    buf: Vec<u8>,
+}
+
+impl PipeTransport {
+    pub fn new(pipe: NamedPipeServer) -> Self {
+        Self {
+            pipe,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl Transport for PipeTransport {
+    async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // Lo que sobró de la lectura anterior puede traer ya una línea entera.
+        let mut from = 0;
+        loop {
+            if let Some(at) = self.buf[from..].iter().position(|b| *b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=from + at).collect();
+                line.pop();
+                return Ok(Some(line));
+            }
+            // `MAX_LINE` bytes más el `\n`: con uno más sin salto de línea, la línea no cabe.
+            let room = MAX_LINE + 1 - self.buf.len();
+            if room == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "línea demasiado larga",
+                ));
+            }
+            from = self.buf.len();
+            let mut chunk = [0u8; 4096];
+            let want = room.min(chunk.len());
+            let n = self.pipe.read(&mut chunk[..want]).await?;
+            if n == 0 {
+                return if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    async fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        self.pipe.write_all(line).await
+    }
+}
+
+/// Lo que dice el sistema del cliente conectado. Falla cerrado: sin poder comprobarlo todo, `exe_ok` es
+/// `false` y `handle_connection` rechaza la conexión sin leer nada. El PID y la hora de creación salen
+/// del MISMO *handle* que la ruta del exe.
+fn client_info(pipe: &NamedPipeServer, own_exe: &Path) -> ClientInfo {
+    let checked = (|| -> io::Result<ClientInfo> {
+        let (process, exe) = pipe_client_exe(pipe)?;
+        Ok(ClientInfo {
+            exe_ok: same_image(&exe, own_exe),
+            pid: process_id(&process)?,
+            creation_time: process_creation_time(&process)?,
+        })
+    })();
+    checked.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "tubería: no se pudo comprobar al cliente; se rechaza");
+        ClientInfo {
+            exe_ok: false,
+            pid: 0,
+            creation_time: 0,
+        }
+    })
+}
+
+/// Lanza `dayana-win-ui --window` con su *nonce* (ADR-65, M11) y no deja más de una ventana viva.
+pub struct WindowLauncher {
+    ui_exe: PathBuf,
+    child: Mutex<Option<Child>>,
+}
+
+impl WindowLauncher {
+    /// `ui_exe`: ruta absoluta de `dayana-win-ui.exe`.
+    pub fn new(ui_exe: PathBuf) -> Self {
+        Self {
+            ui_exe,
+            child: Mutex::new(None),
+        }
+    }
+
+    /// Orden: tubería anónima, hijo con SOLO la lectura en su lista de *handles*, se suelta la lectura,
+    /// se emite el *nonce* atado al PID y la hora del hijo y se escribe. Si algo falla antes de escribir,
+    /// soltar la escritura hace que el hijo lea el final y salga. El *nonce* nunca va en argv ni en el
+    /// registro.
+    pub fn open(&self, nonces: &Mutex<NonceTable>) -> io::Result<()> {
+        // Con el candado tomado todo el rato: dos `OpenWindow` seguidos no lanzan dos hijos.
+        let mut slot = lock_recovering(&self.child, "de la ventana lanzada");
+        if let Some(child) = slot.as_ref() {
+            match child.wait(Duration::ZERO) {
+                // shortcut: no trae la ventana al frente; W-06b
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(_) => *slot = None,
+            }
+        }
+        let (read, mut write) = nonce_pipe()?;
+        let args = [
+            OsString::from("--window"),
+            OsString::from("--nonce-handle"),
+            OsString::from((read.as_raw_handle() as usize).to_string()),
+        ];
+        let child = spawn_child(&self.ui_exe, &args, &[read.as_handle()])?;
+        drop(read);
+        let (pid, born) = (child.pid, child.creation_time);
+        *slot = Some(child);
+        let nonce = lock_recovering(nonces, "de los nonce de la tubería").issue(
+            NonceRole::Window,
+            pid,
+            born,
+        )?;
+        write.write_all(&nonce)?;
+        Ok(())
+    }
+}
+
+/// Todo lo que las conexiones comparten con el demonio. Va en un `Arc` porque cada conexión es una tarea.
+pub struct Shared {
+    pub nonces: Mutex<NonceTable>,
+    pub approvals: Arc<Approvals>,
+    pub requests: mpsc::Sender<Request>,
+    pub shutdown: CancellationToken,
+    pub slot: Arc<TurnSlot>,
+    pub launcher: WindowLauncher,
+}
+
+/// Acepta conexiones hasta que falla algo que impide seguir aceptando (el único `Err`). `server` es la
+/// primera instancia (`first = true`); antes de atender cada cliente se crea la siguiente instancia.
+/// Con `MAX_CONNECTIONS` abiertas, la conexión nueva se suelta sin atenderla.
+pub async fn serve_pipe(
+    mut server: NamedPipeServer,
+    name: &str,
+    own_exe: &Path,
+    shared: Arc<Shared>,
+) -> io::Result<()> {
+    let limit = ConnLimit::new(MAX_CONNECTIONS);
+    let mut conns: JoinSet<Closed> = JoinSet::new();
+    loop {
+        server.connect().await?;
+        let connected = std::mem::replace(&mut server, create_pipe_server(name, false)?);
+        while let Some(done) = conns.try_join_next() {
+            if let Err(e) = done {
+                tracing::error!(error = %e, "tubería: una conexión terminó con pánico");
+            }
+        }
+        let Some(permit) = limit.try_acquire() else {
+            tracing::warn!("tubería: demasiadas conexiones abiertas; se rechaza la nueva");
+            continue;
+        };
+        let (shared, own_exe) = (Arc::clone(&shared), own_exe.to_owned());
+        conns.spawn(async move {
+            let info = client_info(&connected, &own_exe);
+            let mut transport = PipeTransport::new(connected);
+            let open = || shared.launcher.open(&shared.nonces);
+            let ctx = Ctx {
+                nonces: &shared.nonces,
+                approvals: &shared.approvals,
+                requests: &shared.requests,
+                shutdown: &shared.shutdown,
+                slot: &shared.slot,
+                open_window: &open,
+            };
+            let closed = handle_connection(&mut transport, info, &ctx).await;
+            tracing::debug!(?closed, "tubería: conexión cerrada");
+            drop(permit);
+            closed
+        });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+mod tests {
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::thread::JoinHandle;
+
+    use super::*;
+
+    fn pipe_name(tag: &str) -> String {
+        format!(
+            r"\\.\pipe\dayana-w05-transport-{tag}-{}",
+            std::process::id()
+        )
+    }
+
+    /// Un cliente como el real (`std::fs`), con exactamente los derechos que concede la DACL.
+    fn open_client(name: &str) -> io::Result<File> {
+        OpenOptions::new().access_mode(0x0012_0083).open(name)
+    }
+
+    /// Un servidor ya conectado a un cliente que ejecuta `script` en su propio hilo.
+    async fn connected<T: Send + 'static>(
+        tag: &str,
+        script: impl FnOnce(File) -> T + Send + 'static,
+    ) -> (PipeTransport, JoinHandle<T>) {
+        let name = pipe_name(tag);
+        let server = create_pipe_server(&name, true).expect("servidor");
+        let client = std::thread::spawn(move || script(open_client(&name).expect("cliente")));
+        server.connect().await.expect("conexión");
+        (PipeTransport::new(server), client)
+    }
+
+    #[tokio::test]
+    async fn lines_arrive_whole_even_when_the_wait_is_cut_in_the_middle_of_one() {
+        let (mut transport, client) = connected("lineas", |mut file| {
+            file.write_all(b"hola\nab").expect("escribir");
+            std::thread::sleep(Duration::from_millis(400));
+            file.write_all(b"c\nsin salto").expect("escribir");
+        })
+        .await;
+        assert_eq!(
+            transport.read_line().await.expect("línea 1"),
+            Some(b"hola".to_vec())
+        );
+        // Cortar la espera a media línea (lo hacen el `select!` y el plazo) no pierde lo ya leído.
+        let cut = tokio::time::timeout(Duration::from_millis(100), transport.read_line()).await;
+        assert!(cut.is_err(), "la línea 2 aún no está entera: {cut:?}");
+        assert_eq!(
+            transport.read_line().await.expect("línea 2"),
+            Some(b"abc".to_vec())
+        );
+        client.join().expect("el cliente termina");
+        // El cliente cerró con «sin salto» a medias: no es un mensaje.
+        let err = transport.read_line().await.expect_err("truncada");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_clean_close_is_none_and_write_line_reaches_the_client() {
+        let (mut transport, client) = connected("cierre", |mut file| {
+            let mut got = [0u8; 3];
+            file.read_exact(&mut got)
+                .expect("la respuesta del servidor");
+            got
+        })
+        .await;
+        transport.write_line(b"ok\n").await.expect("escribir");
+        assert_eq!(&client.join().expect("el cliente termina"), b"ok\n");
+        assert_eq!(transport.read_line().await.expect("EOF"), None);
+    }
+
+    #[tokio::test]
+    async fn a_line_over_the_limit_is_an_error_and_never_holds_more_than_the_limit_plus_one() {
+        let (mut transport, client) = connected("larga", |mut file| {
+            let line = vec![b'a'; MAX_LINE + 1];
+            // El servidor deja de leer al pasarse y suelta la tubería: aquí la escritura puede fallar.
+            file.write_all(&line)
+                .and_then(|()| file.write_all(b"\n"))
+                .is_ok()
+        })
+        .await;
+        let err = transport.read_line().await.expect_err("más de 1 MiB");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(
+            transport.buf.len() <= MAX_LINE + 1,
+            "se acumularon {} bytes",
+            transport.buf.len()
+        );
+        drop(transport);
+        client.join().expect("el cliente termina");
+    }
+
+    #[tokio::test]
+    async fn a_line_of_exactly_the_limit_fits() {
+        let (mut transport, client) = connected("justa", |mut file| {
+            let mut line = vec![b'a'; MAX_LINE];
+            line.push(b'\n');
+            file.write_all(&line).expect("escribir");
+        })
+        .await;
+        let line = transport
+            .read_line()
+            .await
+            .expect("cabe")
+            .expect("hay línea");
+        assert_eq!(line.len(), MAX_LINE);
+        client.join().expect("el cliente termina");
+    }
+}

@@ -1059,6 +1059,10 @@ pub enum StartError {
     /// comprobar. El motivo no lleva datos personales más allá de la ruta.
     #[error("la ruta {} no es segura o no se pudo comprobar: {source}", path.display())]
     InsecureAcl { path: PathBuf, source: io::Error },
+    /// W-05: no se pudo crear la primera instancia de la tubería (otro proceso ya tiene el nombre o
+    /// no se pudo aplicar la DACL): el demonio no arranca.
+    #[error("no se pudo crear la tubería del demonio (¿ya hay un Dayana en marcha?): {0}")]
+    Pipe(#[source] io::Error),
 }
 
 /// Código de salida de un arranque fallido (el mismo para todo `StartError`).

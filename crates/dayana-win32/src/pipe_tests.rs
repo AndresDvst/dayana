@@ -34,7 +34,7 @@ use windows_sys::Win32::System::Threading::GetProcessId;
 
 use crate::{
     MARKER_SID, create_pipe_server, current_user_sid, nonce_pipe, pipe_client_exe, pipe_dacl_sddl,
-    pipe_server_sddl, process_creation_time, random_bytes, same_image, spawn_child,
+    pipe_server_sddl, process_creation_time, process_id, random_bytes, same_image, spawn_child,
 };
 
 fn pipe_name(tag: &str) -> String {
@@ -300,4 +300,13 @@ fn spawn_child_refuses_a_relative_or_missing_exe() {
         std::io::ErrorKind::InvalidInput
     );
     assert!(spawn_child(Path::new(r"C:\no\existe\nada.exe"), &args, &[]).is_err());
+}
+
+#[test]
+fn process_id_is_the_one_of_the_handle_and_matches_what_spawn_child_reports() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let args = [OsString::from("--list")];
+    let child = spawn_child(&exe, &args, &[]).expect("spawn_child");
+    assert_eq!(process_id(&child.handle).expect("GetProcessId"), child.pid);
+    assert_eq!(child.wait(Duration::from_secs(60)).expect("termina"), 0);
 }

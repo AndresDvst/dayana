@@ -80,7 +80,7 @@ use super::{
     ClientInfo, Closed, ConnLimit, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable, Transport,
     digest_matches, handle_connection,
 };
-use crate::agent::{SessionId, TurnChannel};
+use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, TurnSlot};
 use crate::policy::approval::{
     ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
@@ -359,6 +359,28 @@ impl Env {
                 why: String::new(),
             });
             let text = describe(&action, &Risk::Confirm(Reason::UnverifiedCommand), "listar")
+                .expect("cabe en la ventana");
+            approvals.request(text, &CancellationToken::new()).await
+        });
+        let mut watch = self.approvals.watch();
+        let view = watch
+            .wait_for(Option::is_some)
+            .await
+            .expect("el emisor sigue vivo")
+            .clone()
+            .expect("hay pendiente");
+        (task, view)
+    }
+
+    /// Como `pend`, pero una aprobación de `sudo`: solo la contesta la ventana de administrador.
+    async fn pend_sudo(&self) -> (JoinHandle<Decision>, ApprovalView) {
+        let approvals = Arc::clone(&self.approvals);
+        let task = tokio::spawn(async move {
+            let action = Action::Command(CommandLine {
+                command: "sudo apt update".into(),
+                why: String::new(),
+            });
+            let text = describe(&action, &Risk::Confirm(Reason::Sudo), "actualizar")
                 .expect("cabe en la ventana");
             approvals.request(text, &CancellationToken::new()).await
         });
@@ -730,6 +752,24 @@ async fn a_wrong_digest_is_refused_logged_without_the_text_and_stays_pending() {
     }
 }
 
+/// RF-05: una aprobación de `sudo` solo la contesta su ventana. Con el digest bueno, la ventana normal
+/// pasa el filtro de la tabla, pero `Approvals::answer` dice que no: el cliente recibe un rechazo.
+#[tokio::test(start_paused = true)]
+async fn an_approve_that_answer_refuses_gets_a_refusal_and_the_approval_stays_pending() {
+    let env = Env::new();
+    let (task, view) = env.pend_sudo().await;
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        peer.send(&approve(5, view.id.get(), digest_of(&view)));
+        assert_refused(&peer.recv().await, 5);
+        env.assert_pending(&task).await;
+        peer.close();
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_id_or_id_zero_is_refused_even_with_the_pending_ones_digest() {
     let env = Env::new();
@@ -870,6 +910,67 @@ async fn send_text_reaches_the_queue_and_the_answer_comes_back_as_a_message() {
                 text: "respuesta".to_owned()
             }
         );
+        peer.close();
+    })
+    .await;
+}
+
+/// Un turno que falla (no por `Cancel`) llega como mensaje de rol `error`, con el texto de `TurnError`
+/// y nada de lo que escribió el cliente.
+#[tokio::test(start_paused = true)]
+async fn a_failed_turn_arrives_as_an_error_message_without_the_clients_text() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            7,
+            CallKind::SendText {
+                text: "TEXTO-SECRETO-DEL-CLIENTE".into(),
+            },
+        ));
+        assert_eq!(peer.recv().await, ok_reply(7));
+        let request = env.queued().expect("la petición está en la cola");
+        assert!(request.reply.send(Err(TurnError::TimedOut)).is_ok());
+        let msg = peer.recv().await;
+        assert_eq!(
+            msg,
+            ServerMsg::Message {
+                role: "error".to_owned(),
+                text: TurnError::TimedOut.to_string()
+            }
+        );
+        let ServerMsg::Message { text, .. } = msg else {
+            panic!("se esperaba un mensaje");
+        };
+        assert!(!text.contains("SECRETO"), "{text}");
+        peer.close();
+    })
+    .await;
+}
+
+/// `Cancelled` lo pidió el usuario: no se le muestra nada.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_sends_nothing() {
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            7,
+            CallKind::SendText {
+                text: "hola".into(),
+            },
+        ));
+        assert_eq!(peer.recv().await, ok_reply(7));
+        let request = env.queued().expect("la petición está en la cola");
+        assert!(request.reply.send(Err(TurnError::Cancelled)).is_ok());
+        // Con el reloj pausado, esto deja correr al servidor: si fuera a mandar algo, ya lo habría hecho.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        peer.send(&call(8, CallKind::Cancel));
+        assert_eq!(peer.recv().await, ok_reply(8), "lo primero es la respuesta");
         peer.close();
     })
     .await;

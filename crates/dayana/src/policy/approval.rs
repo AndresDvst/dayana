@@ -278,8 +278,8 @@ impl Approvals {
 
     /// Una máquina que rechaza toda aprobación al momento y sin publicar nada: lo crítico se deniega
     /// siempre, sin canal para preguntar. El texto que recibe el modelo dice que el usuario la rechazó.
-    // shortcut: en Windows no hay canal de aprobación hasta W-05 (ventana) y W-06b (tubería); quitarlo
-    // cuando llegue, y el texto al modelo deja de mentir sobre quién rechazó.
+    // shortcut: solo el modo `--text` de Windows (sin nadie a quien preguntar); el modo `--pipe` usa
+    // `from_clock`. Quitarlo si `--text` se retira, y mientras, el texto al modelo miente sobre quién rechazó.
     pub fn rejecting() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
