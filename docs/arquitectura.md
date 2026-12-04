@@ -3904,21 +3904,35 @@ Hasta 3 en paralelo. **`security-reviewer` en todas.** MC-02 a MC-04 tocan los m
 
 ```
 Con sudo (te pedirá tu contraseña):
-  sudo apt-get install --no-install-recommends -y <solo los que faltan>
+  sudo /usr/bin/apt-get install --no-install-recommends -y <solo los que faltan>
       Instala los paquetes del sistema. Si falta rustup, apt QUITA rustc y cargo de Debian.
-  sudo install -d -m 755 -o root -g root /opt/dayana
-  sudo install -m 755 -o root -g root -t /opt/dayana <repo>/target/release/dayana <repo>/target/release/dayana-ui <repo>/target/release/dayana-stt
+  sudo /usr/bin/install -d -m 755 -o root -g root /opt/dayana
+  sudo /usr/bin/install -m 755 -o root -g root -t /opt/dayana <repo>/target/release/dayana <repo>/target/release/dayana-ui <repo>/target/release/dayana-stt
       Copia Dayana a una carpeta que solo root puede cambiar (así nadie suplanta su ventana de aprobación).
-  sudo ln -sfn /opt/dayana/dayana /usr/local/bin/dayana
-  sudo ln -sfn /opt/dayana/dayana-ui /usr/local/bin/dayana-ui
+  sudo /usr/bin/ln -sT /opt/dayana/dayana /usr/local/bin/dayana          [solo si no existe]
+  sudo /usr/bin/ln -sT /opt/dayana/dayana-ui /usr/local/bin/dayana-ui    [solo si no existe]
       Para poder escribir «dayana» en la terminal.
-  [solo con Piper en /opt]
-  sudo tar -xzf <tmp>/piper_linux_x86_64.tar.gz -C /opt/dayana --no-same-owner
-  sudo chmod -R go-w /opt/dayana/piper
-      Instala Piper (la voz), ya verificado con su sha256.
+  [solo con Piper en /opt, y si /opt/dayana/piper no está ya al día]
+  sudo /usr/bin/rm -rf -- /opt/dayana/.piper.new /opt/dayana/.piper.tar.gz   [solo si existen, de una ejecución cortada]
+  sudo /usr/bin/install -m 600 -o root -g root <tmp>/piper_linux_x86_64.tar.gz /opt/dayana/.piper.tar.gz
+  sudo /usr/bin/sha256sum /opt/dayana/.piper.tar.gz
+      Copia el tar de Piper a una carpeta de root y vuelve a comprobar su sha256 allí.
+      El script compara la suma (sin eval); si no coincide, borra esa copia y para.
+  sudo /usr/bin/install -d -m 755 -o root -g root /opt/dayana/.piper.new
+  sudo /usr/bin/tar -xzf /opt/dayana/.piper.tar.gz -C /opt/dayana/.piper.new --no-same-owner --no-same-permissions
+  sudo /usr/bin/chmod -R go-w /opt/dayana/.piper.new
+  sudo /usr/bin/rm -rf -- /opt/dayana/piper                              [solo si existe]
+  sudo /usr/bin/mv -T /opt/dayana/.piper.new/piper /opt/dayana/piper
+  sudo /usr/bin/rm -rf -- /opt/dayana/.piper.new /opt/dayana/.piper.tar.gz
+      Instala Piper (la voz).
 ```
 
-`install` borra el destino antes de copiar, así que no da `ETXTBSY` con el demonio en marcha (ver R-98).
+- `install` borra el destino antes de copiar, así que no da `ETXTBSY` con el demonio en marcha (ver R-98).
+- **Revisión de seguridad del plan (#18, 2026-12-04):**
+  - los comandos de root van con ruta absoluta, tal como se muestran;
+  - el tar de Piper se verifica **otra vez sobre la copia de root**, porque la del temporal del usuario podría cambiar entre la comprobación y el `sudo`. Se extrae en `.piper.new` y se mueve al final, sin dejar una extracción a medias;
+  - si `/opt/dayana` ya existe y es un enlace o no es de `root`, el instalador para;
+  - los enlaces de `/usr/local/bin` se crean sin `-f`. Si ya existen y apuntan a `/opt/dayana`, no se tocan; si son otra cosa, el instalador para.
 
 **Alternativas descartadas:**
 - **`~/.local/bin`:** no necesita `sudo`, pero se pierde la identidad de la ventana.
