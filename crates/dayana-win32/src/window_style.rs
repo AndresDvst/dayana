@@ -4,16 +4,24 @@
 
 use std::io;
 use std::num::NonZeroIsize;
+use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SetLastError};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, SystemParametersInfoW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
+
+/// Los estilos de la isla (W-10a, ADR-64): siempre encima, sin foco y fuera de Alt+Tab y de la barra
+/// de tareas.
+const ISLAND_BITS: u32 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
 /// Comprueba que el HWND existe antes de pasárselo a DWM (que con uno inválido solo da un código).
 fn ensure_window(hwnd: NonZeroIsize) -> io::Result<HWND> {
@@ -135,23 +143,81 @@ pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
 /// de tareas (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), y la coloca en la capa de las
 /// ventanas superiores (`HWND_TOPMOST`) sin activarla. Un HWND inválido da `Err`.
 pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
-    // RED: todavía no cambia ningún estilo.
-    ensure_window(hwnd).map(|_| ())
+    let hwnd = ensure_window(hwnd)?;
+    // `GetWindowLongPtrW` puede devolver 0 tanto por un estilo nulo como por un fallo; se limpia el
+    // error antes para distinguirlos (documentación de Microsoft).
+    // SAFETY: `SetLastError` no tiene precondiciones.
+    unsafe { SetLastError(0) };
+    // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` no tiene más precondiciones.
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if current == 0 {
+        // SAFETY: `GetLastError` no tiene precondiciones.
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    let wanted = current | ISLAND_BITS as isize;
+    // SAFETY: `SetLastError` no tiene precondiciones.
+    unsafe { SetLastError(0) };
+    // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` admite el nuevo valor.
+    let previous = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted) };
+    if previous == 0 {
+        // SAFETY: `GetLastError` no tiene precondiciones.
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    set_window_pos(hwnd, HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 }
 
 /// El área de trabajo del monitor principal (la pantalla sin la barra de tareas), en píxeles físicos:
 /// `(left, top, right, bottom)`, como [`window_rect`]. Es de `dayana-win32` y no de `dayana-common`
 /// porque ese crate depende de este.
 pub fn primary_work_area() -> io::Result<(i32, i32, i32, i32)> {
-    // RED: todavía no consulta nada.
-    Ok((0, 0, 0, 0))
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `rect` es un `RECT` válido y exclusivo durante la llamada; `SPI_GETWORKAREA` lo rellena.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((rect.left, rect.top, rect.right, rect.bottom))
 }
 
 /// Mueve la esquina superior izquierda de la ventana a `(x, y)` (pantalla) sin cambiar su tamaño, su
 /// orden ni el foco (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`). Un HWND inválido da `Err`.
 pub fn move_window(hwnd: NonZeroIsize, x: i32, y: i32) -> io::Result<()> {
-    // RED: todavía no mueve nada.
-    ensure_window(hwnd).map(|_| x.wrapping_add(y)).map(|_| ())
+    let hwnd = ensure_window(hwnd)?;
+    set_window_pos(
+        hwnd,
+        ptr::null_mut(),
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        x,
+        y,
+    )
+}
+
+/// `SetWindowPos` con los parámetros de la isla, sin cambiar tamaño ni orden salvo lo que pidan los
+/// `flags`. La usan [`apply_island_styles`] y [`move_window`].
+fn set_window_pos(
+    hwnd: HWND,
+    insert_after: HWND,
+    flags: SET_WINDOW_POS_FLAGS,
+    x: i32,
+    y: i32,
+) -> io::Result<()> {
+    // SAFETY: `hwnd` ya está validado; los punteros `HWND` son de inserción y `flags` acotan qué cambia.
+    let ok = unsafe { SetWindowPos(hwnd, insert_after, x, y, 0, 0, flags) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -203,11 +269,8 @@ mod tests {
 
     use std::ptr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, SW_HIDE, SW_SHOWNOACTIVATE,
-        ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WS_POPUP,
     };
-
-    const ISLAND_BITS: u32 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
     /// Una ventana `STATIC` invisible de 200×40 en (10, 20); se destruye al soltarla.
     struct TestWindow(NonZeroIsize);
