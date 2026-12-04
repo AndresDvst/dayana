@@ -292,8 +292,7 @@ fn alerts_view_matches_the_island_cases() {
 // ---------- saneado ----------
 
 /// Cada punto de código de `unsafe_char_cases.tsv`: `strip_unsafe` deja lo seguro (y `\n`, `\t`) tal cual,
-/// cambia por un espacio lo inseguro que es espacio en blanco y quita el resto.
-/// OJO: la isla (`clean` en model.js) pasa TODO lo inseguro a espacio; Rust quita lo que no es espacio.
+/// cambia por un espacio lo que la tabla marca `space` y quita lo que marca `drop` (la isla hace lo mismo).
 #[test]
 fn strip_unsafe_matches_the_island_unsafe_chars() {
     let cp = |t: &str| u32::from_str_radix(t.trim_start_matches("U+"), 16).expect("U+XXXX");
@@ -308,12 +307,19 @@ fn strip_unsafe_matches_the_island_unsafe_chars() {
         for ch in (a..=b).filter_map(char::from_u32) {
             visited += 1;
             let text = format!("a{ch}b");
-            let expected = if c[1] == "safe" || matches!(ch, '\n' | '\t') {
-                text.clone()
-            } else if ch.is_whitespace() {
-                "a b".to_owned()
-            } else {
-                "ab".to_owned()
+            // La clase se valida antes de la excepción de \n y \t: una errata no puede pasar por ahí.
+            let class = c[1].as_str();
+            assert!(
+                matches!(class, "safe" | "space" | "drop"),
+                "clase desconocida «{class}» en la fila {}",
+                c[0]
+            );
+            let expected = match class {
+                "safe" => text.clone(),
+                // Rust los conserva a propósito: la isla, de una sola línea, los pasa a espacio.
+                _ if matches!(ch, '\n' | '\t') => text.clone(),
+                "space" => "a b".to_owned(),
+                _ => "ab".to_owned(),
             };
             assert_eq!(
                 strip_unsafe(&text),
