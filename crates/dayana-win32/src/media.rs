@@ -2,23 +2,14 @@
 //! Ninguna prueba manda órdenes reales.
 
 use std::io;
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
 };
-use windows::core::RuntimeType;
-use windows_future::{AsyncStatus, IAsyncOperation};
 
-use crate::audio::{ComGuard, com_err};
-
-/// Plazo de cada operación asíncrona de WinRT. `IAsyncOperation::get()` espera sin límite, y una app de
-/// música que se porte mal dejaría colgado al demonio; pasado el plazo se cancela y se devuelve `TimedOut`.
-const ASYNC_TIMEOUT: Duration = Duration::from_secs(2);
-/// Cada cuánto se mira el estado de la operación mientras se espera.
-const POLL_EVERY: Duration = Duration::from_millis(10);
+use crate::com::{ASYNC_TIMEOUT, ComGuard, com_err, wait};
 
 /// Estado de reproducción propio, para no exponer tipos de `windows`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +42,7 @@ pub enum MediaOrder {
 
 /// Traduce `GlobalSystemMediaTransportControlsSessionPlaybackStatus`: Closed 0, Opened 1, Changing 2,
 /// Stopped 3, Playing 4, Paused 5. Cualquier otro valor es `Other`.
-pub fn media_status_from(smtc: i32) -> MediaStatus {
+pub(crate) fn media_status_from(smtc: i32) -> MediaStatus {
     match smtc {
         4 => MediaStatus::Playing,
         5 => MediaStatus::Paused,
@@ -60,40 +51,19 @@ pub fn media_status_from(smtc: i32) -> MediaStatus {
     }
 }
 
-/// Espera el resultado de `op` hasta `ASYNC_TIMEOUT`. Si se pasa, cancela y da `TimedOut`.
-fn wait<T: RuntimeType>(api: &str, op: &IAsyncOperation<T>) -> io::Result<T> {
-    let deadline = Instant::now() + ASYNC_TIMEOUT;
-    loop {
-        let status = op.Status().map_err(|e| com_err(api, e))?;
-        // Completada, con error o cancelada: `GetResults` da el valor o el error que corresponda.
-        if status != AsyncStatus::Started {
-            return op.GetResults().map_err(|e| com_err(api, e));
-        }
-        if Instant::now() >= deadline {
-            // El plazo ya venció: si `Cancel` falla, el error útil sigue siendo `TimedOut`.
-            op.Cancel().ok();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{api}: sin respuesta en {} s", ASYNC_TIMEOUT.as_secs()),
-            ));
-        }
-        sleep(POLL_EVERY);
-    }
-}
-
-fn manager() -> io::Result<Manager> {
+fn manager(deadline: Instant) -> io::Result<Manager> {
     let op = Manager::RequestAsync().map_err(|e| com_err("SMTC RequestAsync", e))?;
-    wait("SMTC RequestAsync", &op)
+    wait("SMTC RequestAsync", &op, deadline)
 }
 
-fn describe(session: &Session) -> io::Result<MediaSession> {
+fn describe(session: &Session, deadline: Instant) -> io::Result<MediaSession> {
     let app_id = session
         .SourceAppUserModelId()
         .map_err(|e| com_err("SourceAppUserModelId", e))?;
     let props = session
         .TryGetMediaPropertiesAsync()
         .map_err(|e| com_err("TryGetMediaPropertiesAsync", e))?;
-    let props = wait("TryGetMediaPropertiesAsync", &props)?;
+    let props = wait("TryGetMediaPropertiesAsync", &props, deadline)?;
     let status = session
         .GetPlaybackInfo()
         .and_then(|info| info.PlaybackStatus())
@@ -109,17 +79,33 @@ fn describe(session: &Session) -> io::Result<MediaSession> {
     })
 }
 
-/// Sesiones de música abiertas. Sin SMTC (Wine) es un `Err` limpio.
+/// Sesiones de música abiertas. Sin SMTC (Wine) es un `Err` limpio. Una sesión rota se salta; si fallan
+/// todas, se devuelve el último error y no una lista vacía engañosa. El plazo (2 s) es de toda la llamada.
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn media_sessions() -> io::Result<Vec<MediaSession>> {
+    let deadline = Instant::now() + ASYNC_TIMEOUT;
     let _com = ComGuard::init()?;
-    let sessions = manager()?
+    let sessions = manager(deadline)?
         .GetSessions()
         .map_err(|e| com_err("GetSessions", e))?;
-    sessions.into_iter().map(|s| describe(&s)).collect()
+    let mut found = Vec::new();
+    let mut last_err = None;
+    for session in sessions {
+        match describe(&session, deadline) {
+            Ok(described) => found.push(described),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    match last_err {
+        Some(err) if found.is_empty() => Err(err),
+        _ => Ok(found),
+    }
 }
 
-/// Manda `order` a la sesión de `app_id`. `Ok(false)` si esa sesión ya no existe; `app_id` vacío o con
-/// NUL es `InvalidInput`.
+/// Manda `order` a la sesión de `app_id`. `Ok(true)` si la app aceptó la orden y `Ok(false)` si la rechazó.
+/// Sin sesión con ese `app_id` es `NotFound`; `app_id` vacío o con NUL, `InvalidInput`. Una sesión rota se
+/// salta; si no se encuentra la buscada y alguna falló al leerse, manda ese error (podía ser ella). El plazo
+/// (2 s) es de toda la llamada. Bloqueante: llamar desde `spawn_blocking`.
 pub fn media_send(app_id: &str, order: MediaOrder) -> io::Result<bool> {
     if app_id.is_empty() || app_id.contains('\0') {
         return Err(io::Error::new(
@@ -127,14 +113,20 @@ pub fn media_send(app_id: &str, order: MediaOrder) -> io::Result<bool> {
             "el app_id de la sesión de música está vacío o tiene un NUL",
         ));
     }
+    let deadline = Instant::now() + ASYNC_TIMEOUT;
     let _com = ComGuard::init()?;
-    let sessions = manager()?
+    let sessions = manager(deadline)?
         .GetSessions()
         .map_err(|e| com_err("GetSessions", e))?;
+    let mut last_err = None;
     for session in sessions {
-        let id = session
-            .SourceAppUserModelId()
-            .map_err(|e| com_err("SourceAppUserModelId", e))?;
+        let id = match session.SourceAppUserModelId() {
+            Ok(id) => id,
+            Err(err) => {
+                last_err = Some(com_err("SourceAppUserModelId", err));
+                continue;
+            }
+        };
         if id != app_id {
             continue;
         }
@@ -145,9 +137,14 @@ pub fn media_send(app_id: &str, order: MediaOrder) -> io::Result<bool> {
             MediaOrder::Prev => ("TrySkipPreviousAsync", session.TrySkipPreviousAsync()),
         };
         let op = op.map_err(|e| com_err(api, e))?;
-        return wait(api, &op);
+        return wait(api, &op, deadline);
     }
-    Ok(false)
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no hay una sesión de música abierta para {app_id}"),
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -179,11 +176,22 @@ mod tests {
         let _: fn(&str, MediaOrder) -> io::Result<bool> = media_send;
     }
 
-    /// En Wine no hay SMTC: `Err` con mensaje, nunca `panic!`.
+    /// En Wine no hay SMTC: `Err` que nombra la API que falló, nunca `panic!`.
     #[test]
-    fn media_sessions_does_not_panic() {
+    fn media_sessions_does_not_panic_and_names_the_failing_api() {
+        const APIS: [&str; 8] = [
+            "CoInitializeEx",
+            "SMTC RequestAsync",
+            "GetSessions",
+            "SourceAppUserModelId",
+            "TryGetMediaPropertiesAsync",
+            "GetPlaybackInfo",
+            "Title",
+            "Artist",
+        ];
         if let Err(err) = media_sessions() {
-            assert!(!err.to_string().is_empty());
+            let msg = err.to_string();
+            assert!(APIS.iter().any(|api| msg.contains(api)), "{msg}");
         }
     }
 

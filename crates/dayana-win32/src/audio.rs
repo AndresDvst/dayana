@@ -2,25 +2,18 @@
 //! volumen ni el silencio reales.
 
 use std::io;
-use std::marker::PhantomData;
 use std::ptr;
 
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
-/// Error de COM o WinRT como `io::Error`, con el nombre de la API por delante.
-pub(crate) fn com_err(api: &str, err: windows::core::Error) -> io::Error {
-    io::Error::other(format!("{api}: {err}"))
-}
+use crate::com::{ComGuard, com_err};
 
 /// Lo que suben o bajan «subir» y «bajar» el volumen, como `wpctl set-volume 5%+` en Linux.
-pub const VOLUME_STEP: u8 = 5;
+pub(crate) const VOLUME_STEP: u8 = 5;
 
 /// Sentido del cambio relativo de volumen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,43 +22,8 @@ pub enum VolumeStep {
     Down,
 }
 
-/// COM iniciado en el hilo que llama. `CoUninitialize` se llama en el mismo hilo, por eso no es `Send`.
-/// Los objetos COM que se creen con él tienen que soltarse antes: se declaran después del guardián.
-pub(crate) struct ComGuard {
-    /// Falso si el hilo ya estaba en otro modo (`RPC_E_CHANGED_MODE`): no hay nada que deshacer.
-    owned: bool,
-    _not_send: PhantomData<*const ()>,
-}
-
-impl ComGuard {
-    pub(crate) fn init() -> io::Result<Self> {
-        // SAFETY: no hay puntero reservado (`None`) y `COINIT_MULTITHREADED` es un modo válido.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        // `S_OK` y `S_FALSE` (ya iniciado con el mismo modo) suman una cuenta que hay que deshacer.
-        let owned = if hr == RPC_E_CHANGED_MODE {
-            false
-        } else {
-            hr.ok().map_err(|e| com_err("CoInitializeEx", e))?;
-            true
-        };
-        Ok(Self {
-            owned,
-            _not_send: PhantomData,
-        })
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.owned {
-            // SAFETY: empareja el `CoInitializeEx` de `init`, en el mismo hilo (el guardián no es `Send`).
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 /// Porcentaje (0 a 100) → escalar de `IAudioEndpointVolume` (0.0 a 1.0). Más de 100 es `InvalidInput`.
-pub fn percent_to_scalar(percent: u8) -> io::Result<f32> {
+pub(crate) fn percent_to_scalar(percent: u8) -> io::Result<f32> {
     if percent > 100 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -77,7 +35,7 @@ pub fn percent_to_scalar(percent: u8) -> io::Result<f32> {
 
 /// Escalar (0.0 a 1.0) → porcentaje, redondeado al más cercano. NaN o fuera de rango es `InvalidData`:
 /// el dispositivo no debería darlo, y recortarlo ocultaría un fallo.
-pub fn scalar_to_percent(scalar: f32) -> io::Result<u8> {
+pub(crate) fn scalar_to_percent(scalar: f32) -> io::Result<u8> {
     if !(0.0..=1.0).contains(&scalar) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -90,7 +48,7 @@ pub fn scalar_to_percent(scalar: f32) -> io::Result<u8> {
 }
 
 /// Porcentaje tras un paso de `VOLUME_STEP`, sin salirse de 0 a 100.
-pub fn step_percent(current: u8, step: VolumeStep) -> u8 {
+pub(crate) fn step_percent(current: u8, step: VolumeStep) -> u8 {
     match step {
         VolumeStep::Up => current.saturating_add(VOLUME_STEP).min(100),
         VolumeStep::Down => current.saturating_sub(VOLUME_STEP),
@@ -142,23 +100,25 @@ fn set_mute(volume: &IAudioEndpointVolume, muted: bool) -> io::Result<()> {
     unsafe { volume.SetMute(muted, ptr::null()) }.map_err(|e| com_err("SetMute", e))
 }
 
-/// Volumen del altavoz por defecto, de 0 a 100.
+/// Volumen del altavoz por defecto, de 0 a 100. Bloqueante: llamar desde `spawn_blocking`.
 pub fn speaker_volume() -> io::Result<u8> {
     with_endpoint(eRender, get_percent)
 }
 
-/// Si el altavoz por defecto está silenciado.
+/// Si el altavoz por defecto está silenciado. Bloqueante: llamar desde `spawn_blocking`.
 pub fn speaker_muted() -> io::Result<bool> {
     with_endpoint(eRender, get_mute)
 }
 
 /// Fija el volumen del altavoz. Más de 100 es `InvalidInput` y no toca el dispositivo.
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn set_speaker_volume(percent: u8) -> io::Result<()> {
     percent_to_scalar(percent)?;
     with_endpoint(eRender, |volume| set_percent(volume, percent))
 }
 
 /// Sube o baja el volumen un paso y devuelve el porcentaje resultante.
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn step_speaker_volume(step: VolumeStep) -> io::Result<u8> {
     with_endpoint(eRender, |volume| {
         let next = step_percent(get_percent(volume)?, step);
@@ -168,6 +128,7 @@ pub fn step_speaker_volume(step: VolumeStep) -> io::Result<u8> {
 }
 
 /// Alterna el silencio del altavoz y devuelve el estado nuevo (`true` = silenciado).
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn toggle_speaker_mute() -> io::Result<bool> {
     with_endpoint(eRender, |volume| {
         let next = !get_mute(volume)?;
@@ -177,6 +138,7 @@ pub fn toggle_speaker_mute() -> io::Result<bool> {
 }
 
 /// Silencia o activa el micrófono por defecto (el *endpoint* de captura).
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn set_microphone_mute(muted: bool) -> io::Result<()> {
     with_endpoint(eCapture, |volume| set_mute(volume, muted))
 }
@@ -240,6 +202,8 @@ mod tests {
         assert_eq!(step_percent(0, VolumeStep::Down), 0);
         // Un valor ya fuera de rango no se propaga: sube o baja y queda en 100 como mucho.
         assert_eq!(step_percent(255, VolumeStep::Up), 100);
+        // Bajar no recorta a 100: desde 255 resta un paso (250). Es un valor que el dispositivo no da.
+        assert_eq!(step_percent(255, VolumeStep::Down), 250);
     }
 
     /// Frontera de confianza: se rechaza antes de abrir COM, así que no toca el dispositivo.
@@ -260,6 +224,25 @@ mod tests {
         let _: fn(VolumeStep) -> io::Result<u8> = step_speaker_volume;
         let _: fn() -> io::Result<bool> = toggle_speaker_mute;
         let _: fn(bool) -> io::Result<()> = set_microphone_mute;
+    }
+
+    /// Un fallo de la lectura (sin dispositivo de audio, en Wine) debe nombrar la API que falló.
+    #[test]
+    fn speaker_reads_do_not_panic_and_name_the_failing_api() {
+        const APIS: [&str; 6] = [
+            "CoInitializeEx",
+            "CoCreateInstance",
+            "GetDefaultAudioEndpoint",
+            "IMMDevice::Activate",
+            "GetMasterVolumeLevelScalar",
+            "GetMute",
+        ];
+        for result in [speaker_volume().map(|_| ()), speaker_muted().map(|_| ())] {
+            if let Err(err) = result {
+                let msg = err.to_string();
+                assert!(APIS.iter().any(|api| msg.contains(api)), "{msg}");
+            }
+        }
     }
 
     #[test]

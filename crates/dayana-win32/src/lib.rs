@@ -9,6 +9,7 @@
 )]
 
 pub mod audio;
+mod com;
 pub mod media;
 pub mod power;
 

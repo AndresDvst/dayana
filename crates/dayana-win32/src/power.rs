@@ -48,7 +48,7 @@ const FLAG_NO_BATTERY: u8 = 128;
 const FLAG_CHARGING: u8 = 8;
 
 /// Traduce los tres campos crudos de `SYSTEM_POWER_STATUS`. Pura, para probarla sin Windows.
-pub fn power_status_from(ac_line: u8, battery_flag: u8, percent: u8) -> PowerStatus {
+pub(crate) fn power_status_from(ac_line: u8, battery_flag: u8, percent: u8) -> PowerStatus {
     let ac = match ac_line {
         0 => Some(false),
         1 => Some(true),
@@ -64,7 +64,7 @@ pub fn power_status_from(ac_line: u8, battery_flag: u8, percent: u8) -> PowerSta
     }
 }
 
-/// Lee `GetSystemPowerStatus`.
+/// Lee `GetSystemPowerStatus`. Bloqueante: llamar desde `spawn_blocking`.
 pub fn power_status() -> io::Result<PowerStatus> {
     let mut raw = SYSTEM_POWER_STATUS {
         ACLineStatus: 0,
@@ -86,7 +86,7 @@ pub fn power_status() -> io::Result<PowerStatus> {
     ))
 }
 
-/// `LockWorkStation`.
+/// `LockWorkStation`. Bloqueante: llamar desde `spawn_blocking`.
 pub fn lock_workstation() -> io::Result<()> {
     // SAFETY: `LockWorkStation` no tiene precondiciones ni parámetros.
     let ok = unsafe { LockWorkStation() };
@@ -97,26 +97,30 @@ pub fn lock_workstation() -> io::Result<()> {
 }
 
 /// Parámetros de `SetSuspendState`: `(hibernar, forzar, sin_eventos_de_despertar)`.
-pub fn suspend_args() -> (bool, bool, bool) {
+pub(crate) fn suspend_args() -> (bool, bool, bool) {
     (false, false, false)
 }
 
-/// Suspende el equipo (`SetSuspendState` sin hibernar ni forzar).
+/// Suspende el equipo (`SetSuspendState` sin hibernar ni forzar). Necesita `SeShutdownPrivilege`. Bloqueante:
+/// llamar desde `spawn_blocking`; bloquea hasta que el equipo se despierta.
 // shortcut: con la hibernación activada Windows puede hibernar en vez de suspender (limitación conocida de
 // la API); si molesta en el PC, pasar a `SetThreadExecutionState` o a la API de energía de WinRT.
 pub fn suspend() -> io::Result<()> {
-    let (hibernate, force, no_wake_events) = suspend_args();
-    // SAFETY: `SetSuspendState` solo recibe tres indicadores; no hay punteros.
-    let ok = unsafe { SetSuspendState(hibernate, force, no_wake_events) };
-    if !ok {
-        return Err(last_error("SetSuspendState"));
-    }
-    Ok(())
+    with_shutdown_privilege(|| {
+        let (hibernate, force, no_wake_events) = suspend_args();
+        // SAFETY: `SetSuspendState` solo recibe tres indicadores; no hay punteros.
+        let ok = unsafe { SetSuspendState(hibernate, force, no_wake_events) };
+        if ok {
+            Ok(())
+        } else {
+            Err(last_error("SetSuspendState"))
+        }
+    })
 }
 
 /// Indicadores `EWX_*` de `ExitWindowsEx` para cada caso. Ninguno lleva `EWX_FORCE`: cerrar a la fuerza
 /// pierde los datos sin guardar.
-pub fn exit_flags(end: SessionEnd) -> u32 {
+pub(crate) fn exit_flags(end: SessionEnd) -> u32 {
     match end {
         SessionEnd::Poweroff => EWX_POWEROFF,
         SessionEnd::Reboot => EWX_REBOOT,
@@ -125,10 +129,10 @@ pub fn exit_flags(end: SessionEnd) -> u32 {
 }
 
 /// Motivo de `ExitWindowsEx`: apagado planificado (`SHTDN_REASON_FLAG_PLANNED`), sin otra causa.
-pub const EXIT_REASON: u32 = SHTDN_REASON_FLAG_PLANNED;
+pub(crate) const EXIT_REASON: u32 = SHTDN_REASON_FLAG_PLANNED;
 
 /// Si hace falta habilitar `SE_SHUTDOWN_NAME` en el token propio antes de llamar.
-pub fn needs_shutdown_privilege(end: SessionEnd) -> bool {
+pub(crate) fn needs_shutdown_privilege(end: SessionEnd) -> bool {
     matches!(end, SessionEnd::Poweroff | SessionEnd::Reboot)
 }
 
@@ -177,25 +181,46 @@ fn set_shutdown_privilege(token: &OwnedHandle, enable: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Apaga, reinicia o cierra la sesión. Nunca fuerza el cierre de las apps (no se pierden datos).
-pub fn end_session(end: SessionEnd) -> io::Result<()> {
-    let token = if needs_shutdown_privilege(end) {
-        let token = open_own_token(TOKEN_ADJUST_PRIVILEGES)?;
-        set_shutdown_privilege(&token, true)?;
-        Some(token)
-    } else {
-        None
-    };
+/// Une el resultado de la llamada con el de restaurar el privilegio. Si la llamada fue bien, el resultado es
+/// `Ok` aunque falle la restauración (el apagado o la suspensión ya empezó). Si fallan las dos, un solo error
+/// del tipo del primero con los dos mensajes.
+fn merge_results(call: io::Result<()>, restore: io::Result<()>) -> io::Result<()> {
+    match (call, restore) {
+        (Ok(()), _) => Ok(()),
+        (Err(call), Ok(())) => Err(call),
+        (Err(call), Err(restore)) => Err(io::Error::new(
+            call.kind(),
+            format!("{call}; además, al restaurar el privilegio: {restore}"),
+        )),
+    }
+}
+
+/// Habilita `SeShutdownPrivilege` mientras dura `call` y lo deja como estaba, para no dejarlo habilitado en
+/// el token del demonio.
+fn with_shutdown_privilege(call: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let token = open_own_token(TOKEN_ADJUST_PRIVILEGES)?;
+    set_shutdown_privilege(&token, true)?;
+    let result = call();
+    merge_results(result, set_shutdown_privilege(&token, false))
+}
+
+fn exit_windows(end: SessionEnd) -> io::Result<()> {
     // SAFETY: `ExitWindowsEx` solo recibe indicadores; no hay punteros.
     let ok = unsafe { ExitWindowsEx(exit_flags(end), EXIT_REASON) };
-    let exit = if ok == 0 {
-        Err(last_error("ExitWindowsEx"))
+    if ok == 0 {
+        return Err(last_error("ExitWindowsEx"));
+    }
+    Ok(())
+}
+
+/// Apaga, reinicia o cierra la sesión. Nunca fuerza el cierre de las apps (no se pierden datos).
+/// Bloqueante: llamar desde `spawn_blocking`.
+pub fn end_session(end: SessionEnd) -> io::Result<()> {
+    if needs_shutdown_privilege(end) {
+        with_shutdown_privilege(|| exit_windows(end))
     } else {
-        Ok(())
-    };
-    // El privilegio no se deja habilitado en el token del demonio. Si falla la llamada, manda su error.
-    let restore = token.map_or(Ok(()), |t| set_shutdown_privilege(&t, false));
-    exit.and(restore)
+        exit_windows(end)
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +305,35 @@ mod tests {
                     percent: None,
                 },
             ),
+            // Sin batería (128) y cargando (8) a la vez: no hay batería, así que no se carga.
+            (
+                (1, NO_BATTERY | CHARGING, 50),
+                PowerStatus {
+                    ac: Some(true),
+                    has_battery: Some(false),
+                    charging: Some(false),
+                    percent: None,
+                },
+            ),
+            // `ACLineStatus` fuera de 0, 1 y 255 (2 y 254) es desconocido, no «enchufado».
+            (
+                (2, 1, 50),
+                PowerStatus {
+                    ac: None,
+                    has_battery: Some(true),
+                    charging: Some(false),
+                    percent: Some(50),
+                },
+            ),
+            (
+                (254, 1, 50),
+                PowerStatus {
+                    ac: None,
+                    has_battery: Some(true),
+                    charging: Some(false),
+                    percent: Some(50),
+                },
+            ),
             // Frontera: 101 no es un porcentaje válido.
             (
                 (0, 1, 101),
@@ -330,6 +384,45 @@ mod tests {
         assert_eq!(suspend_args(), (false, false, false));
     }
 
+    #[test]
+    fn merge_results_keeps_a_successful_call_ok() {
+        assert!(merge_results(Ok(()), Ok(())).is_ok());
+        // La llamada ya empezó el apagado: que falle la restauración no lo convierte en error.
+        assert!(merge_results(Ok(()), Err(io::Error::other("restaurar"))).is_ok());
+    }
+
+    #[test]
+    fn merge_results_reports_the_call_error_when_only_it_fails() {
+        let err = merge_results(
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ExitWindowsEx",
+            )),
+            Ok(()),
+        )
+        .expect_err("falla la llamada");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "ExitWindowsEx");
+    }
+
+    #[test]
+    fn merge_results_joins_both_errors_with_the_kind_of_the_call() {
+        let err = merge_results(
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ExitWindowsEx",
+            )),
+            Err(io::Error::other("AdjustTokenPrivileges")),
+        )
+        .expect_err("fallan las dos");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ExitWindowsEx") && msg.contains("AdjustTokenPrivileges"),
+            "{msg}"
+        );
+    }
+
     /// Fija las firmas públicas sin ejecutar nada: ninguna prueba bloquea, suspende ni apaga de verdad.
     #[test]
     fn public_signatures_are_fixed() {
@@ -339,11 +432,16 @@ mod tests {
         let _: fn(SessionEnd) -> io::Result<()> = end_session;
     }
 
-    /// En Wine puede dar `Ok` o `Err`, pero nunca `panic!`; si da `Ok`, el porcentaje es válido.
+    /// En Wine puede dar `Ok` o `Err`, pero nunca `panic!`; si da `Ok`, el porcentaje es válido, y si da
+    /// `Err`, nombra la API que falló.
     #[test]
     fn power_status_does_not_panic() {
-        if let Ok(status) = power_status() {
-            assert!(status.percent.is_none_or(|p| p <= 100));
+        match power_status() {
+            Ok(status) => assert!(status.percent.is_none_or(|p| p <= 100)),
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(msg.contains("GetSystemPowerStatus"), "{msg}");
+            }
         }
     }
 
