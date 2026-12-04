@@ -254,6 +254,13 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - `write_atomic`: si falla el `MoveFileExW`, el archivo anterior queda intacto;
   - las pruebas de `dayana-common` pasan en Wine.
 - **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common`). **G2:** RR, SFH, PTA, **SEC**. **Depende de:** W-02a y W-03. **G3:** DPAPI en el PC (G3-E1).
+- **Ajuste (E1, aceptado por la orquestadora, 2026-12-04):** en W-04a entra solo lo de `dayana-win32` que usa `dayana-common`:
+  - `create_private_file_named(dir, name)` pasa a `pub` (el archivo de nombre fijo con DACL, para `dayana.db`);
+  - `replace_file` con `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`;
+  - `FlushFileBuffers` es `File::sync_all`, sin `unsafe`.
+
+  `SHGetKnownFolderPath`, `SetDefaultDllDirectories`/`SetDllDirectoryW` y la lectura de la ACL (D-95) pasan a **W-04c**. La carpeta de binarios sale de `std::env::current_exe()`, que por dentro usa `GetModuleFileNameW`.
+- **`Secrets`:** la costura es un códec `protect`/`unprotect` en todas las plataformas: identidad en Linux (`secrets.toml` no cambia) y DPAPI en Windows. Así las pruebas del doble («un DPAPI que falla da `Err`» y «los bytes no salen en claro») corren también en la G1 de Linux.
 
 ### W-04b · `dayana` compila en Windows
 - **Requisitos:** ADR-62 y ADR-71. **Riesgo:** medio.
@@ -291,6 +298,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Depende de:** W-04b. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
 - **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
 - **De W-03 (SEC, 2026-12-04):** la DACL de proceso `(D;;GA;;;<marcador>)` se lee de vuelta (`GetSecurityInfo`) en una prueba de Wine. Si la máscara no queda traducida a derechos de proceso, se pone explícita (`0x001FFFFF`).
+- **De W-04a (2026-12-04):** W-04c añade a `dayana-win32` `SHGetKnownFolderPath`, `SetDefaultDllDirectories`/`SetDllDirectoryW` y la lectura de la ACL de la carpeta de binarios (D-95), con sus pruebas. La carpeta sale de `std::env::current_exe()`.
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
