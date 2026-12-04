@@ -281,6 +281,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Entra:**
   - `platform/windows` en `dayana`;
   - **al principio de cada `main`:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)` y `SetDllDirectoryW("")` (M3);
+  - **justo después, sin token elevado** (orquestadora, 2026-12-04; paridad con `refuse_root`): si `GetTokenInformation(TokenElevation)` dice que el proceso está elevado, o no se puede leer, el demonio no arranca. Sale con 2 y el mensaje «Dayana no se ejecuta como administrador.». Se prueba con un doble del token;
   - las carpetas conocidas **solo con `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), sin variables de entorno (A8);
   - **la carpeta de binarios** sale de `GetModuleFileNameW`. Al arrancar se comprueba que su ACL no da escritura a quien no sea administrador; **si la da, fallo cerrado**: el demonio no arranca, lo registra y la bandeja avisa (D-95);
   - `Secrets::load` con el DPAPI real sobre `LocalAppData\Dayana\secrets.bin` (B1), usando la costura de W-04a;
@@ -341,6 +342,11 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Depende de:** W-04. **G3:** la seguridad de la tubería en G3-E1 (puntos S1 a S4).
 - **De W-03 (SEC, 2026-12-04):** la `D;;GA` del marcador en la DACL de la tubería se lee de vuelta en una prueba de Wine. Si no queda traducida, pasa a `FA`.
 - **De W-03 (E2, 2026-12-04):** `dayana_win32::final_path` devuelve una ruta, pero ADR-68 (M2) pide leer y escribir con el **mismo *handle*** de la normalización. Quien la use tiene que conservar ese *handle* y no volver a abrir por la ruta. Además, **las UNC se clasifican y se confirman ANTES de llamar a `final_path`**, porque abrir la ruta conecta por SMB y filtra NTLM.
+- **Ajustes (E1, aceptados por la orquestadora, 2026-12-04; ADR-65 corregido):**
+  - el *digest* es `shown_digest(approval_card(…))` = SHA-256(título ‖ 0x00 ‖ detalle), con el `sha256` de `dayana-common` (no BCrypt; no «comando ‖ explicación»);
+  - el *nonce* va **una vez** en `Hello{nonce}`, atado a la conexión (el PID del cliente es el PID lanzado con ese *nonce*); después, `Approve(id, digest)`. Hay una prueba de que un `Approve` sin `Hello` válido se rechaza;
+  - **el reparto:** el demonio (lanzar `--window` al recibir `OpenWindow`, `HANDLE_LIST`, la tabla de *nonce*s de un solo uso y el servidor) va en W-05; el cliente (leer el *nonce* heredado y `Hello`) va en la tanda C de W-06b (E4);
+  - la tabla de permisos (`Method`, `CallerClass`, `allowed`, `approver`) y `ApprovalId` pasan a `dayana-common`, con reexport; `PipeMsg` va con `serde_json`, que lo ve SEC; y hay un modo `--pipe`.
 
 ### W-06a · Textos y tablas de la interfaz en `dayana-common::ui_text`
 - **Requisitos:** RF-06 · ADR-63 (lección de AR-21). **Riesgo:** bajo.
@@ -597,6 +603,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Aceptación:** banco en verde; G1-W en verde; `grep -rn ORT_DYLIB_PATH crates` solo aparece en código de Linux o en esa prueba.
 - **G1:** G1-L + banco + G1-W + G1-Wine (`-p dayana-voice`). **G2:** RR, SFH, PTA, **SEC** (dependencia nueva y DLL).
 - **Depende de:** G3-E1. **G3:** la activación con la voz real y la RAM en reposo con el micrófono abierto.
+- **Desvío aceptado (E3, 2026-12-04):** el trait `Source` vive en `dayana::voice`, que solo compila en Linux, y `dayana-voice` no puede implementarlo. `WasapiSource` da `Read` y `wait_readable` con la misma firma, y el `impl Source` de tres líneas entra en **W-09b**, cuando `voice` compile en Windows. La parte 2 va en dos tandas: 2a (`check_library` con el SID dueño, ACL de la DLL y de su carpeta, y versión por recurso) y 2b (`wasapi` 0.26, el reproductor y `ScreenSaver` con WTS).
 
 ### W-09b · `dayana-stt.exe`, `whisper-cli.exe` y `piper.exe` con barrera
 - **Requisitos:** RF-02.1 (remoto con respaldo en el local), CC-01.3 y CC-01.4 · ADR-69 y ADR-67 · R-136 y R-146. **Riesgo:** RF-05 (barrera).

@@ -15,6 +15,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -35,22 +36,29 @@ use windows_sys::Win32::Security::Cryptography::{
     CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    TOKEN_USER, TokenLogonSid, TokenUser,
+    ACE_HEADER, ACL, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    GetAce, GetLengthSid, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenLogonSid, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN, GetFileType, GetFinalPathNameByHandleW,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    FILE_TYPE_UNKNOWN, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
     VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -59,6 +67,10 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
     ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
@@ -259,14 +271,21 @@ pub fn dpapi_unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
 /// Al abrir por nombre queda además un TOCTOU menor entre la comprobación y el uso, que el llamante
 /// asume.
 pub fn final_path(path: &Path) -> io::Result<PathBuf> {
+    let file = open_disk(path, FILE_READ_ATTRIBUTES)?;
+    final_of(&file)
+}
+
+/// Valida la entrada y abre `path` una vez, con `access`, compartiéndolo todo. Exige que sea un archivo
+/// o una carpeta de disco.
+fn open_disk(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     check_input_path(path)?;
     let wide = to_wide(path.as_os_str())?;
     // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni plantilla.
-    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas; el acceso es solo de atributos.
+    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -290,6 +309,11 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
             "la ruta no es un archivo ni una carpeta de disco",
         ));
     }
+    Ok(file)
+}
+
+/// La ruta final de un *handle* ya abierto, sin el prefijo `\\?\` cuando es seguro quitarlo.
+fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
 
     // Primera pasada: búfer nulo de tamaño 0, devuelve el tamaño necesario con el NUL.
@@ -315,6 +339,36 @@ pub fn final_path(path: &Path) -> io::Result<PathBuf> {
     }
     buf.truncate(len as usize);
     Ok(stable_form(&buf))
+}
+
+/// Abre `path` UNA vez y devuelve el *handle* abierto para leer, la ruta final y el número de enlaces
+/// (ADR-68 M2, W-07a): `check_input_path`, `CreateFileW` con `GENERIC_READ`, `FILE_FLAG_BACKUP_SEMANTICS` y
+/// todo compartido, `GetFinalPathNameByHandleW` SOBRE ESE *handle* (con `stable_form`) y
+/// `nNumberOfLinks` de `GetFileInformationByHandle`. Quien llama lee con el `File` devuelto y no vuelve a
+/// abrir por la ruta (TOCTOU). Un archivo normal da 1; una carpeta, 1. Falla cerrado: `InvalidInput` con
+/// `\\?\`, `\\.\`, `\??\`, rutas no absolutas, flujos, punto o espacio final, nombres reservados y
+/// cualquier ruta UNC (`\\` o `//`): abrirla conecta por SMB y filtra el hash NTLM, así que no se abre
+/// nunca desde aquí.
+///
+/// El *handle* es de SOLO LECTURA (`GENERIC_READ`). Escribir con el mismo *handle* necesitará una
+/// variante con acceso de escritura, que llegará en W-07b.
+pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
+    // `\/srv\x` y `/\srv\x` también son UNC: Win32 trata las dos barras igual.
+    let text = path.to_string_lossy().replace('/', r"\");
+    if text.starts_with(r"\\") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ruta rechazada: una UNC no se abre (conecta por SMB y filtra NTLM)",
+        ));
+    }
+    let file = open_disk(path, GENERIC_READ)?;
+    let resolved = final_of(&file)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` es un handle abierto y `info` es una estructura propia, escribible y viva durante la llamada.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((File::from(file), resolved, info.nNumberOfLinks))
 }
 
 /// Quita el prefijo `\\?\` según las reglas de `final_path`.
@@ -356,8 +410,9 @@ fn is_reserved_name(component: &str) -> bool {
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"));
     // `¹ ² ³` también cuentan como dígito en COM/LPT (Windows 10).
+    // `COM0` y `LPT0` también están reservados.
     numbered.is_some_and(|n| {
-        n.chars().count() == 1 && matches!(n.chars().next(), Some('1'..='9' | '¹' | '²' | '³'))
+        n.chars().count() == 1 && matches!(n.chars().next(), Some('0'..='9' | '¹' | '²' | '³'))
     })
 }
 
@@ -609,29 +664,7 @@ pub fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, Pa
     let path = dir.join(name);
     check_input_path(&path)?;
     let wide_path = to_wide(path.as_os_str())?;
-    let sddl = to_wide(OsStr::new(&private_file_sddl(&current_user_sid()?)))?;
-
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `sddl` termina en NUL y vive durante la llamada; `sd` es un puntero de salida válido y
-    // el tamaño de salida es opcional (nulo).
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sd = LocalMem(sd);
-    if sd.0.is_null() {
-        // Sin descriptor, el archivo heredaría la DACL de la carpeta: fallo abierto. No se crea.
-        return Err(io::Error::other(
-            "la conversión del SDDL no devolvió un descriptor de seguridad",
-        ));
-    }
+    let sd = sddl_to_descriptor(&private_file_sddl(&current_user_sid()?))?;
     let attrs = SECURITY_ATTRIBUTES {
         nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
         lpSecurityDescriptor: sd.0,
@@ -652,6 +685,367 @@ pub fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, Pa
     };
     let handle = owned_handle(raw)?;
     Ok((File::from(handle), path))
+}
+
+/// Convierte un SDDL en un descriptor de seguridad que libera `LocalMem`. Un descriptor nulo es un
+/// error: sin él, lo que se cree heredaría la DACL de la carpeta (fallo abierto).
+fn sddl_to_descriptor(sddl: &str) -> io::Result<LocalMem> {
+    let sddl = to_wide(OsStr::new(sddl))?;
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl` termina en NUL y vive durante la llamada; `sd` es un puntero de salida válido y
+    // el tamaño de salida es opcional (nulo).
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sd = LocalMem(sd);
+    if sd.0.is_null() {
+        return Err(io::Error::other(
+            "la conversión del SDDL no devolvió un descriptor de seguridad",
+        ));
+    }
+    Ok(sd)
+}
+
+/// Una carpeta conocida de Windows (W-04c, C1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownFolder {
+    RoamingAppData,
+    LocalAppData,
+    Documents,
+    /// La carpeta personal del usuario (`Paths.home`).
+    Profile,
+}
+
+/// La memoria que reservó el shell: se libera con `CoTaskMemFree`, también si la llamada falló.
+struct CoTaskMem(*mut u16);
+
+impl Drop for CoTaskMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: el puntero lo reservó `SHGetKnownFolderPath` con el asignador de COM, es el
+            // único dueño y no se usa después.
+            unsafe { CoTaskMemFree(self.0.cast()) };
+        }
+    }
+}
+
+/// La ruta de una carpeta conocida, preguntada al shell (`SHGetKnownFolderPath`) y nunca al entorno
+/// (A8: `%APPDATA%` lo puede cambiar quien lance el proceso). Pasa por `check_input_path`.
+pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
+    let id = match folder {
+        KnownFolder::RoamingAppData => FOLDERID_RoamingAppData,
+        KnownFolder::LocalAppData => FOLDERID_LocalAppData,
+        KnownFolder::Documents => FOLDERID_Documents,
+        KnownFolder::Profile => FOLDERID_Profile,
+    };
+    let mut raw: *mut u16 = ptr::null_mut();
+    // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del
+    // proceso; `raw` es un puntero de salida válido.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &id,
+            KF_FLAG_DEFAULT.cast_unsigned(),
+            ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    // Antes de mirar `hr`: el shell pide liberar el puntero aunque la llamada falle.
+    let mem = CoTaskMem(raw);
+    if hr < 0 {
+        return Err(io::Error::other(format!(
+            "SHGetKnownFolderPath({folder:?}) falló (HRESULT {hr:#010x})"
+        )));
+    }
+    if raw.is_null() {
+        return Err(io::Error::other("SHGetKnownFolderPath dio un puntero nulo"));
+    }
+    // SAFETY: `raw` no es nulo y es la cadena terminada en NUL que el shell acaba de devolver; `mem`
+    // la libera después, al final de la función.
+    let wide = unsafe { read_wide_nul(raw, MAX_WIDE_PATH) }?;
+    drop(mem);
+    let path = PathBuf::from(OsString::from_wide(&wide));
+    check_input_path(&path)?;
+    Ok(path)
+}
+
+/// Lo primero que hace el demonio (M3, R-141): las DLL se buscan solo en `System32` y en la carpeta
+/// del exe, y no en el directorio actual. Cada fallo es un error: el demonio no arranca.
+// Las DLL de importación estática ya están cargadas antes de `main`: las cubren D-95 sobre `exe_dir`
+// y el instalador; esto cierra las cargas dinámicas posteriores.
+pub fn harden_dll_search() -> io::Result<()> {
+    // SAFETY: sin punteros; solo marcas de búsqueda de `LoadLibrary`.
+    let ok = unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+    };
+    if ok == 0 {
+        return Err(last_error("SetDefaultDllDirectories"));
+    }
+    let empty = [0u16];
+    // SAFETY: `empty` es una cadena vacía terminada en NUL que vive durante la llamada.
+    let ok = unsafe { SetDllDirectoryW(empty.as_ptr()) };
+    if ok == 0 {
+        return Err(last_error("SetDllDirectoryW"));
+    }
+    Ok(())
+}
+
+/// `true` si el token del proceso está elevado (C8): Dayana no corre como administrador.
+pub fn is_elevated() -> io::Result<bool> {
+    let token = open_own_token(TOKEN_QUERY)?;
+    const _: () = assert!(std::mem::align_of::<TOKEN_ELEVATION>() <= std::mem::align_of::<u64>());
+    let buf = token_info(&token, TokenElevation)?;
+    let elevation = buf.as_ptr().cast::<TOKEN_ELEVATION>();
+    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_ELEVATION` inicializado y
+    // alineado, y sigue vivo.
+    Ok(unsafe { (*elevation).TokenIsElevated } != 0)
+}
+
+/// SDDL de una carpeta privada (ADR-67): como `private_file_sddl`, pero heredable (`OICI`), para que
+/// lo que se cree dentro también deniegue al marcador. Sin `(A;;;;;OW)`: la carpeta ya es del usuario.
+fn private_dir_sddl(user_sid: &str) -> String {
+    format!("D:P(D;OICI;FA;;;{MARKER_SID})(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)")
+}
+
+/// Crea la carpeta (el padre debe existir) con la DACL privada al crear. Si ya existe NO se toca su
+/// DACL: debe ser una carpeta real, no un enlace ni una unión, y pasar `check_not_writable_by_others`
+/// (C1, D-95); si no, `Err`. `path` pasa por `check_input_path`.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    check_input_path(path)?;
+    let wide = to_wide(path.as_os_str())?;
+    let sd = sddl_to_descriptor(&private_dir_sddl(&current_user_sid()?))?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide` termina en NUL; `attrs` y el descriptor al que apunta viven durante la llamada.
+    // La DACL se aplica al crear.
+    let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = last_error("CreateDirectoryW");
+    if err.kind() != io::ErrorKind::AlreadyExists {
+        return Err(err);
+    }
+    // Ya existía (o es un archivo): se comprueba, no se «arregla».
+    // shortcut: hay una ventana entre `symlink_metadata` y la lectura de la DACL; está mitigada
+    // porque `check_not_writable_by_others` comprueba la DACL de lo que se abre. Lo ideal es un único
+    // *handle* con `FILE_FLAG_OPEN_REPARSE_POINT`; mejorarlo con el endurecimiento de W-07b.
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "ya existe y no es una carpeta real (es un archivo, un enlace o una unión)",
+        ));
+    }
+    check_not_writable_by_others(path)
+}
+
+/// Una entrada de la DACL, ya leída (D-95).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AceInfo {
+    pub sid: String,
+    /// `false` en las ACE de denegar.
+    pub allow: bool,
+    /// Solo la heredan los hijos: no se aplica al propio objeto.
+    pub inherit_only: bool,
+    pub mask: u32,
+}
+
+/// Los SID de confianza además del usuario actual: SYSTEM, Administradores y TrustedInstaller.
+const TRUSTED_SIDS: [&str; 3] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+
+/// Cualquier derecho que permite escribir o cambiar permisos (D-95): `ADD_FILE`, `ADD_SUBDIRECTORY`,
+/// `WRITE_EA`, `DELETE_CHILD`, `WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`,
+/// `GENERIC_WRITE`, `GENERIC_ALL` y `MAXIMUM_ALLOWED`.
+const WRITE_RIGHTS: u32 = 0x2
+    | 0x4
+    | 0x10
+    | 0x40
+    | 0x100
+    | 0x1_0000
+    | 0x4_0000
+    | 0x8_0000
+    | 0x4000_0000
+    | 0x1000_0000
+    | 0x0200_0000;
+
+/// CREATOR OWNER: una ACE heredable suya solo da algo a quien ya puede crear hijos, y eso lo deciden
+/// las demás ACE. Está en casi todas las carpetas de Windows (Program Files, el perfil).
+const CREATOR_OWNER_SID: &str = "S-1-3-0";
+
+/// D-95, la decisión pura: `Err(motivo)` si alguien que no es de confianza puede escribir o cambiar
+/// los permisos, o `Ok(())` si es seguro. En `aces`, `None` es una DACL nula (insegura: todos con
+/// acceso total) y `Some(&[])` una DACL vacía (segura: nadie tiene acceso). El dueño fuera de la
+/// lista de confianza ya es inseguro (tiene `WRITE_DAC` implícito). Las ACE de denegar no cuentan.
+/// Las ACE solo heredables sí (G2): las heredan los archivos que se creen después (`-wal`, `-shm`,
+/// temporales), salvo las de CREATOR OWNER.
+pub fn grants_write_to_others(
+    owner: &str,
+    aces: Option<&[AceInfo]>,
+    user_sid: &str,
+) -> Result<(), String> {
+    let trusted = |sid: &str| sid == user_sid || TRUSTED_SIDS.contains(&sid);
+    if !trusted(owner) {
+        return Err(format!("el dueño es {owner}, que no es de confianza"));
+    }
+    let Some(aces) = aces else {
+        return Err("la carpeta no tiene DACL: todos tienen acceso total".to_owned());
+    };
+    let unsafe_ace = aces.iter().find(|a| {
+        a.allow
+            && a.mask & WRITE_RIGHTS != 0
+            && !trusted(&a.sid)
+            && !(a.inherit_only && a.sid == CREATOR_OWNER_SID)
+    });
+    match unsafe_ace {
+        Some(a) => Err(format!("{} puede escribir (derechos {:#x})", a.sid, a.mask)),
+        None => Ok(()),
+    }
+}
+
+/// ACE de permitir y de denegar (`ACCESS_ALLOWED_ACE_TYPE` y `ACCESS_DENIED_ACE_TYPE`): llevan la
+/// máscara en el byte 4 y el SID en el 8.
+const ACE_ALLOWED: u8 = 0;
+const ACE_DENIED: u8 = 1;
+
+/// La ACE número `index` de `acl`.
+///
+/// Fallo cerrado: un tipo de ACE que no es de permitir ni de denegar (de objeto, con condición…) se
+/// lee como una ACE de permitir con ese SID inventado y la máscara del byte 4, para que cuente.
+fn read_ace(acl: *const ACL, index: u32) -> io::Result<AceInfo> {
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: `acl` es la ACL que acaba de dar `GetSecurityInfo` y `index` es menor que su `AceCount`;
+    // `raw` es un puntero de salida válido.
+    let ok = unsafe { GetAce(acl, index, &mut raw) };
+    if ok == 0 || raw.is_null() {
+        return Err(last_error("GetAce"));
+    }
+    // SAFETY: `GetAce` devolvió un puntero a una ACE dentro de la ACL, que empieza por su cabecera.
+    let header = unsafe { ptr::read_unaligned(raw.cast::<ACE_HEADER>()) };
+    // La cabecera (4 bytes) y la máscara (4 bytes) caben en toda ACE con máscara.
+    if header.AceSize < 8 {
+        return Err(io::Error::other(format!(
+            "ACE de tipo {} con un tamaño imposible ({})",
+            header.AceType, header.AceSize
+        )));
+    }
+    // SAFETY: `AceSize >= 8`, así que los 4 bytes de la máscara (del 4 al 7) están dentro de la ACE.
+    let mask = unsafe { ptr::read_unaligned(raw.cast::<u8>().wrapping_add(4).cast::<u32>()) };
+    let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+    let (sid, allow) = match header.AceType {
+        ACE_ALLOWED | ACE_DENIED => {
+            // El SID más corto son 8 bytes: con menos no cabe ni uno.
+            if header.AceSize < 16 {
+                return Err(io::Error::other("ACE sin sitio para su SID"));
+            }
+            let sid: PSID = raw.cast::<u8>().wrapping_add(8).cast();
+            // SAFETY: `AceSize >= 16`, así que el SID empieza dentro de la ACE; `IsValidSid` solo lee
+            // su cabecera.
+            if unsafe { IsValidSid(sid) } == 0 {
+                return Err(io::Error::other("ACE con un SID no válido"));
+            }
+            // SAFETY: el SID ya es válido (su cabecera cabe y es coherente).
+            let sid_len = unsafe { GetLengthSid(sid) };
+            if 8u32.saturating_add(sid_len) > u32::from(header.AceSize) {
+                return Err(io::Error::other("el SID de la ACE no cabe en su tamaño"));
+            }
+            (sid_to_string(sid)?, header.AceType == ACE_ALLOWED)
+        }
+        other => (format!("ACE de tipo {other}"), true),
+    };
+    Ok(AceInfo {
+        sid,
+        allow,
+        inherit_only,
+        mask,
+    })
+}
+
+/// D-95: `path` solo lo pueden escribir o cambiar el usuario, SYSTEM, Administradores y
+/// TrustedInstaller. Lee el dueño y la DACL (siguiendo enlaces: comprueba lo que se va a usar) y
+/// decide con `grants_write_to_others`. Si es inseguro o no se puede comprobar, `Err` (fallo
+/// cerrado); el inseguro es `PermissionDenied` con el motivo.
+pub fn check_not_writable_by_others(path: &Path) -> io::Result<()> {
+    check_input_path(path)?;
+    let user = current_user_sid()?;
+    let file = open_read_control(path)?;
+    let mut owner: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
+    // no pedidos (grupo, SACL) son nulos.
+    let rc = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    // `owner` y `dacl` apuntan dentro de `sd`: vive hasta el final de la función.
+    let _guard = LocalMem(sd);
+    if rc != 0 {
+        return Err(with_api(
+            "GetSecurityInfo",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    if owner.is_null() || sd.is_null() {
+        return Err(io::Error::other(
+            "GetSecurityInfo no devolvió el dueño o el descriptor de seguridad",
+        ));
+    }
+    let owner = sid_to_string(owner)?;
+    let aces = if dacl.is_null() {
+        None
+    } else {
+        // SAFETY: `dacl` no es nulo y es la ACL de `sd`, que sigue vivo.
+        let count = unsafe { (*dacl).AceCount };
+        Some(
+            (0..u32::from(count))
+                .map(|i| read_ace(dacl, i))
+                .collect::<io::Result<Vec<_>>>()?,
+        )
+    };
+    grants_write_to_others(&owner, aces.as_deref(), &user)
+        .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))
+}
+
+/// Abre un archivo o carpeta con solo `READ_CONTROL` (sin compartir nada en contra). Sigue enlaces.
+fn open_read_control(path: &Path) -> io::Result<OwnedHandle> {
+    let wide = to_wide(path.as_os_str())?;
+    // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni plantilla.
+    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas; el acceso es solo `READ_CONTROL`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    owned_handle(raw)
 }
 
 /// Mueve `from` a `to`, reemplazando `to` si existe, y no vuelve hasta que el disco lo confirma
@@ -694,21 +1088,7 @@ const MAX_SDDL_TEXT: usize = 32_768;
 /// leer o comprobar una DACL, nunca como control de acceso.
 pub fn file_dacl_sddl(path: &Path) -> io::Result<String> {
     check_input_path(path)?;
-    let wide = to_wide(path.as_os_str())?;
-    // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni plantilla.
-    // `FILE_FLAG_BACKUP_SEMANTICS` permite abrir carpetas; el acceso es solo `READ_CONTROL`.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    let file = owned_handle(raw)?;
+    let file = open_read_control(path)?;
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: `file` es un handle abierto con `READ_CONTROL`; los punteros de salida son válidos y los
@@ -1440,6 +1820,14 @@ mod tests {
     }
 
     #[test]
+    fn com0_and_lpt0_are_reserved() {
+        for n in ["COM0", "lpt0", "com0.txt"] {
+            assert!(is_reserved_name(n), "{n}");
+        }
+        assert!(!is_reserved_name("COM10"));
+    }
+
+    #[test]
     fn check_input_path_accepts_plain_dotdot_and_unc() {
         for p in [
             r"C:\a\b.txt",
@@ -1473,6 +1861,111 @@ mod tests {
         let direct = final_path(&target.join("f.txt")).expect("final_path");
         assert_eq!(via_link, direct);
         assert!(!via_link.to_string_lossy().contains("enlace"));
+    }
+
+    // --- open_final ---
+
+    #[test]
+    fn open_final_plain_file_gives_handle_final_path_and_one_link() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hola").expect("write");
+        let (mut handle, resolved, links) = open_final(&file).expect("open_final");
+        assert_eq!(links, 1);
+        assert!(resolved.ends_with("a.txt"));
+        assert!(resolved.is_absolute());
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "{resolved:?}"
+        );
+        assert_eq!(resolved, final_path(&file).expect("final_path"));
+        let mut text = String::new();
+        handle
+            .read_to_string(&mut text)
+            .expect("leer con el handle");
+        assert_eq!(text, "hola");
+    }
+
+    #[test]
+    fn open_final_counts_hard_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"x").expect("write");
+        std::fs::hard_link(&a, &b).expect("hard_link");
+        assert_eq!(open_final(&a).expect("a").2, 2);
+        let (_, resolved, links) = open_final(&b).expect("b");
+        assert_eq!(links, 2);
+        assert!(
+            resolved.ends_with("b.txt"),
+            "la ruta final es la del nombre abierto"
+        );
+    }
+
+    #[test]
+    fn open_final_opens_directories_and_shares_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, resolved, links) = open_final(dir.path()).expect("carpeta");
+        assert_eq!(resolved, final_path(dir.path()).expect("final_path"));
+        assert_eq!(links, 1);
+        // Con un escritor abierto y abierto otra vez: se comparte todo.
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("escritor");
+        open_final(&file).expect("primera");
+        open_final(&file).expect("segunda");
+    }
+
+    #[test]
+    fn open_final_missing_or_tricky_input_is_err() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(open_final(&dir.path().join("no-existe")).is_err());
+        let t = dir.path().display().to_string();
+        for p in [
+            r"\\?\C:\x".to_string(),
+            r"\\.\pipe\x".to_string(),
+            r"\??\C:\x".to_string(),
+            "C:foo".to_string(),
+            format!(r"{t}\a.txt:s"),
+            format!(r"{t}\a."),
+            format!(r"{t}\con.txt"),
+            format!(r"{t}\com0"),
+            format!(r"{t}\LPT0.txt"),
+            r"\\srv\share\x".to_string(),
+            "//srv/share/x".to_string(),
+            r"\\localhost\c$\x".to_string(),
+            r"\/srv\x".to_string(),
+            r"/\srv\x".to_string(),
+        ] {
+            let err = open_final(Path::new(&p)).expect_err(&p);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{p}");
+        }
+    }
+
+    #[test]
+    fn open_final_handle_keeps_reading_the_original_after_a_rename() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"original").expect("write");
+        let (mut handle, opened, links) = open_final(&file).expect("open_final");
+        // Se comparte DELETE: renombrar con el handle abierto es posible, y el handle sigue en el archivo.
+        std::fs::rename(&file, dir.path().join("b.txt")).expect("rename");
+        // La ruta que devolvió `open_final` es una foto del momento de abrir: lleva el nombre VIEJO y no
+        // sigue al archivo. Quien la use después del renombrado ve `a.txt`. (Wine 10 tampoco actualiza el
+        // nombre del handle tras renombrar, así que el nombre vivo no se comprueba aquí.)
+        assert!(opened.ends_with("a.txt"), "{opened:?}");
+        assert_eq!(links, 1);
+        std::fs::write(&file, b"otro").expect("un archivo nuevo con el nombre viejo");
+        let mut text = String::new();
+        handle
+            .read_to_string(&mut text)
+            .expect("leer con el handle");
+        assert_eq!(text, "original");
     }
 
     #[test]
@@ -2215,6 +2708,350 @@ mod tests {
         assert_eq!(
             waited, WAIT_OBJECT_0,
             "el proceso sigue vivo tras soltar el hijo"
+        );
+    }
+
+    // --- W-04c (#31): carpetas conocidas, DLL, administrador, carpetas privadas y D-95 ---
+    //
+    // FIRMAS que la implementación tiene que ofrecer (todas `pub` salvo `private_dir_sddl`):
+    //   pub enum KnownFolder { RoamingAppData, LocalAppData, Documents, Profile }
+    //   pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf>
+    //   pub fn harden_dll_search() -> io::Result<()>
+    //   pub fn is_elevated() -> io::Result<bool>
+    //   fn private_dir_sddl(user_sid: &str) -> String
+    //   pub fn create_private_dir(path: &Path) -> io::Result<()>
+    //   pub struct AceInfo { pub sid: String, pub allow: bool, pub inherit_only: bool, pub mask: u32 }
+    //   pub fn grants_write_to_others(owner: &str, aces: Option<&[AceInfo]>, user_sid: &str)
+    //       -> Result<(), String>    // `None` en `aces` = DACL nula
+    //   pub fn check_not_writable_by_others(path: &Path) -> io::Result<()>
+    //
+    // Wine 10 no guarda las DACL de archivos y carpetas (ver `created_file_dacl_is_protected…`):
+    // lo que depende de leerlas de vuelta va con `#[ignore]` y se comprueba en el PC (G3-E1).
+
+    const SYSTEM_SID: &str = "S-1-5-18";
+    const ADMINS_SID: &str = "S-1-5-32-544";
+    const TRUSTED_INSTALLER_SID: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    const USERS_SID: &str = "S-1-5-32-545";
+    const EVERYONE_SID: &str = "S-1-1-0";
+    const OTHER_USER_SID: &str = "S-1-5-21-9-9-9-1002";
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const READ_AND_EXECUTE: u32 = 0x0012_00A9;
+    /// Cada bit que permite escribir o cambiar permisos (D-95): `ADD_FILE`, `ADD_SUBDIRECTORY`,
+    /// `WRITE_EA`, `DELETE_CHILD`, `WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`,
+    /// `GENERIC_WRITE`, `GENERIC_ALL` y `MAXIMUM_ALLOWED`.
+    const WRITE_BITS: [u32; 11] = [
+        0x2,
+        0x4,
+        0x10,
+        0x40,
+        0x100,
+        0x1_0000,
+        0x4_0000,
+        0x8_0000,
+        0x4000_0000,
+        0x1000_0000,
+        0x0200_0000,
+    ];
+
+    fn allow(sid: &str, mask: u32) -> AceInfo {
+        AceInfo {
+            sid: sid.to_owned(),
+            allow: true,
+            inherit_only: false,
+            mask,
+        }
+    }
+
+    /// `grants_write_to_others` con el usuario de siempre como dueño.
+    fn verdict(aces: &[AceInfo]) -> Result<(), String> {
+        grants_write_to_others(USER_SID, Some(aces), USER_SID)
+    }
+
+    // known_folder
+
+    #[test]
+    fn known_folders_are_absolute_and_distinct() {
+        let all = [
+            KnownFolder::RoamingAppData,
+            KnownFolder::LocalAppData,
+            KnownFolder::Documents,
+            KnownFolder::Profile,
+        ];
+        let paths: Vec<PathBuf> = all
+            .into_iter()
+            .map(|f| known_folder(f).expect("carpeta conocida"))
+            .collect();
+        for p in &paths {
+            assert!(p.is_absolute(), "{p:?}");
+            assert!(
+                !p.to_string_lossy().starts_with(r"\\?\"),
+                "sin prefijo extendido: {p:?}"
+            );
+        }
+        for (i, a) in paths.iter().enumerate() {
+            for b in &paths[i + 1..] {
+                assert_ne!(
+                    a, b,
+                    "dos carpetas conocidas distintas dieron la misma ruta"
+                );
+            }
+        }
+        // La carpeta personal existe siempre; Documents y las de AppData las crea el primer uso.
+        assert!(paths[3].is_dir(), "{:?}", paths[3]);
+    }
+
+    // DLL y administrador
+
+    #[test]
+    fn harden_dll_search_succeeds_and_can_be_repeated() {
+        harden_dll_search().expect("SetDefaultDllDirectories y SetDllDirectoryW");
+        harden_dll_search().expect("repetirla no falla");
+    }
+
+    /// Wine puede decir que sí: solo se mira que la lectura del token funcione (C8).
+    #[test]
+    fn is_elevated_reads_the_token() {
+        let _elevated: bool = is_elevated().expect("TokenElevation del proceso");
+    }
+
+    // D-95: la decisión pura
+
+    #[test]
+    fn the_user_system_admins_and_trusted_installer_with_full_control_are_safe() {
+        for sid in [USER_SID, SYSTEM_SID, ADMINS_SID, TRUSTED_INSTALLER_SID] {
+            assert_eq!(verdict(&[allow(sid, FILE_ALL_ACCESS)]), Ok(()), "{sid}");
+        }
+        let all = [USER_SID, SYSTEM_SID, ADMINS_SID, TRUSTED_INSTALLER_SID]
+            .map(|sid| allow(sid, FILE_ALL_ACCESS));
+        assert_eq!(verdict(&all), Ok(()));
+    }
+
+    #[test]
+    fn users_with_any_write_bit_is_unsafe_and_the_reason_names_the_sid() {
+        for bit in WRITE_BITS {
+            let why = verdict(&[allow(USERS_SID, bit)])
+                .expect_err(&format!("el bit {bit:#x} para Users debe ser inseguro"));
+            assert!(why.contains(USERS_SID), "{why}");
+        }
+    }
+
+    #[test]
+    fn everyone_with_generic_all_and_any_other_account_with_write_are_unsafe() {
+        assert!(verdict(&[allow(EVERYONE_SID, 0x1000_0000)]).is_err());
+        assert!(verdict(&[allow(OTHER_USER_SID, FILE_ALL_ACCESS)]).is_err());
+        // Un SID de confianza solo lo es si coincide con el usuario actual, no con cualquier usuario.
+        assert!(
+            grants_write_to_others(
+                OTHER_USER_SID,
+                Some(&[allow(USER_SID, FILE_ALL_ACCESS)]),
+                OTHER_USER_SID
+            )
+            .is_err(),
+            "otro usuario con escritura sobre lo de {OTHER_USER_SID}"
+        );
+    }
+
+    #[test]
+    fn users_with_only_read_and_execute_is_safe() {
+        assert_eq!(verdict(&[allow(USERS_SID, READ_AND_EXECUTE)]), Ok(()));
+        assert_eq!(verdict(&[allow(EVERYONE_SID, READ_AND_EXECUTE)]), Ok(()));
+    }
+
+    /// Cambió por la G2: antes una ACE solo heredable de `Users` con escritura era segura («no se
+    /// aplica al objeto»), pero la heredan los archivos que se crean después (`-wal`, `-shm`,
+    /// temporales): ahora es insegura.
+    #[test]
+    fn an_inherit_only_write_ace_is_unsafe_because_new_children_inherit_it() {
+        let ace = AceInfo {
+            inherit_only: true,
+            ..allow(USERS_SID, FILE_ALL_ACCESS)
+        };
+        let why = verdict(&[ace]).expect_err("heredable con escritura");
+        assert!(why.contains(USERS_SID), "{why}");
+    }
+
+    #[test]
+    fn an_inherit_only_read_ace_is_safe() {
+        let ace = AceInfo {
+            inherit_only: true,
+            ..allow(USERS_SID, READ_AND_EXECUTE)
+        };
+        assert_eq!(verdict(&[ace]), Ok(()));
+    }
+
+    /// CREATOR OWNER (`S-1-3-0`) solo da algo a quien ya puede crear hijos: sale en casi todas las
+    /// carpetas de Windows y no cuenta, pero solo si es heredable.
+    #[test]
+    fn creator_owner_inherit_only_with_generic_all_is_safe_but_not_when_it_applies_to_the_dir() {
+        let heritable = AceInfo {
+            inherit_only: true,
+            ..allow("S-1-3-0", 0x1000_0000)
+        };
+        assert_eq!(verdict(std::slice::from_ref(&heritable)), Ok(()));
+        let direct = AceInfo {
+            inherit_only: false,
+            ..heritable
+        };
+        assert!(verdict(&[direct]).is_err());
+    }
+
+    #[test]
+    fn deny_aces_are_ignored_and_do_not_cancel_an_allow() {
+        let deny = AceInfo {
+            allow: false,
+            ..allow(USERS_SID, FILE_ALL_ACCESS)
+        };
+        assert_eq!(verdict(std::slice::from_ref(&deny)), Ok(()));
+        assert!(
+            verdict(&[deny, allow(USERS_SID, 0x2)]).is_err(),
+            "una ACE de denegar no sustituye a revisar las de permitir"
+        );
+    }
+
+    #[test]
+    fn an_owner_outside_the_trusted_list_is_unsafe_even_with_no_ace_for_it() {
+        // El dueño tiene `WRITE_DAC` implícito.
+        let why = grants_write_to_others(USERS_SID, Some(&[]), USER_SID)
+            .expect_err("dueño de fuera de la lista");
+        assert!(why.contains(USERS_SID), "{why}");
+        for owner in [USER_SID, SYSTEM_SID, ADMINS_SID, TRUSTED_INSTALLER_SID] {
+            assert_eq!(grants_write_to_others(owner, Some(&[]), USER_SID), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_null_dacl_is_unsafe_and_an_empty_one_is_not() {
+        assert!(grants_write_to_others(USER_SID, None, USER_SID).is_err());
+        assert_eq!(
+            grants_write_to_others(USER_SID, Some(&[]), USER_SID),
+            Ok(())
+        );
+    }
+
+    // check_not_writable_by_others y create_private_dir
+
+    #[test]
+    fn check_not_writable_by_others_rejects_relative_and_missing_paths() {
+        let err = check_not_writable_by_others(Path::new("relativa")).expect_err("relativa");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(check_not_writable_by_others(&dir.path().join("no-existe")).is_err());
+    }
+
+    #[test]
+    fn private_dir_sddl_is_exactly_the_expected_text() {
+        assert_eq!(
+            private_dir_sddl("S-1-5-21-1-2-3-1001"),
+            format!(
+                "D:P(D;OICI;FA;;;{MARKER_SID})(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)"
+            )
+        );
+    }
+
+    #[test]
+    fn create_private_dir_creates_it_and_accepts_a_second_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("Dayana");
+        create_private_dir(&target).expect("crear");
+        assert!(target.is_dir());
+        // Si ya existe no se toca su DACL: solo se comprueba (C1).
+        create_private_dir(&target).expect("la segunda vez, sobre la misma carpeta");
+    }
+
+    #[test]
+    fn create_private_dir_fails_on_a_missing_parent_a_relative_path_and_a_nul() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orphan = dir.path().join("falta").join("Dayana");
+        assert!(create_private_dir(&orphan).is_err());
+        assert!(!orphan.exists() && !dir.path().join("falta").exists());
+        let rel = create_private_dir(Path::new("relativa")).expect_err("relativa");
+        assert_eq!(rel.kind(), io::ErrorKind::InvalidInput);
+        let nul = create_private_dir(&dir.path().join("a\0b")).expect_err("NUL");
+        assert_eq!(nul.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn create_private_dir_over_a_regular_file_is_err_and_leaves_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("Dayana");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(create_private_dir(&file).is_err());
+        assert!(file.is_file(), "el archivo sigue ahí");
+    }
+
+    #[test]
+    #[ignore = "Wine 10 no guarda la DACL de las carpetas: devuelve una sintetizada, sin `P` ni la denegación; se comprueba en el PC (G3-E1)"]
+    fn created_dir_dacl_is_protected_and_denies_the_marker_with_inheritance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("Dayana");
+        create_private_dir(&target).expect("crear");
+        let sddl = file_dacl_sddl(&target).expect("leer la DACL");
+        assert!(sddl.starts_with("D:P"), "DACL no protegida: {sddl}");
+        let first = format!("(D;OICI;FA;;;{MARKER_SID})");
+        assert!(sddl[3..].starts_with(&first), "primera ACE: {sddl}");
+    }
+
+    #[test]
+    #[ignore = "Wine 10 no guarda ni hereda DACL; se comprueba en el PC (G3-E1)"]
+    fn a_file_created_inside_inherits_the_marker_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("Dayana");
+        create_private_dir(&target).expect("crear");
+        // Un archivo normal, no `create_private_file`: la ACE `D` tiene que llegarle por herencia.
+        let inner = target.join("dentro.txt");
+        std::fs::write(&inner, b"x").expect("write");
+        let sddl = file_dacl_sddl(&inner).expect("leer la DACL");
+        assert!(
+            sddl.contains(&format!("(D;ID;FA;;;{MARKER_SID})")),
+            "no heredó la ACE D del marcador: {sddl}"
+        );
+    }
+
+    #[test]
+    #[ignore = "Wine 10 no guarda las DACL y no tiene `icacls`; se comprueba en el PC (G3-E1)"]
+    // Prueba sin reaper y sin efectos fuera del tempdir.
+    #[allow(clippy::disallowed_methods)]
+    fn a_dir_that_users_can_write_is_refused_and_a_fresh_private_one_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("Dayana");
+        create_private_dir(&target).expect("crear");
+        check_not_writable_by_others(&target).expect("recién creada es segura");
+
+        let open = dir.path().join("abierta");
+        std::fs::create_dir(&open).expect("mkdir");
+        let status = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)F"])
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "icacls falló");
+        let err = check_not_writable_by_others(&open).expect_err("Users con control total");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        // La carpeta existente no se «arregla»: se rechaza sin tocarla (C1).
+        let err = create_private_dir(&open).expect_err("existe y es insegura");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    #[ignore = "en Wine 10, `cmd /C mklink /J` no crea la unión; se comprueba en el PC (G3-E1)"]
+    // Prueba sin reaper y sin efectos fuera del tempdir.
+    #[allow(clippy::disallowed_methods)]
+    fn create_private_dir_refuses_an_existing_junction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let link = dir.path().join("Dayana");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J falló");
+        assert!(
+            create_private_dir(&link).is_err(),
+            "un punto de reanálisis no vale"
         );
     }
 }
