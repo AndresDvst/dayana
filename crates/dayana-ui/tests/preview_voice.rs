@@ -6,6 +6,7 @@
 //!     `Ok` no avisa; el resto, un texto fijo (nunca el del demonio).
 //!   is_preview_error(shown: &str) -> bool
 //!     si el aviso que se ve es uno de esos textos fijos (una muestra que va bien lo borra).
+#![cfg(target_os = "linux")]
 
 use dayana_ui::{is_preview_error, preview_args, preview_error_text};
 use zbus::fdo::Error as Fdo;

@@ -338,13 +338,15 @@ pub fn provider_alerts(before: &[SlotStatus], after: &[SlotStatus]) -> Vec<Strin
         .collect()
 }
 
-mod battery;
 mod calendar;
 mod pipelines;
 mod tick;
 mod unread;
 
-pub use battery::{BatteryWatch, battery_branch, battery_branch_if};
+#[cfg(target_os = "linux")]
+pub use crate::platform::linux::alerts::battery::{
+    BatteryWatch, battery_branch, battery_branch_if,
+};
 pub use calendar::{
     CalendarMonitor, Meeting, NextMeeting, calendar_ahead, calendar_branch, initial_next_meeting,
     next_meeting, send_calendar_tick,

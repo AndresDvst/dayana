@@ -877,7 +877,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 fn neither_the_tools_nor_the_agent_reach_the_voices() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    for dir in ["tools", "agent"] {
+    for dir in ["tools", "platform/linux/tools", "agent"] {
         sources(&src.join(dir), &mut files);
     }
     assert!(!files.is_empty());

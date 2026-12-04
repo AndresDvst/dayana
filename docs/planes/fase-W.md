@@ -148,7 +148,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:** las existentes, más el banco.
 - **Aceptación:**
   - G1-M;
-  - el mismo número de pruebas, incluidas las 204 del banco;
+  - el mismo número de pruebas, incluidas las 227 del banco (cifra de `main` el 2026-12-04);
   - `gjs` en verde.
 - **G1:** G1-L + banco + gjs + G1-M. **G2:** RR, SFH, PTA. **Depende de:** W-01a. **G3:** —. **Va sola.**
 - **Ajuste (E1, 2026-12-04):** `dayana-stt` no se toca: todo es de Linux, y su lado de Windows lo hace W-09b. En `dayana-ui` se pone el `cfg` sin mover archivos, porque la isla lee sus rutas.
@@ -176,7 +176,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Requisitos:** ADR-62 · CC-01. **Riesgo:** bajo.
 - **Entra:** se quita `AsFd` del límite del trait `Source`. La implementación de Linux lo sigue exigiendo por dentro.
 - **Pruebas:** un doble de `Source` sin descriptor de archivo que pasa por el bucle del detector.
-- **Aceptación:** banco con 204 pruebas o más; RSS en reposo sin cambios.
+- **Aceptación:** banco con 227 pruebas o más (cifra de `main` el 2026-12-04); RSS en reposo sin cambios.
 - **G1:** G1-L + banco. **G2:** RR, SFH, PTA, TDA. **Depende de:** W-01b. **G3:** —.
 - **También el `poll` de `meet/capture.rs`** (líneas 270-278 en `main` el 2026-12-04): espera sobre el fd de un `Source`, como `voice/capture/thread.rs`. Sale con el mismo cambio (E3, 2026-12-04).
 
@@ -192,7 +192,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - funciones seguras:
     - `fn dpapi_protect(&[u8]) -> io::Result<Vec<u8>>` y `fn dpapi_unprotect(&[u8]) -> io::Result<Vec<u8>>`, con `CRYPTPROTECT_UI_FORBIDDEN` y la entropía fija (B1);
     - `fn final_path(&Path) -> io::Result<PathBuf>`;
-    - `fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)>`: `.tmp` con nombre aleatorio, `CREATE_NEW` y la DACL `D:P(D;;GA;;;<marcador>)(A;;GA;;;<usuario>)(A;;GA;;;SY)` en `SECURITY_ATTRIBUTES` al crear, **nunca después** (C1, R-150). La ACE `D` del marcador incluye `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`;
+    - `fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)>`: `.tmp` con nombre aleatorio, `CREATE_NEW` y la DACL `D:P(D;;FA;;;<marcador>)(A;;FA;;;<usuario>)(A;;FA;;;SY)(A;;;;;OW)` (`FA`, no `GA`, y OWNER RIGHTS sin derechos: W-03, SEC) en `SECURITY_ATTRIBUTES` al crear, **nunca después** (C1, R-150). La ACE `D` del marcador incluye `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`;
     - `fn current_user_sid() -> io::Result<String>`, sacado de `GetTokenInformation(TokenUser)`, nunca del entorno;
     - `fn pipe_client_exe(&NamedPipeServer) -> io::Result<(OwnedHandle, PathBuf)>`;
   - cada bloque `unsafe` con su comentario `// SAFETY:`; los *handles* en `OwnedHandle`;
@@ -231,36 +231,65 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Pruebas:**
   - del camino de fallo: un doble que falla al crear el token, el *job* o la asignación → no se lanza nada y se devuelve `Err`;
   - la lista de SID tiene exactamente esos 7.
-- **Aceptación en el PC** (el mantenedor ejecuta `barrier_probe.exe`, con la ACE `(D;OICI;GA;;;<MARKER_SID>)` puesta a mano con `icacls` en la carpeta de prueba; el procedimiento va en `docs/construccion/W-07s.md`):
+- **Aceptación en el PC** (el mantenedor ejecuta `barrier_probe.exe`, con la ACE `(D;OICI;FA;;;<MARKER_SID>)` puesta a mano con `icacls` en la carpeta de prueba; el procedimiento va en `docs/construccion/W-07s.md`):
   - `type` del archivo privado → `ACCESS_DENIED`; borrarlo y cambiarle la DACL → `ACCESS_DENIED`;
   - `dir %USERPROFILE%`, `git status` y `winget list` → funcionan.
 - **Si falla:** **se paran W-07b, W-09b y W-12c**, y se escala. Se ajusta la lista de SID; nunca se quita la restricción (ADR-67).
 - **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-03. **G3:** la prueba del PC de arriba (es la puerta).
+- **Prueba en el PC (SEC, 2026-12-04):** por SSH puede no valer como puerta. El token de sshd puede no tener `TokenLogonSid`, el proceso ya va dentro de un *job* de sshd y no es la sesión interactiva. Por SSH es orientativa. Si falla por esas causas, se repite en la sesión interactiva de Andrés: o la lanza él en su PowerShell, o la orquestadora la lanza en esa sesión con una tarea programada `/IT`, que se borra después.
 
-### W-04 · El demonio compila en Windows (modo texto)
+### W-04a · `dayana-common` compila en Windows
+> **W-04 se divide en W-04a, W-04b y W-04c** (orquestadora, 2026-12-04, a partir del análisis de E1 en el #31): tal como estaba, «`cargo build -p dayana` en verde» quedaba muy lejos. Donde el plan dice «depende de W-04», se entiende **W-04c**.
+- **Requisitos:** CC-03.5 y RF-08.3 · ADR-68, ADR-72 y M2. **Riesgo:** alto (secretos y archivos privados).
+- **Entra:**
+  - `proc` tras `cfg(unix)`;
+  - `Db` en Windows: sin `.mode(0o600)` ni `PermissionsExt`; un archivo normal y sin enlace, en la carpeta con la ACE del marcador (ADR-67);
+  - `write_atomic` y `copy_atomic` de Windows: `create_private_file` + `FlushFileBuffers` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`, con `dir_synced = true` (en Windows no se sincroniza la carpeta con `File::open(dir)`);
+  - `Secrets` con una costura para DPAPI y `secrets.bin`; `check_mode` solo en unix;
+  - **en `dayana-win32` (ADR-72),** lo que falte: `SHGetKnownFolderPath`, `GetModuleFileNameW`, `SetDefaultDllDirectories`/`SetDllDirectoryW`, leer la ACL (D-95), `MoveFileExW` y `FlushFileBuffers`, y una forma de crear con DACL un archivo de **nombre fijo** (`dayana.db`, `secrets.bin`).
+- **Pruebas:**
+  - `Secrets` con un doble de DPAPI: los bytes nunca llegan en claro al registro, y un DPAPI que falla da `Err`, no claves vacías;
+  - `write_atomic`: si falla el `MoveFileExW`, el archivo anterior queda intacto;
+  - las pruebas de `dayana-common` pasan en Wine.
+- **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common`). **G2:** RR, SFH, PTA, **SEC**. **Depende de:** W-02a y W-03. **G3:** DPAPI en el PC (G3-E1).
+
+### W-04b · `dayana` compila en Windows
+- **Requisitos:** ADR-62 y ADR-71. **Riesgo:** medio.
+- **Entra:**
+  - lo que es solo de Linux y sigue fuera de `platform/linux` (`voice`, `meet`, `tools/fs`, `tools/process`, `tools/command`, `exec`, `calendar_login`, `alerts/{tick,unread}`, `voices`…) pasa tras `cfg(target_os = "linux")`, con *stubs* que **fallan cerrado** donde el código común los llama;
+  - los validadores puros que W-01a movió (`claude_code::resolve`, `is_folder_name`, `desktop::normalize_url`, `media::clean_field`…) vuelven a código común;
+  - `policy/caller.rs` sin `crate::reaper` fuera de `cfg`;
+  - **`dayana-voice` pasa a dependencia solo de Linux** hasta W-09a (decisión de la orquestadora, 2026-12-04);
+  - `tests/common` dividido en una parte común y otra de Linux (`UnixStream`, `/proc`).
+- **No entra:** cambiar la lógica en Linux.
+- **Aceptación:** `cargo build --target x86_64-pc-windows-gnu -p dayana` en verde; G1-L sin cambios en el número de pruebas; la prueba común de `classify` (de W-01a) pasa en Wine.
+- **G1:** G1-L + G1-W. **G2:** RR, SFH, PTA. **Depende de:** W-04a y W-02b. **G3:** —.
+
+### W-04c · El demonio de Windows en modo texto
+- **Decisión (orquestadora, 2026-12-04):** en W-04c **lo crítico se deniega siempre** (fallo cerrado). No se aprueba por stdin, porque RF-05 exige la ventana de Dayana; la aprobación llega con W-05 y W-06b.
+
 - **Requisitos:** RF-01 (3 proveedores y respaldo), CC-03.5 y RF-08.3 · ADR-62, ADR-68, ADR-71 y ADR-75 · R-141. **Riesgo:** alto (secretos).
 - **Entra:**
   - `platform/windows` en `dayana`;
   - **al principio de cada `main`:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)` y `SetDllDirectoryW("")` (M3);
   - las carpetas conocidas **solo con `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), sin variables de entorno (A8);
   - **la carpeta de binarios** sale de `GetModuleFileNameW`. Al arrancar se comprueba que su ACL no da escritura a quien no sea administrador; **si la da, fallo cerrado**: el demonio no arranca, lo registra y la bandeja avisa (D-95);
-  - `Secrets::load` con DPAPI sobre `LocalAppData\Dayana\secrets.bin` (B1);
-  - `write_atomic(Private)` de Windows con `create_private_file`, `FlushFileBuffers` y `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` (C1 y M2);
-  - el demonio arranca sin voz ni IPC, y el modo texto funciona por la CLI que ya exista.
+  - `Secrets::load` con el DPAPI real sobre `LocalAppData\Dayana\secrets.bin` (B1), usando la costura de W-04a;
+  - el demonio arranca sin voz ni IPC, con un modo nuevo **`dayana --text`** (stdin/stdout) sobre `daemon::enqueue`/`run_worker`; las herramientas de solo lectura funcionan y lo crítico se deniega.
 - **No entra:** la tubería (W-05) ni las herramientas del PC.
 - **Pruebas:**
   - **respaldo entre proveedores** (CC-03.3), que se vuelven a ejecutar en Wine con *mocks*, sin red;
-  - `Secrets` con un doble de DPAPI: los bytes nunca llegan en claro al registro; un DPAPI que falla → `Err` (no claves vacías);
   - la comprobación de la ACL de los binarios con un doble que da escritura a `Users` → el demonio no arranca y lo registra;
-  - `write_atomic`: si falla el `MoveFileExW`, el archivo anterior queda intacto.
+  - `dayana --text`: una acción crítica pedida por el modelo se deniega y queda en el registro de acciones (RF-08.3).
 - **Aceptación:**
   - `cargo build --target …-gnu -p dayana` en verde;
   - la comprobación con `objdump` de G1-W en verde;
   - las pruebas de proveedores y de la sesión pasan en Wine.
-- **G1:** G1-L + G1-W + G1-Wine (`-p dayana-common -p dayana`). **G2:** RR, SFH, PTA, **SEC**.
-- **Depende de:** W-02a, W-02b y W-03. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
+- **G1:** G1-L + G1-W + G1-Wine (`-p dayana`). **G2:** RR, SFH, PTA, **SEC**.
+- **Depende de:** W-04b. **G3:** la conversación de texto real y DPAPI en el PC (G3-E1).
 - **De W-01a (PTA, MEDIO):** demostrar que `policy::caller::classify` es común. Se compila para `x86_64-pc-windows-gnu` y se ejecuta su prueba en Wine (G1-W). Hoy su módulo de pruebas usa `/proc` y `reaper`, solo de Linux.
+- **De W-03 (SEC, 2026-12-04):** la DACL de proceso `(D;;GA;;;<marcador>)` se lee de vuelta (`GetSecurityInfo`) en una prueba de Wine. Si la máscara no queda traducida a derechos de proceso, se pone explícita (`0x001FFFFF`).
 
 ### W-05 · Tubería con nombre e IPC con RNF-04
 - **Requisitos:** RNF-04 y RF-05 · ADR-65 y ADR-64 (M1) · R-132 y R-144 · D-92. **Riesgo:** RF-05 (G2 completa).
@@ -296,6 +325,8 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** las pruebas de D-Bus de Linux, intactas; G1-Wine en verde.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
 - **Depende de:** W-04. **G3:** la seguridad de la tubería en G3-E1 (puntos S1 a S4).
+- **De W-03 (SEC, 2026-12-04):** la `D;;GA` del marcador en la DACL de la tubería se lee de vuelta en una prueba de Wine. Si no queda traducida, pasa a `FA`.
+- **De W-03 (E2, 2026-12-04):** `dayana_win32::final_path` devuelve una ruta, pero ADR-68 (M2) pide leer y escribir con el **mismo *handle*** de la normalización. Quien la use tiene que conservar ese *handle* y no volver a abrir por la ruta. Además, **las UNC se clasifican y se confirman ANTES de llamar a `final_path`**, porque abrir la ruta conecta por SMB y filtra NTLM.
 
 ### W-06a · Textos y tablas de la interfaz en `dayana-common::ui_text`
 - **Requisitos:** RF-06 · ADR-63 (lección de AR-21). **Riesgo:** bajo.
@@ -377,6 +408,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** todas las pruebas, también en Wine.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-02a. **G3:** en G3-E1, lo crítico pide aprobación.
+- **De W-03 (E2, 2026-12-04):** `dayana_win32::final_path` devuelve una ruta, pero ADR-68 (M2) pide leer y escribir con el **mismo *handle*** de la normalización. Quien la use tiene que conservar ese *handle* y no volver a abrir por la ruta. Además, **las UNC se clasifican y se confirman ANTES de llamar a `final_path`**, porque abrir la ruta conecta por SMB y filtra NTLM.
 
 ### W-07b · `run_command` en Windows: la barrera completa
 - **Requisitos:** RF-05, RF-08.3 y RNF-04 · ADR-67 · R-134, R-135, R-144 y R-145 · D-90 y D-91. **Riesgo:** RF-05.
@@ -398,6 +430,12 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Aceptación:** G1-W en verde; el registro de acciones guarda cada comando y si se aprobó.
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**, TDA.
 - **Depende de:** W-07s (pasado en el PC), W-04 y W-07a. **G3:** S6 a S8 en G3-E1.
+- **De la G2 de W-07s (E2 y SEC, 2026-12-04):**
+  - `restricted_spawn(exe, args)` crece, o tiene una variante, para capturar stdout y stderr (`STARTF_USESTDHANDLES` + `STARTUPINFOEX` con `HANDLE_LIST`);
+  - el hijo recibe un **entorno mínimo** (`CREATE_UNICODE_ENVIRONMENT`), **stdin cerrado** y `CREATE_NO_WINDOW` o el escritorio privado; no hereda la carpeta actual ni la consola;
+  - **`cmd /c`:** `quote_arg` no cubre `%`, `^`, `&` ni `|`. Hacen falta pruebas de que `a&b` y `%X%` no se expanden, o se rechazan;
+  - `kill()` con `TerminateJobObject`;
+  - **`winget`:** el alias de `WindowsApps` (un *reparse point*) puede fallar con el error 1920 con el token restringido. Si falta algún SID (INTERACTIVE S-1-5-4 o LOCAL S-1-2-0), se ajusta la lista; **nunca se quita la restricción**.
 
 ### W-08a · `--shell-op` (papelera y `open`) y `sudo` con UAC
 - **Requisitos:** RF-05.5, RF-05 (borrar y abrir) y RF-08.3 · ADR-66 y ADR-70 · R-133 · D-93. **Riesgo:** RF-05.
@@ -453,7 +491,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
   - **`install.ps1`, fase 1, sin elevar:**
     - el SID del usuario y `MARKER_SID` salen de `dayana --detect` ejecutado **sin elevar**;
     - crea `RoamingAppData\Dayana`, `LocalAppData\Dayana`, `Dayana-models` y `Dayana-tmp`;
-    - pone las ACE del marcador: `(D;OICI;GA;;;<marcador>)` en `LocalAppData\Dayana` y `RoamingAppData\Dayana`; `(D;OICI;0x000D0156;;;<marcador>)` en `Dayana-models` (ronda 2); la de `Dayana-tmp`, según ADR-67;
+    - pone las ACE del marcador: `(D;OICI;FA;;;<marcador>)` en `LocalAppData\Dayana` y `RoamingAppData\Dayana` (`FA`, no `GA`), **y se decide y prueba la ACE de OWNER RIGHTS que heredan los archivos**, para que el dueño no conserve WRITE_DAC (W-03, SEC, 2026-12-04); `(D;OICI;0x000D0156;;;<marcador>)` en `Dayana-models` (ronda 2); la de `Dayana-tmp`, según ADR-67;
     - deniega la escritura al marcador en `HKCU\Environment` y en la clave Run de Dayana;
     - escribe la clave Run de HKCU;
   - **fase 2, elevada (un solo UAC), solo para `%ProgramFiles%\Dayana`:**
@@ -687,7 +725,7 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Pruebas:** con un doble de `CommandRunner`: el recorte a 32 KiB, el caso de que falte y el de que falle la barrera (no se lanza).
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, SEC.
 - **Ronda 2 de seguridad (orquestadora, 2026-12-04)** · N1:
-  - el adjunto se copia a `Dayana-tmp\<aleatorio>\in.pdf`, con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`;
+  - el adjunto se copia a `Dayana-tmp\<aleatorio>\in.pdf`, con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;FA;;;<usuario>)(A;;;;;OW)`;
   - `pdftotext` escribe en stdout;
   - la copia se borra **siempre**, también por error o por tiempo límite, y el demonio vacía `Dayana-tmp` al arrancar;
   - si el binario lee el PDF por stdin, no hay copia (a confirmar).
@@ -837,7 +875,9 @@ Se instala con `install.ps1` de W-08c (D-86).
 | W-02b | Source sin AsFd | type: chore, priority: medium, os: common, area: voice | Windows | W-01b |
 | W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | type: security, priority: high, os: windows | Windows | W-01b |
 | W-07s | Pico de la barrera (token de 7 SID) en el PC | type: security, priority: critical, os: windows, area: tools, needs real test | Windows | W-03 |
-| W-04 | Demonio en Windows en modo texto | type: feature, priority: high, os: windows, area: providers | Windows | W-02a, W-02b, W-03 |
+| W-04a | dayana-common compila en Windows: Db, write_atomic, Secrets con DPAPI | type: security, priority: high, os: windows, area: data | Windows | W-02a, W-03 |
+| W-04b | dayana compila en Windows: lo de Linux tras cfg con stubs | type: chore, priority: high, os: common | Windows | W-04a, W-02b |
+| W-04c | Demonio en Windows en modo texto (modo texto; lo crítico se deniega) | type: feature, priority: high, os: windows, area: providers | Windows | W-04b |
 | W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | type: security, priority: high, os: windows, area: approvals | Windows | W-04 |
 | W-06a | Textos de la interfaz en dayana-common | type: chore, priority: medium, os: common, area: window | Windows | W-01b |
 | W-06b | Ventana Slint mínima con aprobación protegida | type: feature, priority: high, os: windows, area: window | Windows | W-05, W-06a |
