@@ -235,8 +235,8 @@
     - `CreateRestrictedToken` con `DISABLE_MAX_PRIVILEGE`;
     - lista de SID restringidos: el usuario, el SID de inicio de sesión (`TokenLogonSid`), Everyone, BUILTIN\Users, Authenticated Users, RESTRICTED y **el marcador**. Así pasan las ACL normales de System32 y del perfil.
   - **La denegación del marcador, en los datos de Dayana (C1).** El marcador tiene una ACE `D` (`GA`, más `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`) **explícita y primera**:
-    - en cada archivo que escribe `write_atomic(Private)`: `D:P(D;;GA;;;<marcador>)(A;;GA;;;<usuario>)(A;;GA;;;SY)`, puesta **al crear el archivo** con `SECURITY_ATTRIBUTES`, nunca después;
-    - en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`: `(D;OICI;GA;;;<marcador>)`, que heredan `dayana.db`, `-wal`, `-shm` y los registros;
+    - en cada archivo que escribe `write_atomic(Private)`: `D:P(D;;FA;;;<marcador>)(A;;FA;;;<usuario>)(A;;FA;;;SY)(A;;;;;OW)`, puesta **al crear el archivo** con `SECURITY_ATTRIBUTES`, nunca después; `FA` y no `GA` (un bit genérico puede quedar sin traducir), y la ACE de OWNER RIGHTS sin derechos (`OW`) quita al dueño el READ_CONTROL y el WRITE_DAC implícitos (MS-DTYP 2.5.3.2), como en la tubería (W-03, SEC, 2026-12-04);
+    - en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`: `(D;OICI;FA;;;<marcador>)`, que heredan `dayana.db`, `-wal`, `-shm` y los registros. La ACE de OWNER RIGHTS que deben heredar los archivos se decide y se prueba en W-08c y en la G3 de W-07s;
     - ese es el motivo: la ACE de la carpeta no se hereda a archivos con DACL protegida, y `SeChangeNotifyPrivilege` se salta la comprobación de recorrido.
   - **Modelos: el marcador lee, pero no escribe (N1).**
     - Los modelos van en una carpeta **hermana**, `LocalAppData\Dayana-models`, fuera de las dos carpetas denegadas. Así no heredan su ACE.
@@ -246,7 +246,7 @@
     - La pone el instalador, en la fase sin elevar.
   - **Entradas temporales de los hijos (N1):**
     - `LocalAppData\Dayana-tmp\<aleatorio>\` es una carpeta hermana, también fuera de las denegadas;
-    - cada copia se crea con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;GA;;;<usuario>)`. El marcador solo puede leerla, porque la denegación de escritura va primero; sin ella, el SID del usuario de la lista restringida le dejaría escribir (nota MEDIA de la re-revisión 2);
+    - cada copia se crea con `CREATE_NEW` y `D:P(D;;0x000D0156;;;<marcador>)(A;;FR;;;<marcador>)(A;;FA;;;<usuario>)(A;;;;;OW)`. El marcador solo puede leerla, porque la denegación de escritura va primero; sin ella, el SID del usuario de la lista restringida le dejaría escribir (nota MEDIA de la re-revisión 2);
     - **se borra al terminar el hijo**, también si falla o vence su tiempo;
     - al arrancar, el demonio borra lo que quede de una ejecución anterior.
   - **Procesos de Dayana (A3):** el demonio y cada `dayana-win-ui` que lanza ponen su DACL de proceso (`SetSecurityInfo`) con `(D;;GA;;;<marcador>)`. El comando no puede leer la memoria del demonio ni inyectarse en la interfaz.

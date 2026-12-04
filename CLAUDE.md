@@ -119,7 +119,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | | `planner` (opus) | Plan de implementación por fase y tarea, en `docs/planes/` |
 | | `code-explorer` (sonnet) | Analiza el código existente **antes** de tocar una zona que ya existe |
 | **Construcción** | `tdd-guide` (sonnet) | **Escribe primero las pruebas** (RED) a partir de los criterios de aceptación |
-| | `gan-generator` (opus) | **Implementa** hasta que las pruebas pasen (GREEN). Toma el plan como su "spec" |
+| | `gan-generator` (sonnet) | **Implementa** hasta que las pruebas pasen (GREEN). Toma el plan como su "spec" |
 | | `build-error-resolver` (sonnet) | Errores de compilación y de clippy, con cambios mínimos |
 | | `refactor-cleaner` (sonnet) | Limpieza al cerrar cada fase, nunca a mitad de una |
 | | `doc-updater` (sonnet) | README y `docs/` (codemaps) al cerrar cada unidad o fase |
@@ -136,7 +136,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | **No se usan** | `python-reviewer`, `react-reviewer`, `react-build-resolver`, `network-architect`, `e2e-runner`, `spec-miner`, `gan-planner` | No aplican (el stack no es Python, ni React, ni web). Los requisitos ya existen |
 | | `docs-lookup` | No funciona: le falta el MCP Context7. Yo investigo la documentación y se la paso en el encargo |
 
-**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 `architect`, `planner`, `gan-planner` y `spec-miner` usan `effort: low`; **`gan-generator` (Opus 5.5) usa `effort: medium`** desde el 2026-12-04, por decisión del usuario. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
+**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 `architect`, `planner`, `gan-planner` y `spec-miner` usan `effort: low`. **Los ejecutores (`gan-generator`, `tdd-guide` y `build-error-resolver`) usan Sonnet 5.5 con `effort: high`** desde el 2026-12-04, por decisión del usuario, para no agotar la cuota. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
 
 ### 5.2 Equivalencias para los encargos
 
@@ -230,7 +230,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 | 1 | `code-explorer` | Solo si se toca código existente |
 | 2 | `tdd-guide` | Pruebas primero. Se comprueba que **fallan por la razón correcta** |
 | 3 | `gan-generator` | Implementación hasta que las pruebas pasen |
-| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. Además, `grep -rn "allow(unsafe_code)" crates` solo da las excepciones de ADR-22 y las pruebas con `set_var` (desde F3-U00). **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (las pruebas del banco, 204 desde F3-U04a, no corren en `--workspace`). **Si la unidad toca `dayana-ui` o `extension/`:** también `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que salen las cinco líneas «todo bien» (con `gjs -m tests/*.test.js` solo corre el primero) de la isla (la isla copia textos y tablas de la ventana; lección de AR-21, 2026-11-27). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
+| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. Además, `grep -rn "allow(unsafe_code)" crates` solo da las excepciones de ADR-22, las pruebas con `set_var` (desde F3-U00) y `crates/dayana-win32/src/lib.rs`, donde vive todo el `unsafe` de Win32 (ADR-72, desde W-03). **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (las pruebas del banco, 204 desde F3-U04a, no corren en `--workspace`). **Si la unidad toca `dayana-ui` o `extension/`:** también `( for t in tests/*.test.js; do gjs -m "$t" || exit 1; done )` desde `extension/dayana@andresdvst.github.io/`, comprobando que salen las cinco líneas «todo bien» (con `gjs -m tests/*.test.js` solo corre el primero) de la isla (la isla copia textos y tablas de la ventana; lección de AR-21, 2026-11-27). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
 | 5 | **G2 · Revisión** (en paralelo, solo informe) | Ver la lista de revisores debajo |
 | 6 | **Bucle de arreglos** | Ver las reglas debajo |
 | 7 | **G3 · Requisitos** (yo) | Ver la lista de comprobaciones debajo |
