@@ -1704,24 +1704,6 @@ pub async fn publish_approval(
     }
 }
 
-/// La vista en el cable; el detalle va entero (nadie lo recorta, G2 de F2-U04) y `expires_at` satura
-/// en `i64::MAX`. Sin aprobación pendiente, el cable lleva `ApprovalWire::default()`.
-impl From<&ApprovalView> for ApprovalWire {
-    fn from(v: &ApprovalView) -> Self {
-        ApprovalWire {
-            id: v.id.get(),
-            kind: v.kind.as_wire().to_owned(),
-            title: v.title.clone(),
-            detail: v.detail.clone(),
-            // Solo falla pasado `i64::MAX` segundos Unix (y `request` ya satura al sumar el plazo):
-            // saturar dice «aún no caduca», que es verdad, y el plazo real lo aplica `Approvals`, no
-            // la isla.
-            expires_at: i64::try_from(v.expires_at).unwrap_or(i64::MAX),
-            voice_ok: v.voice_ok,
-        }
-    }
-}
-
 /// Destino de `Message`: el nombre único del emisor de `SendText`.
 fn reply_destination(hdr: &Header<'_>) -> Option<BusName<'static>> {
     // Sin emisor (solo en las pruebas sobre un par de sockets) la señal queda sin destino.
