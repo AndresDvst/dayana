@@ -986,12 +986,21 @@ mod tests {
             .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert!(samples.iter().any(|v| v.abs() > 0.0), "hay señal capturada");
+        // Se mide solo el tramo con señal: el arranque y el vaciado añaden
+        // muestras sin tono y hacían la cuenta total intermitente.
+        const TONE_THRESHOLD: f32 = 0.01;
+        let first = samples.iter().position(|v| v.abs() > TONE_THRESHOLD);
+        let last = samples.iter().rposition(|v| v.abs() > TONE_THRESHOLD);
+        let (Some(first), Some(last)) = (first, last) else {
+            panic!("no se encontró ningún tramo con señal");
+        };
+        let tone_len = last - first + 1;
         // 16 kHz mono: 2 s de tono son unas 32 000 muestras (±20 %).
         let expected = CAPTURE_RATE as usize * seconds;
         assert!(
-            (expected * 8 / 10..=expected * 12 / 10).contains(&samples.len()),
-            "{} muestras para {} esperadas",
-            samples.len(),
+            (expected * 8 / 10..=expected * 12 / 10).contains(&tone_len),
+            "{} muestras de tono para {} esperadas",
+            tone_len,
             expected
         );
     }
