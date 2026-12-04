@@ -26,12 +26,12 @@ use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Duration;
 
-use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -54,11 +54,12 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    FILE_TYPE_UNKNOWN, GetFileInformationByHandle, GetFileType, GetFileVersionInfoSizeW,
-    GetFileVersionInfoW, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
+    GetFileInformationByHandle, GetFileType, GetFileVersionInfoSizeW, GetFileVersionInfoW,
+    GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS,
     VS_FIXEDFILEINFO, VerQueryValueW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -71,7 +72,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
     SetDllDirectoryW,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
@@ -1313,19 +1314,72 @@ fn pipe_client_pid(server: &NamedPipeServer) -> io::Result<u32> {
 /// si la llamada falla, si el *handle* no es una tubería o si da 0: con 0 no hay servidor que comparar.
 /// La comprobación va ANTES de mandar el *nonce* (ADR-65); cubre el hueco del arranque de la DACL.
 pub fn pipe_server_pid(pipe: &impl AsRawHandle) -> io::Result<u32> {
-    todo!(
-        "W-06b C: GetNamedPipeServerProcessId ({:?})",
-        pipe.as_raw_handle()
-    )
+    let mut pid = 0u32;
+    // SAFETY: el handle es válido mientras `pipe` esté prestado; `pid` es de salida y la llamada no
+    // pide ningún tamaño.
+    let ok = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        return Err(io::Error::other("la tubería no tiene un proceso servidor"));
+    }
+    Ok(pid)
 }
 
-/// Lee el *nonce* del *handle* heredado `handle` (el número que el demonio pasa en `--nonce-handle`,
-/// W-06b C, M11): comprueba `GetFileType == FILE_TYPE_PIPE`, lee EXACTAMENTE 32 bytes hasta el final de
-/// la tubería y cierra el *handle*. Toma posesión del *handle* siempre, también si falla; con más o
-/// menos de 32 bytes, un *handle* que no es una tubería o uno no válido, devuelve `Err` sin pánico.
-/// Bloquea hasta que el demonio escriba o cierre: quien llama pone el plazo.
-pub fn read_inherited_nonce(handle: usize) -> io::Result<[u8; 32]> {
-    todo!("W-06b C: leer el nonce del handle {handle}")
+/// Los derechos que la DACL de la tubería concede al usuario (`pipe_server_sddl`): leer, escribir, leer
+/// atributos, `READ_CONTROL` y `SYNCHRONIZE`. `ClientOptions` de tokio pide `GENERIC_READ | GENERIC_WRITE`,
+/// que incluye más (`FILE_READ_EA`, `FILE_APPEND_DATA`…) y con esa DACL da acceso denegado.
+const PIPE_CLIENT_ACCESS: u32 = 0x0012_0083;
+
+/// Abre `name` como cliente de la tubería del demonio (W-06b C, ADR-65): con exactamente los derechos de la
+/// DACL, solapada (la usa tokio) y con `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, para que un
+/// servidor falso no pueda suplantar al usuario con más que su identificación. Hay que llamarla dentro de
+/// un *runtime* de tokio. `ERROR_PIPE_BUSY` (231) llega tal cual en `raw_os_error`.
+pub fn open_pipe_client(name: &str) -> io::Result<NamedPipeClient> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(PIPE_CLIENT_ACCESS)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .open(name)?;
+    // SAFETY: el handle es de una tubería recién abierta con `FILE_FLAG_OVERLAPPED`, sin más dueño que
+    // este: tokio lo toma y lo cierra al soltarse.
+    unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+}
+
+/// Toma posesión del *handle* heredado `handle` (el número que el demonio pasa en `--nonce-handle`,
+/// W-06b C, M11) si es una tubería (`GetFileType == FILE_TYPE_PIPE`): se cierra al soltar el `File`.
+/// Si no lo es, lo cierra y da `Err`; un número que no es ningún *handle* da `Err` sin cerrar nada.
+/// Quien llama lee el *nonce* del `File` (con su plazo).
+pub fn inherited_pipe(handle: usize) -> io::Result<File> {
+    let raw = handle as HANDLE;
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el handle heredado no es válido",
+        ));
+    }
+    // SAFETY: `GetFileType` no tiene más precondiciones; con un número que no es un handle devuelve
+    // `FILE_TYPE_UNKNOWN` y un error, sin tocar memoria.
+    let file_type = unsafe { GetFileType(raw) };
+    if file_type == FILE_TYPE_UNKNOWN {
+        // Leído justo después: con un código distinto de 0 no es un handle nuestro y no se cierra.
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(0) {
+            return Err(err);
+        }
+    }
+    // SAFETY: el demonio heredó este handle en la lista estricta y lo da por entregado: aquí empieza a
+    // ser nuestro y nadie más lo cierra. Un handle de otra clase también se cierra al soltar el `File`.
+    let file = unsafe { File::from_raw_handle(raw) };
+    if file_type != FILE_TYPE_PIPE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el handle heredado no es una tubería",
+        ));
+    }
+    Ok(file)
 }
 
 /// Proceso que está al otro lado de la tubería: su *handle* y la ruta de su exe.

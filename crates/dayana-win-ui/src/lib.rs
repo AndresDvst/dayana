@@ -64,21 +64,34 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Usag
     let plain = |mode| Ok(Args { mode, launch: None });
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--window"] => plain(Mode::Window),
+        ["--window", "--nonce-handle", handle, "--server-pid", pid] => {
+            let handle = digits::<u64>(handle).and_then(NonZeroU64::new);
+            let server_pid = digits::<u32>(pid).and_then(NonZeroU32::new);
+            handle
+                .zip(server_pid)
+                .map(|(handle, server_pid)| Args {
+                    mode: Mode::Window,
+                    launch: Some(LaunchArgs { handle, server_pid }),
+                })
+                .ok_or_else(bad)
+        }
         ["--island"] => plain(Mode::Island),
         ["--shell-op"] => plain(Mode::ShellOp),
-        ["--sudo", id] => {
-            // Solo dígitos ASCII: `parse` admitiría un `+` inicial.
-            if !id.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(bad());
-            }
-            let id = id.parse::<u64>().map_err(|_| bad())?;
-            NonZeroU64::new(id)
-                .map(|id| Mode::Sudo { id })
-                .ok_or_else(bad)
-                .and_then(plain)
-        }
+        ["--sudo", id] => digits::<u64>(id)
+            .and_then(NonZeroU64::new)
+            .map(|id| Mode::Sudo { id })
+            .ok_or_else(bad)
+            .and_then(plain),
         _ => Err(bad()),
     }
+}
+
+/// Solo dígitos ASCII (`parse` admitiría un `+` inicial) y que quepa en `T`.
+fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 /// En W-06b solo arranca la ventana normal; el resto falla cerrado hasta su unidad.
@@ -129,7 +142,10 @@ impl ApprovalView {
     /// el retardo de [`RUN_DELAY`] empieza otra vez.
     #[must_use]
     pub fn shown_again(&self, now: Instant) -> Self {
-        todo!("W-06b C, D9: reiniciar shown_at ({now:?})")
+        Self {
+            shown_at: now,
+            ..self.clone()
+        }
     }
 
     /// Lo que se pinta: la misma tarjeta cuyo *digest* se devuelve al aprobar.
@@ -396,6 +412,19 @@ pub trait Link {
     fn reject(&mut self, id: u64) -> Result<u64, LinkError>;
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError>;
     fn next_event(&mut self) -> Result<Event, LinkError>;
+
+    /// La aprobación que traía la primera `Prop` del saludo (la que había al abrir la ventana). Se da
+    /// una sola vez; los `Link` que no la guardan dan `None`.
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+        None
+    }
+
+    /// Un asa que puede ir a otro hilo para esperar eventos (`next_event`) mientras este enlace llama
+    /// (`approve`, `send_text`): la E/S es dúplex y la interfaz nunca espera a la tubería (D1). Comparte
+    /// el estado con este enlace. `None` si el enlace no admite dos hilos.
+    fn reader(&self) -> Option<Box<dyn Link + Send>> {
+        None
+    }
 }
 
 /// Abre la tubería con el demonio.

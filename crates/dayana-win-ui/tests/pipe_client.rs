@@ -116,7 +116,8 @@ fn a_full_conversation_with_the_real_client() {
         Ok(link) => link,
         Err(e) => panic!("la conexión debía salir: {e:?}"),
     };
-    assert_eq!(link.next_event().expect("Prop"), Event::Approval(None));
+    // La primera `Prop` la consume `connect`: la ventana la recoge con `take_initial_approval`.
+    assert_eq!(link.take_initial_approval(), None);
     let id = link.send_text("hola").expect("send_text");
     assert_eq!(
         link.next_event().expect("Reply"),
@@ -253,7 +254,6 @@ fn a_line_over_the_limit_is_a_protocol_error_and_nothing_hangs() {
         Ok(link) => link,
         Err(e) => panic!("la conexión debía salir: {e:?}"),
     };
-    assert_eq!(link.next_event().expect("Prop"), Event::Approval(None));
     let started = Instant::now();
     assert_eq!(
         link.next_event().expect_err("línea larga"),

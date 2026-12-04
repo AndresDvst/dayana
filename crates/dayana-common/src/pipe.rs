@@ -19,7 +19,7 @@ pub const MAX_LINE: usize = 1024 * 1024;
 /// el demonio, para crearla, y la ventana, para abrirla: un solo sitio.
 #[must_use]
 pub fn pipe_name(sid: &str) -> String {
-    todo!("W-06b C: nombre de la tubería ({sid})")
+    format!(r"\\.\pipe\dayana-{sid}")
 }
 
 /// Lee una línea sin su `\n`. `Ok(None)` si el lector termina limpio; `InvalidData` si pasa de `max`

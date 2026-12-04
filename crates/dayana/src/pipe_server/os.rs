@@ -109,10 +109,14 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
 /// Los argumentos del hijo: `--window --nonce-handle <n> --server-pid <p>` (D3, W-06b C). El PID del
 /// demonio no es secreto (un lanzador falso no tiene el *nonce*): la ventana lo compara con el del
 /// servidor de la tubería ANTES de darle el *nonce*.
-// RED: `open` pasa a usarla en la implementación (D3).
-#[allow(dead_code)]
 fn window_args(read_handle: usize, server_pid: u32) -> Vec<OsString> {
-    todo!("W-06b C, D3: argv del hijo ({read_handle}, {server_pid})")
+    vec![
+        OsString::from("--window"),
+        OsString::from("--nonce-handle"),
+        OsString::from(read_handle.to_string()),
+        OsString::from("--server-pid"),
+        OsString::from(server_pid.to_string()),
+    ]
 }
 
 /// Lanza `dayana-win-ui --window` con su *nonce* (ADR-65, M11) y no deja más de una ventana viva.
@@ -151,11 +155,7 @@ impl WindowLauncher {
             }
         }
         let (read, mut write) = nonce_pipe()?;
-        let args = [
-            OsString::from("--window"),
-            OsString::from("--nonce-handle"),
-            OsString::from((read.as_raw_handle() as usize).to_string()),
-        ];
+        let args = window_args(read.as_raw_handle() as usize, std::process::id());
         let child = spawn_child(&self.ui_exe, &args, &[read.as_handle()])?;
         drop(read);
         let (pid, born) = (child.pid, child.creation_time);
