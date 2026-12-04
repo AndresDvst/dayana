@@ -41,8 +41,9 @@ use dayana::policy::approval::{ApprovalView, Approvals, ApprovedBy};
 #[cfg(target_os = "linux")]
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::SudoSlot;
+use dayana::policy::risk::{APP_OFF, Risk};
 #[cfg(target_os = "linux")]
-use dayana::policy::risk::{APP_OFF, PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{PolicyEnv, Reason, classify};
 use dayana::providers::{
     AssistantTurn, Provider, ProviderError, Router, RouterError, SlotState, Stop,
 };
@@ -1401,7 +1402,6 @@ impl Env {
     }
 
     /// Texto del último turno del asistente de la sesión.
-    #[cfg(target_os = "linux")]
     fn last_text(&self, session: i64) -> (String, bool) {
         let turns = self.turn_parts(session);
         let last = turns.last().expect("hay turnos");
@@ -1412,7 +1412,6 @@ impl Env {
 
     /// Historial válido: cada asistente con llamadas va seguido de un turno `Tool` por cada una,
     /// en el mismo orden y sin nada en medio (si no, el proveedor daría 400).
-    #[cfg(target_os = "linux")]
     fn assert_calls_answered(&self) {
         let ids = |parts: &[Value], kind: &str| -> Vec<String> {
             parts
@@ -2278,7 +2277,6 @@ fn a_cancel_while_reauthorizing_logs_who_approved_and_does_not_run() {
 }
 
 // 10
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn refusal_with_text_is_stored_without_its_native() {
     let mut e = env(vec![reply_with(
@@ -2293,7 +2291,6 @@ async fn refusal_with_text_is_stored_without_its_native() {
 }
 
 // 11: el plazo cuenta por cada petición; esperar la aprobación no lo gasta.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_slow_approval_does_not_use_up_the_turn_budget() {
     let mut e = env_with(
@@ -2315,7 +2312,6 @@ async fn a_slow_approval_does_not_use_up_the_turn_budget() {
 }
 
 // 11
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_request_hung_after_the_approval_times_out_80_s_after_it_started() {
     let mut e = env_with(
@@ -3144,19 +3140,19 @@ impl Env {
 }
 
 const ASKED: &str = "rechazada";
-#[cfg(target_os = "linux")]
 const NOT_ASKED: &str = "no_requerida";
 
+#[cfg(target_os = "linux")]
 fn ls_reply(id: &str) -> Reply {
     calls_reply(vec![run_cmd(id, "ls")])
 }
 
+#[cfg(target_os = "linux")]
 fn ls_runner() -> FakeRunner {
     FakeRunner::new(vec![FakeRunner::ok("a"), FakeRunner::ok("b")])
 }
 
 // Control: sin resultados de herramienta, `open_url` sigue sin preguntar.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn open_url_is_not_asked_while_the_conversation_has_no_tool_results() {
     let mut e = env(vec![
@@ -4228,6 +4224,11 @@ async fn notes_list_returns_the_lines_and_taints_the_conversation() {
         ("notes", "Allow")
     );
     assert_eq!(rows[0].outcome, "ok");
+    let open = rows
+        .iter()
+        .rfind(|r| r.tool == "desktop")
+        .expect("fila de open_url");
+    assert_eq!(open.risk, "Confirm(External)", "{rows:?}");
     assert_eq!(
         e.open_url_approval(),
         ASKED,
@@ -4252,11 +4253,10 @@ async fn notes_search_finds_by_text_and_takes_wildcards_literally() {
 async fn a_tainted_note_that_is_rejected_leaves_no_row_in_notes() {
     let args = json!({"title": "t", "body": "b", "about_user": true});
     let mut e = env(vec![
-        ls_reply("c1"),
+        calls_reply(vec![tool_call("c1", "notes", json!({"action": "list"}))]),
         calls_reply(vec![note_call("c2", args)]),
         reply("ok"),
-    ])
-    .with_runner(ls_runner());
+    ]);
     e.send_rejecting("lista y apunta", false, NOW).await;
     assert!(e.saved_notes().is_empty(), "{:?}", e.saved_notes());
     let rows = e.actions();
@@ -4274,11 +4274,10 @@ async fn a_tainted_note_that_is_rejected_leaves_no_row_in_notes() {
 async fn a_tainted_note_that_is_approved_is_saved() {
     let args = json!({"title": "t", "body": "b"});
     let mut e = env(vec![
-        ls_reply("c1"),
+        calls_reply(vec![tool_call("c1", "notes", json!({"action": "list"}))]),
         calls_reply(vec![note_call("c2", args)]),
         reply("ok"),
-    ])
-    .with_runner(ls_runner());
+    ]);
     let approvals = e.approvals.clone();
     let answer = async {
         let view = pending(&approvals).await;
@@ -4520,7 +4519,6 @@ fn images_in(e: &Env) -> usize {
         .count()
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn router_vision_available_follows_the_providers() {
     let with = |images| {
@@ -5382,7 +5380,6 @@ async fn an_approved_power_order_that_succeeds_leaves_no_mood() {
 
 // ---- MB-03 (ADR-43, RF-06.7): permiso por app en el turno ----
 
-#[cfg(target_os = "linux")]
 fn desktop_call(id: &str, action: &str) -> Part {
     Part::ToolCall {
         call_id: id.into(),
@@ -5393,7 +5390,6 @@ fn desktop_call(id: &str, action: &str) -> Part {
 
 /// Sesión sin filtrar: se congela con todo encendido y después se apaga una app. La política rechaza
 /// la acción aunque el modelo la conozca (primera vía), sin lanzar nada y con su fila en `actions`.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn an_action_of_a_switched_off_app_is_denied_not_run_and_logged() {
     let mut e = env(vec![
@@ -5434,7 +5430,6 @@ async fn an_action_of_a_switched_off_app_is_denied_not_run_and_logged() {
 
 /// Sesión filtrada: la herramienta apagada ni se ofrece al modelo (segunda vía) y, si la pide, es
 /// «desconocida». Las acciones apagadas de las que siguen tampoco salen en el `enum`.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_new_session_does_not_offer_the_switched_off_apps() {
     let off = AppsOff::default()
