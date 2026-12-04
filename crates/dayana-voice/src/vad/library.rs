@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use ort::environment::Environment;
 
+#[cfg(unix)]
 use super::LIB_PREFIX;
 use super::VadError;
 
@@ -47,8 +48,10 @@ pub(crate) fn same_library(loaded: Option<&Path>, wanted: &Path) -> Result<(), V
 }
 
 /// Lo que se comprueba tras `ort::init_from`: que la biblioteca pedida (`wanted`) es la que ya estaba
-/// cargada (`loaded`), si la había, y la versión R-27 en el nombre real del archivo
-/// (`libonnxruntime.so.1.21.0` → «1.21.0»). Puro: `environment` solo la llama.
+/// cargada (`loaded`), si la había, y en Unix la versión R-27 en el nombre real del archivo
+/// (`libonnxruntime.so.1.21.0` → «1.21.0»). En Windows el nombre no lleva versión y esta ya se
+/// comprobó antes de cargar. Puro: `environment` solo la llama.
+#[cfg(unix)]
 pub(crate) fn check_loaded(
     loaded: Option<&Path>,
     wanted: &Path,
@@ -61,6 +64,23 @@ pub(crate) fn check_loaded(
         ))
     })?;
     check_version(version)
+}
+
+#[cfg(windows)]
+pub(crate) fn check_loaded(
+    loaded: Option<&Path>,
+    wanted: &Path,
+    _real_file_name: &str,
+) -> Result<(), VadError> {
+    same_library(loaded, wanted)
+}
+
+/// R-27 en Windows: la versión sale del recurso de versión de la DLL, `[mayor, menor, compilación, _]`,
+/// y se juzga como «mayor.menor.compilación» con `check_version`. El nombre `onnxruntime.dll` no la lleva.
+#[cfg(windows)]
+pub(crate) fn check_file_version(version: [u16; 4]) -> Result<(), VadError> {
+    let [major, minor, build, _] = version;
+    check_version(&format!("{major}.{minor}.{build}"))
 }
 
 /// `ort::init_from` (la PRIMERA llamada a `ort`) y el `Environment` compartido. `ort` solo admite un
@@ -79,7 +99,11 @@ pub(super) fn environment(ort_lib: &Path) -> Result<Environment, VadError> {
         ort::init_from(ort_lib).map_err(|e| VadError::Library(format!("no carga: {e}")))?;
     // Cargada ya no se descarga: se apunta aunque falle lo que sigue.
     let (_, env) = slot.get_or_insert_with(|| (ort_lib.to_owned(), None));
+    // En Windows la versión sale del recurso, antes de cargar (`check_library`): no hay nombre que leer.
+    #[cfg(unix)]
     check_loaded(loaded.as_deref(), ort_lib, &real_file_name(ort_lib)?)?;
+    #[cfg(windows)]
+    check_loaded(loaded.as_deref(), ort_lib, "")?;
     if let Some(env) = env.as_ref() {
         return Ok(env.clone());
     }
@@ -93,6 +117,7 @@ pub(super) fn environment(ort_lib: &Path) -> Result<Environment, VadError> {
 
 /// La versión en el nombre del archivo real (`libonnxruntime.so.1.21.0` → «1.21.0»); `None` si el
 /// nombre no es `libonnxruntime.so.<algo>`.
+#[cfg(unix)]
 pub(crate) fn version_in_name(file_name: &str) -> Option<&str> {
     file_name.strip_prefix(LIB_PREFIX).filter(|v| !v.is_empty())
 }
@@ -100,6 +125,7 @@ pub(crate) fn version_in_name(file_name: &str) -> Option<&str> {
 /// R-27: la versión sale del nombre real del archivo, tras resolver el enlace. `ort` ya rechaza al
 /// cargar una menor < 21 leyendo `GetVersionString`. Un nombre que no es UTF-8 es `VadError::Version`.
 // shortcut: `ort` no expone `GetVersionString` sin `unsafe`; leerla de ahí si una versión lo ofrece.
+#[cfg(unix)]
 pub(crate) fn real_file_name(ort_lib: &Path) -> Result<String, VadError> {
     let real = std::fs::canonicalize(ort_lib).map_err(|e| {
         VadError::Library(format!("no se pudo resolver «{}»: {e}", ort_lib.display()))
@@ -117,11 +143,18 @@ pub(crate) fn real_file_name(ort_lib: &Path) -> Result<String, VadError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
-    use crate::vad::testing::{ABC_SHA, TempDir, is_lib_err, is_model_err};
+    #[cfg(unix)]
+    use crate::vad::testing::is_lib_err;
+    #[cfg(unix)]
+    use crate::vad::testing::{ABC_SHA, TempDir, is_model_err};
+    #[cfg(unix)]
     use crate::vad::{ORT_LIB, Vad};
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    #[cfg(unix)]
     #[test]
     fn load_con_biblioteca_inexistente_o_relativa_da_error_de_biblioteca_sin_panico() {
         let d = TempDir::new("load-lib");
@@ -134,6 +167,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn lib_msg(r: Result<Vad, VadError>) -> String {
         match r {
             Err(VadError::Library(msg)) => msg,
@@ -141,6 +175,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_biblioteca_se_comprueba_antes_de_init_from_y_la_causa_se_ve() {
         // Un archivo cualquiera: si llegara a `init_from`, el error sería «no carga», no la causa.
@@ -158,6 +193,7 @@ mod tests {
         assert!(msg.contains("dueño") && !msg.contains("no carga"), "{msg}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn biblioteca_mala_y_modelo_malo_da_error_de_biblioteca() {
         // La biblioteca va primero: con las dos mal, el error es de la biblioteca, no del modelo.
@@ -183,6 +219,7 @@ mod tests {
         assert!(msg.contains("ya está cargada"), "{msg}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn tras_init_from_se_comprueban_la_ruta_cargada_y_la_version() {
         let a = Path::new("/usr/lib/libonnxruntime.so.1.21");
@@ -202,6 +239,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_modelo_malo_se_rechaza_antes_de_llamar_a_ort() {
         // `/usr/bin/true` pasa la comprobación de la biblioteca (root, sin escritura de otros). Si el
@@ -220,6 +258,7 @@ mod tests {
         assert!(is_model_err(Vad::load_with(lib, &missing, ABC_SHA)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_biblioteca_que_no_carga_da_error_de_biblioteca_y_no_panico() {
         // R-27: `init_from` falla con un ejecutable que no es una biblioteca; debe salir `VadError`.
@@ -269,6 +308,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_version_sale_del_nombre_del_archivo() {
         assert_eq!(version_in_name("libonnxruntime.so.1.21.0"), Some("1.21.0"));
@@ -277,6 +317,7 @@ mod tests {
         assert_eq!(version_in_name("libotra.so.1.21.0"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_version_se_lee_del_archivo_real_tras_el_enlace() {
         let d = TempDir::new("lib-version");
@@ -300,5 +341,59 @@ mod tests {
             }
         }
         assert!(is_lib_err(real_file_name(&d.0.join("no-existe"))));
+    }
+}
+
+// Windows (W-09a, 2a): la versión sale del recurso de versión, no del nombre; el nombre no la lleva.
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod windows_tests {
+    use super::*;
+    use crate::vad::testing::is_lib_err;
+
+    #[test]
+    fn solo_vale_la_version_1_21_del_recurso() {
+        for ok in [
+            [1, 21, 0, 0],
+            [1, 21, 0, 7],
+            [1, 21, 10, 3],
+            [1, 21, 65535, 0],
+        ] {
+            assert!(check_file_version(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            [1, 20, 1, 0],
+            [1, 22, 0, 0],
+            [2, 21, 0, 0],
+            [0, 21, 0, 0],
+            [0, 0, 0, 0],
+            [21, 1, 0, 0],
+            [1, 210, 0, 0],
+        ] {
+            assert!(
+                matches!(check_file_version(bad), Err(VadError::Version(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn una_firma_mala_del_recurso_da_version_aunque_los_numeros_sean_1_21() {
+        // `fixed_file_version` da `None` con la firma mala: nunca se llega a juzgar «1.21».
+        assert!(dayana_win32::fixed_file_version(0, 0x0001_0015, 0).is_none());
+        let good = dayana_win32::FIXED_FILE_INFO_SIGNATURE;
+        let [major, minor, build, _] =
+            dayana_win32::fixed_file_version(good, 0x0001_0015, 0).expect("firma buena");
+        assert!(check_file_version([major, minor, build, 0]).is_ok());
+    }
+
+    #[test]
+    fn tras_init_from_en_windows_se_comprueba_la_ruta_y_no_la_version_del_nombre() {
+        let a = Path::new(r"C:\app\onnxruntime.dll");
+        let b = Path::new(r"C:\otra\onnxruntime.dll");
+        // El nombre `onnxruntime.dll` no lleva versión: la versión ya se comprobó antes de cargar.
+        assert!(check_loaded(None, a, "onnxruntime.dll").is_ok());
+        assert!(check_loaded(Some(a), a, "onnxruntime.dll").is_ok());
+        assert!(is_lib_err(check_loaded(Some(a), b, "onnxruntime.dll")));
     }
 }
