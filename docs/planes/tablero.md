@@ -14,29 +14,29 @@
 | #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | ⬜ E1 |
 | #28 W-02b | Source sin AsFd | media | — | ⬜ E3 |
 | #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | ⬜ E2 |
-| #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | Probarlo en el PC | ⬜ E2 |
+| #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | — | ⬜ E2 (la prueba del PC, la orquestadora por SSH) |
 | #31 W-04 | Demonio en Windows en modo texto | alta | — | ⬜ E1 |
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
 | #33 W-06a | Textos de la interfaz en dayana-common | media | — | ⬜ E3 |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | ⬜ E1 |
-| #35 M-RAM | Medir la RAM de Slint en el PC | alta | Probarlo en el PC | ⬜ |
+| #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC) |
 | #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | ⬜ E2 |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⬜ |
-| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⬜ E2 |
+| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ E1 |
 | #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | ⬜ E1 |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | ⬜ |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ |
+| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | ⬜ E3 |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ E3 |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
 | #44 W-10b | Música, volumen, energía y apagado | media | — | ⬜ E4 |
-| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ |
-| #46 W-11a | Ventana: historial y notas | media | — | ⬜ |
-| #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
-| #48 W-12a | Meet con loopback por proceso | media | — | ⬜ |
+| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
+| #46 W-11a | Ventana: historial y notas | media | — | ⬜ E1 |
+| #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
+| #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
 | #49 W-12b | Wi-Fi y Bluetooth | baja | — | ⬜ E4 |
-| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ |
-| #51 W-13a | Detección común y tope de RAM | media | — | ⬜ |
-| #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ |
+| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
+| #51 W-13a | Detección común y tope de RAM | media | — | ⬜ E4 |
+| #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 |
 | #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | ⬜ E4 |
 | #6 PN-6 | La carita de Dayana como icono de la app | baja | — | ⬜ E3 |
 | #7 PN-7 | Icono del tipo de archivo en la burbuja del adjunto | baja | — | ⬜ E3 |
