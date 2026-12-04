@@ -171,6 +171,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + G1-W (la parte que ya compile).
 - **G2:** RR, SFH, PTA, **SEC** (secretos y configuración), **TDA** (`FileAccess` y `Paths`).
 - **Depende de:** W-01b. **G3:** —.
+- **Desvío aceptado (E1 y TDA, 2026-12-04):** en vez de `Paths::resolve(os_map)` hay dos funciones puras: `resolve` conserva su firma en Linux y se añade `Paths::resolve_windows(home, roaming, local)`. `FileAccess { Private, Normal }` sustituye al `u32` de `write_atomic` y `copy_atomic`. El `u32` interno de `replace()` queda para W-04a.
 
 ### W-02b · `Source` sin `AsFd`
 - **Requisitos:** ADR-62 · CC-01. **Riesgo:** bajo.
@@ -409,6 +410,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **G1:** G1-L + G1-W + G1-Wine. **G2:** RR, SFH, PTA, **SEC**.
 - **Depende de:** W-02a. **G3:** en G3-E1, lo crítico pide aprobación.
 - **De W-03 (E2, 2026-12-04):** `dayana_win32::final_path` devuelve una ruta, pero ADR-68 (M2) pide leer y escribir con el **mismo *handle*** de la normalización. Quien la use tiene que conservar ese *handle* y no volver a abrir por la ruta. Además, **las UNC se clasifican y se confirman ANTES de llamar a `final_path`**, porque abrir la ruta conecta por SMB y filtra NTLM.
+- **De W-02a (TDA, 2026-12-04):** las tablas `CONFIRM_*` de Linux usan «/». W-07a añade **su propia tabla de Windows** y no reutiliza esas.
 
 ### W-07b · `run_command` en Windows: la barrera completa
 - **Requisitos:** RF-05, RF-08.3 y RNF-04 · ADR-67 · R-134, R-135, R-144 y R-145 · D-90 y D-91. **Riesgo:** RF-05.

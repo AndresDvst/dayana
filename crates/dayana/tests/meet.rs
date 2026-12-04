@@ -115,7 +115,9 @@ use dayana::meet::{
     Channel, EndReason, MeetEnd, MeetState, MeetView, Segment, channel_back_line,
     channel_lost_line, closed_line, dropped_line, failed_line, line,
 };
-use dayana::voice::capture::{RecordCommand, Source, pw_record, pw_record_system, spawn_recorder};
+use dayana::voice::capture::{
+    RecordCommand, Source, poll_fd, pw_record, pw_record_system, spawn_recorder,
+};
 use dayana::voice::stt::fallback::Fallback;
 use dayana::voice::stt::{Heard, SttError};
 use dayana::voice::voice_loop::NO_SPEECH_MAX;
@@ -408,7 +410,11 @@ impl AsFd for DropSock {
     }
 }
 
-impl Source for DropSock {}
+impl Source for DropSock {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.sock, timeout)
+    }
+}
 
 impl Drop for DropSock {
     fn drop(&mut self) {
@@ -835,13 +841,11 @@ impl Read for Tracked {
     }
 }
 
-impl AsFd for Tracked {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.inner.as_fd()
+impl Source for Tracked {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        self.inner.wait_readable(timeout)
     }
 }
-
-impl Source for Tracked {}
 
 /// Envuelve `inner` en un [`Tracked`] y apunta su aviso en `ends`.
 fn tracked(inner: Box<dyn Source>, ends: &Mutex<Vec<Arc<AtomicBool>>>) -> Box<dyn Source> {
@@ -1830,7 +1834,11 @@ impl AsFd for Watched {
     }
 }
 
-impl Source for Watched {}
+impl Source for Watched {
+    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_fd(&self.sock, timeout)
+    }
+}
 
 impl Drop for Watched {
     fn drop(&mut self) {
@@ -2314,4 +2322,113 @@ fn no_model_tool_or_executor_code_mentions_start_or_stop_meet() {
         .map(|f| f.display().to_string())
         .collect();
     assert!(hits.is_empty(), "una herramienta llega a Meet: {hits:?}");
+}
+
+// ---- W-02b: `Source` sin `AsFd`; la espera de datos es cosa de cada fuente ----
+
+use common::fake_voice::{chan_source, flaky_wait, idle_source, max_turns};
+
+#[test]
+fn channel_thread_runs_over_a_source_without_a_descriptor_and_ends_at_eof() {
+    // Los mismos segmentos que con el socket (prueba de `ChannelThread` de arriba).
+    let (src, feed) = chan_source();
+    let (vad, _) = scripted(&[20..=39, 100..=119]);
+    let (tx, mut rx) = mpsc::channel(64);
+    let thread =
+        ChannelThread::spawn(Channel::Me, Box::new(src), vad, Duration::ZERO, tx).expect("hilo");
+    for i in 0..150 {
+        feed.send(frame_bytes(i)).expect("hilo vivo");
+    }
+    drop(feed); // EOF
+    assert!(wait(|| thread.is_finished()), "el hilo acaba en el EOF");
+    let first = rx.try_recv().expect("1.er segmento");
+    let second = rx.try_recv().expect("2.º segmento");
+    assert!(rx.try_recv().is_err(), "solo dos segmentos");
+    assert_eq!((first.audio.len(), first.audio[0]), (55 * 512, 10.0));
+    assert_eq!((second.audio.len(), second.audio[0]), (55 * 512, 90.0));
+    assert!(thread.stop().is_some(), "el VAD vuelve");
+}
+
+#[test]
+fn channel_thread_stop_does_not_hang_on_a_silent_source_without_a_descriptor() {
+    let (src, feed) = chan_source(); // `feed` abierto y mudo: no hay EOF.
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, Box::new(src), vad, Duration::ZERO, tx)
+        .expect("hilo");
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Si la prueba ya se rindió, nadie recibe: no importa.
+        done.send(thread.stop().is_some()).ok();
+    });
+    assert_eq!(
+        stopped.recv_timeout(secs(5)),
+        Ok(true),
+        "stop vuelve con el VAD en menos de 5 s"
+    );
+    drop(feed);
+}
+
+#[test]
+fn channel_thread_waits_in_wait_readable_and_does_not_spin_without_data() {
+    // El `poll` de Meet es de 100 ms (const `POLL`): 500 ms dan unas 5 vueltas; girando, miles.
+    let poll = Duration::from_millis(100);
+    let window = Duration::from_millis(500);
+    let (src, stats) = idle_source();
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread =
+        ChannelThread::spawn(Channel::Me, Box::new(src), vad, Duration::ZERO, tx).expect("hilo");
+    std::thread::sleep(window);
+    let (waits, reads) = (stats.waits(), stats.reads());
+    assert!(thread.stop().is_some(), "el VAD vuelve");
+    let max = max_turns(window, poll);
+    // Se esperan ~5 vueltas; 2 aguantan una VPS lenta y no pasan si el hilo muriera tras la primera.
+    assert!(
+        waits >= 2,
+        "solo {waits} esperas: el hilo no sigue esperando"
+    );
+    assert!(
+        waits <= max,
+        "{waits} esperas en {window:?} (máximo {max}): el hilo gira"
+    );
+    assert!(
+        reads <= max,
+        "{reads} lecturas en {window:?} (máximo {max}): el hilo gira"
+    );
+    let timeouts = stats.timeouts();
+    assert!(
+        timeouts.iter().all(|t| *t == poll),
+        "cada espera recibe el poll de Meet: {timeouts:?}"
+    );
+}
+
+#[test]
+fn channel_thread_ends_when_wait_readable_fails_with_another_error() {
+    let (src, _feed) = flaky_wait(&[std::io::ErrorKind::Other]);
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread =
+        ChannelThread::spawn(Channel::Me, Box::new(src), vad, Duration::ZERO, tx).expect("hilo");
+    assert!(wait(|| thread.is_finished()), "el hilo acaba tras el error");
+    assert!(thread.stop().is_some(), "el VAD vuelve");
+}
+
+#[test]
+fn channel_thread_keeps_reading_after_an_interrupted_wait() {
+    let (src, feed) = flaky_wait(&[std::io::ErrorKind::Interrupted]);
+    let (vad, _) = scripted(&[20..=39, 100..=119]);
+    let (tx, mut rx) = mpsc::channel(64);
+    let thread =
+        ChannelThread::spawn(Channel::Me, Box::new(src), vad, Duration::ZERO, tx).expect("hilo");
+    for i in 0..150 {
+        feed.send(frame_bytes(i)).expect("hilo vivo");
+    }
+    drop(feed); // EOF: el hilo termina y suelta el segmento.
+    assert!(wait(|| thread.is_finished()), "el hilo acaba en el EOF");
+    assert!(
+        rx.try_recv().is_ok(),
+        "los datos se leyeron tras el Interrupted"
+    );
+    assert!(thread.stop().is_some(), "el VAD vuelve");
 }
