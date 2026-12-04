@@ -155,6 +155,52 @@ pub fn idle_limit(target: CaptureTarget) -> Option<Duration> {
     }
 }
 
+/// Cada cuánto se sondea un loopback en silencio, para detectar que el dispositivo se fue.
+const PROBE_EVERY: Duration = Duration::from_secs(2);
+
+/// Qué hacer cuando `wait_for_event` vuelve sin evento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Idle {
+    /// Seguir esperando: no ha pasado nada que merezca atención.
+    Keep,
+    /// Loopback: sondear con `get_next_packet_size`, que es lo que detecta el dispositivo muerto.
+    Probe,
+    /// El micro lleva demasiado sin eventos: se da por muerto (RF-03.4).
+    Dead,
+    /// La espera volvió demasiado pronto: no es un tiempo agotado, es un fallo de `WaitForSingleObject`.
+    WaitFailed,
+}
+
+/// Qué hacer cuando `wait_for_event` vuelve sin evento.
+/// `waited`: lo que tardó esta espera de 100 ms; `idle`: tiempo desde el último evento;
+/// `since_probe`: tiempo desde la última sonda.
+#[must_use]
+pub(crate) fn on_idle(
+    limit: Option<Duration>,
+    waited: Duration,
+    idle: Duration,
+    since_probe: Duration,
+) -> Idle {
+    // La espera es de 100 ms y el reloj tiene unos 16 ms de granularidad: volver antes de 50 ms no
+    // es un tiempo agotado, es que `WaitForSingleObject` falló al momento. Vale también para el micro.
+    if waited < Duration::from_millis(50) {
+        return Idle::WaitFailed;
+    }
+    if let Some(l) = limit {
+        // El micro conserva su vigilancia de siempre.
+        if idle > l {
+            return Idle::Dead;
+        }
+        // Un loopback en silencio no da eventos: sin eventos no hay nada que sondear aquí.
+        return Idle::Keep;
+    }
+    // Loopback: sin eventos, se sondea de vez en cuando para ver si el dispositivo sigue vivo.
+    if since_probe >= PROBE_EVERY {
+        return Idle::Probe;
+    }
+    Idle::Keep
+}
+
 /// Cómo se llama lo que se captura, para los errores y el nombre del hilo (sin el PID).
 #[cfg(windows)]
 fn target_name(target: CaptureTarget) -> &'static str {
@@ -358,26 +404,56 @@ fn run_capture(
     }
 
     let mut idle = Instant::now();
+    let mut since_probe = Instant::now();
     let mut raw: Vec<u8> = Vec::new();
     let mut samples: Vec<f32> = Vec::new();
     let limit = idle_limit(target);
     let result = (|| {
         while !stop.load(Ordering::SeqCst) {
-            // `Err` = no hubo evento en 100 ms (u otro retorno): se mira la parada y se sigue.
+            // `Err` = no hubo evento en 100 ms: se mira la parada y se sigue.
+            let waited = Instant::now();
             if event.wait_for_event(100).is_err() {
-                // Un loopback en silencio no da eventos: sin límite no es un fallo.
-                if limit.is_some_and(|l| idle.elapsed() > l) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "{}: el dispositivo de audio no responde",
+                let waited = waited.elapsed();
+                match on_idle(limit, waited, idle.elapsed(), since_probe.elapsed()) {
+                    Idle::WaitFailed => {
+                        return Err(io::Error::other(format!(
+                            "{}: falló la espera de eventos del audio",
                             target_name(target)
-                        ),
-                    ));
+                        )));
+                    }
+                    Idle::Dead => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "{}: el dispositivo de audio no responde",
+                                target_name(target)
+                            ),
+                        ));
+                    }
+                    Idle::Probe => {
+                        // En un loopback por proceso el sondeo bueno es `get_next_packet_size`:
+                        // `get_current_padding` no funciona ahí. Detecta `AUDCLNT_E_DEVICE_INVALIDATED`
+                        // si la salida desaparece o cambia.
+                        // La muerte del proceso de `App(pid)` no da error aquí: la vigila la tanda B
+                        // con `process_alive`.
+                        since_probe = Instant::now();
+                        let frames = reader
+                            .get_next_packet_size()
+                            .map_err(|e| werr("GetNextPacketSize", e))?
+                            .ok_or_else(|| {
+                                io::Error::other("GetNextPacketSize: sin tamaño de paquete")
+                            })?;
+                        if frames == 0 {
+                            continue;
+                        }
+                        // Hay paquete: se cae al bucle de lectura que ya existe, más abajo.
+                        idle = Instant::now();
+                    }
+                    Idle::Keep => continue,
                 }
-                continue;
+            } else {
+                idle = Instant::now();
             }
-            idle = Instant::now();
             loop {
                 let frames = reader
                     .get_next_packet_size()
@@ -602,6 +678,128 @@ mod tests {
         );
         assert_eq!(idle_limit(CaptureTarget::App(1234)), None);
         assert_eq!(idle_limit(CaptureTarget::WholeSystem), None);
+    }
+
+    // --- Qué hacer sin evento (W-12a): micro muerto, loopback vivo y espera fallida ---
+
+    // --- micro ---
+
+    #[test]
+    fn microphone_keeps_while_idle_is_below_the_limit() {
+        let limit = idle_limit(CaptureTarget::Microphone);
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+            ),
+            Idle::Keep
+        );
+    }
+
+    #[test]
+    fn microphone_dies_once_idle_passes_the_limit() {
+        let limit = idle_limit(CaptureTarget::Microphone);
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_millis(2100),
+                Duration::from_secs(60),
+            ),
+            Idle::Dead
+        );
+    }
+
+    #[test]
+    fn microphone_never_probes_even_with_a_huge_since_probe() {
+        let limit = idle_limit(CaptureTarget::Microphone);
+        for since_probe in [
+            Duration::from_secs(0),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        ] {
+            let idle = on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(0),
+                since_probe,
+            );
+            assert_ne!(idle, Idle::Probe, "el micro no sondea: {since_probe:?}");
+        }
+    }
+
+    // --- loopback ---
+
+    #[test]
+    fn loopback_never_dies_even_after_an_hour_without_events() {
+        let limit = idle_limit(CaptureTarget::WholeSystem);
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(3600),
+                Duration::from_secs(1),
+            ),
+            Idle::Keep
+        );
+    }
+
+    #[test]
+    fn loopback_probes_once_the_probe_clock_reaches_the_interval() {
+        let limit = idle_limit(CaptureTarget::App(1234));
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(3600),
+                Duration::from_secs(2),
+            ),
+            Idle::Probe
+        );
+    }
+
+    // --- espera fallida (los dos objetivos) ---
+
+    #[test]
+    fn a_wait_that_returns_at_once_is_a_failure_for_both_targets() {
+        for target in [
+            CaptureTarget::Microphone,
+            CaptureTarget::App(1234),
+            CaptureTarget::WholeSystem,
+        ] {
+            assert_eq!(
+                on_idle(
+                    idle_limit(target),
+                    Duration::from_millis(1),
+                    Duration::from_secs(3600),
+                    Duration::from_secs(3600),
+                ),
+                Idle::WaitFailed,
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_wait_interval_is_never_a_failure() {
+        for target in [
+            CaptureTarget::Microphone,
+            CaptureTarget::App(1234),
+            CaptureTarget::WholeSystem,
+        ] {
+            assert_ne!(
+                on_idle(
+                    idle_limit(target),
+                    Duration::from_millis(100),
+                    Duration::from_secs(0),
+                    Duration::from_secs(0),
+                ),
+                Idle::WaitFailed,
+                "{target:?}"
+            );
+        }
     }
 
     // --- Wine (sin audio real) ---
