@@ -19,12 +19,7 @@
 - `mockup.html` se regenera a partir del borrador con un script del scratchpad; si cambia el borrador, hay que volver a pasarlo.
 
 ## Hay que rellenar
-- Enlaces de **X, LinkedIn, YouTube, sitio web** (hoy `#`). Las donaciones ya tienen los suyos.
 - `<url>` de `install.sh` e `install.ps1` cuando existan (hoy «Próximamente»).
 - **Capturas o GIF reales** de la isla y la ventana: reemplazar `demo-*.svg` (es una ilustración, no una captura).
-- Las ilustraciones están en `docs/assets/readme/`; el README real es el `README.md` de la raíz.
-- Existe `CONTRIBUTING.md` pero el CLA todavía no está redactado: confirmar el texto antes de publicar.
-- Enlace a la versión en inglés (`README.en.md`) ya existe; el README en inglés debería llevar la misma cabecera.
 - Agradecimientos: sin enlaces; añadir los de cada proyecto verificados.
 - Los enlaces `good first issue` y `help wanted` apuntan a `AndresDvst/dayana` (el repositorio público previsto): comprobar que existan las etiquetas.
-- Confirmar la hoja de ruta (columna Windows) con `PROGRESO-WINDOWS.md` antes de publicar.
