@@ -4,7 +4,7 @@
 use std::io;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::NetworkManagement::WiFi::{
     WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_LIST,
     WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle,
@@ -13,7 +13,7 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
 };
 use windows_sys::core::GUID;
 
-use crate::with_api;
+use crate::{is_control_or_bidi, with_api};
 
 /// Longitud máxima de un SSID en bytes (`DOT11_SSID_MAX_LENGTH`).
 pub(crate) const MAX_SSID_BYTES: usize = 32;
@@ -24,26 +24,30 @@ const CLIENT_VERSION: u32 = 2;
 /// Una red visible. El SSID es texto ajeno: quien lo muestre tiene que sanearlo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiNetwork {
+    /// Nombre de la red, ya validado con `check_ssid`.
     pub ssid: String,
-    /// De 0 a 100.
+    /// Calidad de la señal, de 0 a 100.
     pub signal: u8,
+    /// Si la red pide clave. Con varios registros del mismo SSID, basta uno abierto para que sea `false`.
     pub secured: bool,
+    /// Si el equipo está conectado a esta red ahora.
     pub connected: bool,
 }
 
-/// Frontera: un SSID vacío, de más de 32 bytes o con NUL es `InvalidInput`.
+/// Frontera: un SSID vacío, de más de 32 bytes o con caracteres de control o bidi (NUL incluido) es
+/// `InvalidInput`. El SSID viene del aire: nadie puede colar una secuencia ANSI ni invertir el texto.
 pub(crate) fn check_ssid(ssid: &str) -> io::Result<()> {
-    if ssid.is_empty() || ssid.len() > MAX_SSID_BYTES || ssid.contains('\0') {
+    if ssid.is_empty() || ssid.len() > MAX_SSID_BYTES || ssid.chars().any(is_control_or_bidi) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "el SSID está vacío, pasa de 32 bytes o tiene un NUL",
+            "el SSID está vacío, pasa de 32 bytes o tiene caracteres de control",
         ));
     }
     Ok(())
 }
 
 /// El SSID de un `DOT11_SSID` (`uSSIDLength` y `ucSSID`). `None` si no se puede dar con seguridad:
-/// vacío (oculta), longitud mayor de 32, UTF-8 no válido o con NUL. No se usa `from_utf8_lossy`: un
+/// vacío (oculta), longitud mayor de 32, UTF-8 no válido o con caracteres de control o bidi. No se usa `from_utf8_lossy`: un
 /// `U+FFFD` no casaría con el nombre del perfil guardado y mostraría un nombre que no existe.
 pub(crate) fn ssid_from_dot11(len: u32, bytes: &[u8; MAX_SSID_BYTES]) -> Option<String> {
     let raw = bytes.get(..usize::try_from(len).ok()?)?;
@@ -65,6 +69,14 @@ pub(crate) fn is_secured(security_enabled: i32) -> bool {
 
 fn win_err(api: &str, code: u32) -> io::Error {
     with_api(api, io::Error::from_raw_os_error(code.cast_signed()))
+}
+
+/// La API dijo `ERROR_SUCCESS` pero no dio lista: fallo cerrado, sin leer un puntero nulo.
+fn null_list(api: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{api}: la API no devolvió la lista"),
+    )
 }
 
 /// Sesión con el servicio WLAN. Se cierra con `Drop`.
@@ -90,6 +102,9 @@ impl Wlan {
         let rc = unsafe { WlanEnumInterfaces(self.0, ptr::null(), &mut list) };
         if rc != ERROR_SUCCESS {
             return Err(win_err("WlanEnumInterfaces", rc));
+        }
+        if list.is_null() {
+            return Err(null_list("WlanEnumInterfaces"));
         }
         let list = WlanMem(list);
         // SAFETY: tras `ERROR_SUCCESS`, `list.0` apunta a una lista válida hasta el `Drop` de `list`.
@@ -123,8 +138,27 @@ impl<T> Drop for WlanMem<T> {
     }
 }
 
-/// Redes visibles (solo lectura): una vez cada SSID válido, sin las ocultas. `Err` si no hay
-/// servicio WLAN (Wine, o servicio parado); sin adaptadores es `Ok` vacío.
+/// Junta un registro en la lista: el mismo SSID sale varias veces (un registro por perfil o tipo de
+/// red) y sale una sola. Se conserva el orden de aparición; la señal es la máxima y `connected` es
+/// «alguno conectado». `secured` es `&=`: si alguna red con ese nombre está abierta, se informa como
+/// abierta. Es el peor caso a propósito, por el riesgo de un gemelo malvado (una red abierta con el
+/// nombre de la de casa).
+pub(crate) fn merge_network(out: &mut Vec<WifiNetwork>, n: WifiNetwork) {
+    if let Some(prev) = out.iter_mut().find(|p| p.ssid == n.ssid) {
+        prev.signal = prev.signal.max(n.signal);
+        prev.connected |= n.connected;
+        prev.secured &= n.secured;
+    } else {
+        out.push(n);
+    }
+}
+
+/// Redes visibles (solo lectura): una vez cada SSID válido. Se omiten, sin error, las redes con SSID
+/// oculto (vacío), con UTF-8 no válido, de más de 32 bytes o con caracteres de control o bidi. `Err`
+/// si no hay servicio WLAN (servicio parado); sin adaptadores es `Ok` vacío. No lanza un escaneo: lee
+/// lo que Windows ya sabe.
+///
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn wifi_list() -> io::Result<Vec<WifiNetwork>> {
     let wlan = Wlan::open()?;
     let mut out: Vec<WifiNetwork> = Vec::new();
@@ -134,6 +168,9 @@ pub fn wifi_list() -> io::Result<Vec<WifiNetwork>> {
         let rc = unsafe { WlanGetAvailableNetworkList(wlan.0, &guid, 0, ptr::null(), &mut list) };
         if rc != ERROR_SUCCESS {
             return Err(win_err("WlanGetAvailableNetworkList", rc));
+        }
+        if list.is_null() {
+            return Err(null_list("WlanGetAvailableNetworkList"));
         }
         let list = WlanMem(list);
         // SAFETY: tras `ERROR_SUCCESS`, `list.0` apunta a una lista válida hasta el `Drop` de `list`.
@@ -147,30 +184,50 @@ pub fn wifi_list() -> io::Result<Vec<WifiNetwork>> {
             else {
                 continue;
             };
-            let signal = signal_percent(net.wlanSignalQuality);
-            let connected = net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0;
-            // El mismo SSID sale varias veces (un registro por perfil o tipo de red): se junta.
-            if let Some(prev) = out.iter_mut().find(|p| p.ssid == ssid) {
-                prev.signal = prev.signal.max(signal);
-                prev.connected |= connected;
-            } else {
-                out.push(WifiNetwork {
+            merge_network(
+                &mut out,
+                WifiNetwork {
                     ssid,
-                    signal,
+                    signal: signal_percent(net.wlanSignalQuality),
                     secured: is_secured(net.bSecurityEnabled),
-                    connected,
-                });
-            }
+                    connected: net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
+                },
+            );
         }
     }
     Ok(out)
 }
 
-/// Conecta a la red cuyo perfil guardado se llama exactamente `ssid`. Sin perfil, `Err`:
-/// nunca se crea uno ni se pide la contraseña. Un SSID no válido es `InvalidInput` sin abrir nada.
-pub fn wifi_connect(ssid: &str) -> io::Result<()> {
+/// Valida el SSID y arma el nombre del perfil (UTF-16 terminado en 0). Va ANTES de abrir nada: un
+/// SSID no válido es `InvalidInput` sin tocar la WLAN API.
+pub(crate) fn prepare_connect(ssid: &str) -> io::Result<Vec<u16>> {
     check_ssid(ssid)?;
-    let profile: Vec<u16> = ssid.encode_utf16().chain(std::iter::once(0)).collect();
+    Ok(ssid.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+/// El error que se devuelve cuando ningún adaptador aceptó la conexión, dados los códigos de cada
+/// uno. Gana el primero que NO sea «no encontrado» (un fallo real no se esconde tras el de otro
+/// adaptador sin el perfil); `NotFound` solo si todos lo son.
+pub(crate) fn connect_failure(codes: &[u32]) -> io::Error {
+    match codes.iter().find(|&&c| c != ERROR_NOT_FOUND) {
+        Some(&code) => win_err("WlanConnect", code),
+        None => io::Error::new(
+            io::ErrorKind::NotFound,
+            "no hay un perfil guardado con ese nombre",
+        ),
+    }
+}
+
+/// Conecta a la red cuyo perfil guardado se llama exactamente `ssid` (el nombre del perfil tiene que
+/// ser el SSID). Sin perfil, `Err(NotFound)`: nunca se crea uno ni se pide la contraseña. Un SSID no
+/// válido es `InvalidInput` sin abrir nada.
+///
+/// `Ok` significa que Windows aceptó la petición: la conexión es asíncrona, así que quien llama
+/// vuelve a leer [`wifi_list`] para confirmarla.
+///
+/// Bloqueante: llamar desde `spawn_blocking`.
+pub fn wifi_connect(ssid: &str) -> io::Result<()> {
+    let profile = prepare_connect(ssid)?;
     let params = WLAN_CONNECTION_PARAMETERS {
         wlanConnectionMode: wlan_connection_mode_profile,
         strProfile: profile.as_ptr(),
@@ -181,7 +238,13 @@ pub fn wifi_connect(ssid: &str) -> io::Result<()> {
     };
     let wlan = Wlan::open()?;
     let guids = wlan.interfaces()?;
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "no hay adaptadores Wi-Fi");
+    if guids.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no hay adaptadores Wi-Fi",
+        ));
+    }
+    let mut codes = Vec::new();
     // Se prueba cada adaptador: el perfil solo existe en los que lo guardaron.
     for guid in &guids {
         // SAFETY: handle abierto; `guid`, `params` y `profile` (terminado en 0) viven durante la llamada.
@@ -189,9 +252,9 @@ pub fn wifi_connect(ssid: &str) -> io::Result<()> {
         if rc == ERROR_SUCCESS {
             return Ok(());
         }
-        last = win_err("WlanConnect", rc);
+        codes.push(rc);
     }
-    Err(last)
+    Err(connect_failure(&codes))
 }
 
 #[cfg(test)]
@@ -221,6 +284,11 @@ mod tests {
             "日".repeat(11), // 33 bytes en 11 caracteres: se cuenta en bytes
             "a\0b".to_owned(),
             "\0".to_owned(),
+            "a\nb".to_owned(),
+            "\u{202E}x".to_owned(),
+            "\x1b[2J".to_owned(),
+            "a\u{85}b".to_owned(),
+            "a\u{2028}b".to_owned(),
         ];
         for b in &bad {
             let e = check_ssid(b).expect_err(&format!("{b:?} debía fallar"));
@@ -234,7 +302,7 @@ mod tests {
         let mut garbage_after = dot11(b"Hi");
         garbage_after[2..5].copy_from_slice(b"xyz"); // más allá de la longitud: se ignora
         let cafe = dot11("Café".as_bytes());
-        let cases: [(u32, [u8; 32], Option<&str>); 10] = [
+        let cases: [(u32, [u8; 32], Option<&str>); 11] = [
             (4, dot11(b"Casa"), Some("Casa")),
             (5, cafe, Some("Café")),
             (32, full, Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")),
@@ -244,6 +312,7 @@ mod tests {
             (u32::MAX, full, None),           // no se indexa fuera
             (2, dot11(&[0xFF, 0xFE]), None),  // UTF-8 no válido: cierra
             (3, dot11(b"a\0b"), None),        // NUL interior
+            (3, dot11(b"a\nb"), None),        // control
             (1, dot11("é".as_bytes()), None), // cortada a mitad de un carácter
         ];
         for (len, bytes, want) in cases {
@@ -272,24 +341,94 @@ mod tests {
         }
     }
 
+    fn net(ssid: &str, signal: u8, secured: bool, connected: bool) -> WifiNetwork {
+        WifiNetwork {
+            ssid: ssid.to_owned(),
+            signal,
+            secured,
+            connected,
+        }
+    }
+
+    #[test]
+    fn merge_network_joins_same_ssid_keeping_order() {
+        let mut out = Vec::new();
+        merge_network(&mut out, net("A", 30, true, false));
+        merge_network(&mut out, net("B", 50, true, false));
+        merge_network(&mut out, net("A", 70, true, true));
+        merge_network(&mut out, net("A", 10, true, false));
+        assert_eq!(out, [net("A", 70, true, true), net("B", 50, true, false)]);
+    }
+
+    #[test]
+    fn merge_network_open_wins_in_both_orders() {
+        for (first, second) in [(false, true), (true, false)] {
+            let mut out = Vec::new();
+            merge_network(&mut out, net("Casa", 20, first, false));
+            merge_network(&mut out, net("Casa", 40, second, false));
+            assert_eq!(out, [net("Casa", 40, false, false)], "{first} y {second}");
+        }
+        let mut out = Vec::new();
+        merge_network(&mut out, net("Casa", 20, true, false));
+        merge_network(&mut out, net("Casa", 40, true, false));
+        assert!(out.first().is_some_and(|n| n.secured), "{out:?}");
+    }
+
+    #[test]
+    fn prepare_connect_builds_nul_terminated_profile() {
+        assert_eq!(prepare_connect("Ab").expect("válido"), [65, 98, 0]);
+        let cafe = prepare_connect("Café").expect("válido");
+        assert_eq!(cafe.last(), Some(&0));
+        assert_eq!(cafe.len(), 5);
+    }
+
+    #[test]
+    fn prepare_connect_rejects_bad_ssid() {
+        for bad in ["", "a\0b", "a\nb", "\u{202E}x", &"x".repeat(33)] {
+            let e = prepare_connect(bad).expect_err("debía fallar");
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn connect_failure_prefers_first_real_error() {
+        let e = connect_failure(&[ERROR_NOT_FOUND, 5, 87]);
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().starts_with("WlanConnect:"), "{e}");
+        for all in [&[ERROR_NOT_FOUND][..], &[ERROR_NOT_FOUND, ERROR_NOT_FOUND]] {
+            let e = connect_failure(all);
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            assert!(e.to_string().contains("perfil"), "{e}");
+        }
+    }
+
     // Solo con SSID no válidos: nunca se llama con uno válido, que podría conectar de verdad.
     #[test]
     fn wifi_connect_rejects_bad_ssid_before_opening_anything() {
-        for bad in ["", "a\0b", &"x".repeat(33)] {
+        for bad in ["", "a\0b", "a\nb", "\x1b[2J", &"x".repeat(33)] {
             let e = wifi_connect(bad).expect_err("debía fallar");
             // En Wine o sin servicio WLAN, abrir daría otro tipo de error: esto prueba que no se abrió.
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
     }
 
+    // Solo lee: no lanza ningún escaneo ni cambia nada. En Wine da `Ok` con 0 redes.
     #[test]
-    #[ignore = "Wine no tiene servicio WLAN (`wifi_list` da Err); se comprueba en el PC"]
-    fn wifi_list_reads_real_networks() {
-        let nets = wifi_list().expect("wifi_list");
-        for n in &nets {
-            check_ssid(&n.ssid).expect("ssid válido");
-            assert!(n.signal <= 100, "{n:?}");
+    fn wifi_list_has_unique_valid_ssids() {
+        match wifi_list() {
+            Ok(nets) => {
+                for (i, n) in nets.iter().enumerate() {
+                    check_ssid(&n.ssid).expect("ssid válido");
+                    assert!(n.signal <= 100, "{n:?}");
+                    assert!(
+                        nets.iter().skip(i + 1).all(|m| m.ssid != n.ssid),
+                        "{n:?} repetida"
+                    );
+                }
+                eprintln!("{} redes", nets.len());
+            }
+            // Un equipo sin servicio WLAN no es un fallo, pero el error nombra la API.
+            Err(e) => assert!(e.to_string().contains("Wlan"), "{e}"),
         }
-        eprintln!("{} redes", nets.len());
     }
 }

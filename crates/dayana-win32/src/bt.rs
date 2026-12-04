@@ -1,8 +1,8 @@
-//! Bluetooth con WinRT (W-12b, RF-07): lista los dispositivos emparejados. La aprobación (CC-12.4)
-//! la decide `dayana`, no este crate.
+//! Bluetooth con la API Win32 `BluetoothFind*` (W-12b, RF-07): lista los dispositivos emparejados. La
+//! aprobación (CC-12.4) la decide `dayana`, no este crate.
 //!
-//! Conectar y desconectar por nombre **falla cerrado** (`Unsupported`): WinRT no tiene una API para
-//! conectar o desconectar un dispositivo ya emparejado (audio, etc.) y no se inventan rodeos.
+//! Conectar y desconectar por nombre **falla cerrado** (`Unsupported`): esa API no puede conectar ni
+//! desconectar un dispositivo ya emparejado (audio, etc.) y no se inventan rodeos.
 
 use std::io;
 use std::mem::size_of;
@@ -13,7 +13,7 @@ use windows_sys::Win32::Devices::Bluetooth::{
 };
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
-use crate::last_error;
+use crate::{is_control_or_bidi, last_error};
 
 /// Más largo no es el nombre de un dispositivo que alguien diga en voz alta (como en Linux).
 pub(crate) const MAX_NAME_CHARS: usize = 64;
@@ -21,24 +21,31 @@ pub(crate) const MAX_NAME_CHARS: usize = 64;
 /// Un dispositivo emparejado. El nombre es texto ajeno: quien lo muestre tiene que sanearlo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtDevice {
+    /// Nombre del dispositivo, ya validado con `check_bt_name`; si no tiene, su dirección.
     pub name: String,
-    /// `AA:BB:CC:DD:EE:FF`.
+    /// Dirección de 48 bits como `AA:BB:CC:DD:EE:FF`.
     pub address: String,
+    /// Si el dispositivo está conectado ahora.
     pub connected: bool,
 }
 
-/// Frontera: un nombre vacío, con NUL o de más de [`MAX_NAME_CHARS`] caracteres es `InvalidInput`.
+/// Frontera: un nombre vacío, de más de [`MAX_NAME_CHARS`] caracteres o con caracteres de control o
+/// bidi (NUL incluido) es `InvalidInput`. El nombre viene del aire: nadie puede colar una secuencia
+/// ANSI ni invertir el texto.
 pub(crate) fn check_bt_name(name: &str) -> io::Result<()> {
-    if name.is_empty() || name.contains('\0') || name.chars().count() > MAX_NAME_CHARS {
+    if name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(is_control_or_bidi)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "el nombre del dispositivo está vacío, tiene un NUL o pasa de 64 caracteres",
+            "el nombre del dispositivo está vacío, pasa de 64 caracteres o tiene caracteres de control",
         ));
     }
     Ok(())
 }
 
-/// La dirección de 48 bits de WinRT (`BluetoothAddress`) como `AA:BB:CC:DD:EE:FF`, en mayúsculas.
+/// La dirección de 48 bits (`BLUETOOTH_ADDRESS`) como `AA:BB:CC:DD:EE:FF`, en mayúsculas.
 /// `None` si pasa de 48 bits.
 pub(crate) fn format_bt_address(address: u64) -> Option<String> {
     if address >> 48 != 0 {
@@ -65,20 +72,32 @@ impl Drop for Find {
 }
 
 /// Un dispositivo de la búsqueda como `BtDevice`; `None` si su nombre o dirección no se pueden dar bien.
+/// Un nombre vacío es frecuente en Bluetooth real: el dispositivo se queda con su dirección como nombre.
 fn to_device(info: &BLUETOOTH_DEVICE_INFO) -> Option<BtDevice> {
     let len = info.szName.iter().position(|&c| c == 0)?;
     let name = String::from_utf16(&info.szName[..len]).ok()?;
-    check_bt_name(&name).ok()?;
     // SAFETY: las dos variantes de la unión ocupan los mismos 8 bytes y cualquier valor vale como `u64`.
     let raw = unsafe { info.Address.Anonymous.ullLong };
+    let address = format_bt_address(raw)?;
+    let name = if name.is_empty() {
+        address.clone()
+    } else {
+        check_bt_name(&name).ok()?;
+        name
+    };
     Some(BtDevice {
         name,
-        address: format_bt_address(raw)?,
+        address,
         connected: info.fConnected != 0,
     })
 }
 
-/// Dispositivos emparejados (solo lectura). Sin adaptador es `Ok` vacío.
+/// Dispositivos emparejados (solo lectura). Sin adaptador es `Ok` vacío. Se omiten, sin error, los
+/// dispositivos con un nombre de más de 64 caracteres, con caracteres de control o bidi, sin
+/// terminador o con UTF-16 no válido, y los de una dirección de más de 48 bits. Si la búsqueda se
+/// corta con un error, es `Err`: nunca se da una lista parcial como completa.
+///
+/// Bloqueante: llamar desde `spawn_blocking`.
 pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
     let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
         dwSize: u32::try_from(size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>())
@@ -101,7 +120,7 @@ pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
     if handle.is_null() {
         // Sin adaptador o sin dispositivos la API acaba con `ERROR_NO_MORE_ITEMS`.
         let err = last_error("BluetoothFindFirstDevice");
-        return if err.raw_os_error() == i32::try_from(ERROR_NO_MORE_ITEMS).ok() {
+        return if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS.cast_signed()) {
             Ok(Vec::new())
         } else {
             Err(err)
@@ -114,7 +133,12 @@ pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
         devices.extend(to_device(&info));
         // SAFETY: `find.0` es una búsqueda abierta e `info` sigue bien formado.
         if unsafe { BluetoothFindNextDevice(find.0, &mut info) } == 0 {
-            break;
+            // Hay que leer el error ya: el cierre de la búsqueda (`Drop`) lo pisaría.
+            let err = last_error("BluetoothFindNextDevice");
+            if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS.cast_signed()) {
+                break;
+            }
+            return Err(err);
         }
     }
     Ok(devices)
@@ -154,7 +178,19 @@ mod tests {
         ] {
             check_bt_name(ok).unwrap_or_else(|e| panic!("{ok:?} debía valer: {e}"));
         }
-        for bad in ["", "a\0b", &"x".repeat(65), &"日".repeat(65)] {
+        for bad in [
+            "",
+            "\0",
+            "a\0b",
+            "a\nb",
+            "\u{202E}x",
+            "\x1b[2J",
+            "a\u{85}b",
+            "a\u{2028}b",
+            &"x".repeat(65),
+            &"x".repeat(248),
+            &"日".repeat(65),
+        ] {
             let e = check_bt_name(bad).expect_err("debía fallar");
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
@@ -176,6 +212,75 @@ mod tests {
         }
     }
 
+    /// Un `BLUETOOTH_DEVICE_INFO` como lo devolvería la búsqueda, con `name` copiado desde el inicio.
+    fn info(name: &[u16], address: u64, connected: i32) -> BLUETOOTH_DEVICE_INFO {
+        let mut i = BLUETOOTH_DEVICE_INFO::default();
+        i.szName[..name.len()].copy_from_slice(name);
+        i.Address.Anonymous.ullLong = address;
+        i.fConnected = connected;
+        i
+    }
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn to_device_reads_valid_device() {
+        let d = to_device(&info(&utf16("Sony WH"), 0xAABB_CCDD_EEFF, 1)).expect("válido");
+        assert_eq!(
+            d,
+            BtDevice {
+                name: "Sony WH".to_owned(),
+                address: "AA:BB:CC:DD:EE:FF".to_owned(),
+                connected: true,
+            }
+        );
+        // Cualquier valor distinto de 0 es conectado; 0, no.
+        assert!(
+            to_device(&info(&utf16("a"), 1, -1))
+                .expect("válido")
+                .connected
+        );
+        assert!(
+            !to_device(&info(&utf16("a"), 1, 0))
+                .expect("válido")
+                .connected
+        );
+    }
+
+    #[test]
+    fn to_device_uses_address_for_empty_name() {
+        let d = to_device(&info(&[], 0x0001_0203_0405, 0)).expect("válido");
+        assert_eq!(d.name, "00:01:02:03:04:05");
+        assert_eq!(d.name, d.address);
+    }
+
+    #[test]
+    fn to_device_skips_unreadable_devices() {
+        let long65 = utf16(&"x".repeat(65));
+        let full248 = vec![u16::from(b'a'); 248]; // sin NUL: no hay terminador
+        for (what, i) in [
+            ("65 caracteres", info(&long65, 1, 0)),
+            ("248 sin NUL", info(&full248, 1, 0)),
+            ("sustituto suelto", info(&[0xD800], 1, 0)),
+            ("dirección de 49 bits", info(&utf16("a"), 1 << 48, 0)),
+            ("control", info(&utf16("a\nb"), 1, 0)),
+            ("bidi", info(&utf16("\u{202E}x"), 1, 0)),
+        ] {
+            assert_eq!(to_device(&i), None, "{what}");
+        }
+    }
+
+    // `dwSize` tiene que ser el de C, o `BluetoothFindFirstDevice` falla en Windows real:
+    // dwSize 4 + relleno 4 + Address 8 + cuatro de 4 bytes (ulClassofDevice, fConnected, fRemembered,
+    // fAuthenticated) + dos SYSTEMTIME de 16 + szName 248 × 2.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn bluetooth_device_info_has_the_c_size() {
+        assert_eq!(size_of::<BLUETOOTH_DEVICE_INFO>(), 560);
+    }
+
     // Son seguras de llamar con cualquier nombre: fallan cerrado y no tocan nada.
     #[test]
     fn bt_connect_and_disconnect_fail_closed() {
@@ -184,24 +289,34 @@ mod tests {
                 let e = f(bad).expect_err("nombre no válido");
                 assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
             }
-            let e = f("Auriculares").expect_err("sin API en WinRT");
+            let e = f("Auriculares").expect_err("sin API para conectar");
             assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         }
     }
 
-    // Las lecturas no entran en pánico en ningún equipo (con o sin servicio WLAN, radios o Bluetooth).
+    /// `Ok`, o un `Err` cuyo mensaje nombra la API que falló (o `NotFound`, que no viene de una API).
+    fn ok_or_names_api<T>(r: io::Result<T>, apis: &[&str]) {
+        if let Err(e) = r {
+            let msg = e.to_string();
+            assert!(
+                e.kind() == io::ErrorKind::NotFound || apis.iter().any(|a| msg.contains(a)),
+                "el error no nombra la API: {msg}"
+            );
+        }
+    }
+
+    // Las lecturas son seguras en cualquier equipo (con o sin servicio WLAN, radios o Bluetooth).
     #[test]
-    fn read_only_calls_do_not_panic_on_any_host() {
-        assert!(std::panic::catch_unwind(crate::wifi_list).is_ok());
-        assert!(std::panic::catch_unwind(bt_devices).is_ok());
-        assert!(std::panic::catch_unwind(|| crate::radio_state(crate::RadioKind::Wifi)).is_ok());
-        assert!(
-            std::panic::catch_unwind(|| crate::radio_state(crate::RadioKind::Bluetooth)).is_ok()
-        );
+    fn read_only_calls_are_ok_or_name_the_failed_api() {
+        ok_or_names_api(crate::wifi_list(), &["Wlan"]);
+        ok_or_names_api(bt_devices(), &["Bluetooth"]);
+        let radio_apis = ["GetRadiosAsync", "Kind", "State", "CoInitializeEx"];
+        ok_or_names_api(crate::radio_state(crate::RadioKind::Wifi), &radio_apis);
+        ok_or_names_api(crate::radio_state(crate::RadioKind::Bluetooth), &radio_apis);
     }
 
     #[test]
-    #[ignore = "Wine no tiene Bluetooth ni `Devices.Enumeration` real (bt_devices da Err); se comprueba en el PC"]
+    #[ignore = "Wine no tiene Bluetooth: `bt_devices` da Err(Unsupported, \"BluetoothFindFirstDevice: …\"); se comprueba en el PC"]
     fn bt_devices_reads_real_devices() {
         let devices = bt_devices().expect("bt_devices");
         for d in &devices {
@@ -213,6 +328,7 @@ mod tests {
                     .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit())),
                 "{d:?}"
             );
+            check_bt_name(&d.name).expect("nombre válido");
         }
         eprintln!("{} emparejados", devices.len());
     }
