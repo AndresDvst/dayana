@@ -12,6 +12,7 @@ pub mod audio;
 mod com;
 pub mod input_guard;
 pub mod media;
+pub mod notify;
 mod pipe;
 pub mod power;
 pub mod window_style;
@@ -887,14 +888,18 @@ pub fn is_elevated() -> io::Result<bool> {
 }
 
 /// SDDL de una carpeta privada (ADR-67): como `private_file_sddl`, pero heredable (`OICI`), para que
-/// lo que se cree dentro también deniegue al marcador. Sin `(A;;;;;OW)`: la carpeta ya es del usuario.
+/// lo que se cree dentro también deniegue al marcador. La `(A;OICI;RC;;;OW)` (#78) deja al dueño
+/// implícito solo con READ_CONTROL (sin WRITE_DAC): el token restringido lleva el SID del usuario entre
+/// los restrictivos y, sin ella, el dueño conserva WRITE_DAC (MS-DTYP 2.5.3.2). Va con `RC` porque .NET
+/// descarta las ACE de máscara 0 y `install.ps1` pone la misma cadena con `Set-Acl`.
 fn private_dir_sddl(user_sid: &str) -> String {
-    format!("D:P(D;OICI;FA;;;{MARKER_SID})(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)")
+    format!("D:P(D;OICI;FA;;;{MARKER_SID})(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)")
 }
 
 /// Crea la carpeta (el padre debe existir) con la DACL privada al crear. Si ya existe NO se toca su
 /// DACL: debe ser una carpeta real, no un enlace ni una unión, y pasar `check_not_writable_by_others`
 /// (C1, D-95); si no, `Err`. `path` pasa por `check_input_path`.
+/// Una carpeta creada antes del #78 no se toca aquí: la corrige `install.ps1` (pone la DACL completa).
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     check_input_path(path)?;
     let wide = to_wide(path.as_os_str())?;
@@ -7076,6 +7081,25 @@ mod tests {
         }
     }
 
+    // #78: la carpeta privada lleva OWNER RIGHTS con solo READ_CONTROL; eso no es escribir.
+    #[test]
+    fn owner_rights_with_only_read_control_is_not_a_write_grant() {
+        let owner_rights = AceInfo {
+            sid: "S-1-3-4".to_owned(),
+            allow: true,
+            inherit_only: false,
+            mask: READ_CONTROL,
+        };
+        assert_eq!(
+            verdict(&[
+                allow(USER_SID, FILE_ALL_ACCESS),
+                allow(SYSTEM_SID, FILE_ALL_ACCESS),
+                owner_rights
+            ]),
+            Ok(())
+        );
+    }
+
     #[test]
     fn everyone_with_generic_all_and_any_other_account_with_write_are_unsafe() {
         assert!(verdict(&[allow(EVERYONE_SID, 0x1000_0000)]).is_err());
@@ -7184,7 +7208,7 @@ mod tests {
         assert_eq!(
             private_dir_sddl("S-1-5-21-1-2-3-1001"),
             format!(
-                "D:P(D;OICI;FA;;;{MARKER_SID})(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)"
+                "D:P(D;OICI;FA;;;{MARKER_SID})(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)"
             )
         );
     }
@@ -7230,6 +7254,8 @@ mod tests {
         assert!(sddl.starts_with("D:P"), "DACL no protegida: {sddl}");
         let first = format!("(D;OICI;FA;;;{MARKER_SID})");
         assert!(sddl[3..].starts_with(&first), "primera ACE: {sddl}");
+        // #78: la ACE OWNER RIGHTS con solo READ_CONTROL, heredable.
+        assert!(sddl.contains("(A;OICI;RC;;;OW)"), "falta la ACE OW: {sddl}");
     }
 
     #[test]
@@ -7245,6 +7271,11 @@ mod tests {
         assert!(
             sddl.contains(&format!("(D;ID;FA;;;{MARKER_SID})")),
             "no heredó la ACE D del marcador: {sddl}"
+        );
+        // #78: la ACE OW (solo READ_CONTROL) también se hereda (marcada `ID`).
+        assert!(
+            sddl.contains("(A;ID;RC;;;OW)"),
+            "no heredó la ACE OW: {sddl}"
         );
     }
 
@@ -7292,6 +7323,19 @@ mod tests {
         assert!(
             create_private_dir(&link).is_err(),
             "un punto de reanálisis no vale"
+        );
+    }
+
+    // #78: la misma plantilla en el instalador y en el demonio; si divergen, esta prueba falla.
+    #[test]
+    fn install_ps1_has_the_same_private_dir_sddl_template_as_the_daemon() {
+        let template = private_dir_sddl("{1}").replace(MARKER_SID, "{0}");
+        let line = format!("$PrivateDirSddl = '{template}'");
+        let script = include_str!("../../../install.ps1");
+        assert_eq!(
+            script.lines().filter(|l| l.trim() == line).count(),
+            1,
+            "install.ps1 debe tener exactamente una vez: {line}"
         );
     }
 

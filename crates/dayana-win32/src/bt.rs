@@ -13,7 +13,7 @@ use windows_sys::Win32::Devices::Bluetooth::{
 };
 use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS};
 
-use crate::{is_control_or_bidi, last_error};
+use crate::{is_control_or_bidi, last_error, with_api};
 
 /// Más largo no es el nombre de un dispositivo que alguien diga en voz alta (como en Linux).
 pub(crate) const MAX_NAME_CHARS: usize = 64;
@@ -92,9 +92,12 @@ fn to_device(info: &BLUETOOTH_DEVICE_INFO) -> Option<BtDevice> {
     })
 }
 
-/// Qué hace `bt_devices` con el error de `BluetoothFindFirstDevice`: `Ok` vacío si no hay dispositivos,
-/// `NotFound` si no hay radio utilizable y `Err` con la API en cualquier otro caso.
-fn first_device_error(err: io::Error) -> io::Result<Vec<BtDevice>> {
+/// Qué hace `bt_devices` cuando `BluetoothFindFirstDevice` devuelve nulo: `Ok` vacío si no hay
+/// dispositivos, `NotFound` si no hay radio utilizable y `Err` con la API en cualquier otro caso.
+/// Lee `GetLastError` ella misma y sin envolver (`with_api` pierde el código): llamarla justo
+/// después de la API.
+fn first_device_failure() -> io::Result<Vec<BtDevice>> {
+    let err = io::Error::last_os_error();
     match err.raw_os_error() {
         Some(code) if code == ERROR_NO_MORE_ITEMS.cast_signed() => Ok(Vec::new()),
         // Visto en el PC: con la radio apagada o sin adaptador da ERROR_INVALID_HANDLE (6).
@@ -102,8 +105,18 @@ fn first_device_error(err: io::Error) -> io::Result<Vec<BtDevice>> {
             io::ErrorKind::NotFound,
             "no hay radio Bluetooth disponible (apagada o sin adaptador)",
         )),
-        _ => Err(err),
+        _ => Err(with_api("BluetoothFindFirstDevice", err)),
     }
+}
+
+/// Qué hace `bt_devices` cuando `BluetoothFindNextDevice` falla: `Ok` si es el fin de la lista y `Err`
+/// con la API si no. Igual que la anterior, justo después de la API.
+fn next_device_failure() -> io::Result<()> {
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS.cast_signed()) {
+        return Ok(());
+    }
+    Err(with_api("BluetoothFindNextDevice", err))
 }
 
 /// Dispositivos emparejados (solo lectura). Sin dispositivos es `Ok` vacío; sin radio utilizable
@@ -133,7 +146,7 @@ pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
     // SAFETY: `params` e `info` son locales, bien formados (`dwSize`) y viven durante la llamada.
     let handle = unsafe { BluetoothFindFirstDevice(&params, &mut info) };
     if handle.is_null() {
-        return first_device_error(last_error("BluetoothFindFirstDevice"));
+        return first_device_failure();
     }
     let find = Find(handle);
     let mut devices = Vec::new();
@@ -143,11 +156,8 @@ pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
         // SAFETY: `find.0` es una búsqueda abierta e `info` sigue bien formado.
         if unsafe { BluetoothFindNextDevice(find.0, &mut info) } == 0 {
             // Hay que leer el error ya: el cierre de la búsqueda (`Drop`) lo pisaría.
-            let err = last_error("BluetoothFindNextDevice");
-            if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS.cast_signed()) {
-                break;
-            }
-            return Err(err);
+            next_device_failure()?;
+            break;
         }
     }
     Ok(devices)
@@ -175,6 +185,7 @@ fn unsupported(name: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::SetLastError;
 
     #[test]
     fn check_bt_name_table() {
@@ -324,16 +335,31 @@ mod tests {
         ok_or_names_api(crate::radio_state(crate::RadioKind::Bluetooth), &radio_apis);
     }
 
+    /// Deja `code` como último error de este hilo y llama a `f` sin nada entre medias: `GetLastError` es por hilo.
+    fn with_last_error<T>(code: u32, f: impl FnOnce() -> T) -> T {
+        // SAFETY: solo escribe el último error del hilo actual.
+        unsafe { SetLastError(code) };
+        f()
+    }
+
     #[test]
-    fn first_device_error_decides_empty_not_found_or_error() {
-        let code = |c: u32| io::Error::from_raw_os_error(c.cast_signed());
-        assert_eq!(first_device_error(code(259)).expect("vacío"), Vec::new());
-        let e = first_device_error(code(6)).expect_err("sin radio");
+    fn first_device_failure_decides_empty_not_found_or_error() {
+        let v = with_last_error(259, first_device_failure).expect("vacío");
+        assert_eq!(v, Vec::new());
+        let e = with_last_error(6, first_device_failure).expect_err("sin radio");
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains("radio Bluetooth"), "{e}");
-        let e = first_device_error(code(5)).expect_err("otro");
-        assert_eq!(e.raw_os_error(), Some(5));
-        assert!(first_device_error(io::Error::other("sin código")).is_err());
+        let e = with_last_error(5, first_device_failure).expect_err("otro");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("BluetoothFindFirstDevice"), "{e}");
+    }
+
+    #[test]
+    fn next_device_failure_decides_end_or_error() {
+        with_last_error(259, next_device_failure).expect("fin de la lista");
+        let e = with_last_error(5, next_device_failure).expect_err("otro");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("BluetoothFindNextDevice"), "{e}");
     }
 
     #[test]

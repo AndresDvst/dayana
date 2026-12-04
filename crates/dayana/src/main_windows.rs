@@ -1,7 +1,8 @@
 //! Demonio de Windows (W-04c y W-05). `dayana --text` lee líneas de la consola y contesta por ella; lo
 //! crítico se deniega siempre, porque no hay canal de aprobación. `dayana --pipe` atiende la tubería con
-//! nombre (ADR-65), con aprobaciones de verdad. Sin D-Bus, voz, Meet ni avisos. Todo lo de D-95, DLL,
-//! token y DPAPI falla cerrado: si no se puede comprobar, no arranca y sale con `START_FAILED`.
+//! nombre (ADR-65), con aprobaciones de verdad, y la bandeja (W-08b). Sin D-Bus, voz ni Meet; nada produce
+//! avisos todavía. Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede comprobar, no
+//! arranca y sale con `START_FAILED`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use dayana::agent::{Conversation, ToolCtx};
+use dayana::alerts::AlertStore;
 use dayana::daemon::{
     self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState,
 };
@@ -29,6 +31,9 @@ use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+#[path = "main_windows_tray.rs"]
+mod tray_ui;
 
 const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe`.";
 
@@ -192,10 +197,18 @@ async fn serve(
         _ => Approvals::rejecting(),
     };
     let sudo = SudoSlot::new(Arc::clone(&approvals));
+    // shortcut: nada produce avisos todavía en Windows; W-09 y W-10 usarán este almacén.
+    let alerts = AlertStore::new();
+    let muted: tray_ui::Muted = Arc::new(watch::Sender::new(false));
     let executor = Executor::new(RealRunner).with_os(Arc::new(RealOs));
     let state = watch::Sender::new(TurnState::Idle);
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
+    tokio::spawn(tray_ui::run_toasts(
+        Arc::clone(&alerts),
+        Arc::clone(&muted),
+        shutdown.clone(),
+    ));
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let tools = ToolCtx {
         executor: &executor,
@@ -225,7 +238,7 @@ async fn serve(
     ));
     let serving = async {
         if let Some(setup) = pipe {
-            return serve_pipe(setup, &approvals, tx, &slot, &shutdown).await;
+            return serve_pipe(setup, &approvals, tx, &slot, &shutdown, &muted).await;
         }
         // `StdinLock` no es `Send`: el hilo de lectura necesita un lector que sí lo sea.
         let input = std::io::BufReader::new(std::io::stdin());
@@ -278,6 +291,7 @@ async fn serve_pipe(
     requests: mpsc::Sender<Request>,
     slot: &Arc<TurnSlot>,
     shutdown: &CancellationToken,
+    muted: &tray_ui::Muted,
 ) -> Result<(), StartError> {
     let shared = Arc::new(Shared {
         nonces: Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>)),
@@ -287,6 +301,8 @@ async fn serve_pipe(
         slot: Arc::clone(slot),
         launcher: WindowLauncher::new(setup.ui_exe),
     });
+    // Se para al soltarla, también si el demonio sale por Ctrl+C.
+    let _tray = tray_ui::start(Arc::clone(&shared), Arc::clone(muted));
     let accepted = serve_connections(setup.pool, shared).await;
     // Sin aceptar no hay demonio: que el trabajador termine y `serve` salga con el error.
     shutdown.cancel();
