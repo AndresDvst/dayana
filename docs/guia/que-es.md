@@ -5,9 +5,9 @@
 - **Activación y voz de respuesta (Piper):** 100 % en el equipo del usuario.
 - **Reconocimiento de voz (Whisper):** configurable — local, Groq, NVIDIA (gRPC Riva) u OpenRouter.
 - **Gestiona partes del PC:** comandos, archivos, apps, música, navegador, GitLab/GitHub, sesiones de Claude Code, notas, calendario y transcripción de Google Meet.
-- **Pide aprobación** antes de cualquier acción crítica (sudo, escribir código, instalar, borrar, cambios en Git, apagar/reiniciar/cerrar sesión, enviar correo, Drive).
+- **Pide aprobación** antes de cualquier acción crítica (sudo, escribir código, instalar, borrar, cambios en Git, apagar/reiniciar/cerrar sesión, enviar correo, subir o compartir en Drive).
 - **Interfaz:** ventana principal (GTK4 + libadwaita) e **isla flotante** siempre visible al estilo Agent Island (extensión de GNOME Shell en Wayland).
-- **Proveedores de IA:** 7 soportados, 3 activos a la vez con respaldo automático (principal → secundario → terciario).
+- **Proveedores de IA:** 7 soportados, 3 activos a la vez con respaldo automático (principal → secundario → terciario). Cada usuario elige cuáles y en qué orden.
 
 ---
 
@@ -15,60 +15,61 @@
 
 | Sistema operativo | Estado | Detalle |
 |------------------|--------|---------|
-| **Linux (GNOME 48, Wayland)** | **Funciona y se instala desde el código** | Demonio, isla (extensión GJS), ventana, voz, proveedores, aprobaciones, Meet, Calendar, avisos. |
-| **Windows 11** | **Planeado** | Núcleo compartido; ventana/Isla con Slint, `run_command` con barrera, UAC, bandeja, instalador `install.ps1` planeado. Sin instalador público aún. |
+| **Linux (GNOME 48, Wayland)** | **Construido en parte: GNOME en Wayland; otros escritorios, más adelante** (KDE Plasma, Hyprland, XFCE y Cinnamon). Se compila desde el código | Demonio, isla (extensión GJS), ventana, voz, proveedores, aprobaciones, Meet, Calendar, avisos. |
+| **Windows 11** | **En desarrollo (fase W)** | Núcleo compartido; ventana con Slint, isla, `run_command` con barrera, UAC, bandeja e `install.ps1` básico, en construcción. Sin instalador público aún. |
 | **macOS** | **Planeado** | Después de Windows y Linux. |
 
 ---
 
 ## Funciones y estado por SO
 
-| Función (RF) | Linux | Windows | Notas |
-|--------------|-------|---------|-------|
-| **Voz** | | | |
-| Activación "Dayana" / "Dayana, ¿estás ahí?" | ✅ | Planeado | Mismo detector que Linux (MFCC+DTW); openWakeWord previsto |
-| Whisper local / Groq / NVIDIA / OpenRouter | ✅ | Planeado | Configurable en Ajustes e instalador; respaldo local automático |
-| Respuesta por voz (Piper, voz femenina latinoamericana) | ✅ | Planeado | Descarga de voces con hash verificado |
-| **Interfaz** | | | |
-| Isla flotante (estado, transcript, aprobaciones, Meet, silenciar) | ✅ (GJS) | Planeado (Slint) | Siempre visible; posición configurable (arriba/derecha/abajo/izquierda) |
-| Ventana principal (conversación, historial, notas, avisos, registro, ajustes) | ✅ (GTK4) | Planeado (Slint) | Tema oscuro, acento violeta `#A78BFA`, personaje animado (orbe con arcos) |
-| Arranque automático al iniciar sesión | ✅ (systemd --user) | Planeado (clave Run HKCU) | |
-| **Proveedores de IA** | | | |
-| 7 proveedores (NVIDIA, OpenRouter, AI Studio, Vertex, OpenAI, Anthropic, Groq) | ✅ | Planeado | 3 activos máx., orden configurable, respaldo automático |
-| **Acciones del PC** | | | |
-| Ejecutar comandos (`run_command`) | ✅ | Planeado | Lista de solo lectura sin aprobación; resto pide aprobación; `sudo` con ventana propia |
-| Gestionar archivos (buscar, leer, crear, mover, organizar, borrar→papelera) | ✅ | Planeado | Borrar pide aprobación; rutas sensibles piden confirmación incluso para leer |
-| Cambiar fondo de pantalla | ✅ | Planeado | `gsettings` en Linux |
-| Abrir páginas/búsquedas en navegador (Edge) | ✅ | Planeado | Solo abre; no clica ni lee contenido |
-| Controlar música (MPRIS: play/pausa/siguiente/anterior) | ✅ | Planeado | Pausa al oír "Dayana"; reanuda solo lo que ella pausó |
-| GitLab (`glab`) / GitHub (`gh`) | ✅ | Planeado | Cambios requieren aprobación; `glab`/`gh` se instalan con autorización |
-| Sesiones de Claude Code (nueva, continuar, elegir anterior) | ✅ | Planeado | En terminal visible (`gnome-terminal`) |
-| Abrir/cerrar apps | ✅ | Planeado | Cerrar no pide aprobación (salvo >3 en 60s) |
-| Escribir código en archivos | ✅ | Planeado | Pide permiso antes, muestra diff |
-| Instalar software | ✅ | Planeado | Solo con autorización, informando qué |
-| **Notas, Calendar, Meet** | | | |
-| Hacer notas (SQLite) | ✅ | Planeado | Incluye notas "sobre ti" que cargan al iniciar conversación |
-| Transcribir Google Meet (solo desde la isla) | ✅ | Planeado | Guarda texto en `~/Documentos/Reuniones`; audio se descarta; Whisper local o remoto |
-| Resumen de reuniones (tareas → notas) | ✅ | Planeado | Al terminar la transcripción |
-| Google Calendar (reuniones de hoy, avisos antes) | ✅ | Planeado | Conexión OAuth; app en Producción |
-| Gmail (enviar, leer, buscar, responder, borradores) | ✅ | Planeado | Enviar/responder con aprobación (nunca por voz); borradores sin aprobación |
-| Google Drive (listar, subir, bajar, mover, renombrar, papelera, compartir) | ✅ | Planeado | Con aprobación siempre; bajar = escribir archivo |
-| **Avisos y extras** | | | |
-| "Dayana, para" (corte instantáneo) | ✅ | Planeado | Mata `pw-play`, suelta HTTP, SIGTERM a hijo, aprobación→Cancelada |
-| Silenciar escucha (botón en isla + indicador) | ✅ | Planeado | |
-| Registro de acciones (qué, cuándo, si se aprobó) | ✅ | Planeado | Resumen, no salida completa; nunca secretos |
-| Modo texto (escribir en ventana) | ✅ | Planeado | RF-08.4 |
-| Volumen/micrófono (subir, bajar, silenciar) | ✅ | Planeado | `wpctl` en Linux / WASAPI en Windows |
-| Wi-Fi / Bluetooth | ✅ | Planeado | Con aprobación si conversación contaminada |
-| Energía/sesión (bloquear, suspender directos; apagar/reiniciar/cerrar sesión→aprobación) | ✅ | Planeado | |
-| Portapapeles (copiar, leer copiado) | ✅ | Planeado | Requiere `wl-clipboard` en Linux |
-| Mirar la pantalla (captura por portal, envía a proveedor con imágenes) | ✅ | Planeado | Pide permiso al usuario; imagen no se guarda |
-| Avisos proactivos (disco lleno, pipelines GitLab/GitHub, batería 30%/cargador) | ✅ | Planeado | Repos vigilados en Ajustes; visuales en isla, hablados si está en reposo |
-| **Integración Claude Code** | | | |
-| Abrir sesiones existentes | ✅ | Planeado | Muestra el primer mensaje del usuario y las últimas 10 fechas |
-| Reanudar sesión anterior | ✅ | Planeado | Selección de nombre de sesión o ID |
+La tabla recoge Linux, construido en parte: GNOME en Wayland; otros escritorios, más adelante. Windows está en construcción: el estado de cada unidad está en [PROGRESO-WINDOWS.md](../../PROGRESO-WINDOWS.md) y en el [tablero](../planes/tablero.md).
 
-**Leyenda:** ✅ = implementado y probado en PC | Planeado = sin empezar | 🔄 = en desarrollo
+| Función (RF) | Linux (GNOME) | Notas |
+|---|---|---|
+| **Voz** | | |
+| Activación "Dayana" / "Dayana, ¿estás ahí?" | ✅ | Detector propio (MFCC+DTW) |
+| Whisper local / Groq / NVIDIA / OpenRouter | ✅ | Configurable en Ajustes; respaldo local automático |
+| Respuesta por voz (Piper, voz femenina latinoamericana) | ✅ | Descarga de voces con hash verificado |
+| **Interfaz** | | |
+| Isla flotante (estado, transcript, aprobaciones, Meet, silenciar) | ✅ (GJS) | Siempre visible; posición configurable (arriba/derecha/abajo/izquierda) |
+| Ventana principal (conversación, historial, notas, avisos, registro, ajustes) | ✅ (GTK4) | Tema oscuro, acento violeta `#A78BFA`, personaje animado (orbe con arcos) |
+| **Proveedores de IA** | | |
+| 7 proveedores (NVIDIA, OpenRouter, AI Studio, Vertex, OpenAI, Anthropic, Groq) | ✅ | 3 activos máx., orden configurable, respaldo automático |
+| **Acciones del PC** | | |
+| Ejecutar comandos (`run_command`) | ✅ | Lista de solo lectura sin aprobación; resto pide aprobación; `sudo` con ventana propia |
+| Gestionar archivos (buscar, leer, crear, mover, organizar, borrar→papelera) | ✅ | Borrar pide aprobación; rutas sensibles piden confirmación incluso para leer |
+| Cambiar fondo de pantalla | ✅ | `gsettings` en Linux |
+| Abrir páginas/búsquedas en navegador (Edge) | ✅ | Solo abre; no clica ni lee contenido |
+| Controlar música (MPRIS: play/pausa/siguiente/anterior) | ✅ | Pausa al oír "Dayana"; reanuda solo lo que ella pausó |
+| GitLab (`glab`) / GitHub (`gh`) | ✅ | Cambios requieren aprobación; `glab`/`gh` se instalan con autorización |
+| Sesiones de Claude Code (nueva, continuar, elegir anterior) | ✅ | En terminal visible (`gnome-terminal`) |
+| Abrir/cerrar apps | ✅ | Cerrar no pide aprobación (salvo >3 en 60s) |
+| Escribir código en archivos | ✅ | Pide permiso antes, muestra diff |
+| Instalar software | ✅ | Solo con autorización, informando qué |
+| **Notas, Calendar, Meet** | | |
+| Hacer notas (SQLite) | ✅ | Incluye notas "sobre ti" que cargan al iniciar conversación |
+| Transcribir Google Meet (solo desde la isla) | ✅ | Guarda texto en `~/Documentos/Reuniones`; audio se descarta; Whisper local o remoto |
+| Resumen de reuniones (tareas → notas) | ✅ | Al terminar la transcripción |
+| Google Calendar (reuniones de hoy, avisos antes) | ✅ | Conexión OAuth; app en Producción |
+| Gmail (enviar, leer, buscar, responder, borradores) | ✅ | Enviar/responder con aprobación (nunca por voz); borradores sin aprobación |
+| Google Drive (listar, subir, bajar, mover, renombrar, papelera, compartir) | ✅ | Con aprobación siempre; bajar = escribir archivo |
+| **Avisos y extras** | | |
+| "Dayana, para" (corte instantáneo) | ✅ | Mata `pw-play`, suelta HTTP, SIGTERM a hijo, aprobación→Cancelada |
+| Silenciar escucha (botón en isla + indicador) | ✅ | |
+| Registro de acciones (qué, cuándo, si se aprobó) | ✅ | Resumen, no salida completa; nunca secretos |
+| Modo texto (escribir en ventana) | ✅ | RF-08.4 |
+| Volumen/micrófono (subir, bajar, silenciar) | ✅ | `wpctl` |
+| Wi-Fi / Bluetooth | ✅ | Con aprobación si conversación contaminada |
+| Energía/sesión (bloquear, suspender directos; apagar/reiniciar/cerrar sesión→aprobación) | ✅ | |
+| Portapapeles (copiar, leer copiado) | ✅ | Requiere `wl-clipboard` en Linux |
+| Mirar la pantalla (captura por portal, envía a proveedor con imágenes) | ✅ | Pide permiso al usuario; imagen no se guarda |
+| Avisos proactivos (disco lleno, pipelines GitLab/GitHub, batería 30%/cargador) | ✅ | Repos vigilados en Ajustes; visuales en isla, hablados si está en reposo |
+| **Integración Claude Code** | | |
+| Abrir sesiones existentes | ✅ | Lista las 10 más recientes, con su primer mensaje y su antigüedad |
+| Reanudar sesión anterior | ✅ | En terminal visible |
+
+**Leyenda:** ✅ = implementado en Linux con GNOME en Wayland; las pruebas en el equipo real están hechas solo en parte (ver [PROGRESO-LINUX.md](../../PROGRESO-LINUX.md)).
 
 ---
 

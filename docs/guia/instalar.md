@@ -9,17 +9,12 @@
 ### Requisitos previos
 
 ```bash
-# Paquetes del sistema (Debian/Ubuntu)
+# Paquetes del sistema (Debian 13)
 sudo apt-get update && sudo apt-get install -y \
-  git cargo rustup \
-  libgtk-4-dev libadwaita-1-dev \
-  libpipewire-0.3-dev libspa-0.2-dev \
-  libdbus-1-dev libssl-dev \
-  pkg-config cmake clang libclang-dev \
-  gnome-shell-extension-prefs \
-  pipewire-audio-client-libraries \
-  wireplumber libwireplumber-0.4-dev \
-  wl-clipboard  # para portapapeles (RF-08.8)
+  git curl build-essential pkg-config cmake clang libclang-dev \
+  libgtk-4-dev libadwaita-1-dev rustup \
+  pipewire-bin wireplumber wl-clipboard \
+  libonnxruntime1.21 poppler-utils
 ```
 
 > `rustup` instala el toolchain que fija `rust-toolchain.toml` (actualmente **Rust 1.99.1**):
@@ -30,8 +25,8 @@ sudo apt-get update && sudo apt-get install -y \
 ### 1. Clonar y compilar
 
 ```bash
-git clone https://github.com/AndresDvst/Dayana-Agent.git
-cd Dayana-Agent
+git clone https://github.com/AndresDvst/dayana.git
+cd dayana
 cargo build --release --workspace
 ```
 
@@ -76,26 +71,26 @@ En Wayland es necesario para que GNOME cargue la extensión y el `.desktop`.
    - Proveedor de Whisper (Local / Groq / NVIDIA / OpenRouter)
    - Voz de Piper (descárgala del catálogo `rhasspy/piper-voices` con hash verificado)
    - Sensibilidad de "Dayana" (umbral 0.30–0.95, defecto 0.55)
-4. En **Ajustes → Apps** conecta Google Calendar, Gmail, Drive, GitHub, GitLab.
+4. En **Ajustes → Apps** conecta la cuenta de Google y activa o desactiva apps (GitHub, GitLab, etc.).
 5. En **Ajustes → Avisos** añade repositorios a vigilar y elige si los avisos se dicen en voz alta.
 
 ### 7. Modelo de Whisper local (si lo elegiste)
 
-El instalador de la fase 6 descargará el modelo cuantizado (`small-q5_1` o similar). Mientras tanto, si usas Whisper local, descárgalo a `~/.local/share/dayana/models/` o la ruta que configure `XDG_DATA_HOME`.
+Si usas Whisper local, descarga un modelo cuantizado (por defecto, `ggml-small-q5_1.bin`) en `~/.local/share/dayana/models/` (o `$XDG_DATA_HOME/dayana/models/`).
 
 ---
 
 ## Windows
 
-**En desarrollo (fase W).** No hay instalador público todavía.
+**En desarrollo (fase W).** Hay un `install.ps1` básico, también en desarrollo; **no hay instalador público**.
 
-El plan (`docs/planes/fase-W.md`) prevé:
-- `install.ps1` en dos fases: sin elevar (HKCU, clave Run, preguntas, ACEs del marcador) y con un solo UAC (copia a `%ProgramFiles%\Dayana`, ACL, verificación sha256).
-- Preguntas: 3 proveedores + API keys (sin mostrar en pantalla), voz, arranque automático.
-- Descargas de terceros y modelos con sha256 fijado.
-- Desinstalación completa (`install.ps1 --uninstall`).
+- El paquete se genera desde Linux con `scripts/build-windows.sh` (mingw-w64).
+- Se ejecuta desde la carpeta del paquete, en una PowerShell de 64 bits sin elevar: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
+- Pregunta por 3 proveedores y sus modelos, el Whisper, las claves de API (sin mostrarlas) y el arranque con la sesión.
+- Con un solo UAC copia el programa a `%ProgramFiles%\Dayana` y verifica su sha256.
+- `-WhatIf` no cambia nada; `-Uninstall` desinstala.
 
-Para probar en desarrollo se compila con `scripts/build-windows.sh` (mingw-w64 y Wine 10). La lógica se valida con Wine; la seguridad no se valida en Wine.
+La lógica se prueba con Wine; la seguridad no se valida en Wine.
 
 ---
 
@@ -108,7 +103,7 @@ Planeado para después de Windows y Linux. Sin fecha.
 ## Actualizar
 
 ```bash
-cd Dayana-Agent
+cd dayana
 git pull
 cargo build --release --workspace
 # Repetir pasos 3 y 4 si cambiaron la extensión o el .desktop

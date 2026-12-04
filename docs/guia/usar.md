@@ -11,7 +11,7 @@ Dayana está **siempre escuchando** en segundo plano. Se activa con **cualquiera
 
 > La detección es **siempre local** (MFCC + DTW contra 1–8 grabaciones de referencia). El audio anterior a la activación **nunca sale del equipo**.
 
-Tras activarse, Dayana **sigue escuchando mientras le hlas**. Si hay unos segundos de silencio después de su respuesta, vuelve a esperar la palabra de activación (RF-03.3).
+Tras activarse, Dayana **sigue escuchando mientras le hablas**. Si hay unos segundos de silencio después de su respuesta, vuelve a esperar la palabra de activación (RF-03.3).
 
 **Interrumpir:** di **"Dayana, para"** en cualquier momento para cortar al instante lo que esté diciendo o haciendo (mata `pw-play`, suelta la petición HTTP, SIGTERM al proceso hijo, cancela la aprobación pendiente).
 
@@ -22,7 +22,7 @@ Tras activarse, Dayana **sigue escuchando mientras le hlas**. Si hay unos segund
 La isla vive siempre visible en el borde de la pantalla (por defecto, arriba; configurable en Ajustes → posición: `top | right | bottom | left`).
 
 **Muestra:**
-- **Estado:** `escuchando` · `pensando` · `hablando` · `aprobación` · `silenciada` · `pausada_bloqueo`
+- **Estado:** «Dayana» (reposo) · «Escuchando» · «Pensando» · «Esperando aprobación» · «Hablando» · «Silenciada» · «En pausa» · «Micrófono sin audio» · «Voz no disponible»
 - **Lo que entendió** (transcripción de la última orden)
 - **Aprobaciones rápidas** (sí / no por voz o clic)
 - **Avisos** (info / warn)
@@ -40,13 +40,13 @@ La ventana (GTK4 + libadwaita, tema oscuro, acento violeta `#A78BFA`) tiene barr
 | Entrada | Qué muestra |
 |---------|-------------|
 | **Conversación** | 3 tarjetas arriba: próxima reunión, avisos sin leer, próximo recordatorio. Debajo, mensajes. La **tarjeta de aprobación** va dentro. Botón **"Con voz"** (apagado al abrir): Dayana dice en voz alta la respuesta a lo que se escribe; solo en reposo, nunca con pantalla bloqueada ni durante Meet; se calla con "Dayana, para". **Nunca** sirve para aprobar por voz. |
-| **Historial** | Conversaciones pasadas (solo añade, se compacta a ~tokens estimados) |
+| **Historial** | Conversaciones pasadas |
 | **Notas** | Notas normales y "sobre ti" (cargan al iniciar cada conversación) |
 | **Avisos** | Lista con "Entendido" para descartar |
 | **Registro** | Historial de acciones: qué, cuándo, si se aprobó (resumen, no salida completa) |
 | **Ajustes** | 4 pestañas: Proveedores, Voz, Apps, Avisos |
 
-At the bottom of the sidebar: **Silenciar / Activar escucha** y **proveedor en uso**.
+Al pie de la barra lateral: **Silenciar / Activar escucha** y **proveedor en uso**.
 
 ---
 
@@ -66,7 +66,8 @@ At the bottom of the sidebar: **Silenciar / Activar escucha** y **proveedor en u
 **Respaldo automático:** si el proveedor activo agota cuota o falla, Dayana pasa al siguiente **sin intervención del usuario**.
 
 - **Límite por minuto** → enfriamiento corto (retry-after o 60 s).
-- **Cuota diaria agotada / error de auth / pago** → enfriamiento largo (1 h, luego reintenta; auth/pago desactiva hasta recarga + aviso en isla).
+- **Cuota agotada** → enfriamiento largo (1 h, luego reintenta).
+- **Error de autenticación, de pago o de modelo** → el proveedor se desactiva; se vuelve a probar a los 30 min o al reiniciar.
 - **413 RequestTooLarge (TPM Groq)** → salta **sin enfriar**.
 - **Refusal** → no respalda; se comunica al usuario.
 
@@ -103,7 +104,7 @@ El historial se guarda en **formato neutro + nativo** del proveedor que lo produ
 
 **Caducidad:** 2 min (sudo: 5 min). Caducar = rechazar.
 
-**Rutas protegidas:** Rutas como `~/.ssh`, `~/.gnupg`, llaveros, `.env`, config de Dayana y credenciales no se pueden leer nunca con herramientas, ni siquiera con aprobación por voz.
+**Rutas sensibles** (`~/.ssh`, `~/.gnupg`, llaveros, `.env`, configuración de Dayana) piden confirmación incluso para leerse. El archivo de secretos de Dayana y `~/.config/gcloud` no se leen nunca, ni con aprobación.
 
 ---
 
@@ -140,5 +141,5 @@ Escribe en la ventana (entrada de texto de la conversación) cuando no puedas ha
 | "Dayana" / "Dayana, ¿estás ahí?" | Activa |
 | "Dayana, para" | Corta todo al instante |
 | "Sí" / "No" (durante aprobación) | Aprueba / rechaza |
-| "Silencia" (o botón isla) | Pausa escucha |
-| "Activa escucha" (o botón isla) | Reanuda escucha |
+
+Para silenciar o reactivar la escucha se usan los botones de la isla o de la ventana.
