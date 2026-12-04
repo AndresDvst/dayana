@@ -8,7 +8,6 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #76 | En Windows real dayana.exe no arranca: TokenElevation da ERROR_BAD_LENGTH (24) | alta | — | ✅ cerrado; falta probar `--text` con el UAC activo (needs real test) |
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⏸ E1 en pausa (tanda 0 + RED 1-3 en e446706; sigue la GREEN) |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main (dcf8fe9); C tras W-05 (E4) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
