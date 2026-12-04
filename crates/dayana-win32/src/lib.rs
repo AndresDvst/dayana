@@ -489,8 +489,9 @@ fn open_own_token(access: u32) -> io::Result<OwnedHandle> {
     owned_handle(raw)
 }
 
-/// Lee una clase de `GetTokenInformation` en dos pasadas. El búfer es de `u64` para que quede alineado
-/// para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
+/// Lee una clase de `GetTokenInformation` en dos pasadas. Solo sirve para clases de tamaño variable:
+/// con las de tamaño fijo (p. ej. `TokenElevation`) Windows da ERROR_BAD_LENGTH en la primera.
+/// El búfer es de `u64` para que quede alineado para cualquier estructura de token; quien lo usa lo reinterpreta según la clase pedida.
 fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     // Primera pasada: sin búfer; debe fallar con ERROR_INSUFFICIENT_BUFFER y dar el tamaño.
     let mut needed = 0u32;
@@ -800,12 +801,30 @@ pub fn harden_dll_search() -> io::Result<()> {
 /// `true` si el token del proceso está elevado (C8): Dayana no corre como administrador.
 pub fn is_elevated() -> io::Result<bool> {
     let token = open_own_token(TOKEN_QUERY)?;
-    const _: () = assert!(std::mem::align_of::<TOKEN_ELEVATION>() <= std::mem::align_of::<u64>());
-    let buf = token_info(&token, TokenElevation)?;
-    let elevation = buf.as_ptr().cast::<TOKEN_ELEVATION>();
-    // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_ELEVATION` inicializado y
-    // alineado, y sigue vivo.
-    Ok(unsafe { (*elevation).TokenIsElevated } != 0)
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // Una sola llamada: `TokenElevation` es de tamaño fijo y la pasada de tamaño de `token_info` da
+    // ERROR_BAD_LENGTH en Windows real.
+    // SAFETY: `token` es un handle abierto con TOKEN_QUERY; `elevation` es un `TOKEN_ELEVATION` en la
+    // pila con su tamaño exacto y `returned` es válido; ambos viven durante la llamada.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            ptr::from_mut(&mut elevation).cast::<c_void>(),
+            to_u32(std::mem::size_of::<TOKEN_ELEVATION>())?,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetTokenInformation"));
+    }
+    if returned as usize != std::mem::size_of::<TOKEN_ELEVATION>() {
+        return Err(io::Error::other(
+            "GetTokenInformation(TokenElevation) devolvió un tamaño inesperado",
+        ));
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// SDDL de una carpeta privada (ADR-67): como `private_file_sddl`, pero heredable (`OICI`), para que
