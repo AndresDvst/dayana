@@ -4,29 +4,47 @@
 //! la lanza el demonio.
 //! `dayana-ui` sin argumentos (F4-U05b, RF-06.1): la ventana de Dayana, en `window`.
 
+#[cfg(target_os = "linux")]
 mod sudo_window;
+#[cfg(target_os = "linux")]
 mod window;
 
+#[cfg(target_os = "linux")]
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::future::poll_fn;
+#[cfg(target_os = "linux")]
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
 use std::pin::Pin;
+#[cfg(target_os = "linux")]
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::task::Poll;
 
+#[cfg(target_os = "linux")]
 use dayana_common::dbus_api::{BUS_NAME, DayanaProxy, MessageStream};
+#[cfg(target_os = "linux")]
 use dayana_common::proc::pidfd_pid;
+#[cfg(target_os = "linux")]
 use dayana_ui::{
     ClientError, Command, Signal, Step, exit_code, expected_daemon, next_step, now_unix,
     owner_is_dayana, parse_args, reply_to, strip_controls, usage,
 };
+#[cfg(target_os = "linux")]
 use zbus::export::futures_core::Stream;
+#[cfg(target_os = "linux")]
 use zbus::fdo::{self, DBusProxy};
+#[cfg(target_os = "linux")]
 use zbus::names::{BusName, OwnedUniqueName};
 
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     // `args()` entra en pánico con un argumento que no es UTF-8; así es un error de uso.
     let args: Result<Vec<String>, OsString> = std::env::args_os()
@@ -67,6 +85,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn run(text: &str, new_session: bool) -> Result<String, ClientError> {
     let conn = zbus::Connection::session()
         .await
@@ -96,6 +115,7 @@ async fn run(text: &str, new_session: bool) -> Result<String, ClientError> {
 /// Vigila la propiedad `Approval` y avisa en stderr de cada aprobación nueva según `next_step`.
 /// `--send` no aprueba ni rechaza nada (F4-U09, P-26): aprueban la isla, la ventana o la voz.
 /// Termina solo si se corta la vigilancia, y entonces `--send` acaba con error.
+#[cfg(target_os = "linux")]
 async fn watch_approvals(proxy: &DayanaProxy<'_>) -> ClientError {
     // Da primero el valor actual y después cada cambio; si llegan dos seguidos, solo el último.
     let mut changes = proxy.receive_approval_changed().await;
@@ -127,6 +147,7 @@ async fn watch_approvals(proxy: &DayanaProxy<'_>) -> ClientError {
 
 /// Nombre único del dueño de `BUS_NAME`, solo si es el `dayana` hermano y del mismo usuario.
 /// Cada rechazo deja su causa en stderr; siempre se cierra por el lado seguro.
+#[cfg(target_os = "linux")]
 async fn verified_owner(conn: &zbus::Connection) -> Result<OwnedUniqueName, ClientError> {
     let dbus = DBusProxy::new(conn).await.map_err(dbus_error)?;
     let name = BusName::from_static_str(BUS_NAME).map_err(dbus_error)?;
@@ -172,22 +193,26 @@ async fn verified_owner(conn: &zbus::Connection) -> Result<OwnedUniqueName, Clie
 }
 
 /// Deja la causa en stderr; el error para el usuario es siempre `Impostor`.
+#[cfg(target_os = "linux")]
 fn impostor(why: String) -> ClientError {
     warn(&why);
     ClientError::Impostor
 }
 
 /// Escribe en stderr una línea que puede llevar texto de fuera: rutas, errores de E/S o de zbus.
+#[cfg(target_os = "linux")]
 fn warn(msg: &str) {
     eprintln!("{}", stderr_line(msg));
 }
 
 /// Una ruta o un error pueden traer secuencias ANSI o marcas bidi: pasan por `strip_controls`.
+#[cfg(target_os = "linux")]
 fn stderr_line(msg: &str) -> String {
     format!("dayana-ui: {}", strip_controls(msg))
 }
 
 /// El `Pid:` del pidfd debe ser el PID del bus (-1 si el proceso ya terminó).
+#[cfg(target_os = "linux")]
 fn same_process(fd: Option<BorrowedFd<'_>>, pid: u32) -> Result<(), String> {
     match fd {
         // El pidfd es obligatorio (F2.6): sin él no se puede fijar el proceso.
@@ -202,6 +227,7 @@ fn same_process(fd: Option<BorrowedFd<'_>>, pid: u32) -> Result<(), String> {
 
 /// Las señales ya recibidas, sin esperar a las que no han llegado. D-Bus entrega en orden los
 /// mensajes de un mismo emisor, así que las señales del turno llegan antes que la respuesta.
+#[cfg(target_os = "linux")]
 async fn pending(signals: &mut MessageStream) -> Vec<Signal> {
     let mut out = Vec::new();
     while let Some(signal) = poll_fn(|cx| match Pin::new(&mut *signals).poll_next(cx) {
@@ -225,11 +251,13 @@ async fn pending(signals: &mut MessageStream) -> Vec<Signal> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn dbus_error(e: zbus::Error) -> ClientError {
     fdo_error(fdo::Error::from(e))
 }
 
 /// Errores del demonio y del bus en español; los de `Failed` ya vienen en español del demonio.
+#[cfg(target_os = "linux")]
 fn fdo_error(e: fdo::Error) -> ClientError {
     match e {
         fdo::Error::NameHasNoOwner(_) | fdo::Error::ServiceUnknown(_) => ClientError::NotRunning,
@@ -245,6 +273,7 @@ fn fdo_error(e: fdo::Error) -> ClientError {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,4 +323,13 @@ mod tests {
         let line = stderr_line(&format!("el dueño es {exe}"));
         assert_eq!(line, "dayana-ui: el dueño es /tmp/]0;tituloevilgpj.exe2J");
     }
+}
+
+// La ventana usa GTK y D-Bus de Linux; su versión para otros SO llega en la fase W (ADR-62).
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!(
+        "La ventana de Dayana aún no está disponible en este sistema; por ahora solo funciona en Linux."
+    );
+    std::process::ExitCode::FAILURE
 }

@@ -25,7 +25,7 @@ pub const FRAME_BYTES: usize = FRAME_SAMPLES * 4;
 /// Capacidad del canal de eventos del hilo hacia el demonio.
 pub const EVENT_CHANNEL: usize = 8;
 /// Espera máxima para recoger a `pw-record` tras matarlo.
-const REAP_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const REAP_LIMIT: Duration = Duration::from_secs(2);
 /// Límites de `AudioConfig::poll`: por encima, `stop` y el vigilante tardarían demasiado.
 const POLL_MIN: Duration = Duration::from_millis(1);
 const POLL_MAX: Duration = Duration::from_secs(5);

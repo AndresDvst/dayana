@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use dayana_voice::segment::{Ring, SILENCE_FRAMES, SegEvent, Segmenter};
 use dayana_voice::vad::{SpeechDetector, VadError};
 use dayana_voice::wake::{FRAME_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector};
+#[cfg(target_os = "linux")]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+#[cfg(target_os = "linux")]
 use rustix::io::Errno;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -356,7 +358,10 @@ impl Worker {
         timeout: &Timespec,
         watchdog: &mut Watchdog,
     ) -> Step {
+        // Windows espera su propia fuente sin `poll` (W-02b).
+        #[cfg(target_os = "linux")]
         let mut fds = [PollFd::new(&reader.inner, PollFlags::IN)];
+        #[cfg(target_os = "linux")]
         match poll(&mut fds, Some(timeout)) {
             Ok(0) | Err(Errno::INTR) => return Step::Going,
             Ok(_) => {}

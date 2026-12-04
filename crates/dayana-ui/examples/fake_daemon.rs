@@ -33,34 +33,50 @@
 //! echo thinking > /tmp/dayana-fake
 //! ```
 
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, ErrorKind};
+#[cfg(target_os = "linux")]
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 use dayana_common::config::ProviderKind;
+#[cfg(target_os = "linux")]
 use dayana_common::dbus_api::{
     ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, MeetWire, OBJECT_PATH, UNVERIFIED_CALLER,
     WireState,
 };
+#[cfg(target_os = "linux")]
 use dayana_common::{cut_chars, is_unsafe_char};
+#[cfg(target_os = "linux")]
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
 use zbus::fdo;
+#[cfg(target_os = "linux")]
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
+#[cfg(target_os = "linux")]
 const USAGE: &str = "válidas: idle, listening, thinking, approval, speaking, muted, \
     paused_locked, deaf, voice_off, approval normal|mail|sudo [segundos], approval none, \
     transcript <texto>, closeapp <texto>, alert info|warn <texto>, meet off|recording|finishing N|fail, \
     cancelfail on|off, deny on|off, \
     reload ok|invalid|busy|failed|unverified|denied, quit";
+#[cfg(target_os = "linux")]
 const DEFAULT_EXPIRY_SECS: u32 = 120;
 /// Los mismos que el `AlertStore` del demonio.
+#[cfg(target_os = "linux")]
 const ALERTS_CAP: usize = 5;
+#[cfg(target_os = "linux")]
 const ALERT_TEXT_MAX: usize = 300;
 /// Los textos del demonio (F5-U08b).
+#[cfg(target_os = "linux")]
 const MEET_NO_EDGE: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
+#[cfg(target_os = "linux")]
 const MEET_BUSY: &str = "Ya estoy transcribiendo";
 
 /// Lo que publica el doble; `approval` por defecto es «ninguna pendiente».
+#[cfg(target_os = "linux")]
 struct FakeDaemon {
     state: String,
     transcript: String,
@@ -84,6 +100,7 @@ struct FakeDaemon {
 }
 
 /// Qué contesta `ReloadConfig`, como el demonio en cada caso (F4-U10).
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reload {
     Ok,
@@ -96,6 +113,7 @@ enum Reload {
 }
 
 /// Mismo nombre de interfaz que `dbus_api::INTERFACE` (un atributo no admite constantes).
+#[cfg(target_os = "linux")]
 #[zbus::interface(name = "io.github.andresdvst.Dayana1")]
 impl FakeDaemon {
     async fn set_muted(
@@ -254,6 +272,7 @@ impl FakeDaemon {
     async fn close_app_requested(e: &SignalEmitter<'_>, req: u64, query: &str) -> zbus::Result<()>;
 }
 
+#[cfg(target_os = "linux")]
 impl FakeDaemon {
     fn new() -> Self {
         Self {
@@ -339,6 +358,7 @@ impl FakeDaemon {
 }
 
 /// Una orden de stdin ya validada.
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq)]
 enum Command<'a> {
     State(&'a str),
@@ -355,6 +375,7 @@ enum Command<'a> {
 }
 
 /// El tipo de la orden `approval`: `Mail` es una normal que la voz no contesta (MB-15v).
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ask {
     Normal,
@@ -363,6 +384,7 @@ enum Ask {
 }
 
 /// La orden `meet` (F5-U10).
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeetCmd {
     Off,
@@ -374,6 +396,7 @@ enum MeetCmd {
 }
 
 /// `Err` lleva el aviso para stderr.
+#[cfg(target_os = "linux")]
 fn parse_command(line: &str) -> Result<Command<'_>, String> {
     // Sin espacio no hay argumento: no es un fallo.
     let (cmd, raw) = line.split_once(' ').unwrap_or((line, ""));
@@ -460,6 +483,7 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let conn = match connect(FakeDaemon::new()).await {
@@ -536,6 +560,7 @@ async fn main() -> ExitCode {
 }
 
 /// `name` usa siempre `DO_NOT_QUEUE` y, sin reemplazos, nunca le quita el nombre al demonio real.
+#[cfg(target_os = "linux")]
 async fn connect(fake: FakeDaemon) -> zbus::Result<zbus::Connection> {
     zbus::connection::Builder::session()
         .name(BUS_NAME)
@@ -547,6 +572,7 @@ async fn connect(fake: FakeDaemon) -> zbus::Result<zbus::Connection> {
 }
 
 /// Aplica una orden y emite su `PropertiesChanged` o su señal.
+#[cfg(target_os = "linux")]
 async fn apply(
     command: Command<'_>,
     iface: &InterfaceRef<FakeDaemon>,
@@ -619,6 +645,7 @@ async fn apply(
 }
 
 /// Lo mismo que `AlertStore::push` del demonio: `\n`/`\r` a espacio, fuera lo que no se ve y 300 como mucho.
+#[cfg(target_os = "linux")]
 fn clean_alert(text: &str) -> String {
     let clean = text
         .chars()
@@ -628,6 +655,7 @@ fn clean_alert(text: &str) -> String {
 }
 
 /// Segundos unix. Un reloj anterior a 1970 da 0: solo es un dato de muestra para la isla.
+#[cfg(target_os = "linux")]
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -636,6 +664,7 @@ fn now_secs() -> i64 {
 
 /// Una aprobación de ejemplo que caduca en `secs` segundos.
 // shortcut: no caduca de verdad (el plan lo descarta), solo anuncia `expires_at`; si la isla necesita ver la caducidad, vaciarla con un temporizador.
+#[cfg(target_os = "linux")]
 fn approval(id: u64, ask: Ask, secs: u32) -> ApprovalWire {
     let now = now_secs();
     let (kind, title, detail) = match ask {
@@ -661,6 +690,7 @@ fn approval(id: u64, ask: Ask, secs: u32) -> ApprovalWire {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,3 +851,7 @@ mod tests {
         assert_eq!(clean_alert(&"x".repeat(300)), "x".repeat(300));
     }
 }
+
+// El doble sirve D-Bus, que solo existe en Linux (ADR-62).
+#[cfg(not(target_os = "linux"))]
+fn main() {}

@@ -1,6 +1,7 @@
 //! PN4c (RF-06.1, ADR-61 puntos 9-11 y P8): los adjuntos y el dictado de la ventana.
 //! Pruebas PURAS: la lógica vive en `view/conversation.rs` y en `dayana-common`, sin GTK.
 
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 #![allow(clippy::let_underscore_must_use)] // la limpieza de la carpeta temporal no importa
 

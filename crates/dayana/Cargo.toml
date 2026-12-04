@@ -28,6 +28,11 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "macro
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # Registro hacia stderr; sin env-filter (el nivel lo decide DAYANA_DEBUG).
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+# Diff unificado de `fs{write}` para la ventana de aprobación (F2-U10); solo texto, sin dependencias.
+similar = { version = "3.2.1", default-features = false, features = ["text"] }
+
+# Solo de Linux (ADR-62): Windows tendrá las suyas en W-02a, W-02b y W-04.
+[target.'cfg(target_os = "linux")'.dependencies]
 # Ejecutor tokio y servidor D-Bus (ADR-02); el mismo ejecutor en dayana-ui.
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service"] }
 # getuid y setrlimit(RLIMIT_CORE) sin unsafe; también lo trae zbus; pidfd_open y pidfd_send_signal
@@ -38,8 +43,6 @@ rustix = { version = "1", default-features = false, features = ["process", "std"
 # Barrera de `run_command` (ADR-43b, R-96): la configuración en solo lectura para el hijo. Las
 # llamadas al sistema (`unsafe`) viven en el crate, de los autores de Landlock; sin features.
 landlock = "0.4.7"
-# Diff unificado de `fs{write}` para la ventana de aprobación (F2-U10); solo texto, sin dependencias.
-similar = { version = "3.2.1", default-features = false, features = ["text"] }
 
 [features]
 # Solo pruebas: `RealRunner::run_with_signal`, para simular un grupo que no se puede matar (M2). La

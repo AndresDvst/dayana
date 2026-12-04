@@ -553,8 +553,8 @@ use crate::voice::capture::Source;
 use crate::voice::stt::fallback::Fallback;
 use crate::voice::stt::{Heard, SttError, Transcriber};
 
-const EDGE_DUMP: &[u8] = include_bytes!("../tests/fixtures/pw_dump_one.json");
-const NO_EDGE_DUMP: &[u8] = include_bytes!("../tests/fixtures/pw_dump_none.json");
+const EDGE_DUMP: &[u8] = include_bytes!("../../../tests/fixtures/pw_dump_one.json");
+const NO_EDGE_DUMP: &[u8] = include_bytes!("../../../tests/fixtures/pw_dump_none.json");
 const ALREADY: &str = "Ya estoy transcribiendo";
 const NO_EDGE_TEXT: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
 const GOOD_CONFIG: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n";
