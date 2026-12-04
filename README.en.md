@@ -320,8 +320,7 @@ Dayana is open source and made with time and care. If it is useful to you, you c
 
 It also helps to **give a ⭐**, tell others about the project or open an issue.
 
-<!-- TODO: enlace de Andrés -->
-**Follow me:** [X](#) · [LinkedIn](#) · [YouTube](#) · [Website](#)
+**Follow me:** [LinkedIn](https://www.linkedin.com/in/andrescamposg/) · [Instagram](https://www.instagram.com/andres.devback/) · [GitHub](https://github.com/AndresDvst)
 
 ## 🤝 Contributing
 

@@ -320,7 +320,7 @@ Dayana es de código abierto y se hace con tiempo y cariño. Si te sirve, puedes
 
 También ayuda **dar una ⭐**, contar el proyecto o abrir un issue.
 
-**Sígueme:** [X](#) · [LinkedIn](#) · [YouTube](#) · [Sitio web](#)
+**Sígueme:** [LinkedIn](https://www.linkedin.com/in/andrescamposg/) · [Instagram](https://www.instagram.com/andres.devback/) · [GitHub](https://github.com/AndresDvst)
 
 ## 🤝 Contribuir
 
