@@ -9,7 +9,7 @@
 //   island.js: la × de cada aviso (el St.Button con 'dayana-alert-x') lleva `label: 'Entendido'`. Su
 //     accessible_name pasa a «Entendido: <texto>», como en la ventana (MB-17b; decisión del orquestador).
 //   model.js exporta, sin St ni Gio:
-//     VOICE_HINT -> string, igual que `pub const VOICE_HINT` de crates/dayana-ui/src/view/conversation.rs
+//     VOICE_HINT -> string, igual que `pub const VOICE_HINT` de crates/dayana-common/src/ui_text.rs
 //       (se lee de ese archivo, no se copia).
 //     heardState(previous, state) -> string | null. Como heard_state de Rust: `thinking` y `approval` tapan
 //       a la voz en State y devuelven `previous`; otro estado de STATES se devuelve tal cual; un estado
@@ -211,16 +211,16 @@ for (const m of ['_reset', 'destroy']) {
 }
 
 // Pista de voz: el mismo texto y la misma regla que la ventana.
-const rs = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-ui', 'src', 'view', 'conversation.rs']);
+const rs = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-common', 'src', 'ui_text.rs']);
 const rsHint = new TextDecoder().decode(GLib.file_get_contents(rs)[1]).match(/pub const VOICE_HINT: &str = "([^"]*)";/)?.[1];
-assert(rsHint !== undefined, 'conversation.rs: VOICE_HINT');
+assert(rsHint !== undefined, 'ui_text.rs: VOICE_HINT');
 assert(typeof model.VOICE_HINT === 'string' && model.VOICE_HINT === rsHint, `model.js: VOICE_HINT igual que la ventana (${rsHint})`);
 assert(typeof model.heardState === 'function' && typeof model.voiceHint === 'function', 'model.js exporta heardState y voiceHint');
 
-// Pista de desplazamiento (PN3, ADR-60): el mismo texto que la ventana. SCROLL_HINT vive en view.rs.
-const rsView = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-ui', 'src', 'view.rs']);
+// Pista de desplazamiento (PN3, ADR-60): el mismo texto que la ventana. SCROLL_HINT vive en ui_text.rs.
+const rsView = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-common', 'src', 'ui_text.rs']);
 const rsScroll = new TextDecoder().decode(GLib.file_get_contents(rsView)[1]).match(/pub const SCROLL_HINT:\s*&str = "([^"]*)";/)?.[1];
-assert(rsScroll !== undefined, 'view.rs: SCROLL_HINT');
+assert(rsScroll !== undefined, 'ui_text.rs: SCROLL_HINT');
 assert(typeof model.SCROLL_HINT === 'string' && model.SCROLL_HINT === rsScroll, `model.js: SCROLL_HINT igual que la ventana (${rsScroll})`);
 assert(typeof model.seenAll === 'function', 'model.js exporta seenAll (PN3)');
 if (typeof model.heardState === 'function' && typeof model.voiceHint === 'function') {

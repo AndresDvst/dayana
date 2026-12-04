@@ -38,7 +38,7 @@
 
 .dayana-mute { background-color: #17171A; border-radius: 14px; min-height: 44px; }
 
-/* El punto del estado: los mismos colores que el personaje (STATE_COLORS de view/sidebar.rs). */
+/* El punto del estado: los mismos colores que el personaje (STATE_COLORS de dayana-common/src/ui_text.rs). */
 .dayana-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #A1A1AA; }
 .dayana-idle .dayana-dot,
 .dayana-listening .dayana-dot,

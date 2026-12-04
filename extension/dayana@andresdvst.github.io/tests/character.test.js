@@ -100,13 +100,13 @@ assertEq(moodPlan('rest', undefined, 'wink'), null, 'moodPlan: sin opciones');
     assertEq(moodPlan('rest', ON, 'happy').ms, 600, 'moodPlan: copia, la tabla no cambia');
 }
 
-// 2c. Colores por postura: los mismos 4 que la ventana (STATE_COLORS de dayana-ui/src/view/sidebar.rs).
+// 2c. Colores por postura: los mismos 4 que la ventana (STATE_COLORS de dayana-common/src/ui_text.rs).
 {
     const here = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
-    const rs = GLib.build_filenamev([here, '..', '..', '..', 'crates', 'dayana-ui', 'src', 'view', 'sidebar.rs']);
+    const rs = GLib.build_filenamev([here, '..', '..', '..', 'crates', 'dayana-common', 'src', 'ui_text.rs']);
     const [, bytes] = GLib.file_get_contents(rs);
     const line = new TextDecoder().decode(bytes).match(/pub const STATE_COLORS: &\[&str\] = &\[([^\]]*)\];/);
-    assert(line !== null, 'sidebar.rs: STATE_COLORS');
+    assert(line !== null, 'ui_text.rs: STATE_COLORS');
     const [VIOLET, AMBER, RED, GRAY] = [...(line?.[1] ?? '').matchAll(/"(#[0-9A-Fa-f]{6})"/g)].map(m => m[1]);
     // Por estado, como state_color de la ventana; '-' es sin conexión.
     const BY_STATE = {
