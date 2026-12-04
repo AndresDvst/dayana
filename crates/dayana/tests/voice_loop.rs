@@ -26,7 +26,9 @@ use dayana::daemon::{EnqueueError, VoiceSample};
 use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::{AudioEvent, Mode};
 use dayana::voice::stt::{Heard, SttError};
-use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, NO_PROVIDERS, PREVIEW, STT_FAILED};
+use dayana::voice::text::{
+    self, BUSY, HERE, MEET_WHISPER_BUSY, NO_MEMORY, NO_PROVIDERS, PREVIEW, STT_FAILED,
+};
 use dayana::voice::tts::Cue;
 use dayana::voice::voice_loop::{
     Audio, Command, DictateError, Dictation, ECHO_GUARD, Event, LockState, Phase, ReplyError,
@@ -1995,6 +1997,59 @@ fn un_fallo_de_transcripcion_con_meet_lo_dice_y_vuelve_a_reposo() {
     assert!(!enqueues(&h.all), "{:?}", h.all);
 }
 
+/// W-13a (ADR-73): sin memoria para el Whisper local, la voz lo dice (y no el «no te pude entender»,
+/// que mandaría a repetir). No encola nada, también con Meet en marcha.
+#[test]
+fn sin_memoria_para_el_whisper_la_voz_lo_dice_y_no_encola_nada() {
+    for meet in [false, true] {
+        let mut h = H::new(true);
+        to_transcribing(&mut h);
+        if meet {
+            h.step(Event::Meet(true));
+        }
+        let cmds = h.heard_r(Err(SttError::NoMemory));
+        assert!(
+            cmds.contains(&C::Speak(NO_MEMORY.into())),
+            "meet {meet}: {cmds:?}"
+        );
+        assert!(
+            !cmds.contains(&C::Speak(STT_FAILED.into())),
+            "meet {meet}: {cmds:?}"
+        );
+        assert!(!enqueues(&cmds), "meet {meet}: {cmds:?}");
+        assert_eq!(h.phase(), P::Speaking, "meet {meet}");
+    }
+}
+
+/// Como con cualquier fallo de transcripción (D-6): con la pantalla bloqueada no se dice nada.
+#[test]
+fn sin_memoria_con_la_pantalla_bloqueada_no_habla() {
+    let mut h = H::new(true);
+    to_transcribing(&mut h);
+    lock(&mut h, Locked);
+    let cmds = h.heard_r(Err(SttError::NoMemory));
+    assert!(
+        !speaks(&cmds) && !enqueues(&cmds) && !opens_mic(&cmds),
+        "{cmds:?}"
+    );
+    assert!(!h.all.contains(&C::Speak(NO_MEMORY.into())));
+}
+
+#[test]
+fn la_frase_de_falta_de_memoria_es_corta_no_dice_dayana_y_dice_lo_pactado() {
+    assert!(!NO_MEMORY.to_lowercase().contains("dayana"), "{NO_MEMORY}");
+    assert!(
+        !NO_MEMORY.is_empty() && NO_MEMORY.chars().count() <= 60,
+        "{NO_MEMORY}"
+    );
+    assert!(
+        NO_MEMORY
+            .to_lowercase()
+            .contains("no hay memoria para entenderte ahora"),
+        "{NO_MEMORY}"
+    );
+}
+
 #[test]
 fn la_frase_de_fallo_de_stt_es_corta_y_no_dice_dayana() {
     // Si dijera «Dayana», el detector de activación se oiría a sí mismo.
@@ -3697,6 +3752,8 @@ fn a_failed_transcription_ends_the_dictation_with_an_error_and_releases() {
         (SttError::Cancelled, DictateError::Cancelled),
         (SttError::Timeout, DictateError::Failed),
         (SttError::Helper("x".into()), DictateError::Failed),
+        // W-13a: sin memoria, el dictado acaba como cualquier fallo (el texto lo pone la ventana).
+        (SttError::NoMemory, DictateError::Failed),
     ] {
         let mut h = dictating_transcribing();
         let cmds = h.heard_r(Err(result.clone()));
