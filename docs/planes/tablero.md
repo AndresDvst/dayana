@@ -11,7 +11,7 @@
 | #64 W-04b | dayana compila en Windows: lo de Linux tras cfg con stubs que fallan cerrado | alta | — | 🔄 E1 |
 | #31 W-04c | Demonio de Windows en modo texto (`dayana --text`; lo crítico se deniega) | alta | — | ⬜ E1 |
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
-| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | ⬜ E1 |
+| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 E4 (entrega tras W-05) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC) |
 | #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | 🔄 E2 (RED en curso) |
 | #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⬜ E2 (empieza por los SID de winget) |
@@ -30,7 +30,6 @@
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
 | #51 W-13a | Detección común y tope de RAM | media | — | ⬜ E4 |
 | #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 |
-| #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | 🔄 E4 |
 | #66 | Pruebas de dayana-common que no corren en Windows por estar enteras tras cfg(unix) | media | — | 🔄 E3 |
 | #69 | En Windows real, Db::open sobre una carpeta da Io(5) en vez de InsecureFile | baja | — | ⬜ E3 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
