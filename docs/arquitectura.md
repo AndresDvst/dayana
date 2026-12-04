@@ -1,6 +1,8 @@
 # Arquitectura de Dayana (v1)
 
 > Fuente de verdad: `REQUERIMIENTOS.md` v0.6 y los invariantes de `CLAUDE.md` §9. Las cifras de RAM son **estimaciones que hay que medir** (CC-01.5).
+>
+> **Versión de Windows y estructura multi-SO:** en [`arquitectura-windows.md`](arquitectura-windows.md) (ADR-62 a ADR-75, R-132 a R-143 y D-77 a D-85). Está pendiente del G0 (#4).
 
 ---
 
