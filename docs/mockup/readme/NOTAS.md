@@ -22,7 +22,7 @@
 - Enlaces de **GitHub Sponsors, Ko-fi, PayPal** y de **X, LinkedIn, YouTube, sitio web** (hoy `#`).
 - `<url>` de `install.sh` e `install.ps1` cuando existan (hoy «Próximamente»).
 - **Capturas o GIF reales** de la isla y la ventana: reemplazar `demo-*.svg` (es una ilustración, no una captura).
-- Rutas: `docs/mockup/readme/...` pasan a `docs/assets/...` (o la que se elija) al escribir el README real.
+- Las ilustraciones están en `docs/assets/readme/`; el README real es el `README.md` de la raíz.
 - Existe `CONTRIBUTING.md` pero el CLA todavía no está redactado: confirmar el texto antes de publicar.
 - Enlace a la versión en inglés (`README.en.md`) ya existe; el README en inglés debería llevar la misma cabecera.
 - Agradecimientos: sin enlaces; añadir los de cada proyecto verificados.
