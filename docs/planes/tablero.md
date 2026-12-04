@@ -21,8 +21,7 @@
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ E1 |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
 | #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
-| #49 W-12b | Wi-Fi y Bluetooth | baja | — | 🔄 E3 (causa hallada: el MTA muere entre llamadas (#90); arreglo y error 6 → «Bluetooth apagado» en marcha) |
-| #90 | Windows: la 2.ª llamada a WinRT (radios, SMTC) puede caer con 0xC0000005 porque el MTA muere entre llamadas (afecta a W-10b en main) | alta | — | 🔄 E3 (se arregla en W-12b con CoIncrementMTAUsage) |
+| #92 | Windows: bt_devices no ve el código de error (6 sin radio, 259 al final de la lista): con dispositivos emparejados siempre falla | alta | — | 🔄 E3 (causa hallada; arreglo en `i92`) |
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
 | #52 W-13b-1 | install.ps1: preguntas de CC-05, claves, aviso de RAM, AUMID y desinstalación completa | media | — | 🔄 E4 (se fusiona después de W-08b, por el `.ico`) |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
