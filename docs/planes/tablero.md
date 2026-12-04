@@ -13,7 +13,7 @@
 | #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ E1 |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 E4 (entrega tras W-05) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC) |
-| #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | 🔄 E2 (RED en curso) |
+| #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | ¿Aceptas una 4.ª ronda corta? (2 ALTO) | ⏸ E2 (escalada tras 3 rondas; 4.ª ronda preparada, sin fusionar) |
 | #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⬜ E2 (empieza por los SID de winget) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ E1 |
@@ -34,6 +34,7 @@
 | #71 | accent.rs lee su tabla .tsv por la ruta del repositorio | baja | — | ⬜ E3 |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
+| #72 | Rutas con espacios: 3 pruebas fallan con TMPDIR con espacio (posible fallo real) | media | — | ⬜ |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
 | #12 AR-18 | Medir si la RAM vuelve a reposo tras hablar | media | Medirlo cuando haya Linux | ⬜ |
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
