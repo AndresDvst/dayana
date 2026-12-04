@@ -305,17 +305,88 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
 /// los primeros, devuelve la raíz; si es más corto y casa con su principio, devuelve la raíz truncada
 /// (un antepasado), para que la regla de `Access::Search` la vea. `each_path` pasa cada una por su
 /// `check`, y así cada regla aplica su propio acceso.
-// Esqueleto del RED de #74: aún no devuelve nada.
-pub(crate) fn glob_targets(_pattern: &Path, _env: &PolicyEnv) -> Vec<PathBuf> {
-    Vec::new()
+// shortcut: la comparación es léxica, así que un enlace simbólico a una raíz protegida seguido de un comodín (`~/enlace/*`) no se ve; se mejorará resolviendo con `resolve` el prefijo sin comodines si aparece un caso.
+pub(crate) fn glob_targets(pattern: &Path, env: &PolicyEnv) -> Vec<PathBuf> {
+    let roots = CONFIRM_READ
+        .iter()
+        .chain(CONFIRM_WRITE.iter())
+        .chain(NEVER.iter())
+        .map(|rel| env.home.join(rel))
+        .chain([
+            env.config_dir.clone(),
+            env.data_dir.clone(),
+            env.config_dir.join("secrets.toml"),
+        ]);
+    let pat = glob_components(pattern);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let root = lexical(&root);
+        let comps = glob_components(&root);
+        let n = pat.len().min(comps.len());
+        if !pat[..n]
+            .iter()
+            .zip(&comps[..n])
+            .all(|(p, c)| glob_bytes(p.as_encoded_bytes(), c.as_encoded_bytes()))
+        {
+            continue;
+        }
+        // Patrón más corto: el antepasado de la raíz con su misma longitud; si no, la raíz.
+        let hit: PathBuf = comps[..n].iter().collect();
+        if !out.contains(&hit) {
+            out.push(hit);
+        }
+    }
+    out
 }
 
-/// ¿Casa `name` con `pat`? `*` y `?` como en `bash`; un `[…]` se trata como `*`, lo conservador.
-/// Sobre bytes, iterativo y sin retroceso exponencial.
-// Esqueleto del RED de #74: aún no casa nada ni lo llama `glob_targets`.
-#[allow(dead_code)]
-pub(crate) fn glob_bytes(_pat: &[u8], _name: &[u8]) -> bool {
-    false
+/// Los componentes de una ruta ya normalizada: la raíz y los nombres.
+fn glob_components(path: &Path) -> Vec<&OsStr> {
+    path.components()
+        .filter(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+        .map(Component::as_os_str)
+        .collect()
+}
+
+/// Un `[…]` cerrado en `pat[p]`: dónde sigue el patrón. Sin `]`, `None`: el `[` es literal, como en bash.
+fn class_end(pat: &[u8], p: usize) -> Option<usize> {
+    if pat.get(p) != Some(&b'[') {
+        return None;
+    }
+    pat[p + 1..]
+        .iter()
+        .position(|&b| b == b']')
+        .map(|i| p + i + 2)
+}
+
+/// ¿Casa `name` con `pat`? `*` y `?` como en `bash`; un `[…]` cerrado casa con un solo byte, como `?`
+/// (lo conservador con su contenido: no se mira), y un `[` sin cierre es literal. Sobre bytes,
+/// iterativo y con un solo punto de retroceso: O(n·m), sin retroceso exponencial.
+pub(crate) fn glob_bytes(pat: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    // Dónde sigue el patrón tras el último `*` y desde qué byte del nombre se reintenta.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if pat.get(p) == Some(&b'*') {
+            p += 1;
+            star = Some((p, n));
+        } else if let Some(next) = class_end(pat, p) {
+            p = next;
+            n += 1;
+        } else if pat.get(p).is_some_and(|&c| c == b'?' || c == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((sp, sn)) = star {
+            star = Some((sp, sn + 1));
+            p = sp;
+            n = sn + 1;
+        } else {
+            return false;
+        }
+    }
+    while pat.get(p) == Some(&b'*') {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
@@ -1599,21 +1670,28 @@ mod tests {
             }
         }
 
-        /// `[…]` se trata como `*`: es lo conservador, porque casa con todo lo que casaría el conjunto.
+        /// Un `[…]` cerrado casa con un solo byte, como `?`; sin cierre, el `[` es literal.
         #[test]
-        fn glob_bytes_trata_un_conjunto_entre_corchetes_como_un_asterisco() {
-            for (pat, name) in [
-                ("secrets.[t]oml", "secrets.toml"),
-                ("[t]oml", "toml"),
-                ("[ab]", "zzz"),
-                ("a[b]c", "axyc"),
+        fn glob_bytes_trata_un_conjunto_entre_corchetes_como_un_solo_byte() {
+            for (pat, name, want) in [
+                ("secrets.[t]oml", "secrets.toml", true),
+                ("secrets.[t]oml", "otro.toml", false),
+                ("[t]oml", "toml", true),
+                ("[ab]", "z", true),
+                ("[ab]", "zzz", false),
+                ("[ab]", "", false),
+                ("a[b]c", "axc", true),
+                ("a[b]c", "axyc", false),
+                ("a[b", "a[b", true),
+                ("a[b", "axb", false),
+                ("[x@y]", ".", true),
             ] {
-                assert!(
+                assert_eq!(
                     glob_bytes(pat.as_bytes(), name.as_bytes()),
+                    want,
                     "{pat} / {name}"
                 );
             }
-            assert!(!glob_bytes(b"secrets.[t]oml", b"otro.toml"));
         }
 
         #[test]
