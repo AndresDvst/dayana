@@ -9,7 +9,7 @@ use std::path::Path;
 use rustix::fs::{FileType, Mode, OFlags};
 
 use super::VadError;
-use super::sha256::sha256_hex;
+use dayana_common::sha256::sha256_hex;
 
 /// Condición 2 de SEC: ruta ABSOLUTA, archivo regular (se siguen los enlaces: en Debian
 /// `.so.1.21` es un enlace), sin escritura de grupo ni de otros y con dueño `owner` (root, 0, en

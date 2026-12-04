@@ -11,6 +11,7 @@ pub mod paths;
 #[cfg(unix)]
 pub mod proc;
 pub mod secrets;
+pub mod sha256;
 pub mod ui_text;
 
 /// Caracteres de control (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los
