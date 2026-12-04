@@ -428,6 +428,31 @@ mod tests {
 /// Retardo antes de poder pulsar «Ejecutar» o «Aprobar».
 pub const RUN_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// `true` si ya pasó [`RUN_DELAY`]: antes no se puede aprobar.
+pub fn run_enabled(elapsed: std::time::Duration) -> bool {
+    elapsed >= RUN_DELAY
+}
+
+/// «Aprobar» de la ventana (O-1): con la ventana activa y [`RUN_DELAY`] desde que se vio la
+/// tarjeta y desde la última activación, para que el clic que la trae al frente no apruebe.
+pub fn approve_enabled(
+    active: bool,
+    since_shown: std::time::Duration,
+    since_activated: std::time::Duration,
+) -> bool {
+    active && run_enabled(since_shown) && run_enabled(since_activated)
+}
+
+/// Margen, en píxeles, para dar por visto el final del detalle (redondeos de GTK).
+pub const SEEN_EPSILON: f64 = 1.0;
+
+/// `true` si el `vadjustment` del detalle (`value`, `page_size`, `upper`) muestra su final: cabe
+/// sin desplazarse o se bajó hasta abajo (A1 de la G2 de cierre de F4, ADR-25). Sin medir aún
+/// (`page` 0) no se da por visto.
+pub fn seen_all(value: f64, page: f64, upper: f64) -> bool {
+    page > 0.0 && value + page >= upper - SEEN_EPSILON
+}
+
 /// La tarjeta de una aprobación pendiente en la ventana (RF-05.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {

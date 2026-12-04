@@ -3,11 +3,12 @@
 
 use dayana_common::dbus_api::{ApprovalWire, WireState};
 
-use crate::{ClientError, RUN_DELAY, one_line, run_enabled};
+use crate::{ClientError, RUN_DELAY, one_line};
 
 // Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
 pub use dayana_common::ui_text::{
-    Card, CardKind, SCROLL_HINT, StateView, approval_card, state_view, strip_unsafe,
+    Card, CardKind, SCROLL_HINT, SEEN_EPSILON, StateView, approval_card, approve_enabled, seen_all,
+    state_view, strip_unsafe,
 };
 
 /// El texto que se puede enviar, sin los espacios de los bordes; `None` si queda vacío.
@@ -54,31 +55,11 @@ pub fn diff_lines(detail: &str) -> Vec<(LineKind, String)> {
         .collect()
 }
 
-/// «Aprobar» de la ventana (O-1): con la ventana activa y [`RUN_DELAY`] desde que se vio la
-/// tarjeta y desde la última activación, para que el clic que la trae al frente no apruebe.
-pub fn approve_enabled(
-    active: bool,
-    since_shown: std::time::Duration,
-    since_activated: std::time::Duration,
-) -> bool {
-    active && run_enabled(since_shown) && run_enabled(since_activated)
-}
-
 /// `true` si `State` acaba de volver a reposo ([`WireState::is_rest`]): la ventana relee entonces
 /// la conversación. De un reposo a otro no relee; un valor desconocido no es reposo.
 pub fn became_idle(previous: &str, now: &str) -> bool {
     let rest = |s: &str| WireState::parse(s).is_some_and(WireState::is_rest);
     !rest(previous) && rest(now)
-}
-
-/// Margen, en píxeles, para dar por visto el final del detalle (redondeos de GTK).
-pub const SEEN_EPSILON: f64 = 1.0;
-
-/// `true` si el `vadjustment` del detalle (`value`, `page_size`, `upper`) muestra su final: cabe
-/// sin desplazarse o se bajó hasta abajo (A1 de la G2 de cierre de F4, ADR-25). Sin medir aún
-/// (`page` 0) no se da por visto.
-pub fn seen_all(value: f64, page: f64, upper: f64) -> bool {
-    page > 0.0 && value + page >= upper - SEEN_EPSILON
 }
 
 /// Líneas enteras que enseña el detalle antes de desplazarse.

@@ -4,10 +4,12 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
-use dayana_common::ui_text::{Card, CardKind, RUN_DELAY, approval_card, shown_digest};
+use dayana_common::ui_text::{
+    Card, CardKind, RUN_DELAY, approval_card, approve_enabled, shown_digest,
+};
 
 /// Qué papel tiene este proceso (M1, D-92). Lo elige quien lo lanza, con un argumento.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,11 +115,72 @@ impl ApprovalView {
         (elapsed >= RUN_DELAY).then(|| (self.id, shown_digest(&self.card)))
     }
 
+    /// Como [`Self::approve`], pero solo con entrada real (O-1, ADR-64): la ventana activa desde
+    /// hace [`RUN_DELAY`] (`active_since`), el final del texto visto y un clic dentro del botón o
+    /// una tecla con «Aprobar» enfocado. Un `active_since` posterior a `now` no aprueba.
+    pub fn approve_with(&self, now: Instant, input: &ApproveInput) -> Option<(u64, [u8; 32])> {
+        let digest = self.approve(now)?;
+        let since_activated = now.checked_duration_since(input.active_since?)?;
+        let since_shown = now.checked_duration_since(self.shown_at)?;
+        if !approve_enabled(true, since_shown, since_activated) || !input.seen_all {
+            return None;
+        }
+        let real = match input.activation? {
+            Activation::Click { x, y } => input.approve_rect.contains(x, y),
+            Activation::Key => input.approve_focused,
+        };
+        real.then_some(digest)
+    }
+
     /// El id que se rechaza, sin esperar.
     pub fn reject(&self) -> u64 {
         self.id
     }
 }
+
+/// Cómo se activó «Aprobar». Sale de la marca de `dayana_win32::input_guard::RealInput`, cuya
+/// conversión llega con la tanda B2-ui; solo existe si la entrada fue real y reciente
+/// ([`REAL_INPUT_MAX_AGE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// Clic del ratón en esta posición, en píxeles físicos de pantalla.
+    Click { x: i32, y: i32 },
+    /// Tecla (Intro o espacio).
+    Key,
+}
+
+/// Rectángulo del botón en píxeles físicos de pantalla: `[left, right) × [top, bottom)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ScreenRect {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+}
+
+/// Lo que la capa de ventana sabe al pulsar «Aprobar»; [`ApprovalView::approve_with`] decide.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproveInput {
+    /// La entrada real consumida con `take_real_input(REAL_INPUT_MAX_AGE)`; `None` si no hubo.
+    pub activation: Option<Activation>,
+    /// Dónde está el botón «Aprobar» ahora, en píxeles físicos de pantalla.
+    pub approve_rect: ScreenRect,
+    /// `true` si «Aprobar» tiene el foco del teclado.
+    pub approve_focused: bool,
+    /// `true` si se ve el final del detalle ([`dayana_common::ui_text::seen_all`]).
+    pub seen_all: bool,
+    /// Desde cuándo está activa la ventana; `None` si no lo está.
+    pub active_since: Option<Instant>,
+}
+
+/// Antigüedad máxima de la entrada real que se acepta para aprobar (se pasa a `take_real_input`).
+pub const REAL_INPUT_MAX_AGE: Duration = Duration::from_millis(250);
 
 /// El secreto de un solo uso que da el demonio al lanzar a la ventana (ADR-65).
 pub struct Nonce([u8; 32]);
@@ -214,3 +277,7 @@ pub fn start(
         None => connector.open_window().map(|()| Start::Exit),
     }
 }
+
+/// Ventana de Windows (W-06b, ADR-63): solo existe en Windows, donde está Slint.
+#[cfg(windows)]
+pub mod ui;

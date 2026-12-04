@@ -29,6 +29,10 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Pipes",
     # GetModuleHandleW (módulo de los *hooks* de `input_guard`).
     "Win32_System_LibraryLoader",
+    # DwmSetWindowAttribute: barra oscura y Mica (`window_style`, W-06b).
+    "Win32_Graphics_Dwm",
+    # ClientToScreen (`window_style`, W-06b; en windows-sys vive en el módulo Gdi).
+    "Win32_Graphics_Gdi",
     # GetSystemDirectoryW (`system_cmd_exe`).
     "Win32_System_SystemInformation",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.

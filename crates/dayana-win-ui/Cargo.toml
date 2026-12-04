@@ -12,6 +12,28 @@ workspace = true
 [dependencies]
 dayana-common = { path = "../dayana-common" }
 
+# Ventana de Windows (W-06b, ADR-63). Solo se evalúa en Windows: Slint no entra en el grafo de Linux.
+[target.'cfg(windows)'.dependencies]
+# Todo el `unsafe` de Win32 vive en dayana-win32 (ADR-72); aquí solo se llama a su API segura.
+dayana-win32 = { path = "../dayana-win32" }
+# Sin las features por defecto (Skia, Qt, GL…). `accessibility` = AccessKit, que no se recorta (RNF-04).
+slint = { version = "1.19.1", default-features = false, features = [
+    # La biblioteca estándar de Rust.
+    "std",
+    # Render por CPU: sin GPU (CC-01, i5-7300U sin GPU dedicada).
+    "renderer-software",
+    # winit: ventana nativa de Windows, y el tema claro/oscuro del sistema.
+    "backend-winit",
+    # API estable 1.2 (Window::set_size, etc.).
+    "compat-1-2",
+    # AccessKit: nombres y roles accesibles (RNF-04).
+    "accessibility",
+    # `HasWindowHandle` para sacar el HWND y pedir Mica a DWM.
+    "raw-window-handle-06",
+] }
+# Mismo crate que ya trae slint (0.6): hace falta el *trait* `HasWindowHandle` en el ámbito.
+raw-window-handle = { version = "0.6", default-features = false }
+
 [lib]
 name = "dayana_win_ui"
 path = "src/lib.rs"
