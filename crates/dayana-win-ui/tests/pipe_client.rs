@@ -265,6 +265,84 @@ fn a_line_over_the_limit_is_a_protocol_error_and_nothing_hangs() {
     server.join().expect("el servidor doble termina");
 }
 
+/// Por `reader()` llegan todos los eventos a la ventana: el clon comparte `pending` y `closed` con el
+/// enlace original, y escribir nunca espera a una lectura bloqueada en el otro hilo (si no, la interfaz
+/// se congelaría). Varias vueltas en la misma conexión: las lecturas reales se repiten.
+#[test]
+fn the_reader_shares_state_and_calls_never_wait_for_events() {
+    const ROUNDS: usize = 3;
+    let name = pipe_name("lector");
+    let server = spawn_server(&name, 1, true, |server| async move {
+        let (read, mut write) = tokio::io::split(server);
+        let mut read = BufReader::new(read);
+        let _hello = line_from(&mut read).await;
+        write
+            .write_all(&line_of(&ServerMsg::Prop(Prop::Approval(None))))
+            .await
+            .expect("Prop");
+        for _ in 0..ROUNDS {
+            let call = line_from(&mut read).await;
+            let id = parse_call(&call[..call.len() - 1]).expect("Call").id;
+            write
+                .write_all(&line_of(&ServerMsg::Reply {
+                    id,
+                    ok: true,
+                    error: None,
+                }))
+                .await
+                .expect("Reply");
+        }
+        // Al terminar se sueltan las dos mitades: el servidor cierra la tubería.
+    });
+
+    let connector = PipeConnector::named(&name).with_busy_budget(Duration::from_secs(2));
+    let mut link = match connector.connect(&launch(std::process::id())) {
+        Ok(link) => link,
+        Err(e) => panic!("la conexión debía salir: {e:?}"),
+    };
+    let mut reader = link.reader().expect("la tubería real se puede clonar");
+    let (events_tx, events_rx) = mpsc::channel();
+    // Bloqueado en `next_event` desde antes de la primera llamada y hasta el cierre.
+    let reading = std::thread::spawn(move || {
+        loop {
+            let got = reader.next_event();
+            let stop = got.is_err();
+            if events_tx.send(got).is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    for round in 0..ROUNDS {
+        let started = Instant::now();
+        let id = link.send_text("hola").expect("send_text");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "la ronda {round}: escribir esperó a la lectura"
+        );
+        let event = events_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("el lector recibió el Reply a tiempo");
+        assert_eq!(
+            event.expect("evento"),
+            Event::Reply {
+                id,
+                ok: true,
+                error: None
+            },
+            "la ronda {round}: el lector no conoce el id del enlace original"
+        );
+    }
+    // El servidor cierra: el lector da cierre y el enlace original también (`closed` compartido).
+    let end = events_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("el lector vio el cierre a tiempo");
+    assert_eq!(end.expect_err("cierre"), LinkError::Closed);
+    assert_eq!(link.send_text("x").expect_err("cerrado"), LinkError::Closed);
+    reading.join().expect("el hilo del lector termina");
+    server.join().expect("el servidor doble termina");
+}
+
 /// El punto de ADR-65 que ni Wine ni un doble pueden dar: el demonio de verdad, la ventana de verdad, el
 /// *nonce* por el *handle* y el PID por argv. Se pasa en el PC: `DAYANA_E2E_DIR` es la carpeta con
 /// `dayana.exe` y `dayana-win-ui.exe` compilados con la tanda C.
