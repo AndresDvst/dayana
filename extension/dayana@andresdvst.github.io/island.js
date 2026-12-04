@@ -3,6 +3,7 @@
 // del personaje (MB-14); los dos de la tarjeta solo existen mientras hay una aprobación pendiente (F4.2).
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
@@ -13,7 +14,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {ApprovalCard} from './card.js';
 import {Character} from './character.js';
 import {Daemon} from './daemon.js';
-import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, islandPlacement, meetAction, meetErrorText, meetView, nextIslandPosition, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
+import {GNOME_ACCENTS, accentToApply, alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, islandPlacement, lookup, meetAction, meetErrorText, meetView, nextAccent, nextIslandPosition, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
@@ -38,6 +39,13 @@ export class Island {
         // W-P8: [ui] island_position del demonio (IslandPosition).
         this._position = 'top';
         this._warnedPosition = false;
+        // W-P5: [ui] accent del demonio (Accent) y lo que dice GNOME (null si no se puede leer).
+        this._accent = null;
+        // Último Accent desconocido avisado (en memoria, no en el registro): se avisa de nuevo si cambia.
+        this._warnedAccent = null;
+        this._systemAccent = null;
+        this._highContrast = false;
+        this._gnomeSettings = [];
         this._signals = [];
         // Las de los «Entendido» de los avisos: se rehacen con la lista (F5-U02).
         this._alertSignals = [];
@@ -88,6 +96,7 @@ export class Island {
             // Es de MetaDisplay: Main.layoutManager no la tiene (lección ISLA48).
             this._workareasId = global.display.connect('workareas-changed', () => this._reposition());
             this._reposition();
+            this._watchGnomeAccent();
 
             this._daemon = new Daemon(props => this._update(props),
                 (name, message) => this._showMessage(errorText(name, message)),
@@ -211,8 +220,48 @@ export class Island {
         }, list);
     }
 
+    // W-P5: accent-color y high-contrast de GNOME. Es decorativo: sin el esquema o la clave, o si falla,
+    // la isla sigue con el violeta de serie.
+    _watchGnomeAccent() {
+        const source = Gio.SettingsSchemaSource.get_default();
+        const watch = (schemaId, key, onChange) => {
+            try {
+                const schema = source?.lookup(schemaId, true);
+                if (!schema?.has_key(key))
+                    return;
+                const settings = new Gio.Settings({settings_schema: schema});
+                this._gnomeSettings.push([settings, settings.connect(`changed::${key}`, () => {
+                    onChange(settings);
+                    this._applyAccent();
+                })]);
+                onChange(settings);
+            } catch (e) {
+                console.warn(`Dayana: no se pudo leer ${schemaId} ${key}: ${e.message}`);
+            }
+        };
+        watch('org.gnome.desktop.interface', 'accent-color', s => {
+            this._systemAccent = s.get_string('accent-color');
+        });
+        watch('org.gnome.desktop.a11y.interface', 'high-contrast', s => {
+            this._highContrast = s.get_boolean('high-contrast');
+        });
+    }
+
+    _applyAccent() {
+        const hex = accentToApply(this._accent, this._highContrast, lookup(GNOME_ACCENTS, this._systemAccent));
+        this._withCharacter(c => c.setAccent(hex));
+    }
+
     _update(props) {
         this._owner = props.owner ?? null;
+        const {accent, unknown: unknownAccent} = nextAccent(this._accent, props.accent);
+        if (unknownAccent && props.accent !== this._warnedAccent)
+            console.warn('Dayana: Accent desconocido; se conserva el anterior');
+        this._warnedAccent = unknownAccent ? props.accent : null;
+        if (accent !== this._accent) {
+            this._accent = accent;
+            this._applyAccent();
+        }
         const {position, unknown} = nextIslandPosition(this._position, props.islandPosition);
         if (unknown && !this._warnedPosition)
             console.warn('Dayana: IslandPosition desconocida; la isla va arriba');
@@ -722,6 +771,9 @@ export class Island {
             if (this._workareasId)
                 global.display.disconnect(this._workareasId);
             this._workareasId = 0;
+            for (const [settings, id] of this._gnomeSettings)
+                settings.disconnect(id);
+            this._gnomeSettings = [];
             for (const [obj, id] of this._signals)
                 obj.disconnect(id);
             this._signals = [];

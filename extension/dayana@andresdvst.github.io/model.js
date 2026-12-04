@@ -506,7 +506,7 @@ const DISCONNECTED = ['disconnected', {body: 'body-outline.svg', ...eyes('dot')}
 
 const allLayers = partial => Object.fromEntries(CHARACTER_LAYERS.map(l => [l, partial[l] ?? null]));
 // hasOwn: una clase como «dayana-toString» no sale del prototipo.
-const lookup = (table, key) => typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : null;
+export const lookup = (table, key) => typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : null;
 // Copia: quien la reciba puede tocarla sin cambiar las tablas.
 const copy = x => x === null ? null : JSON.parse(JSON.stringify(x));
 
@@ -604,14 +604,85 @@ const ACCENT = '#A78BFA';
 const GRAY = '#A1A1AA';
 const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
 
-// El color con el que se tiñe la capa `layer` en la postura `pose`. Los destellos siempre en el acento.
-export function poseColor(pose, layer) {
-    if (layer === 'sparks')
-        return ACCENT;
-    return lookup(POSE_COLORS, pose) ?? GRAY;
+const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
+
+// W-P5 (RF-06.9, RF-06.4, ADR-74): copia de accent_for de dayana-common, comprobada con tests/accent_cases.tsv.
+const rgbOf = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+const hexOf = rgb => `#${rgb.map(c => c.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+const luminance = rgb => {
+    const [r, g, b] = rgb.map(c => {
+        const x = c / 255;
+        return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a, b) => {
+    const [la, lb] = [luminance(a), luminance(b)];
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+};
+const MIN_CONTRAST = 4.5;
+
+// El acento que se usa de verdad sobre `bg`: el pedido si llega a 4,5:1 y, si no, el primer paso del 5 %
+// hacia el blanco o el negro (el que más contrasta con el fondo) que llega. Los dos son #RRGGBB válidos.
+export function accentFor(bg, accent) {
+    const [b, a] = [rgbOf(bg), rgbOf(accent)];
+    if (contrast(a, b) >= MIN_CONTRAST)
+        return hexOf(a);
+    const target = contrast([255, 255, 255], b) >= contrast([0, 0, 0], b) ? 255 : 0;
+    let best = a;
+    for (let k = 1; k <= 20; k++) {
+        best = a.map(c => Math.floor((c * (20 - k) + target * k + 10) / 20));
+        if (contrast(best, b) >= MIN_CONTRAST)
+            break;
+    }
+    return hexOf(best);
 }
 
-const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
+// accent-color de org.gnome.desktop.interface -> la paleta de libadwaita.
+export const GNOME_ACCENTS = Object.freeze({
+    blue: '#3584E4', teal: '#2190A4', green: '#3A944A', yellow: '#C88800', orange: '#ED5B00',
+    red: '#E62D42', pink: '#D56199', purple: '#9141AC', slate: '#6F8396',
+});
+
+// Lo que llega en Accent: 'system' o #RRGGBB. Sin texto (el demonio aún no está), no cambia; lo demás es
+// `unknown` y se queda el actual.
+export function nextAccent(current, raw) {
+    if (raw === null || raw === undefined)
+        return {accent: current, unknown: false};
+    if (raw === 'system')
+        return {accent: raw, unknown: false};
+    if (isHexColor(raw))
+        return {accent: raw.toUpperCase(), unknown: false};
+    return {accent: current, unknown: true};
+}
+
+// El color que hay que poner encima del violeta de serie, o null: sin acento, con alto contraste (D-60) o
+// si el resuelto ya es el violeta. `systemHex` es el acento de GNOME ya en #RRGGBB (o null: cae al violeta).
+// Como accent_to_apply de view/accent.rs, comprobada con tests/accent_apply_cases.tsv.
+export function accentToApply(accent, highContrast, systemHex) {
+    if (typeof accent !== 'string' || highContrast)
+        return null;
+    const resolved = accent === 'system' ? (isHexColor(systemHex) ? systemHex : ACCENT) : accent;
+    return resolved === ACCENT ? null : resolved;
+}
+
+// El halo del personaje con el acento; null deja el de stylesheet.css. Solo sale de un #RRGGBB validado.
+export function glowStyle(accent) {
+    if (!isHexColor(accent))
+        return null;
+    const [r, g, b] = rgbOf(accent);
+    return `background-color: rgba(${r}, ${g}, ${b}, 0.18); box-shadow: 0 0 6px 2px rgba(${r}, ${g}, ${b}, 0.45);`;
+}
+
+// El color con el que se tiñe la capa `layer` en la postura `pose`. Los destellos siempre en el acento, que
+// (como el de las posturas activas) se aclara u oscurece hasta 4,5:1 sobre el #000 de la isla.
+export function poseColor(pose, layer, accent = null) {
+    const active = isHexColor(accent) ? accentFor('#000000', accent) : ACCENT;
+    const color = lookup(POSE_COLORS, pose);
+    if (layer === 'sparks')
+        return active;
+    return color === ACCENT ? active : color ?? GRAY;
+}
 
 // Plan B de R-64: la isla tiñe el SVG en memoria en vez de fiarse de que St recoloree un simbólico. Los
 // `*-symbolic.svg` usan el #bebebe de GTK; `currentColor` por si alguno lo trae. Solo entra un #RRGGBB.

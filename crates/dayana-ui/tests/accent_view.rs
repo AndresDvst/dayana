@@ -13,7 +13,6 @@
 //! - `SettingsSnapshot.accent: Accent`
 //! - `tint_svg` admite cualquier `#RRGGBB` (ya no solo `STATE_COLORS`).
 
-use dayana_common::accent::VIOLET;
 use dayana_common::accent::{Accent, Rgb, accent_for, contrast};
 use dayana_common::ui_text::state_color;
 use dayana_ui::{
@@ -308,48 +307,80 @@ fn the_generated_css_declares_none_of_the_variables_of_the_approve_rule() {
 
 // ---------- accent_to_apply (qué va encima de style.css) ----------
 
+/// Las líneas de datos de una tabla de la isla; los comentarios empiezan por «# » (con espacio).
+fn table(text: &str, rows: usize, name: &str) -> Vec<Vec<String>> {
+    let data: Vec<Vec<String>> = text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with("# "))
+        .map(|l| l.split('\t').map(str::to_owned).collect())
+        .collect();
+    assert_eq!(data.len(), rows, "{name}: filas de datos");
+    data
+}
+
+/// `-` es «nada»; si no, `system` o `#RRGGBB`.
+fn opt_rgb(text: &str) -> Option<Rgb> {
+    (text != "-").then(|| hex(text))
+}
+
+/// La misma tabla que lee `accentToApply` de la isla (`tests/accent.test.js`).
 #[test]
-fn accent_to_apply_covers_every_combination() {
-    let blue = hex("#3584E4");
-    let other = hex("#EE5500");
-    // Sin acento aún: manda style.css, haya o no CSS propio y sistema.
-    for custom in [true, false] {
-        assert_eq!(accent_to_apply(None, custom, None), None);
-        assert_eq!(accent_to_apply(None, custom, Some(blue)), None);
+fn accent_to_apply_matches_the_table_shared_with_the_island() {
+    let rows = table(
+        include_str!("../../../extension/dayana@andresdvst.github.io/tests/accent_apply_cases.tsv"),
+        12,
+        "accent_apply_cases.tsv",
+    );
+    for row in rows {
+        let [accent, high_contrast, system, want] = &row[..] else {
+            panic!("se esperaban 4 columnas: {row:?}");
+        };
+        let accent = match accent.as_str() {
+            "-" => None,
+            "system" => Some(Accent::System),
+            color => Some(Accent::Color(hex(color))),
+        };
+        assert_eq!(
+            accent_to_apply(accent, high_contrast == "0", opt_rgb(system)),
+            opt_rgb(want),
+            "{row:?}"
+        );
     }
-    // Contraste alto (D-60): ningún acento, ni fijo ni del sistema.
-    assert_eq!(
-        accent_to_apply(Some(Accent::Color(blue)), false, None),
-        None
+}
+
+/// La paleta que la isla copia en `GNOME_ACCENTS` es la de libadwaita que usa la ventana.
+#[test]
+#[ignore = "necesita pantalla: adw::init (G3 de Linux con --include-ignored)"]
+fn gnome_accents_table_matches_libadwaita() {
+    adw::init().expect("adw::init necesita una pantalla (DISPLAY o WAYLAND_DISPLAY)");
+    let rows = table(
+        include_str!("../../../extension/dayana@andresdvst.github.io/tests/gnome_accents.tsv"),
+        9,
+        "gnome_accents.tsv",
     );
-    assert_eq!(
-        accent_to_apply(Some(Accent::System), false, Some(blue)),
-        None
-    );
-    // El violeta de serie: manda style.css tal cual (no regenerar `--accent-color`).
-    assert_eq!(
-        accent_to_apply(Some(Accent::Color(VIOLET)), true, None),
-        None
-    );
-    assert_eq!(
-        accent_to_apply(Some(Accent::System), true, Some(VIOLET)),
-        None
-    );
-    // «Del sistema» sin acento del sistema resuelve al violeta: tampoco se carga nada.
-    assert_eq!(accent_to_apply(Some(Accent::System), true, None), None);
-    // Un color distinto: se aplica.
-    assert_eq!(
-        accent_to_apply(Some(Accent::System), true, Some(blue)),
-        Some(blue)
-    );
-    assert_eq!(
-        accent_to_apply(Some(Accent::Color(blue)), true, None),
-        Some(blue)
-    );
-    assert_eq!(
-        accent_to_apply(Some(Accent::Color(blue)), true, Some(other)),
-        Some(blue)
-    );
+    for row in rows {
+        let [name, want] = &row[..] else {
+            panic!("se esperaban 2 columnas: {row:?}");
+        };
+        let color = match name.as_str() {
+            "blue" => adw::AccentColor::Blue,
+            "teal" => adw::AccentColor::Teal,
+            "green" => adw::AccentColor::Green,
+            "yellow" => adw::AccentColor::Yellow,
+            "orange" => adw::AccentColor::Orange,
+            "red" => adw::AccentColor::Red,
+            "pink" => adw::AccentColor::Pink,
+            "purple" => adw::AccentColor::Purple,
+            "slate" => adw::AccentColor::Slate,
+            other => panic!("nombre de accent-color desconocido: {other}"),
+        };
+        let rgba = color.to_rgba();
+        assert_eq!(
+            rgb_from_unit(rgba.red(), rgba.green(), rgba.blue()),
+            hex(want),
+            "{name}"
+        );
+    }
 }
 
 #[test]
