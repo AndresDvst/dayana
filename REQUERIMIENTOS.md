@@ -2,10 +2,10 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.39 |
-| Fecha | 2026-11-25 |
-| Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
-| Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
+| Versión | 0.40 |
+| Fecha | 2026-12-04 |
+| Estado | **Fase W (Windows): aprobada en el G0 (#4) el 2026-12-04**; el plan está en `docs/planes/fase-W.md` y las unidades, en los issues #24 a #52. **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
+| Plataforma objetivo | Multi-SO (RNF-01): **Windows 11** primero → Debian 13 (trixie) · GNOME 48 · Wayland → macOS |
 
 > Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
 > La sección 5 son **notas técnicas**, no decisiones. La sección 6 lista lo que falta por definir.
@@ -122,7 +122,7 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 
 | ID | Acción | Cómo se aprueba |
 |---|---|---|
-| RF-05.5 | **Comandos con `sudo`** | **Siempre** se abre una **ventana** con el **comando exacto** y **qué hace** en palabras claras. No se ejecuta hasta aprobarlo ahí |
+| RF-05.5 | **Comandos con `sudo`** | **Siempre** se abre una **ventana** con el **comando exacto** y **qué hace** en palabras claras. No se ejecuta hasta aprobarlo ahí. En Windows, el equivalente es la elevación: primero la ventana de Dayana (`--sudo`), con la ruta del exe y la cadena exacta de argumentos, y después **UAC**; solo se admite un `.exe` de una carpeta que solo escriben los administradores; sin capturar la salida; con UAC desactivado, se rechaza. La contraseña o el consentimiento los gestiona Windows y nunca pasan por Dayana ni por el modelo (ADR-66) |
 | RF-05.6 | **Escribir código en archivos** | Se pide permiso antes |
 | RF-05.7 | **Instalar software** | Solo con autorización, informando antes **qué se va a instalar** |
 | RF-05.8 | **Borrar archivos** | Con aprobación, aunque vayan a la papelera |
@@ -215,6 +215,14 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
   - se mide gnome-shell: como mucho +5 MB de RSS y, en reposo, +0,1 puntos de CPU frente a no tener la extensión.
 - Boceto: `docs/mockup/rediseno-2026-11-15/personaje-animado.html`.
 
+**RF-06.9 Color de acento** *(PN-5)*. `[ui] accent = "system" | "#RRGGBB"`. Por defecto, `#A78BFA` en Linux y `system` en Windows. El contraste se ajusta a 4,5:1 o más. Con el alto contraste del sistema se usan los colores del sistema.
+
+**RF-06.10 Icono** *(PN-6)*. La carita de Dayana (`data/icons/dayana.svg`) es el icono de la app, de la isla de Linux y de la bandeja de Windows; ya no el micrófono.
+
+**RF-06.11 Icono del adjunto** *(PN-7)*. La burbuja del adjunto muestra un icono por tipo (texto, imagen, PDF u otro) y un nombre accesible ("PDF: x.pdf").
+
+**RF-06.12 Posición de la isla** *(PN-8)*. En Ajustes se elige dónde va la isla: `[ui] island_position = "top" | "right" | "bottom" | "left"`, con `top` por defecto. Siempre horizontal, centrada en el borde elegido y dentro del área de trabajo. Un valor desconocido se trata como `top`. Vale para todos los SO (ADR-76).
+
 ### RF-07 · Tareas del agente
 
 | ID | Tarea | Condición o detalle |
@@ -278,10 +286,10 @@ Sugerencias que el usuario aprobó el 2026-11-04, más dos avisos que añadió �
 
 | ID | Requerimiento |
 |---|---|
-| RNF-01 | Funciona en el equipo del usuario: Debian 13 · GNOME 48 · **Wayland** · Intel i5-7300U sin GPU dedicada |
+| RNF-01 | Multi-SO, por este orden: **Windows 11** (referencia: LTSC 2024, i5-7300U, 16 GB, sin GPU dedicada) → **Linux** con GNOME 48 en Wayland (después KDE Plasma, Hyprland, XFCE y Cinnamon) → **macOS**. El núcleo es común; lo propio de cada SO va en `platform/<so>` (ADR-62) |
 | RNF-02 | Idioma: **español**, tanto la voz como la interfaz y las respuestas |
 | RNF-03 | **Estética** cuidada, al estilo de Agent Island (RF-06.4) |
-| RNF-04 | **Seguridad**: nada crítico se ejecuta sin aprobación (RF-05) |
+| RNF-04 | **Seguridad**: nada crítico se ejecuta sin aprobación (RF-05), y solo los procesos de Dayana pueden pedirlo o aprobarlo. **Linux:** D-Bus con la comprobación de `/proc/<pid>/exe` y el anclaje a la isla (ADR-28). **Windows:** la tubería con nombre `\\.\pipe\dayana-<SID>` con una DACL mínima; la comprobación mutua de cliente y servidor; un *nonce* por cada hijo lanzado por el demonio; y la aprobación con el *digest* de lo que se mostró. Además, «Aprobar» se activa tras 1,5 s y descarta la entrada inyectada (ADR-64 y ADR-65) |
 | RNF-05 | **Configurable** sin tocar el código: proveedores, modelos y orden (RF-01.4) |
 | RNF-06 | **Voz local por defecto**: la activación y Piper funcionan siempre en el PC. Whisper funciona en el PC o en un proveedor externo, según RF-02.1 |
 | RNF-07 | **Siempre encendido**: arranca con la sesión (RF-06.6), así que en reposo debe consumir **muy poca RAM** y poca CPU. Ver el criterio **CC-01** |
@@ -425,12 +433,14 @@ Lo que se averiguó el 2026-11-04 en [agent-island.dev](https://agent-island.dev
 
 > "No me importa el lenguaje; lo que me importa es que no consuma media RAM solo estando ahí escuchándome."
 
-**CC-01.1 Lenguaje.** El agente se escribe en **Rust**, por ser el que menos memoria consume en reposo. La isla va en JavaScript porque GNOME lo exige (5.1).
+**CC-01.1 Lenguaje.** El agente se escribe en **Rust**, por ser el que menos memoria consume en reposo. La isla va en JavaScript porque GNOME lo exige (5.1). En Windows, la isla y la ventana son Slint, en Rust (ADR-63).
 
 **CC-01.2 En reposo, solo lo mínimo en memoria.** Mientras Dayana solo escucha, en memoria están únicamente:
 - la captura de audio;
 - un **detector de voz** (Silero VAD, ~2 MB), que descarta el silencio;
 - el **detector de la palabra de activación** ("Dayana").
+
+En Windows, la captura es WASAPI dentro del proceso, sin `pw-record`.
 
 **CC-01.3 Carga bajo demanda.** Lo pesado se carga **solo cuando hace falta** y se **libera al terminar**:
 
@@ -440,6 +450,8 @@ Lo que se averiguó el 2026-11-04 en [agent-island.dev](https://agent-island.dev
 | Piper | Al tener que hablar | Al acabar la conversación |
 | Whisper para Meet | Al activar la transcripción en la isla | Al terminar la llamada |
 | Ventana principal | Al abrirla | Al cerrarla (es un proceso aparte) |
+
+En Windows, Whisper, Piper y `pdftotext` son siempre procesos hijo con la barrera de ADR-67.
 
 El disco es un **SSD** (SanDisk X400), así que cargar Whisper tarda menos de un segundo.
 
@@ -453,7 +465,7 @@ El disco es un **SSD** (SanDisk X400), así que cargar Whisper tarda menos de un
 
 Referencias de memoria de Whisper según la documentación de whisper.cpp: *base* ≈ 400 MB y *small* ≈ 850 MB. Las versiones cuantizadas usan menos.
 
-**CC-01.5 Verificación.** Se medirá la RAM real en reposo y en conversación en el equipo del usuario. Una versión que supere el presupuesto de reposo no se da por terminada.
+**CC-01.5 Verificación.** Se medirá la RAM real en reposo y en conversación en el equipo del usuario. Una versión que supere el presupuesto de reposo no se da por terminada. En Windows se mide por entrega (G3-E1, E2 y E3) y antes de portar todas las vistas (M-RAM): reposo ≥ 30 s, conversación y vuelta a reposo. El reposo cuenta el demonio y la isla, siempre visible.
 
 **CC-01.6 Detector de la palabra de activación.** Se elegirá **probando en el equipo del usuario con su voz** según tres medidas: RAM, CPU y falsas activaciones. Candidatos:
 
@@ -492,6 +504,8 @@ El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, 
 | 4 | **Isla y ventana** con el estilo de Agent Island |
 | 5 | **Meet, Calendar y avisos** (RF-07.13, RF-08) |
 
+**Fase W (Windows):** entrega 1 (texto, aprobaciones, ventana, `run_command`, UAC, bandeja e `install.ps1` básico) → entrega 2 (voz e isla) → entrega 3 (Meet, Wi-Fi, Bluetooth y `pdftotext`) → instalador completo. Plan: `docs/planes/fase-W.md`.
+
 ### CC-03 · Normas de código *(valores propuestos y aceptados por el usuario, 2026-11-04)*
 
 | ID | Norma |
@@ -500,7 +514,7 @@ El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, 
 | CC-03.2 | **Nombres** del código en **inglés**; **comentarios**, documentación y textos para el usuario en **español** |
 | CC-03.3 | **Pruebas automáticas**, como mínimo de la seguridad (qué es crítico y qué no) y del respaldo entre proveedores |
 | CC-03.4 | **Código formateado** (`cargo fmt`) y **sin avisos** del analizador (`cargo clippy`) |
-| CC-03.5 | **Configuración** en `~/.config/dayana`. Las **API keys** van en un archivo aparte, legible solo por el usuario, y **nunca** se suben al repositorio |
+| CC-03.5 | **Configuración** en `~/.config/dayana`. Las **API keys** van en un archivo aparte, legible solo por el usuario, y **nunca** se suben al repositorio. En Windows: `config.toml` en `RoamingAppData\Dayana`, y las claves en `LocalAppData\Dayana\secrets.bin`, cifradas con DPAPI y con una DACL creada con el archivo: el usuario y SYSTEM, y denegada al SID marcador de la barrera (ADR-67 y ADR-68) |
 | CC-03.6 | **README** en español |
 
 ### CC-04 · Repositorio *(elegido por el usuario, 2026-11-04)*
@@ -511,7 +525,11 @@ El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, 
 
 ### CC-05 · Instalador *(pedido por el usuario, 2026-11-04)*
 
-El instalador de Dayana es un **script `.sh`** que **hace preguntas** e **instala todo lo que Dayana necesita**.
+Un instalador por SO con la misma detección común (`dayana --detect`: SO, escritorio y RAM):
+- `install.sh` (Linux);
+- **`install.ps1`** (Windows), en **dos fases**: sin elevar (HKCU, la clave Run, las ACE del marcador y las preguntas) y con un solo UAC (copiar a `%ProgramFiles%\Dayana`, poner su ACL y verificar el sha256 sobre la copia ya protegida).
+
+**Tope de RAM:** `[ram] tope_mb = 1024`, válido entre 512 y la RAM física; por debajo de 4 GB físicos, un aviso; por debajo de 2 GB, se pide confirmación. No hay límite duro en marcha, y nunca se envía audio a un Whisper remoto que el usuario no eligió (ADR-73). Se quita «Rust actualizado» en Windows (D-82).
 
 *Propuesta de contenido, a confirmar:*
 - **Preguntas que haría:** qué 3 proveedores usar y en qué orden, sus API keys (se escriben sin mostrarse en pantalla), la voz y si arranca al iniciar sesión.
@@ -538,7 +556,7 @@ Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.m
 
 | ID | Tema | Decisión del usuario | Qué implica |
 |---|---|---|---|
-| CC-07.1 (D-1) | Comandos sin preguntar | **Lista negra:** se ejecuta todo salvo lo que se reconozca como peligroso | Lo crítico de RF-05 pide aprobación **siempre**: `sudo`, instalar, borrar, escribir, Git, apagar. Propuesta: lo que no se pueda analizar (`$(…)`, `bash -c`, scripts) cuenta como peligroso. **Riesgo aceptado por el usuario:** un comando dañino que no esté en la lista pasaría sin permiso. Cambia F2-U05 y ADR-09 |
+| CC-07.1 (D-1) | Comandos sin preguntar | **Lista negra:** se ejecuta todo salvo lo que se reconozca como peligroso | Lo crítico de RF-05 pide aprobación **siempre**: `sudo`, instalar, borrar, escribir, Git, apagar. Propuesta: lo que no se pueda analizar (`$(…)`, `bash -c`, scripts) cuenta como peligroso. **Riesgo aceptado por el usuario:** un comando dañino que no esté en la lista pasaría sin permiso. Cambia F2-U05 y ADR-09. En Windows, las mismas categorías de F2.3 con sus equivalentes (tabla de ADR-70): `certutil` y `bitsadmin` cuentan como red; los metacaracteres de `cmd` y los intérpretes, como no analizables. `open` sin preguntar solo para URL `http(s)` |
 | CC-07.2 (D-2) | Escrituras en archivos | **Toda escritura de contenido** pide aprobación, mostrando el diff | Crear carpetas, mover y copiar (sin sobrescribir) y las notas no piden aprobación |
 | CC-07.3 (D-6) | Pantalla bloqueada | **Se pausa la escucha** y se reanuda al desbloquear | Meet sigue si estaba activo |
 | CC-07.4 (D-12) | Avisos | **Todos los avisos se dicen en voz alta**, además de verse en la isla | Piper se carga un momento y se libera. Propuesta: durante una llamada de Meet o una conversación, el aviso espera o solo se ve. Cambia F5-U03 |
@@ -738,3 +756,4 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 | 0.37 | 2026-11-24 | **CC-13, decisiones de la G3 en el PC:** NVIDIA primero, umbral de «Dayana» 0,55 (también el de serie), Daniela más expresiva, un aviso termina al bloquear y la RAM con el arreglo mínimo (AR-18) |
 | 0.38 | 2026-11-25 | **CC-13.6 y CC-13.7:** los comandos con `/ ~ - \|` nunca se aprueban por voz (R10); primera vuelta del G0 de PN-1 a PN-4: retomar dentro de la sesión vieja y siempre `tainted`, isla con alto fijo, PDF con `pdftotext` y solo dictar |
 | 0.39 | 2026-11-25 | **CC-13.8, G0 final de PN-1 a PN-4 aprobado:** retomar también las de voz, PDF de 32 KiB, y R10 ampliado a las rutas de las acciones de archivos (R10b). `poppler-utils` en el instalador |
+| 0.40 | 2026-12-04 | **Multi-SO, Windows primero** (ADR-62 a 76, ronda de seguridad incluida; G0 de la fase W): plataforma Windows en RNF-01; CC-05 con install.ps1 en dos fases (básico en la entrega 1), detección común y tope de RAM de 1 GB; RF-05.5 con UAC (solo .exe, sin salida, rechazo sin UAC); la isla siempre visible también en Windows (D-79 = no); CC-01, CC-03.5 y CC-07.1 para Windows; RNF-04 con la tubería (DACL, nonce y digest); PN-5 a PN-8 pasan a RF-06.9 a RF-06.12 |

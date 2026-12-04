@@ -1,7 +1,7 @@
 # Dayana para Windows · arquitectura (W-ARQ, issue #2)
 
-**Fecha:** 2026-12-04 (ronda 1 de arreglos de SEC) · **Autor:** `architect` · **Estado:** propuesta para el G0 · **Base:** `docs/planes/version-windows.md`, `docs/arquitectura.md` §1-§5, §8, §10, §F2.3, ADR-01 a 61.
-**Numeración:** ADR-62 a ADR-75 · riesgos R-132 a R-152 · dudas D-77 a D-85 y D-90 a D-94 (D-86 a D-89 están en `fase-W.md`; D-87 se resuelve en ADR-67).
+**Fecha:** 2026-12-04 (dos rondas de arreglos de seguridad y decisiones del G0) · **Autor:** `architect` · **Estado:** ✅ **aprobada en el G0 (#4) el 2026-12-04** · **Base:** `docs/planes/version-windows.md`, `docs/arquitectura.md` §1-§5, §8, §10, §F2.3, ADR-01 a 61.
+**Numeración:** ADR-62 a ADR-76 · riesgos R-132 a R-154 · dudas D-77 a D-85 y D-90 a D-94, todas resueltas en el G0 del 2026-12-04 (§15). D-86 a D-89 y D-95 son del plan (`fase-W.md`), también resueltas.
 **Cifras:** todas las cifras de RAM de Windows son **estimaciones** (anécdotas públicas más la analogía con lo medido en Linux). No hay ninguna medida en el PC.
 **Marca `[planner]`:** lo que el planner convierte en criterio de una unidad concreta.
 
@@ -11,10 +11,10 @@
 
 1. El núcleo (proveedores, sesión, política, aprobaciones, SQLite, detector, VAD, Google) se comparte sin cambios. Lo propio de cada SO va en `platform/{linux,windows}`, detrás de los traits que ya existen (ADR-62).
 2. Linux no cambia de comportamiento: cada unidad pasa la G1 completa de Linux más `clippy` para Windows (ADR-71).
-3. Ventana, isla y `--sudo` con **Slint** (renderizado por CPU, estilo Fluent, Mica) en `dayana-win-ui`, siempre como hijo del demonio y cerrado al terminar (ADR-63 y ADR-64).
+3. Ventana, isla y `--sudo` con **Slint** (renderizado por CPU, estilo Fluent, Mica) en `dayana-win-ui`, siempre como hijo del demonio. **La isla está siempre visible, como en Linux.** La ventana y `--sudo` se cierran al terminar (ADR-63 y ADR-64). La posición de la isla se elige en Ajustes (ADR-76).
 4. IPC por una tubería con nombre: DACL mínima, comprobación mutua (cliente y servidor), un *nonce* por hijo y aprobación con *digest* de lo que se mostró (ADR-65).
 5. `sudo` → la ventana de Dayana y después UAC, solo para un `.exe` con ruta absoluta y sin capturar la salida (ADR-66).
-6. Barrera de `run_command`: un *job object* con límites de interfaz, un token restringido con un SID marcador al que se le niegan los datos, los procesos y las claves de Dayana, y fallo cerrado. **No contiene código malicioso aprobado:** la defensa real es la aprobación (ADR-67).
+6. Barrera de `run_command`: un *job object* con límites de interfaz, un token restringido con un SID marcador al que se le niegan los datos, los procesos y las claves de Dayana, un escritorio privado y fallo cerrado. **No contiene código malicioso aprobado:** la defensa real es la aprobación (ADR-67).
 7. Secretos con DPAPI en `%LOCALAPPDATA%\Dayana\secrets.bin`. DACL explícita al crear el archivo. Binarios en `%ProgramFiles%\Dayana` (ADR-68).
 8. Voz con WASAPI en el demonio. Whisper y Piper son hijos bajo demanda y con barrera. `onnxruntime.dll` se carga por ruta absoluta (ADR-69).
 9. La lista negra de Linux (CC-07.1) pasa a Windows con las mismas categorías (ADR-70).
@@ -32,9 +32,9 @@
  │  IPC: \\.\pipe\dayana-<SID>  (DACL mínima + exe + nonce + digest)      │
  │  SQLite (escritura)                                * = bajo demanda    │
  └──┬───────────┬────────────────┬──────────────────┬──────────────────┘
-    │hijo* ⛓    │hijo* (nonce)   │hijo* (nonce)     │hijo* ⛓ (job + token restringido
- piper.exe     dayana-win-ui    dayana-win-ui       + escritorio privado, D-90)
- dayana-stt    --island         --window / --sudo   comando aprobado · pdftotext
+    │hijo* ⛓    │hijo (siempre)  │hijo* (nonce)     │hijo* ⛓ (job + token restringido
+ piper.exe     dayana-win-ui    dayana-win-ui       + escritorio privado)
+ dayana-stt    --island (nonce) --window / --sudo   comando aprobado · pdftotext
  pdftotext      └──tubería──► Approve(id, nonce, digest)…
                                  └──lee──► SQLite (WAL)
  ⛓ = barrera ADR-67      runas (UAC): .exe absoluto, fuera del job, sin salida
@@ -103,10 +103,15 @@
 
 ### ADR-64 · La isla: un hijo del demonio, siempre encima y sin foco
 
-- **Decisión.**
-  - `--island`: ventana sin marco con `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, que se aplican en `dayana-win32`.
-  - Solo la lanza el demonio: al oír «Dayana», con una aprobación o con Meet. La cierra 10 s después de volver a reposo. En reposo, el proceso no existe.
-  - **Bandeja** (la registra el demonio, con `tray-icon`). Solo tiene acciones **no críticas**: «abrir ventana» y «silenciar». **Iniciar Meet sale de la bandeja (M10):** se hace desde la isla o la ventana.
+- **Decisión (G0, D-79 = no: la isla está siempre visible, como en Linux).**
+  - `--island`: ventana sin marco con `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, que se aplican en `dayana-win32`. Se coloca según ADR-76.
+  - **Ciclo de vida:**
+    - el demonio la lanza al arrancar la sesión, con su *nonce* (ADR-65), y la mantiene viva mientras él viva;
+    - **si muere, la vuelve a lanzar**, con una espera creciente (1, 2, 4, 8 y 16 s);
+    - **como mucho 5 reintentos en 10 min.** Pasado ese límite, deja de lanzarla, lo registra y avisa en la bandeja: «La isla no arranca; Dayana sigue escuchando». Se vuelve a intentar desde «Abrir isla» en la bandeja o al reiniciar la sesión;
+    - cada caída se registra con su código de salida.
+  - En reposo muestra «Dayana» y solo anima el parpadeo (ADR-46). El dibujo sale del estado de la tubería.
+  - **Bandeja** (la registra el demonio, con `tray-icon`). Solo tiene acciones **no críticas**: «abrir ventana», «abrir isla» (si se agotaron los reintentos) y «silenciar». **Iniciar Meet sale de la bandeja (M10):** se hace desde la isla o la ventana.
   - **Ventana desde Inicio o desde la bandeja (M1):** el acceso directo ejecuta `dayana-win-ui --window`. Ese proceso no habla con el demonio: le pide «abrir ventana» por la tubería (el único método que admite un proceso no lanzado por el demonio) y termina. **La ventana de verdad la lanza el demonio**, con su *nonce*.
   - **Aprobar desde la isla o la ventana (M10):**
     - el botón «Aprobar» se activa 1,5 s después de mostrarse, y el foco empieza en «Cancelar» en todas las aprobaciones críticas;
@@ -120,8 +125,12 @@
 
     Un *toast* nunca aprueba.
   - **Narrador:** AccessKit da los nombres, y la isla anuncia los cambios de estado con una región *live*.
-- **Descartado:** la isla siempre viva (unos 15-25 MB en reposo).
-- **Consecuencias:** RF-06.2 cambia en Windows. Va al G0 (D-79).
+- **Descartado:**
+  - la isla bajo demanda (el mantenedor quiere la isla siempre visible, D-79);
+  - la isla dentro de Explorer (no se puede).
+- **Consecuencias:**
+  - RF-06.2 y RF-03.4 no cambian;
+  - la isla cuenta en el reposo (ADR-73): se mide en el PC (M-RAM, R-153).
 
 ---
 
@@ -517,19 +526,22 @@
 |---|---|---|---|
 | demonio en reposo | 11-18 MB medidos (AR-18: 17,9 MB) | 20-40 MB | siempre |
 | `pw-record` | ~4-6 MB | 0 | siempre |
+| isla | ≤ 5 MB en gnome-shell | ~15-25 MB (un proceso Slint) | **siempre** |
 | ventana | ~60-90 MB (GTK) | ~30-50 MB | abierta |
-| isla | ≤ 5 MB en gnome-shell | ~15-25 MB | activa |
 | Whisper local (small-q5) | ~250-500 MB | ~250-500 MB | conversación o Meet |
 | Piper | ~80-120 MB | ~80-120 MB | al hablar |
 | `--sudo` / `--shell-op` | ~50 MB / — | ~25-40 MB / ~10-20 MB | con una aprobación o un `open` |
 
-- **Funcionar:** ≤ 100 MB (CC-01); previsto en Windows, 20-40 MB.
+- **Funcionar (reposo = demonio + isla):** ≤ 100 MB (CC-01). Previsto en Windows: **unos 35-65 MB, estimados**. Lo confirma la medida M-RAM en el PC (R-153).
 - **Trabajar:** en el peor caso, ≈ 760 MB, así que el tope es de **1 GB**.
 - **El instalador:**
   - lee la RAM y guarda `[ram] total_mb` y `tope_mb = 1024`;
   - por debajo de 4 GB, avisa de que Whisper local puede ir lento;
   - por debajo de 2 GB, pide confirmación;
   - **no cambia qué se instala**.
+- **`install.ps1` en dos unidades (D-86 y D-84):**
+  - **una básica, en la entrega 1:** un solo UAC, la copia a `%ProgramFiles%\Dayana`, las ACL y ACE de ADR-67 y la clave Run;
+  - **otra completa, al final:** las descargas, las preguntas de CC-05, el aviso de RAM y desinstalar.
 - **Validación de `tope_mb` (M9):** entre 512 y la RAM física. Fuera de ese rango, el demonio arranca con 1024 y dice en el registro y en Ajustes «tope_mb no válido: se usa 1024».
 - **En marcha (M9; CLAUDE.md §9):**
   - antes de cargar Whisper local, se compara la memoria disponible con lo que necesita Whisper;
@@ -539,7 +551,7 @@
 
 ---
 
-## 13. PN-5, PN-6 y PN-7
+## 13. PN-5, PN-6, PN-7 y PN-8
 
 ### ADR-74 · Acento, icono e icono del adjunto
 
@@ -554,6 +566,33 @@
   - en Windows, `.ico` de 16 a 256 px con `windres` (o `embed-resource`, D-89) y el mismo en la bandeja;
   - en Linux, en `island.js:80` y en el `.desktop`.
 - **PN-7:** una función pura común, `attachment_kind`, que da {Text, Image, Pdf, Other}, con su icono y un nombre accesible («PDF: informe.pdf»).
+
+### ADR-76 · La posición de la isla, elegible en Ajustes (PN-8, Windows y Linux)
+
+- **Contexto.** El mantenedor quiere elegir en qué borde de la pantalla va la isla. La forma no cambia: siempre la misma píldora horizontal.
+- **Decisión.**
+  - **Configuración:** `[ui] island_position = "top" | "right" | "bottom" | "left"`, con `top` por defecto.
+    - Ajustes la escribe en `config.toml` y llama a `reload_config`.
+    - Un valor desconocido se trata como `top` y se registra un aviso.
+  - **Geometría:** la isla es **siempre horizontal**, **centrada en el borde elegido** y **dentro del área de trabajo**. No tapa la barra de tareas ni la barra superior de GNOME. Decisión del mantenedor: no hay diseño vertical.
+  - **Función pura común:** `island_origin(work_area, island_size, position) -> (x, y)`, en `dayana-common`, con un margen fijo de 8 px lógicos al borde.
+    - `top`: x centrada, y = arriba + margen.
+    - `bottom`: x centrada, y = abajo − alto − margen.
+    - `left` / `right`: y centrada, x pegada al borde con el margen.
+    - Prueba de tabla con los 4 bordes, un área de trabajo desplazada (barra de tareas arriba o a la izquierda) y una isla más ancha que el área (se recorta a x = izquierda + margen).
+  - **Linux:**
+    - el demonio publica una propiedad D-Bus nueva, `IslandPosition` (`s`), igual que `Accent` (ADR-74);
+    - la extensión recoloca la isla cuando cambia la propiedad y con `monitors-changed`, con el `_reposition()` que ya existe, sobre el área de trabajo del monitor principal;
+    - como la isla es GJS, la misma fórmula se repite en `model.js` con **la misma tabla de casos** en una prueba `gjs` (lección de AR-21: la isla copia las tablas de la ventana) `[planner]`.
+  - **Windows:**
+    - el valor llega por la tubería;
+    - `SetWindowPos` dentro de `MONITORINFO.rcWork` del monitor principal, con `island_origin`;
+    - se recoloca con `WM_DISPLAYCHANGE` y `WM_SETTINGCHANGE` (barra de tareas movida o escalado distinto).
+- **Descartado:**
+  - una isla vertical en los lados (decisión del mantenedor);
+  - posiciones libres o arrastrar la isla;
+  - elegir el monitor.
+- **Consecuencias:** cambia el contrato D-Bus de Linux: hay una propiedad nueva y `gnome-shell-reviewer` revisa la extensión. Las pruebas existentes de la isla no cambian, porque `top` es el comportamiento de hoy.
 
 ---
 
@@ -572,8 +611,8 @@
 | R-140 | SmartScreen o Defender: un exe sin firmar que usa `runas`, DPAPI y carga DLL se parece a un malware (B4) | D-83 |
 | R-141 | Secuestro de DLL | ADR-75 (M3) y ADR-69 (ruta absoluta, sin `ORT_DYLIB_PATH`) |
 | R-142 | Mover el código de Linux lo rompe | ADR-71 |
-| R-143 | La isla bajo demanda cambia RF-06.2 | D-79 |
-| R-144 | El *hook* contra la entrada inyectada no cubre UI Automation | escritorio privado para `run_command` (D-90) y retraso de 1,5 s |
+| R-143 | ~~La isla bajo demanda cambia RF-06.2~~ | **resuelto en el G0:** la isla está siempre visible (D-79 = no) |
+| R-144 | El *hook* contra la entrada inyectada no cubre UI Automation | escritorio privado para `run_command` (D-90 = sí) y retraso de 1,5 s |
 | R-145 | El escritorio privado rompe comandos que necesitan ventanas | se aprueban igualmente, pero sin interfaz visible; se prueba en el PC |
 | R-146 | `piper1-gpl` sin *release* de Windows | compilarlo o mantener la última `rhasspy/piper` con su sha256 |
 | R-147 | Superficie de dependencias de Slint (winit, resvg, fuentes) | reglas de `deny.toml` y `cargo tree -d` (D-94) |
@@ -582,28 +621,34 @@
 | R-150 | Una DACL de archivo puesta después de crearlo deja una ventana de carrera | siempre en `SECURITY_ATTRIBUTES` (C1) |
 | R-151 | Una copia temporal de un adjunto queda en `Dayana-tmp` si el demonio muere | se borra al terminar el hijo y, al arrancar, lo que quede; la carpeta es una ruta protegida (ADR-68) |
 | R-152 | Un proceso no restringido del usuario cambia un modelo de `Dayana-models` | VAD: sha256 obligatorio en el demonio (ADR-69). Whisper y Piper: los cargan hijos con barrera, así que el daño queda contenido; sha256 opcional |
+| R-153 | La isla siempre viva pesa más de lo estimado (~15-25 MB) y el reposo se acerca a 100 MB | medida M-RAM en el PC en cuanto exista la isla. Si pasa de 40 MB, se recortan las capas del personaje en reposo antes de seguir |
+| R-154 | La isla cae en bucle (controlador gráfico o Slint) | 5 reintentos con espera creciente en 10 min, registro y aviso en la bandeja (ADR-64). Dayana sigue escuchando y aprobando desde la ventana |
 
 ---
 
 ## 15. Dudas para el mantenedor
 
-- **D-77 · Licencia de Slint.** *Propuesta:* GPL-3.0-only como excepción en `deny.toml`; si no, Royalty-free 2.0.
-- **D-78 · WinUI 3.** *Propuesta:* volver a evaluarlo en 2027.
-- **D-79 · La isla en reposo:** en Windows, solo con actividad. *Propuesta:* sí.
-- **D-80 · AppContainer.** *Propuesta:* aplazado.
-- **D-81 · `pdftotext`.** *Propuesta:* Xpdf con el sha256 fijado, con barrera.
-- **D-82 · Compilar en la VPS.** *Propuesta:* sí.
-- **D-83 · Firmar los exe.** *Propuesta:* más adelante.
-- **D-84 · `install.ps1`.** *Propuesta:* sí, en dos fases (M8):
-  - **sin elevar:** el perfil, `HKCU`, las ACE del marcador en las carpetas del usuario y la clave Run;
-  - **elevada, solo para `%ProgramFiles%\Dayana`:** copiar, poner la ACL y verificar el sha256 **sobre la copia ya protegida**;
-  - el SID del usuario sale del token del proceso sin elevar y se le pasa a la fase elevada.
-- **D-85 · El tope de RAM.** *Propuesta:* 1 GB, con avisos por debajo de 4 GB y de 2 GB.
-- **D-90 · Escritorio privado para `run_command`.** *Propuesta:* sí.
-- **D-91 · Alcance de la barrera:** no contiene código malicioso aprobado. *Propuesta:* aceptarlo.
-- **D-92 · Solo se aprueba desde procesos lanzados por el demonio, con *nonce*.** *Propuesta:* sí.
-- **D-93 · UAC desactivado.** *Propuesta:* rechazar `sudo`.
-- **D-94 · Superficie de dependencias de Slint.** *Propuesta:* aceptarla con las reglas de `deny.toml`.
+**Resueltas en el G0 (2026-12-04).** No queda ninguna abierta.
+
+- **D-77 · Licencia de Slint:** GPL-3.0-only como excepción en `deny.toml` solo para los crates de Slint.
+- **D-78 · WinUI 3:** se vuelve a evaluar en 2027.
+- **D-79 · La isla en reposo:** **no** a la isla bajo demanda. Está siempre visible también en Windows (ADR-64). RF-06.2 y RF-03.4 no cambian.
+- **D-80 · AppContainer:** aplazado.
+- **D-81 · `pdftotext`:** Xpdf con el sha256 fijado, con barrera.
+- **D-82 · Compilar en la VPS:** sí. El PC no necesita Rust.
+- **D-83 · Firmar los exe:** más adelante.
+- **D-84 · `install.ps1`:** en dos fases (sin elevar: perfil, `HKCU`, ACE del marcador y clave Run; elevada: solo `%ProgramFiles%\Dayana`, con el sha256 sobre la copia ya protegida y el SID del token sin elevar). Se hace en dos unidades (ADR-73).
+- **D-85 · Tope de RAM:** 1 GB, con avisos por debajo de 4 GB y de 2 GB.
+- **D-86 (plan) · Instalar para la entrega 1:** se adelanta una parte básica de `install.ps1` a la entrega 1 (ADR-73).
+- **D-87 (plan) · SID marcador:** una constante en `dayana-win32` que da `dayana --detect` (ADR-67).
+- **D-88 (plan) · Detección común:** el subcomando `dayana --detect`.
+- **D-89 (plan) · Herramientas y crates nuevos:** se acepta la propuesta del plan.
+- **D-90 · Escritorio privado para `run_command`:** sí.
+- **D-91 · Alcance de la barrera:** se acepta que no contiene código malicioso aprobado.
+- **D-92 · Solo se aprueba desde procesos lanzados por el demonio, con *nonce*:** sí.
+- **D-93 · UAC desactivado:** se rechaza `sudo`.
+- **D-94 · Superficie de dependencias de Slint:** se acepta, con las reglas de `deny.toml`.
+- **D-95 (plan) · La ACL de la carpeta de binarios está mal al arrancar:** fallo cerrado. El demonio no arranca, lo registra y la bandeja avisa.
 
 ---
 
@@ -621,7 +666,7 @@ sudo apt install mingw-w64 wine64
 ```
 
 - En Debian 13 están `mingw-w64` 12.0.0 y `wine64` 10.0 (comprobado el 2026-12-04).
-- Comprobación: `x86_64-w64-mingw32-gcc --version`, `wine64 --version` y `rustup target list --installed`.
+- Comprobación: `x86_64-w64-mingw32-gcc --version`, `wine --version` (en Debian 13, el paquete `wine64` instala la orden `wine`) y `rustup target list --installed`.
 - El PC no necesita Rust (D-82).
 
 ---

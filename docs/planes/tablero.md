@@ -7,13 +7,40 @@
 
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
-| **WINDOWS** | **Va primero** (`docs/planes/version-windows.md`) | | | |
-| #2 W-ARQ | Arquitectura de la versión de Windows, con PN-5/6/7 y el tope de RAM (`docs/arquitectura-windows.md`) | alta | — | ✅ diseño hecho y revisado (seguridad aprobada); espera al G0 |
-| #3 W-PLAN | Plan de la fase W (`docs/planes/fase-W.md`) y nueva versión de REQUERIMIENTOS | alta | — | ✅ plan hecho, con los criterios de seguridad; espera al G0 |
-| #4 W-G0 | Aprobación del diseño y del plan de Windows | alta | **Responder el cuestionario** | ⏸ esperando a Andrés |
+| **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
+| #24 W-00 | Cadena de compilación de Windows en la VPS | alta | — | ⬜ lista para empezar |
+| #25 W-01a | Mover lo de Linux a platform/linux (dayana) | alta | — | ⬜ |
+| #26 W-01b | Mover lo de Linux a platform/linux (voz, ui, stt) | alta | — | ⬜ |
+| #27 W-02a | Costuras: write_atomic, Paths y rutas protegidas | alta | — | ⬜ |
+| #28 W-02b | Source sin AsFd | media | — | ⬜ |
+| #29 W-03 | Crate dayana-win32: DPAPI, DACL al crear y MARKER_SID | alta | — | ⬜ |
+| #30 W-07s | Pico de la barrera (token de 7 SID) en el PC | crítica | Probarlo en el PC | ⬜ |
+| #31 W-04 | Demonio en Windows en modo texto | alta | — | ⬜ |
+| #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⬜ |
+| #33 W-06a | Textos de la interfaz en dayana-common | media | — | ⬜ |
+| #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | ⬜ |
+| #35 M-RAM | Medir la RAM de Slint en el PC | alta | Probarlo en el PC | ⬜ |
+| #36 W-07a | Lista negra, rutas protegidas y normalización de Windows | alta | — | ⬜ |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⬜ |
+| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ |
+| #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ |
+| #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | ⬜ |
+| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | ⬜ |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ |
+| #44 W-10b | Música, volumen, energía y apagado | media | — | ⬜ |
+| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ |
+| #46 W-11a | Ventana: historial y notas | media | — | ⬜ |
+| #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
+| #48 W-12a | Meet con loopback por proceso | media | — | ⬜ |
+| #49 W-12b | Wi-Fi y Bluetooth | baja | — | ⬜ |
+| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ |
+| #51 W-13a | Detección común y tope de RAM | media | — | ⬜ |
+| #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ |
 | #5 PN-5 | Elegir el color de acento de la ventana y la isla | baja | — | ⬜ |
 | #6 PN-6 | La carita de Dayana como icono de la app | baja | — | ⬜ |
 | #7 PN-7 | Icono del tipo de archivo en la burbuja del adjunto | baja | — | ⬜ |
+| #23 PN-8 | Elegir en Ajustes la posición de la isla (arriba, derecha, abajo o izquierda) | media | — | ⬜ |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #8 AR-24 | No se puede adjuntar un PDF desde la ventana | alta | — | ⬜ E2 |
 | #9 AR-25 | Los puntos de «escribiendo» no se mueven: error en el CSS | media | — | ⬜ E2 |
@@ -21,7 +48,6 @@
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
 | #12 AR-18 | Medir si la RAM vuelve a reposo tras hablar | media | Medirlo cuando haya Linux | ⬜ |
 | #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
-| #14 | Decisiones de la G3: «Escuchando» o «Te escucho», la isla en reposo y AR-11b | media | Decidir | ⏸ |
 | #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
 | **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
 | #16 | Licencia, NOTICE, CONTRIBUTING, README en inglés, SECURITY y plantillas | media | — | ⬜ E3 |
