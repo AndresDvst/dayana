@@ -8,7 +8,11 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+pub mod audio;
+mod com;
 pub mod input_guard;
+pub mod media;
+pub mod power;
 pub mod window_style;
 
 use std::ffi::{OsStr, OsString, c_void};
