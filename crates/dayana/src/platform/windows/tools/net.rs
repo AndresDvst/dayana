@@ -28,6 +28,7 @@ const NO_NETWORKS: &str = "no se ve ninguna red Wi-Fi";
 const RADIO_UNKNOWN: &str = "no se ve ninguna red Wi-Fi (no se pudo comprobar si está encendido)";
 const WIFI_DISABLED: &str = "el Wi-Fi está apagado";
 const NO_ADAPTER: &str = "no hay adaptador Bluetooth";
+const BT_DISABLED: &str = "el Bluetooth está apagado";
 const NO_DEVICES: &str = "no hay dispositivos Bluetooth emparejados";
 const INVALID_NAME: &str = "nombre no válido; no se ejecutó";
 const NOT_SAVED: &str = "no hay ninguna red guardada con ese nombre; no se conectó";
@@ -272,7 +273,21 @@ async fn bt_list(os: &Arc<dyn Os>, cancel: &CancellationToken) -> ToolOutput {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
-        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => done(Outcome::Error, NO_ADAPTER),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            let state = raw(
+                os,
+                cancel,
+                Some(READ_CANCELLED),
+                "ver si el Bluetooth está encendido",
+                |os| os.radio_state(RadioKind::Bluetooth),
+            )
+            .await;
+            match state {
+                Ok(Ok(false)) => done(Outcome::Error, BT_DISABLED),
+                Ok(_) => done(Outcome::Error, NO_ADAPTER),
+                Err(out) => out,
+            }
+        }
         Ok(Err(e)) => failed_by(&e, WHAT),
         Err(out) => out,
     }

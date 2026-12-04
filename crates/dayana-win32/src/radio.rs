@@ -375,4 +375,33 @@ mod tests {
             }
         }
     }
+
+    /// Cada lectura da `Ok` o `NotFound`; cualquier otra cosa o una caída del proceso es el fallo.
+    fn read_both_radios() {
+        for kind in [RadioKind::Wifi, RadioKind::Bluetooth] {
+            match radio_state(kind) {
+                Ok(_) => {}
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound, "{kind:?}: {e}"),
+            }
+        }
+    }
+
+    // Reproduce 0xC0000005: la caché de fábricas de WinRT sobrevivía al MTA de la llamada anterior.
+    #[test]
+    #[ignore = "usa el sistema real; solo lee. Se pasa en el PC con --include-ignored"]
+    fn radio_state_survives_20_reads_on_the_same_thread() {
+        for _ in 0..20 {
+            read_both_radios();
+        }
+    }
+
+    #[test]
+    #[ignore = "usa el sistema real; solo lee. Se pasa en el PC con --include-ignored"]
+    fn radio_state_survives_20_reads_each_on_a_new_thread() {
+        for _ in 0..20 {
+            std::thread::spawn(read_both_radios)
+                .join()
+                .expect("el hilo no debe caerse");
+        }
+    }
 }

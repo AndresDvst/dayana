@@ -1578,6 +1578,33 @@ async fn an_empty_bluetooth_list_and_a_missing_adapter_say_so() {
 }
 
 #[tokio::test]
+async fn a_missing_bluetooth_radio_says_off_only_when_the_radio_state_says_so() {
+    for (radio, said) in [
+        (Ok(false), "el Bluetooth está apagado"),
+        (Err(ErrorKind::NotFound), "no hay adaptador Bluetooth"),
+        (
+            Err(ErrorKind::PermissionDenied),
+            "no hay adaptador Bluetooth",
+        ),
+        (Ok(true), "no hay adaptador Bluetooth"),
+    ] {
+        let os = Arc::new(FakeOs {
+            bt: Err(ErrorKind::NotFound),
+            radio,
+            ..FakeOs::new()
+        });
+        let out = run_free(&executor(&os), sys(SystemAction::BtList)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{said}: {}", out.content);
+        assert_eq!(out.content, said);
+        assert_eq!(
+            os.calls(),
+            vec!["bt_devices", "radio_state(Bluetooth)"],
+            "{said}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_failed_bluetooth_list_is_an_error_without_the_system_detail() {
     let os = Arc::new(FakeOs {
         bt: Err(ErrorKind::PermissionDenied),

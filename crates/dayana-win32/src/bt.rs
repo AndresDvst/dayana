@@ -11,7 +11,7 @@ use windows_sys::Win32::Devices::Bluetooth::{
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BluetoothFindDeviceClose,
     BluetoothFindFirstDevice, BluetoothFindNextDevice, HBLUETOOTH_DEVICE_FIND,
 };
-use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS};
 
 use crate::{is_control_or_bidi, last_error};
 
@@ -92,7 +92,22 @@ fn to_device(info: &BLUETOOTH_DEVICE_INFO) -> Option<BtDevice> {
     })
 }
 
-/// Dispositivos emparejados (solo lectura). Sin adaptador es `Ok` vacío. Se omiten, sin error, los
+/// Qué hace `bt_devices` con el error de `BluetoothFindFirstDevice`: `Ok` vacío si no hay dispositivos,
+/// `NotFound` si no hay radio utilizable y `Err` con la API en cualquier otro caso.
+fn first_device_error(err: io::Error) -> io::Result<Vec<BtDevice>> {
+    match err.raw_os_error() {
+        Some(code) if code == ERROR_NO_MORE_ITEMS.cast_signed() => Ok(Vec::new()),
+        // Visto en el PC: con la radio apagada o sin adaptador da ERROR_INVALID_HANDLE (6).
+        Some(code) if code == ERROR_INVALID_HANDLE.cast_signed() => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no hay radio Bluetooth disponible (apagada o sin adaptador)",
+        )),
+        _ => Err(err),
+    }
+}
+
+/// Dispositivos emparejados (solo lectura). Sin dispositivos es `Ok` vacío; sin radio utilizable
+/// (apagada o sin adaptador, `ERROR_INVALID_HANDLE` en Windows real) es `NotFound`. Se omiten, sin error, los
 /// dispositivos con un nombre de más de 64 caracteres, con caracteres de control o bidi, sin
 /// terminador o con UTF-16 no válido, y los de una dirección de más de 48 bits. Si la búsqueda se
 /// corta con un error, es `Err`: nunca se da una lista parcial como completa.
@@ -118,13 +133,7 @@ pub fn bt_devices() -> io::Result<Vec<BtDevice>> {
     // SAFETY: `params` e `info` son locales, bien formados (`dwSize`) y viven durante la llamada.
     let handle = unsafe { BluetoothFindFirstDevice(&params, &mut info) };
     if handle.is_null() {
-        // Sin adaptador o sin dispositivos la API acaba con `ERROR_NO_MORE_ITEMS`.
-        let err = last_error("BluetoothFindFirstDevice");
-        return if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS.cast_signed()) {
-            Ok(Vec::new())
-        } else {
-            Err(err)
-        };
+        return first_device_error(last_error("BluetoothFindFirstDevice"));
     }
     let find = Find(handle);
     let mut devices = Vec::new();
@@ -316,9 +325,26 @@ mod tests {
     }
 
     #[test]
+    fn first_device_error_decides_empty_not_found_or_error() {
+        let code = |c: u32| io::Error::from_raw_os_error(c.cast_signed());
+        assert_eq!(first_device_error(code(259)).expect("vacío"), Vec::new());
+        let e = first_device_error(code(6)).expect_err("sin radio");
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().contains("radio Bluetooth"), "{e}");
+        let e = first_device_error(code(5)).expect_err("otro");
+        assert_eq!(e.raw_os_error(), Some(5));
+        assert!(first_device_error(io::Error::other("sin código")).is_err());
+    }
+
+    #[test]
     #[ignore = "Wine no tiene Bluetooth: `bt_devices` da Err(Unsupported, \"BluetoothFindFirstDevice: …\"); se comprueba en el PC"]
     fn bt_devices_reads_real_devices() {
-        let devices = bt_devices().expect("bt_devices");
+        let devices = match bt_devices() {
+            Ok(devices) => devices,
+            // Radio apagada o sin adaptador: no es un fallo.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return eprintln!("{e}"),
+            Err(e) => panic!("bt_devices: {e}"),
+        };
         for d in &devices {
             let parts: Vec<&str> = d.address.split(':').collect();
             assert_eq!(parts.len(), 6, "{d:?}");
