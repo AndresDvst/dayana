@@ -62,26 +62,34 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Usag
         .collect::<Result<Vec<_>, _>>()?;
     let bad = || UsageError(USAGE.to_owned());
     let plain = |mode| Ok(Args { mode, launch: None });
+    // Un `launch` solo acompaña a `--window` o `--island`; el resto de modos no lo llevan.
+    let launched = |mode: Mode, handle: &str, pid: &str| -> Result<Args, UsageError> {
+        let handle = digits::<u64>(handle).and_then(NonZeroU64::new);
+        let server_pid = digits::<u32>(pid).and_then(NonZeroU32::new);
+        handle
+            .zip(server_pid)
+            .map(|(handle, server_pid)| Args {
+                mode,
+                launch: Some(LaunchArgs { handle, server_pid }),
+            })
+            .ok_or_else(bad)
+    };
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--window"] => plain(Mode::Window),
-        ["--window", "--nonce-handle", handle, "--server-pid", pid] => {
-            let handle = digits::<u64>(handle).and_then(NonZeroU64::new);
-            let server_pid = digits::<u32>(pid).and_then(NonZeroU32::new);
-            handle
-                .zip(server_pid)
-                .map(|(handle, server_pid)| Args {
-                    mode: Mode::Window,
-                    launch: Some(LaunchArgs { handle, server_pid }),
-                })
-                .ok_or_else(bad)
-        }
-        ["--island"] => plain(Mode::Island),
         ["--shell-op"] => plain(Mode::ShellOp),
         ["--sudo", id] => digits::<u64>(id)
             .and_then(NonZeroU64::new)
             .map(|id| Mode::Sudo { id })
             .ok_or_else(bad)
             .and_then(plain),
+        // Lanzados por el demonio: la isla y la ventana llevan el *handle* y el PID del servidor.
+        // La isla a secas no vale: solo la lanza el demonio (W-10a).
+        ["--window", "--nonce-handle", handle, "--server-pid", pid] => {
+            launched(Mode::Window, handle, pid)
+        }
+        ["--island", "--nonce-handle", handle, "--server-pid", pid] => {
+            launched(Mode::Island, handle, pid)
+        }
         _ => Err(bad()),
     }
 }
@@ -97,7 +105,7 @@ fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
 /// Arrancan la ventana normal y la isla (W-10a); el resto falla cerrado hasta su unidad.
 pub fn supported(mode: &Mode) -> Result<(), UsageError> {
     match mode {
-        Mode::Window => Ok(()),
+        Mode::Window | Mode::Island => Ok(()),
         other => Err(UsageError(format!(
             "el modo {other:?} todavía no está disponible en esta versión"
         ))),
@@ -448,20 +456,23 @@ pub enum Start {
     Exit,
 }
 
-/// Arranque (ADR-63, M1): solo `Window` hace algo. Lanzada por el demonio, conecta y muestra; desde
-/// Inicio (sin `launch`) pide al demonio abrirla y sale. Un fallo se devuelve tal cual (nunca se
-/// muestra nada) y quien llama lo comunica.
+/// Arranque (ADR-63, M1): la ventana normal y la isla se conectan con rol si el demonio las lanzó
+/// (`launch`); la ventana desde Inicio (sin `launch`) pide al demonio abrirla y sale, y la isla sin
+/// `launch` no muestra nada ni pide nada (solo la lanza el demonio, W-10a). Un fallo se devuelve tal
+/// cual (nunca se muestra nada) y quien llama lo comunica.
 pub fn start(
     mode: Mode,
     launch: Option<Launch>,
     connector: &dyn Connector,
 ) -> Result<Start, LinkError> {
-    if mode != Mode::Window {
-        return Ok(Start::Exit);
-    }
-    match launch {
-        Some(launch) => connector.connect(&launch).map(Start::Show),
-        None => connector.open_window().map(|()| Start::Exit),
+    let launched = |launch: Launch| connector.connect(&launch).map(Start::Show);
+    match (mode, launch) {
+        (Mode::Window, Some(launch)) | (Mode::Island, Some(launch)) => launched(launch),
+        (Mode::Window, None) => connector.open_window().map(|()| Start::Exit),
+        // La isla sin demonio no pide abrir la ventana: no hay nada que hacer.
+        (Mode::Island, None) => Ok(Start::Exit),
+        // El resto de modos no llega aquí: `supported` los rechaza antes.
+        _ => Ok(Start::Exit),
     }
 }
 

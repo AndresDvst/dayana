@@ -215,6 +215,9 @@ pub const SCROLL_HINT: &str = "Hay más abajo: baja hasta el final para poder ap
 /// El texto de la bandeja de Windows que relanza la isla (W-10a, ADR-64).
 pub const TRAY_OPEN_ISLAND: &str = "Abrir isla";
 
+/// El nombre accesible tras la etiqueta de la isla: pulsar abre la ventana (W-10a, como `island.js`).
+pub const OPEN_WINDOW_HINT: &str = "Abrir la ventana de Dayana";
+
 /// El aviso cuando la isla cae en bucle y el demonio deja de relanzarla (W-10a, ADR-64).
 pub const ISLAND_FAILED: &str = "La isla no arranca; Dayana sigue escuchando";
 

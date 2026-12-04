@@ -246,8 +246,9 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
     fn event_of(&self, msg: ServerMsg) -> Result<Option<Event>, LinkError> {
         match msg {
             ServerMsg::Prop(Prop::Approval(approval)) => Ok(Some(Event::Approval(approval))),
-            // El estado y el acento son de la isla (W-10a): la ventana no los usa, pero no son un error.
-            ServerMsg::Prop(Prop::State(_) | Prop::Accent(_)) => Ok(None),
+            // El estado y el acento son de la isla (W-10a): llegan como eventos tal cual, sin validar.
+            ServerMsg::Prop(Prop::State(state)) => Ok(Some(Event::State(state))),
+            ServerMsg::Prop(Prop::Accent(accent)) => Ok(Some(Event::Accent(accent))),
             ServerMsg::Message { role, text } => match role.as_str() {
                 "assistant" => Ok(MessageRole::Assistant),
                 "error" => Ok(MessageRole::Error),
