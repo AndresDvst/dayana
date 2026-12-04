@@ -8,27 +8,27 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | ⏸ E1 en pausa (tanda 0 + RED 1-3 en e446706; sigue la GREEN) |
+| #32 W-05 | Tubería con nombre: DACL, nonce y digest (RNF-04) | alta | — | 🔄 E1 (GREEN) |
 | #34 W-06b | Ventana Slint mínima con aprobación protegida | alta | — | 🔄 A+B en main (dcf8fe9); C tras W-05 (E4) |
 | #35 M-RAM | Medir la RAM de Slint en el PC | alta | — | ⬜ orquestadora (SSH al PC; cuando la ventana arranque, tras la tanda C) |
-| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | ⏸ E2 en pausa (T0 terminada: 5203e4f; sigue T1) |
+| #37 W-07b | run_command: barrera completa y fallo cerrado | alta | — | 🔄 E2 (G1 de T0, después T1) |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⬜ E2 (con `winget install` por UAC) |
 | #39 W-08b | Bandeja, toast e icono .ico | media | — | ⬜ E1 |
-| #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | ⏸ E4 en pausa (análisis hecho, en el #40; sigue la RED con #78) |
-| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | ⏸ E3 en pausa (parte 1 hecha; sigue la RED de 2a) |
+| #40 W-08c | install.ps1 básico: ACL, clave Run y binarios | alta | — | 🔄 E4 (RED con el #78 primero; decisiones del #40 aceptadas) |
+| #41 W-09a | Audio WASAPI, bloqueo y onnxruntime por ruta | alta | — | 🔄 E3 (RED de 2a) |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | ⬜ E3 |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | ⬜ E3 |
-| #44 W-10b | Música, volumen, energía y apagado | media | — | ⏸ E3 en pausa (RED hecha, 35068c4; sigue la GREEN) |
+| #44 W-10b | Música, volumen, energía y apagado | media | — | 🔄 E3 (GREEN) |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ E2 |
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ E1 |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ E1 |
 | #48 W-12a | Meet con loopback por proceso | media | — | ⬜ E4 |
-| #49 W-12b | Wi-Fi y Bluetooth | baja | — | ⏸ E3 en pausa (main traído; sigue la RED) |
+| #49 W-12b | Wi-Fi y Bluetooth | baja | — | ⬜ E3 (tras la LISTA de W-10b) |
 | #50 W-12c | pdftotext en Windows con barrera | baja | — | ⬜ E2 |
 | #52 W-13b | install.ps1 completo: descargas, modelos y preguntas | media | — | ⬜ E4 (tras W-08c; análisis ya) |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ E2 |
 | #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⬜ |
-| #78 | Las carpetas de datos de Windows no llevan la ACE de OWNER RIGHTS: un hijo con la barrera podría cambiar su DACL | alta | — | ⏸ E4 en pausa (dentro de W-08c) |
+| #78 | Las carpetas de datos de Windows no llevan la ACE de OWNER RIGHTS: un hijo con la barrera podría cambiar su DACL | alta | — | 🔄 E4 (dentro de W-08c; confirmado en el PC) |
 | **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
 | #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
 | #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
