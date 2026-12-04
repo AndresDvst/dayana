@@ -25,8 +25,8 @@ sudo apt-get update && sudo apt-get install -y \
 ### 1. Clone and Build
 
 ```bash
-git clone https://github.com/AndresDvst/Dayana-Agent.git
-cd Dayana-Agent
+git clone https://github.com/AndresDvst/dayana.git
+cd dayana
 cargo build --release --workspace
 ```
 
@@ -103,7 +103,7 @@ Planned after Windows and Linux. No date.
 ## Updating
 
 ```bash
-cd Dayana-Agent
+cd dayana
 git pull
 cargo build --release --workspace
 # Repeat steps 3 and 4 if the extension or .desktop changed
