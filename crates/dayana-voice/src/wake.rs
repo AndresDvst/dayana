@@ -570,6 +570,7 @@ mod tests {
     use std::f64::consts::PI;
     use std::fs;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
@@ -765,7 +766,11 @@ mod tests {
         fn file(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
             let p = self.0.join(name);
             fs::write(&p, content).unwrap();
+            // En Windows no hay modo (los permisos son ACL, W-04c).
+            #[cfg(unix)]
             fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            #[cfg(not(unix))]
+            let _ = mode;
             p
         }
     }
@@ -917,6 +922,7 @@ mod tests {
         assert_load_err(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_falla_con_un_enlace_simbolico() {
         let d = TempDir::new("enlace");
@@ -926,6 +932,7 @@ mod tests {
         assert_load_err(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_falla_con_modo_0664() {
         let d = TempDir::new("modo");
@@ -933,6 +940,7 @@ mod tests {
         assert_load_err(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_referencia_invalida_impide_cargar_aunque_haya_otras_buenas() {
         let d = TempDir::new("mezcla");

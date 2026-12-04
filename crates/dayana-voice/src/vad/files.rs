@@ -110,7 +110,8 @@ pub(crate) fn read_model(
     Ok(bytes)
 }
 
-#[cfg(test)]
+// Dueño, modos, enlaces y FIFOs de Unix: en Windows va `windows_tests`.
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
@@ -403,5 +404,141 @@ mod tests {
             .to_string();
         assert!(msg.contains("secreto.onnx"), "{msg}");
         assert!(!msg.contains(d.0.to_str().unwrap()), "{msg}");
+    }
+}
+
+// Windows (W-09a, ADR-69): sin dueño ni modos; se rechazan enlaces (puntos de reanálisis), lo que no
+// es un archivo regular y lo que pasa del tope. El SID dueño y la ACL llegan con W-04c.
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod windows_tests {
+    use super::*;
+    use crate::vad::testing::{ABC_SHA, TempDir, is_lib_err, is_model_err};
+    use std::fs;
+
+    /// Los mensajes llevan el nombre del archivo, nunca la ruta de la carpeta.
+    fn assert_error_without_path(msg: &str, d: &TempDir) {
+        assert!(!msg.is_empty());
+        assert!(
+            !msg.contains(d.0.to_str().unwrap()),
+            "la ruta no va en el mensaje: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_owned_lee_un_archivo_correcto() {
+        let d = TempDir::new("w-own-ok");
+        let f = d.file("a.wav", b"abc", 0);
+        assert_eq!(read_owned(&f, current_owner(), 1000).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn read_owned_rechaza_un_archivo_inexistente() {
+        let d = TempDir::new("w-own-falta");
+        let msg = read_owned(&d.0.join("no.wav"), current_owner(), 1000).unwrap_err();
+        assert!(msg.contains("no.wav"), "lleva el nombre: {msg}");
+        assert_error_without_path(&msg, &d);
+    }
+
+    #[test]
+    fn read_owned_rechaza_una_carpeta() {
+        let d = TempDir::new("w-own-dir");
+        let sub = d.0.join("carpeta.wav");
+        fs::create_dir(&sub).unwrap();
+        let msg = read_owned(&sub, current_owner(), 1000).unwrap_err();
+        assert_error_without_path(&msg, &d);
+    }
+
+    #[test]
+    fn read_owned_rechaza_lo_que_pasa_del_tope_y_acepta_el_tamano_justo() {
+        let d = TempDir::new("w-own-tope");
+        let f = d.file("a.wav", b"abc", 0);
+        let msg = read_owned(&f, current_owner(), 2).unwrap_err();
+        assert!(msg.contains("pasa de 2 bytes"), "{msg}");
+        assert_error_without_path(&msg, &d);
+        assert_eq!(read_owned(&f, current_owner(), 3).unwrap(), b"abc");
+        assert_eq!(read_owned(&f, current_owner(), 4).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn read_owned_acepta_un_archivo_vacio_con_tope_cero() {
+        let d = TempDir::new("w-own-vacio");
+        let f = d.file("vacio.wav", b"", 0);
+        assert!(read_owned(&f, current_owner(), 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_owned_rechaza_un_enlace_simbolico_aunque_el_destino_sea_bueno() {
+        let d = TempDir::new("w-own-enlace");
+        let real = d.file("real.wav", b"abc", 0);
+        let link = d.0.join("link.wav");
+        if let Err(e) = std::os::windows::fs::symlink_file(&real, &link) {
+            // Crear enlaces pide privilegio (o Wine no lo deja): se salta, sin dar nada por probado.
+            assert!(
+                e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.kind() == std::io::ErrorKind::Unsupported
+                    || e.raw_os_error() == Some(1314),
+                "fallo inesperado al crear el enlace: {e}"
+            );
+            eprintln!(
+                "SALTADA: no se puede crear un enlace simbólico aquí ({e}); NO se ha probado"
+            );
+            return;
+        }
+        // Wine puede crear un enlace que luego no se resuelve: sin un enlace que funcione, la
+        // prueba no distinguiría «rechazado por ser enlace» de «no se pudo abrir».
+        if fs::read(&link).ok().as_deref() != Some(b"abc".as_slice()) {
+            eprintln!("SALTADA: el enlace creado no se puede seguir aquí; NO se ha probado");
+            return;
+        }
+        let msg = read_owned(&link, current_owner(), 1000).unwrap_err();
+        assert!(msg.contains("link.wav"), "lleva el nombre: {msg}");
+        assert!(msg.contains("no es un archivo regular"), "{msg}");
+        assert_error_without_path(&msg, &d);
+    }
+
+    #[test]
+    fn read_model_con_otro_sha256_da_error_explicito() {
+        let d = TempDir::new("w-mod-sha");
+        let m = d.file("m.onnx", b"abd", 0);
+        let Err(VadError::Model(msg)) = read_model(&m, current_owner(), ABC_SHA, 1000) else {
+            panic!("debía ser VadError::Model");
+        };
+        assert!(msg.contains("sha256"), "{msg}");
+        assert!(msg.contains("m.onnx"), "lleva el nombre: {msg}");
+        assert_error_without_path(&msg, &d);
+    }
+
+    #[test]
+    fn read_model_correcto_da_sus_bytes_y_los_demas_fallos_son_de_modelo() {
+        let d = TempDir::new("w-mod-ok");
+        let m = d.file("m.onnx", b"abc", 0);
+        assert_eq!(
+            read_model(&m, current_owner(), ABC_SHA, 1000).unwrap(),
+            b"abc"
+        );
+        assert!(is_model_err(read_model(&m, current_owner(), ABC_SHA, 2)));
+        assert!(is_model_err(read_model(&m, current_owner(), "", 1000)));
+        assert!(is_model_err(read_model(
+            &d.0.join("no.onnx"),
+            current_owner(),
+            ABC_SHA,
+            1000
+        )));
+    }
+
+    #[test]
+    fn check_library_en_windows_falla_siempre_hasta_w_04c() {
+        let d = TempDir::new("w-lib");
+        // Un archivo absoluto, existente y propio: en Unix pasaría; aquí falla cerrado igualmente.
+        let dll = d.file("onnxruntime.dll", b"x", 0);
+        for path in [dll, d.0.join("no-existe.dll"), "onnxruntime.dll".into()] {
+            let r = check_library(&path, current_owner());
+            assert!(is_lib_err(r), "{path:?}");
+            let msg = check_library(&path, current_owner())
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("W-04c"), "{msg}");
+        }
     }
 }

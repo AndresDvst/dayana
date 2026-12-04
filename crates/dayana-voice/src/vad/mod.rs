@@ -177,7 +177,8 @@ impl SpeechDetector for Vad {
     }
 }
 
-#[cfg(test)]
+// Usa `/proc`, `ORT_LIB` y la biblioteca de Debian: solo Linux.
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
@@ -292,6 +293,43 @@ mod tests {
         assert!(
             grown_mb <= 50,
             "ONNX Runtime + Silero ocupan {grown_mb} MB (> 50): escalar"
+        );
+    }
+}
+
+// ADR-69 (A8): la DLL va junto al ejecutable y no se lee ninguna variable de entorno.
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod windows_tests {
+    use super::*;
+
+    const TEST_NAME: &str =
+        "vad::windows_tests::ort_lib_path_es_absoluta_y_esta_junto_al_ejecutable";
+
+    #[test]
+    fn ort_lib_path_es_absoluta_y_esta_junto_al_ejecutable() {
+        let path = ort_lib_path().unwrap();
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path.file_name().unwrap(), "onnxruntime.dll");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(path.parent(), exe.parent());
+    }
+
+    #[test]
+    fn ort_lib_path_no_lee_ort_dylib_path() {
+        // Sin `set_var` (prohibido): se repite la prueba anterior en un proceso hijo con la variable
+        // puesta a otra carpeta; si la leyera, el hijo falla.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME])
+            .env("ORT_DYLIB_PATH", r"C:\otra\onnxruntime.dll")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // «1 passed» garantiza que el filtro eligió la prueba (con 0 pruebas el hijo saldría bien).
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

@@ -117,11 +117,17 @@ pub(crate) fn real_file_name(ort_lib: &Path) -> Result<String, VadError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod tests {
     use super::*;
-    use crate::vad::testing::{ABC_SHA, TempDir, is_lib_err, is_model_err};
+    use crate::vad::testing::is_lib_err;
+    #[cfg(unix)]
+    use crate::vad::testing::{ABC_SHA, TempDir, is_model_err};
+    #[cfg(unix)]
     use crate::vad::{ORT_LIB, Vad};
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    #[cfg(unix)]
     #[test]
     fn load_con_biblioteca_inexistente_o_relativa_da_error_de_biblioteca_sin_panico() {
         let d = TempDir::new("load-lib");
@@ -134,6 +140,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn lib_msg(r: Result<Vad, VadError>) -> String {
         match r {
             Err(VadError::Library(msg)) => msg,
@@ -141,6 +148,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_biblioteca_se_comprueba_antes_de_init_from_y_la_causa_se_ve() {
         // Un archivo cualquiera: si llegara a `init_from`, el error sería «no carga», no la causa.
@@ -158,6 +166,7 @@ mod tests {
         assert!(msg.contains("dueño") && !msg.contains("no carga"), "{msg}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn biblioteca_mala_y_modelo_malo_da_error_de_biblioteca() {
         // La biblioteca va primero: con las dos mal, el error es de la biblioteca, no del modelo.
@@ -202,6 +211,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn el_modelo_malo_se_rechaza_antes_de_llamar_a_ort() {
         // `/usr/bin/true` pasa la comprobación de la biblioteca (root, sin escritura de otros). Si el
@@ -220,6 +230,7 @@ mod tests {
         assert!(is_model_err(Vad::load_with(lib, &missing, ABC_SHA)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn una_biblioteca_que_no_carga_da_error_de_biblioteca_y_no_panico() {
         // R-27: `init_from` falla con un ejecutable que no es una biblioteca; debe salir `VadError`.
@@ -277,6 +288,7 @@ mod tests {
         assert_eq!(version_in_name("libotra.so.1.21.0"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn la_version_se_lee_del_archivo_real_tras_el_enlace() {
         let d = TempDir::new("lib-version");
