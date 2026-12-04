@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 use crate::mfcc::{HOP, Mfcc, MfccVec, N_MFCC, WINDOW, mfcc_all};
-use crate::vad::read_owned;
+use crate::vad::{Owner, current_owner, read_owned};
 
 /// Frecuencia de muestreo de la tubería de voz, en Hz (audio mono f32).
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -157,7 +157,7 @@ impl DtwDetector {
             )));
         }
         files.sort();
-        let owner = rustix::process::getuid().as_raw();
+        let owner = current_owner();
         let refs = files
             .iter()
             .map(|p| load_reference(p, owner))
@@ -253,7 +253,7 @@ pub fn check_spec(spec: hound::WavSpec, duration: u32) -> Result<(), String> {
 }
 
 /// Lee, valida y recorta una referencia; da sus MFCC.
-fn load_reference(path: &Path, owner: u32) -> Result<Vec<MfccVec>, WakeError> {
+fn load_reference(path: &Path, owner: Owner) -> Result<Vec<MfccVec>, WakeError> {
     let bytes = read_owned(path, owner, MAX_REF_BYTES).map_err(WakeError::Reference)?;
     let name = path
         .file_name()

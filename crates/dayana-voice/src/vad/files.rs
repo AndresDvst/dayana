@@ -2,19 +2,47 @@
 
 use std::fs::File;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+#[cfg(unix)]
 use rustix::fs::{FileType, Mode, OFlags};
 
 use super::VadError;
 use super::sha256::sha256_hex;
 
+/// Dueño que se exige a un archivo: el uid en Unix. En Windows no se comprueba todavía (el SID y la
+/// ACL llegan con W-04c), así que no lleva nada; es un tipo y no `()` para no pasar unidades a mano.
+#[cfg(unix)]
+pub(crate) type Owner = u32;
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Owner;
+
+/// Dueño que se exige a la biblioteca de ONNX Runtime: root.
+#[cfg(unix)]
+pub(crate) const LIBRARY_OWNER: Owner = 0;
+#[cfg(windows)]
+pub(crate) const LIBRARY_OWNER: Owner = Owner;
+
+/// El dueño que se exige a los archivos del usuario (modelos y referencias): el propio.
+#[cfg(unix)]
+pub(crate) fn current_owner() -> Owner {
+    rustix::process::getuid().as_raw()
+}
+#[cfg(windows)]
+pub(crate) fn current_owner() -> Owner {
+    Owner
+}
+
 /// Condición 2 de SEC: ruta ABSOLUTA, archivo regular (se siguen los enlaces: en Debian
 /// `.so.1.21` es un enlace), sin escritura de grupo ni de otros y con dueño `owner` (root, 0, en
 /// producción). Todo incumplimiento es `VadError::Library` con la causa en el texto.
-pub(crate) fn check_library(path: &Path, owner: u32) -> Result<(), VadError> {
+#[cfg(unix)]
+pub(crate) fn check_library(path: &Path, owner: Owner) -> Result<(), VadError> {
     let shown = path.display();
     if !path.is_absolute() {
         return Err(VadError::Library(format!(
@@ -42,9 +70,20 @@ pub(crate) fn check_library(path: &Path, owner: u32) -> Result<(), VadError> {
     Ok(())
 }
 
+/// Windows: falla siempre. Comprobar el dueño, la ACL y la versión de la DLL llega con W-04c (R-27).
+// shortcut: falla cerrado hasta W-04c (ACL y versión de la DLL, R-27)
+#[cfg(windows)]
+pub(crate) fn check_library(_path: &Path, _owner: Owner) -> Result<(), VadError> {
+    Err(VadError::Library(
+        "la comprobación de onnxruntime.dll en Windows llega con W-04c; hasta entonces no se carga"
+            .into(),
+    ))
+}
+
 /// Abre `path` con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` y hace `fstat` sobre el descriptor
 /// (archivo regular, uid `owner`, sin escritura de grupo ni de otros, tamaño <= `max_bytes`). El
 /// error es ««nombre»: motivo», sin la ruta. Lo usan `read_owned` y `dayana-stt` (modelo Whisper).
+#[cfg(unix)]
 pub fn open_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<OwnedFd, String> {
     let name = path
         .file_name()
@@ -70,16 +109,55 @@ pub fn open_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<OwnedFd, St
     Ok(fd)
 }
 
-/// Lee los bytes de un archivo validado con [`open_owned`]. Sale de `read_model` (F3-U04a).
-pub(crate) fn read_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let fd = open_owned(path, owner, max_bytes)?;
+/// Abre `path` y lo valida con `open_owned`: así lo hace Unix.
+#[cfg(unix)]
+fn open_checked(path: &Path, owner: Owner, max_bytes: u64) -> Result<File, String> {
+    open_owned(path, owner, max_bytes).map(File::from)
+}
+
+/// Windows: abre el enlace mismo (sin seguirlo) y valida con los metadatos del descriptor abierto:
+/// ni punto de reanálisis ni nada que no sea un archivo regular, y de tamaño <= `max_bytes`.
+// shortcut: sin comprobar el SID dueño en Windows; lo trae W-04c (ACL)
+#[cfg(windows)]
+fn open_checked(path: &Path, _owner: Owner, max_bytes: u64) -> Result<File, String> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    let name = path
+        .file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
+    let fail = |what: String| format!("«{name}»: {what}");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(|e| fail(format!("no se pudo abrir: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| fail(format!("no se pudo leer sus metadatos: {e}")))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(fail("no es un archivo regular".into()));
+    }
+    if meta.len() > max_bytes {
+        return Err(fail(format!("pasa de {max_bytes} bytes")));
+    }
+    Ok(file)
+}
+
+/// Lee los bytes de un archivo validado (`open_checked`). Sale de `read_model` (F3-U04a).
+pub(crate) fn read_owned(path: &Path, owner: Owner, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = open_checked(path, owner, max_bytes)?;
     let name = path
         .file_name()
         .map_or_else(|| "?".into(), |n| n.to_string_lossy());
     let mut bytes = Vec::new();
-    // `take`: si el archivo crece tras el `fstat`, el tope sigue valiendo.
-    File::from(fd)
-        .take(max_bytes.saturating_add(1))
+    // `take`: si el archivo crece tras la validación, el tope sigue valiendo.
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("«{name}»: no se pudo leer: {e}"))?;
     if bytes.len() as u64 > max_bytes {
@@ -93,7 +171,7 @@ pub(crate) fn read_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<Vec<
 /// archivo, no la ruta.
 pub(crate) fn read_model(
     path: &Path,
-    owner: u32,
+    owner: Owner,
     expected_sha256: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, VadError> {
@@ -468,29 +546,20 @@ mod windows_tests {
     }
 
     #[test]
+    #[ignore = "Wine no sigue enlaces simbólicos; se prueba en el PC con --include-ignored"]
     fn read_owned_rechaza_un_enlace_simbolico_aunque_el_destino_sea_bueno() {
         let d = TempDir::new("w-own-enlace");
         let real = d.file("real.wav", b"abc", 0);
         let link = d.0.join("link.wav");
-        if let Err(e) = std::os::windows::fs::symlink_file(&real, &link) {
-            // Crear enlaces pide privilegio (o Wine no lo deja): se salta, sin dar nada por probado.
-            assert!(
-                e.kind() == std::io::ErrorKind::PermissionDenied
-                    || e.kind() == std::io::ErrorKind::Unsupported
-                    || e.raw_os_error() == Some(1314),
-                "fallo inesperado al crear el enlace: {e}"
-            );
-            eprintln!(
-                "SALTADA: no se puede crear un enlace simbólico aquí ({e}); NO se ha probado"
-            );
-            return;
-        }
-        // Wine puede crear un enlace que luego no se resuelve: sin un enlace que funcione, la
-        // prueba no distinguiría «rechazado por ser enlace» de «no se pudo abrir».
-        if fs::read(&link).ok().as_deref() != Some(b"abc".as_slice()) {
-            eprintln!("SALTADA: el enlace creado no se puede seguir aquí; NO se ha probado");
-            return;
-        }
+        // Sin privilegio para crear el enlace, la prueba FALLA: nunca pasa sin haber probado nada.
+        std::os::windows::fs::symlink_file(&real, &link).unwrap_or_else(|e| {
+            panic!("no se pudo crear el enlace simbólico ({e}); hace falta el modo desarrollador o un administrador")
+        });
+        assert_eq!(
+            fs::read(&link).unwrap(),
+            b"abc",
+            "el enlace creado no se puede seguir"
+        );
         let msg = read_owned(&link, current_owner(), 1000).unwrap_err();
         assert!(msg.contains("link.wav"), "lleva el nombre: {msg}");
         assert!(msg.contains("no es un archivo regular"), "{msg}");

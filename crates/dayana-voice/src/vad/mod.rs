@@ -7,16 +7,17 @@
 //! `VadError`, nunca un pánico.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ort::session::Session;
 use ort::value::Tensor;
 
-use files::{check_library, read_model};
+use files::{LIBRARY_OWNER, check_library, read_model};
 use library::environment;
 use stream::{Stream, decide};
 
 /// Biblioteca de Debian (`libonnxruntime1.21`); ruta absoluta fija.
+#[cfg(unix)]
 pub const ORT_LIB: &str = "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21";
 /// Nombre del modelo de Silero dentro de `models_dir` (pieza fija del §0.2.13).
 pub const SILERO_MODEL: &str = "silero_vad.onnx";
@@ -61,8 +62,10 @@ mod stream;
 #[cfg(test)]
 mod testing;
 
+#[cfg(unix)]
 pub use files::open_owned;
 pub(crate) use files::read_owned;
+pub(crate) use files::{Owner, current_owner};
 pub use sha256::sha256;
 
 /// Detector de voz que recibe el hilo de audio, trama a trama. En producción, [`Vad`]; en las
@@ -75,6 +78,23 @@ pub trait SpeechDetector: Send {
     /// Suelta lo caro (la sesión de ONNX Runtime) si el detector puede volver a cargarlo después;
     /// por defecto no hace nada.
     fn release(&mut self) {}
+}
+
+/// Ruta fija de la biblioteca de ONNX Runtime: `ORT_LIB` en Unix; en Windows, `onnxruntime.dll` junto
+/// al ejecutable, absoluta y sin leer ninguna variable de entorno (ADR-69).
+#[cfg(unix)]
+pub fn ort_lib_path() -> Result<PathBuf, VadError> {
+    Ok(PathBuf::from(ORT_LIB))
+}
+
+#[cfg(windows)]
+pub fn ort_lib_path() -> Result<PathBuf, VadError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| VadError::Library(format!("no se pudo ubicar el ejecutable: {e}")))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| VadError::Library("el ejecutable no está dentro de una carpeta".into()))?;
+    Ok(dir.join("onnxruntime.dll"))
 }
 
 /// Silero VAD: una sesión de ONNX Runtime de 1 hilo y el estado entre tramas.
@@ -95,11 +115,11 @@ impl fmt::Debug for Vad {
 }
 
 impl Vad {
-    /// Carga la biblioteca fija `ORT_LIB` y el modelo `model` (ver el orden en el encabezado del
+    /// Carga la biblioteca fija (`ort_lib_path`) y el modelo `model` (ver el orden en el encabezado del
     /// módulo), con el sha256 `MODEL_SHA256`, el dueño `root` para la biblioteca y el uid propio
     /// para el modelo.
     pub fn load(model: &Path) -> Result<Vad, VadError> {
-        Vad::load_with(Path::new(ORT_LIB), model, MODEL_SHA256)
+        Vad::load_with(&ort_lib_path()?, model, MODEL_SHA256)
     }
 
     /// Como `load` con otra biblioteca y otro sha256 esperado (solo para las pruebas). Misma
@@ -109,9 +129,8 @@ impl Vad {
         model: &Path,
         expected_sha256: &str,
     ) -> Result<Vad, VadError> {
-        check_library(ort_lib, 0)?;
-        let uid = rustix::process::getuid().as_raw();
-        let bytes = read_model(model, uid, expected_sha256, MODEL_MAX_BYTES)?;
+        check_library(ort_lib, LIBRARY_OWNER)?;
+        let bytes = read_model(model, current_owner(), expected_sha256, MODEL_MAX_BYTES)?;
         let env = environment(ort_lib)?;
         let opts = |e: ort::Error<_>| VadError::Library(format!("opciones de la sesión: {e}"));
         let session = Session::builder(&env)
@@ -316,6 +335,7 @@ mod windows_tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // el hijo es el propio binario de pruebas, sin `reaper`
     fn ort_lib_path_no_lee_ort_dylib_path() {
         // Sin `set_var` (prohibido): se repite la prueba anterior en un proceso hijo con la variable
         // puesta a otra carpeta; si la leyera, el hijo falla.
