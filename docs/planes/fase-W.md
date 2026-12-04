@@ -281,6 +281,7 @@ G3-E2 ─► W-12a ∥ W-12b ∥ W-12c ─► G3-E3 ─► W-13a ─► W-13b �
 - **Entra:**
   - `platform/windows` en `dayana`;
   - **al principio de cada `main`:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)` y `SetDllDirectoryW("")` (M3);
+  - **justo después, sin token elevado** (orquestadora, 2026-12-04; paridad con `refuse_root`): si `GetTokenInformation(TokenElevation)` dice que el proceso está elevado, o no se puede leer, el demonio no arranca. Sale con 2 y el mensaje «Dayana no se ejecuta como administrador.». Se prueba con un doble del token;
   - las carpetas conocidas **solo con `SHGetKnownFolderPath`** (`RoamingAppData`, `LocalAppData` y `Documents`), sin variables de entorno (A8);
   - **la carpeta de binarios** sale de `GetModuleFileNameW`. Al arrancar se comprueba que su ACL no da escritura a quien no sea administrador; **si la da, fallo cerrado**: el demonio no arranca, lo registra y la bandeja avisa (D-95);
   - `Secrets::load` con el DPAPI real sobre `LocalAppData\Dayana\secrets.bin` (B1), usando la costura de W-04a;
