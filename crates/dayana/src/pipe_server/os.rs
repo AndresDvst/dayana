@@ -349,6 +349,58 @@ mod tests {
         assert!(!client_info(&transport.pipe, other.ui_exe()).exe_ok);
     }
 
+    /// Un `Shared` mínimo para `serve_pipe`: sin trabajador (la cola nadie la lee) y con una ruta de
+    /// interfaz que no existe (estas pruebas no abren ninguna ventana).
+    fn shared(shutdown: &CancellationToken) -> Arc<Shared> {
+        let (requests, _rx) = mpsc::channel(1);
+        Arc::new(Shared {
+            nonces: Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>)),
+            approvals: Approvals::new(),
+            requests,
+            shutdown: shutdown.clone(),
+            slot: Arc::new(TurnSlot::default()),
+            launcher: WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
+        })
+    }
+
+    /// #84: cancelar `shutdown` hace que `serve_pipe` vuelva con `Ok`, aunque todas las instancias estén
+    /// esperando en `connect`. Sin esto, el `join!` del demonio no termina.
+    #[tokio::test]
+    async fn serve_pipe_returns_ok_soon_after_shutdown_with_instances_waiting() {
+        let name = pipe_name("apagado");
+        let pool = create_pipe_pool(&name, 2).expect("conjunto");
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn(serve_pipe(pool, shared(&shutdown)));
+        // Que las dos instancias lleguen a su `connect`.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !serving.is_finished(),
+            "no debía terminar antes de cancelar"
+        );
+        shutdown.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("serve_pipe sigue esperando conexiones tras cancelar shutdown")
+            .expect("la tarea no entra en pánico");
+        assert!(done.is_ok(), "al apagar es Ok, no un error: {done:?}");
+    }
+
+    /// Con `shutdown` ya cancelado al empezar, vuelve igual (no se queda esperando a un cliente).
+    #[tokio::test]
+    async fn serve_pipe_returns_ok_if_shutdown_was_already_cancelled() {
+        let name = pipe_name("apagado-ya");
+        let pool = create_pipe_pool(&name, 1).expect("conjunto");
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let done =
+            tokio::time::timeout(Duration::from_secs(2), serve_pipe(pool, shared(&shutdown)))
+                .await
+                .expect("serve_pipe sigue esperando conexiones con shutdown ya cancelado");
+        assert!(done.is_ok(), "{done:?}");
+    }
+
     #[tokio::test]
     async fn a_line_of_exactly_the_limit_fits() {
         let (mut transport, client) = connected("justa", |mut file| {

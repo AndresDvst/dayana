@@ -33,6 +33,28 @@ pub const MAX_CONNECTIONS: usize = 8;
 /// Sin mensajes durante este tiempo, la conexión se cierra (salvo la ventana y la isla).
 pub const IDLE_LIMIT: Duration = Duration::from_secs(300);
 
+/// #84: plazo de cada escritura al cliente. Una ventana o isla que deja de leer no retiene su instancia
+/// más tiempo: al vencer, la conexión se cierra (`Closed::Eof`) con un `warn!` sin datos del cliente.
+pub const WRITE_LIMIT: Duration = Duration::from_secs(10);
+
+/// #84: pausa tras el primer fallo de `connect` y tope de la pausa creciente.
+pub const BACKOFF_MIN: Duration = Duration::from_millis(100);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// #84: la pausa siguiente a `prev`. `Duration::ZERO` (sin fallos previos o tras un éxito) da
+/// `BACKOFF_MIN`; después se dobla y se queda en `BACKOFF_MAX`.
+pub fn next_backoff(prev: Duration) -> Duration {
+    // RED: sin implementar.
+    prev
+}
+
+/// #84: si el fallo número `failures` seguido de `connect` (1 el primero) se registra con `warn!`:
+/// el primero y después uno de cada diez, para no llenar el registro.
+pub fn should_log_failure(_failures: u32) -> bool {
+    // RED: sin implementar.
+    true
+}
+
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
 #[derive(Debug, Clone, Copy)]
 pub struct ClientInfo {

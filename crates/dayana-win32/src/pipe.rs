@@ -100,6 +100,13 @@ pub fn create_pipe_pool(name: &str, count: usize) -> io::Result<Vec<NamedPipeSer
     Ok(pool)
 }
 
+/// #84: desconecta una instancia para reutilizarla. `ERROR_PIPE_NOT_CONNECTED` (233, la instancia no tenía
+/// cliente) cuenta como éxito: si no, una instancia en escucha se perdería por un fallo transitorio.
+pub fn disconnect_pipe(server: &NamedPipeServer) -> io::Result<()> {
+    // RED: sin traducir el 233.
+    server.disconnect()
+}
+
 /// Fija la DACL de la tubería (no de una instancia) con `SetSecurityInfo`, protegida. El *handle* tiene
 /// que tener `WRITE_DAC`.
 fn seal_pipe_dacl(server: &NamedPipeServer, sddl: &str) -> io::Result<()> {
