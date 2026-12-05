@@ -434,7 +434,6 @@ impl VoiceLink {
     }
 
     /// El controlador de voz: recoge la respuesta a decir y la vacía del enlace (CC-01, privacidad).
-    #[cfg(target_os = "linux")]
     pub(crate) fn take_say_reply(&self) -> Option<String> {
         // Sin aviso si ya estaba vacío: `send_replace` avisa siempre y el bucle giraría (AR-02).
         let mut taken = None;
@@ -452,19 +451,16 @@ impl VoiceLink {
     }
 
     /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
-    #[cfg(target_os = "linux")]
     pub(crate) fn finish_preview(&self) {
         self.previewing.store(false, Ordering::Release);
     }
 
     /// Un receptor de las peticiones de dictado (PN4b): el controlador de voz lo pide al arrancar.
-    #[cfg(target_os = "linux")]
     pub(crate) fn dictations(&self) -> watch::Receiver<Option<DictationSlot>> {
         self.dictation.subscribe()
     }
 
     /// Un receptor del aviso de «quien dictaba se fue».
-    #[cfg(target_os = "linux")]
     pub(crate) fn dictation_cancels(&self) -> watch::Receiver<()> {
         self.dictation_cancel.subscribe()
     }

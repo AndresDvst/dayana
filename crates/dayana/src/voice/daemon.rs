@@ -1,5 +1,5 @@
-//! Controlador de voz, supervisión y cierre del demonio (fases 3 y 4). Solo de Linux: depende del
-//! hilo de audio (PipeWire), del Whisper local y de la voz de Piper.
+//! Controlador de voz, supervisión y cierre del demonio (fases 3 y 4). Portable (W-09c): el audio, el
+//! transcriptor y la voz van inyectados.
 
 use std::convert::Infallible;
 use std::future::{Future, pending};
@@ -20,6 +20,9 @@ use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
 use crate::policy::approval::Approvals;
 use dayana_common::dbus_api::WireMood;
 use dayana_voice::wake::WakeError;
+
+/// El nombre de la pieza que falta sin las referencias de «Dayana» (`start::DETECTOR`).
+pub const DETECTOR: &str = "el detector de \"Dayana\"";
 
 /// Cada `CloseMic` / `OpenMic` pide un `Launcher` nuevo a la fábrica.
 pub type LauncherFactory = Box<dyn FnMut() -> Launcher + Send>;
@@ -142,7 +145,7 @@ pub async fn run_branch(
     if let Err(e) = ran {
         tracing::error!("{e}");
         link.set_state(VoiceState::Off);
-        if !matches!(e, VoiceError::Missing(piece) if piece == super::start::DETECTOR) {
+        if !matches!(e, VoiceError::Missing(DETECTOR)) {
             alerts.push(Level::Warn, &capitalized(&e.to_string()));
         }
     }

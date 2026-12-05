@@ -17,6 +17,7 @@ use dayana_voice::wake::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub use super::DETECTOR;
 use super::capture::{
     Launcher, Pieces, RecordCommand, Source, has_node, pw_record_source, pw_record_system,
     run_dump, spawn_recorder,
@@ -31,7 +32,6 @@ pub const HELPER: &str = "el ayudante dayana-stt";
 const WHISPER: &str = "el modelo de Whisper";
 const ORT: &str = "ONNX Runtime";
 const SILERO: &str = "el modelo Silero";
-pub const DETECTOR: &str = "el detector de \"Dayana\"";
 const PIPER: &str = "piper";
 const PIPER_VOICE: &str = "la voz de piper";
 pub const MODELS: &str = "una carpeta de modelos del usuario y sin escritura ajena";

@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F3-U06b: `voice_loop::step`, tabla estado × evento → órdenes (RF-03.2, RF-03.3, RF-03.5,
 //! RF-08.1, RF-08.2, D-7, CC-10.3, ADR-24, CC-03.3). Función pura: el reloj lo pone la prueba.
