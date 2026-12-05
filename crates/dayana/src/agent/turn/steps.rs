@@ -381,16 +381,15 @@ fn power_first<R: CommandRunner>(
 /// Convención del registro: una fila con motivo `en_curso` sin otra posterior de la misma orden
 /// quiere decir «se lanzó o iba a lanzarse; resultado desconocido» (por ejemplo, el equipo se apagó).
 // shortcut: una «pedida» sola no distingue «se lanzó y el equipo se apagó» de «el demonio murió antes de lanzarla», y la real no apunta a su «pedida» (se emparejan por orden y resumen); guardar el arranque del demonio o la referencia si el registro tiene que distinguirlas.
-fn is_power(a: &Authorized, sudo: Option<&SudoRequest>) -> bool {
+pub(super) fn is_power(a: &Authorized, sudo: Option<&SudoRequest>) -> bool {
     let command = match (a.action(), sudo) {
         (
             Action::System(SystemAction::Poweroff | SystemAction::Reboot | SystemAction::Logout),
             _,
         ) => return true,
-        // En Windows no sirve el `shlex` de Linux (las rutas llevan `\`): decide el nombre del programa.
-        (_, Some(request)) if cfg!(windows) => {
-            return request.argv().first().is_some_and(|p| windows_power(p));
-        }
+        // En Windows un `sudo` queda fuera del *job* y puede no volver (o apagar sin decirlo): siempre.
+        (_, Some(_)) if cfg!(windows) => return true,
+        // Sin `shlex`, que es de Linux (las rutas llevan `\`): decide el nombre del programa.
         (Action::Command(line), None)
             if cfg!(windows)
                 && line

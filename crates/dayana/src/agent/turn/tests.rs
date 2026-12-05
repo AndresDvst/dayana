@@ -1747,3 +1747,28 @@ fn on_windows_power_is_decided_by_the_program_name() {
         assert!(!windows_power(program), "{program}");
     }
 }
+
+// RF-08.3 (W-08a): en Windows un `sudo` puede no volver (queda fuera del *job*): su fila va antes.
+#[cfg(windows)]
+#[test]
+fn on_windows_every_sudo_writes_its_row_first() {
+    let action = tools::Action::Command(tools::CommandLine {
+        command: "sudo reg query HKLM".to_owned(),
+        why: "prueba".to_owned(),
+    });
+    let id = ApprovalId::new(1).expect("id");
+    let a = crate::policy::Authorized::for_tests(
+        action,
+        crate::policy::Clearance::Approved(
+            Reason::Sudo,
+            Granted::for_tests(id, ApprovedBy::SudoWindow),
+        ),
+        crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 4242),
+    );
+    let request = crate::policy::caller::SudoRequest::for_tests(
+        &[r"C:\Windows\System32\reg.exe", "query", "HKLM"],
+        "prueba",
+        &[],
+    );
+    assert!(is_power(&a, Some(&request)));
+}

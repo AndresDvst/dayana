@@ -32,7 +32,21 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const UAC_CANCELLED: i32 = 1223;
 /// Los que elevan: no se aceptan como programa de otro `sudo`.
 const ELEVATORS: [&str; 5] = ["sudo", "runas", "gsudo", "psexec", "psexec64"];
+/// Los intérpretes: con ellos lo que muestra la ventana no es lo que se haría (ADR-66).
+const SHELLS: [&str; 9] = [
+    "cmd",
+    "powershell",
+    "powershell_ise",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
+    "wsl",
+    "bash",
+];
 
+const SUDO_SHELL: &str = "un sudo no puede lanzar cmd, PowerShell ni otro intérprete; usa el .exe del \
+     sistema (reg.exe, sc.exe…)";
 const NO_ELEVATOR: &str = "no hay quien eleve en este equipo; sudo no se ejecutó";
 const BAD_FORM: &str = "en Windows manda «sudo programa argumentos» (o runas o gsudo), sin opciones \
      suyas, o «winget install|upgrade|uninstall …»";
@@ -64,7 +78,8 @@ pub trait Elevator: Send + Sync + fmt::Debug {
     /// Abre el `.exe` sin dejar que se escriba ni se borre, lo comprueba sobre ese *handle* y da la
     /// guardia que lo mantiene abierto y su SHA-256.
     fn open_verified(&self, exe: &ElevatedExe) -> io::Result<(Box<dyn Send>, String)>;
-    /// Lanza con UAC y espera el código de salida. Bloquea.
+    /// Lanza con UAC y espera el código de salida. Bloquea. Un `Err` de clase `ResourceBusy` sin
+    /// código del SO quiere decir que se lanzó y puede seguir en marcha.
     fn runas(&self, exe: &ElevatedExe, params: &str, timeout: Duration) -> io::Result<u32>;
 }
 
@@ -100,10 +115,13 @@ fn parse(line: &str) -> Result<(Target<'_>, Vec<String>), &'static str> {
     let owned = |v: &[&str]| v.iter().map(|w| (*w).to_owned()).collect();
     match words.as_slice() {
         [first, program, args @ ..] if is(first, &["sudo", "runas", "gsudo"]) => {
-            if program.starts_with(['-', '/'])
-                || ELEVATORS.contains(&program_name(program).as_str())
-            {
+            let name = program_name(program);
+            if program.starts_with(['-', '/']) || ELEVATORS.contains(&name.as_str()) {
                 return Err(BAD_FORM);
+            }
+            // `~`: un nombre corto 8.3 (`powers~1`) se saltaría la lista.
+            if SHELLS.contains(&name.trim_end_matches('.')) || name.contains('~') {
+                return Err(SUDO_SHELL);
             }
             Ok((Target::Program(program), owned(args)))
         }
@@ -299,6 +317,14 @@ fn report(ended: io::Result<u32>) -> ToolOutput {
                 "el programa de administrador no acabó a tiempo y se cerró; puede haber hecho una parte",
             )
         }
+        // El contrato de `Elevator::runas`; con código del SO sería un fallo al lanzar.
+        Err(e) if e.kind() == io::ErrorKind::ResourceBusy && e.raw_os_error().is_none() => {
+            tracing::warn!(error = %e, "sudo: el programa de administrador puede seguir en marcha");
+            done(
+                Outcome::Error,
+                format!("[no se pudo parar ni confirmar que acabara: {e}]\n{SUDO_LEFT_RUNNING}"),
+            )
+        }
         Err(e) => {
             tracing::warn!(error = %e, "sudo: falló la elevación");
             done(
@@ -320,8 +346,9 @@ mod tests {
         SUDO_NOT_EXE, SUDO_NOT_FOUND, UAC_CONSENT_OFF, UAC_DISABLED, UAC_UNREADABLE, WINGET_BAD_DIR,
     };
     use crate::tools::CommandLine;
-    use std::sync::Mutex;
+    use crate::tools::command::left_running;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
 
     const SYS32: &str = r"C:\Windows\System32";
     const REG: &str = r"C:\Windows\System32\reg.exe";
@@ -355,6 +382,8 @@ mod tests {
         runs: Mutex<Vec<(String, String)>>,
         released: Arc<AtomicBool>,
         released_while_running: AtomicBool,
+        /// Si está, `runas` no vuelve hasta que la prueba lo suelta.
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     /// La guardia del *handle*: avisa al soltarse.
@@ -379,6 +408,7 @@ mod tests {
                 runs: Mutex::default(),
                 released: Arc::default(),
                 released_while_running: AtomicBool::new(false),
+                gate: Mutex::default(),
             })
         }
 
@@ -438,6 +468,11 @@ mod tests {
                 .lock()
                 .expect("cerrojo")
                 .push((exe.path().to_owned(), params.to_owned()));
+            let gate = self.gate.lock().expect("cerrojo").take();
+            if let Some(gate) = gate {
+                gate.recv_timeout(Duration::from_secs(30))
+                    .expect("la prueba lo suelta");
+            }
             match self.state.lock().expect("cerrojo").ends {
                 Ends::Code(code) => Ok(code),
                 Ends::Os(code) => Err(io::Error::from_raw_os_error(code)),
@@ -555,6 +590,36 @@ mod tests {
     }
 
     #[test]
+    fn un_interprete_no_se_eleva() {
+        let el = Fake::new();
+        for name in [
+            "cmd",
+            "CMD.EXE",
+            "cmd.",
+            "powershell",
+            "PowerShell.exe",
+            "powershell_ise",
+            "pwsh",
+            "wscript",
+            "cscript",
+            "mshta",
+            "wsl",
+            "bash",
+            r"C:\Windows\System32\cmd.exe",
+            "C:/Windows/System32/wsl.exe",
+            "powers~1",
+        ] {
+            for first in ["sudo", "runas", "gsudo"] {
+                let line = format!("{first} {name} x");
+                assert!(rejected(&el, &line).contains(SUDO_SHELL), "{line:?}");
+            }
+        }
+        // Como argumento no se mira.
+        assert!(request(&el, "sudo reg query cmd").is_ok());
+        assert!(el.runs().is_empty());
+    }
+
+    #[test]
     fn lo_que_no_es_un_exe_de_administradores_se_rechaza() {
         let el = Fake::new();
         for name in ["x.bat", "x.cmd", "x.ps1", "x.lnk", "x.msi"] {
@@ -655,6 +720,59 @@ mod tests {
             );
             assert!(record.is_some(), "{ends:?}: se apunta igual");
         }
+    }
+
+    #[tokio::test]
+    async fn solo_lo_lanzado_que_no_se_pudo_parar_queda_como_en_marcha() {
+        // `EBUSY` / `ERROR_BUSY`: la misma clase, pero con código del SO, es un fallo al lanzar.
+        let busy = if cfg!(windows) { 170 } else { 16 };
+        for (ends, still) in [
+            (Ends::Kind(io::ErrorKind::ResourceBusy), true),
+            (Ends::Kind(io::ErrorKind::TimedOut), false),
+            (Ends::Kind(io::ErrorKind::InvalidInput), false),
+            (Ends::Kind(io::ErrorKind::Other), false),
+            (Ends::Os(busy), false),
+        ] {
+            let el = Fake::new();
+            let shown = request(&el, LINE).expect("válida");
+            el.set(|s| s.ends = ends);
+            let (out, _) = launch(&el, &by_window(LINE), &shown).await;
+            assert_eq!(out.outcome, Outcome::Error, "{ends:?}: {out:?}");
+            assert_eq!(left_running(&out), still, "{ends:?}: {out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_para_durante_runas_no_suelta_el_handle_y_dice_que_sigue() {
+        let el = Fake::new();
+        let shown = request(&el, LINE).expect("válida");
+        let (unblock, gate) = mpsc::channel();
+        *el.gate.lock().expect("cerrojo") = Some(gate);
+        let (a, cancel) = (by_window(LINE), CancellationToken::new());
+        let elevator = Some(Arc::clone(&el) as Arc<dyn Elevator>);
+        let stop = async {
+            while el.runs().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel.cancel();
+        };
+        let both = async { tokio::join!(run(elevator, &a, &cancel, &shown), stop) };
+        let ((out, record), ()) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("run vuelve sin esperar a runas");
+        assert!(!el.released.load(Ordering::SeqCst));
+        assert_eq!(out.outcome, Outcome::Error, "{out:?}");
+        assert!(left_running(&out), "{out:?}");
+        assert!(out.content.ends_with(SUDO_LEFT_RUNNING), "{out:?}");
+        assert_eq!(record.map(|r| r.exe), Some(REG.to_owned()));
+        unblock.send(()).expect("runas sigue esperando");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !el.released.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("al volver runas se suelta el handle");
     }
 
     #[tokio::test]

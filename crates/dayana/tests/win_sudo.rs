@@ -26,7 +26,9 @@ use dayana_common::db::Db;
 use dayana_common::sha256::sha256_hex;
 use rusqlite::Connection;
 use serde_json::json;
+use std::fs::OpenOptions;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -206,6 +208,13 @@ fn el_sistema_real_valida_reg_y_winget_y_mide_el_exe() {
         let dir = el.appx_dir().expect("se busca winget");
         let winget =
             winget_exe(dir.as_deref(), el.program_files().as_deref(), &always).expect("winget");
+        // Sin compartir nada: choca con la guardia mientras viva (32 = `ERROR_SHARING_VIOLATION`).
+        let alone = |path: &str| OpenOptions::new().read(true).share_mode(0).open(path);
+        let (held, _) = el.open_verified(&reg).expect("se abre y comprueba");
+        let err = alone(reg.path()).expect_err("la guardia lo tiene abierto");
+        assert_eq!(err.raw_os_error(), Some(32), "{err}");
+        drop(held);
+        alone(reg.path()).expect("suelta la guardia, se abre");
         for exe in [reg, winget] {
             let (_held, sha) = el.open_verified(&exe).expect("se abre y comprueba");
             let bytes = std::fs::read(exe.path()).expect("se lee con la guardia puesta");

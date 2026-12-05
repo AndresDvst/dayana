@@ -232,16 +232,37 @@ pub fn admin_only_exe(path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     // Sin nombre final (una raíz o un `..` al final), `parent()` no sería la carpeta del archivo.
-    let (Some(_), Some(dir)) = (path.file_name(), path.parent()) else {
-        return Ok(false);
-    };
-    if has_reparse_in_path(path)? || !admin_only_dir(path)? || !admin_only_dir(dir)? {
+    if path.file_name().is_none() {
         return Ok(false);
     }
-    for ancestor in dir.ancestors().skip(1) {
-        let file = open_read_control(ancestor)?;
-        let (owner, aces) = owner_and_aces(file.as_raw_handle())?;
-        if ancestor_replaceable_check(&owner, aces.as_deref()).is_err() {
+    walk_admin_only(path, is_reparse, |level| {
+        let file = open_read_control(level)?;
+        owner_and_aces(file.as_raw_handle())
+    })
+}
+
+/// El recorrido de [`admin_only_exe`], del `.exe` a la raíz, con los lectores inyectados: ¿es un punto
+/// de reanálisis? y (dueño, ACE).
+fn walk_admin_only(
+    path: &Path,
+    reparse: impl Fn(&Path) -> io::Result<bool>,
+    acl: impl Fn(&Path) -> io::Result<(String, Option<Vec<AceInfo>>)>,
+) -> io::Result<bool> {
+    // Primero los enlaces de toda la ruta: abrir para leer una ACL los sigue.
+    for level in path.ancestors() {
+        if reparse(level)? {
+            return Ok(false);
+        }
+    }
+    for (depth, level) in path.ancestors().enumerate() {
+        let (owner, aces) = acl(level)?;
+        // 0 es el `.exe` y 1 su carpeta: regla estricta.
+        let check = if depth < 2 {
+            grants_write_to_non_admins(&owner, aces.as_deref())
+        } else {
+            ancestor_replaceable_check(&owner, aces.as_deref())
+        };
+        if check.is_err() {
             return Ok(false);
         }
     }
@@ -253,9 +274,18 @@ pub fn admin_only_exe(path: &Path) -> io::Result<bool> {
 /// carpeta y los antepasados los mira [`admin_only_exe`]. Quien llama lee el `File` (para su SHA-256) y
 /// lo mantiene vivo hasta que [`shell_execute_runas`] vuelve.
 pub fn open_admin_exe(path: &Path) -> io::Result<File> {
+    open_checked(path, grants_write_to_non_admins)
+}
+
+/// La parte de [`open_admin_exe`] con la regla inyectada, para probar el *handle* sin un archivo de
+/// administradores.
+fn open_checked(
+    path: &Path,
+    check: impl FnOnce(&str, Option<&[AceInfo]>) -> Result<(), String>,
+) -> io::Result<File> {
     let file = open_deny_write(path)?;
     let (owner, aces) = owner_and_aces(file.as_raw_handle())?;
-    grants_write_to_non_admins(&owner, aces.as_deref())
+    check(&owner, aces.as_deref())
         .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))?;
     Ok(file)
 }
@@ -287,12 +317,17 @@ pub fn has_reparse_in_path(path: &Path) -> io::Result<bool> {
     // El propio `path` y cada antepasado, de abajo arriba; `symlink_metadata` no sigue el enlace y, si
     // algo no existe o no se puede leer, es un error (fallo cerrado).
     for ancestor in path.ancestors() {
-        let attrs = std::fs::symlink_metadata(ancestor)?.file_attributes();
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if is_reparse(ancestor)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// ¿Es `path` (sin seguirlo) un punto de reanálisis?
+fn is_reparse(path: &Path) -> io::Result<bool> {
+    let attributes = std::fs::symlink_metadata(path)?.file_attributes();
+    Ok(attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 /// Solo un disco fijo tiene papelera.
@@ -450,8 +485,14 @@ pub fn is_uac_cancelled(err: &io::Error) -> bool {
     err.raw_os_error() == Some(1223)
 }
 
+/// El programa se lanzó y puede seguir en marcha: `ResourceBusy` sin código del SO, que es como lo
+/// reconoce `dayana::tools::sudo_windows`. Nada anterior al lanzamiento usa esa clase sin código.
+fn left_alive(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, why)
+}
+
 /// Espera a `process` hasta `timeout`. Si vence, `TerminateProcess` y `Err(TimedOut)`; si no se pudo
-/// terminar, otro `Err` que lo diga (el proceso sigue vivo).
+/// terminar o esperar, [`left_alive`].
 pub(crate) fn wait_or_kill(process: &OwnedHandle, timeout: Duration) -> io::Result<u32> {
     match wait_process(process, timeout) {
         Ok(code) => Ok(code),
@@ -459,11 +500,11 @@ pub(crate) fn wait_or_kill(process: &OwnedHandle, timeout: Duration) -> io::Resu
         // elevado puede no dejarse terminar desde uno sin elevar: entonces el error tiene que decirlo.
         Err(err) if err.kind() == io::ErrorKind::TimedOut => match terminate_process(process) {
             Ok(()) => Err(err),
-            Err(kill) => Err(io::Error::other(format!(
+            Err(kill) => Err(left_alive(format!(
                 "el plazo venció y el proceso sigue vivo: no se pudo terminar ({kill}); {err}"
             ))),
         },
-        Err(err) => Err(err),
+        Err(err) => Err(left_alive(format!("no se pudo esperar al proceso: {err}"))),
     }
 }
 
@@ -508,7 +549,7 @@ pub fn shell_execute_runas(exe: &Path, params: &str, timeout: Duration) -> io::R
     }
     // Sin `hProcess` no hay nada que esperar: falla cerrado y no se da por lanzado.
     let process = adopt_handle(info.hProcess).ok_or_else(|| {
-        io::Error::other("ShellExecuteExW no devolvió el handle del proceso elevado")
+        left_alive("ShellExecuteExW no devolvió el handle del proceso elevado".to_owned())
     })?;
     wait_or_kill(&process, timeout)
 }
@@ -947,6 +988,24 @@ mod tests {
     }
 
     #[test]
+    fn open_admin_exe_returns_a_handle_that_blocks_writing_and_deleting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("x.exe");
+        std::fs::write(&exe, b"abc").expect("crea el exe falso");
+        // La regla de verdad rechaza un temporal del usuario: aquí se inyecta una que lo acepta.
+        let held = open_checked(&exe, |_, _| Ok(())).expect("se abre");
+        // 32 = `ERROR_SHARING_VIOLATION`.
+        let write = std::fs::OpenOptions::new().write(true).open(&exe);
+        assert_eq!(write.expect_err("no se escribe").raw_os_error(), Some(32));
+        let delete = std::fs::remove_file(&exe).expect_err("no se borra");
+        assert_eq!(delete.raw_os_error(), Some(32));
+        drop(held);
+        let err = open_checked(&exe, |_, _| Err("no".to_owned())).expect_err("la regla manda");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        std::fs::remove_file(&exe).expect("suelto, se borra");
+    }
+
+    #[test]
     fn open_admin_exe_rejects_a_file_of_the_current_user() {
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("x.exe");
@@ -1232,6 +1291,58 @@ mod tests {
     }
 
     #[test]
+    fn walk_admin_only_fails_on_any_single_bad_level() {
+        let exe = Path::new(r"C:\Program Files\x\y.exe");
+        let levels: Vec<&Path> = exe.ancestors().collect();
+        assert_eq!(levels.len(), 4, "exe, carpeta, antepasado y raíz");
+        // Un recorrido sano salvo en `bad`, donde se lee `owner` con `aces` o un enlace.
+        let walk = |bad: &Path, link: bool, owner: &str, aces: Vec<AceInfo>| {
+            walk_admin_only(
+                exe,
+                |level| Ok(link && level == bad),
+                |level| {
+                    Ok(if level == bad {
+                        (owner.to_owned(), Some(aces.clone()))
+                    } else {
+                        (TRUSTED_INSTALLER.to_owned(), Some(program_files_aces()))
+                    })
+                },
+            )
+            .expect("se lee")
+        };
+        let none = Path::new("");
+        assert!(walk(none, false, ME, Vec::new()), "todo bien");
+        for (depth, level) in levels.iter().enumerate() {
+            assert!(
+                !walk(level, true, TRUSTED_INSTALLER, program_files_aces()),
+                "enlace en {level:?}"
+            );
+            assert!(
+                !walk(level, false, ME, program_files_aces()),
+                "dueño en {level:?}"
+            );
+            // Lo que deja la raíz de una unidad solo vale de la carpeta para arriba.
+            assert_eq!(
+                walk(level, false, TRUSTED_INSTALLER, root_aces()),
+                depth >= 2,
+                "ACE en {level:?}"
+            );
+            let broken = |at: &Path| -> io::Result<()> {
+                if at == *level {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            };
+            let good = || (TRUSTED_INSTALLER.to_owned(), Some(program_files_aces()));
+            walk_admin_only(exe, |at| broken(at).map(|()| false), |_| Ok(good()))
+                .expect_err("no se pudo mirar el enlace");
+            walk_admin_only(exe, |_| Ok(false), |at| broken(at).map(|()| good()))
+                .expect_err("no se pudo leer la ACL");
+        }
+    }
+
+    #[test]
     fn admin_only_exe_rejects_bad_paths_and_unc() {
         let err = admin_only_exe(Path::new("relativa.exe")).expect_err("relativa");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -1402,7 +1513,9 @@ mod tests {
         // Se limpia antes de comprobar; además `TerminateProcess` solo va bien si seguía vivo.
         terminate_process(&child.handle).expect("terminar con el handle original");
         let err = result.expect_err("vence y no se puede terminar");
-        assert_ne!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        // El contrato con `tools::sudo_windows`: se lanzó y puede seguir vivo.
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy, "{err}");
+        assert_eq!(err.raw_os_error(), None, "{err}");
         assert!(err.to_string().contains("sigue vivo"), "{err}");
     }
 
