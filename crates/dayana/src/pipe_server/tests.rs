@@ -802,6 +802,43 @@ async fn an_approve_that_answer_refuses_gets_a_refusal_and_the_approval_stays_pe
     .await;
 }
 
+/// Igual que el digest equivocado de la ventana, pero desde la ISLA: no aprueba y sigue pendiente.
+#[tokio::test(start_paused = true)]
+async fn an_island_with_a_wrong_digest_does_not_approve() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        let mut wrong = digest_of(&view);
+        wrong[0] ^= 0xFF;
+        peer.send(&approve(5, view.id.get(), wrong));
+        assert_refused(&peer.recv().await, 5);
+        env.assert_pending(&task).await;
+        peer.close();
+    })
+    .await;
+}
+
+/// RF-05: un `sudo` solo lo contesta su ventana de administrador. La isla, aun con el digest bueno,
+/// no lo aprueba: `Approvals::answer` dice que no y la aprobación sigue pendiente.
+#[tokio::test(start_paused = true)]
+async fn an_island_cannot_approve_a_sudo() {
+    let env = Env::new();
+    let (task, view) = env.pend_sudo().await;
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        peer.send(&approve(5, view.id.get(), digest_of(&view)));
+        assert_refused(&peer.recv().await, 5);
+        env.assert_pending(&task).await;
+        peer.close();
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_id_or_id_zero_is_refused_even_with_the_pending_ones_digest() {
     let env = Env::new();

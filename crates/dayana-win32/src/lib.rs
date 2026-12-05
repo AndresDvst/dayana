@@ -10,12 +10,14 @@
 
 pub mod audio;
 mod com;
+pub mod elevate;
 pub mod input_guard;
 pub mod media;
 pub mod notify;
 mod pipe;
 pub mod power;
 pub mod session_lock;
+pub mod synthetic_input;
 pub mod window_list;
 pub mod window_style;
 
