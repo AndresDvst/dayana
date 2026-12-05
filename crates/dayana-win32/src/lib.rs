@@ -17,6 +17,7 @@ pub mod media;
 pub mod notify;
 mod pipe;
 pub mod power;
+pub mod process;
 pub mod session_lock;
 pub mod synthetic_input;
 pub mod window_list;
@@ -1543,6 +1544,12 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
         ));
     }
 
+    let exe = image_of(&process)?;
+    Ok((process, exe))
+}
+
+/// La ruta de la imagen de un proceso abierto con `QUERY_LIMITED_INFORMATION`, en forma Win32.
+fn image_of(process: &OwnedHandle) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; MAX_WIDE_PATH];
     let mut size = to_u32(buf.len())?;
     // SAFETY: `buf` tiene `size` elementos `u16` escribibles; `size` es de entrada y salida.
@@ -1563,7 +1570,7 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
         ));
     }
     buf.truncate(size as usize);
-    Ok((process, PathBuf::from(OsString::from_wide(&buf))))
+    Ok(PathBuf::from(OsString::from_wide(&buf)))
 }
 
 // --- Barrera de `run_command` (W-07s, ADR-67): token restringido + job, con fallo cerrado ---
@@ -1792,7 +1799,7 @@ fn with_terminate(err: io::Error, terminated: io::Result<()>) -> io::Error {
 
 /// `TerminateProcess(process, 1)`.
 fn terminate_process(process: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: `process` es un handle abierto con derechos de proceso completos (viene de `CreateProcess`).
+    // SAFETY: `process` es un handle abierto; sin `PROCESS_TERMINATE` la llamada solo falla.
     let ok = unsafe { TerminateProcess(process.as_raw_handle(), 1) };
     if ok == 0 {
         return Err(last_error("TerminateProcess"));

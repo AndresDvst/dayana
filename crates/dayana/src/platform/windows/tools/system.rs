@@ -1,11 +1,12 @@
 //! Acciones de sistema en Windows (RF-08.5, RF-08.7, RF-05.10): volumen, micrófono, batería, bloquear,
-//! suspender, apagar, reiniciar y cerrar sesión, todo por [`Os`]. Al modelo le llegan textos fijos.
+//! suspender, apagar, reiniciar y cerrar sesión, todo por [`Os`]; la red va a `net` y los procesos, a
+//! `process`. Al modelo le llegan textos fijos.
 
 use std::io;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use super::{MAY_LAND, Os, call, net};
+use super::{MAY_LAND, Os, call, net, process};
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
 use crate::tools::validate::clean_field;
@@ -137,8 +138,10 @@ pub(crate) async fn run(
         | SystemAction::BtList
         | SystemAction::BtConnect { .. }
         | SystemAction::BtDisconnect { .. } => net::run(os, action, cancel).await,
-        // W-10c: procesos todavía no.
-        SystemAction::ProcessList | SystemAction::ProcessKill { .. } => unavailable(),
+        SystemAction::ProcessList => process::list(os, cancel).await,
+        SystemAction::ProcessKill { pid } => {
+            process::kill(os, *pid, a.env().daemon_pid, cancel).await
+        }
     }
 }
 
