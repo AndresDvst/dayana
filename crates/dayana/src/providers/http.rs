@@ -26,7 +26,7 @@ pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
 pub(crate) const ANTHROPIC_TIMEOUT: Duration = Duration::from_secs(60);
 /// Techo del cliente de la transcripción remota (el plazo de cada petición lo pone cada
 /// transcriptor): el valor de antes de M12, para no cortar un audio largo de Meet.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const STT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Plazo de cada petición al modelo en un turno, la de resumir incluida: caben 3 posiciones
 /// colgadas hasta `TOTAL_TIMEOUT` y un reintento (3 × 25 s + 2 s ≤ 80 s; el enrutador no reintenta

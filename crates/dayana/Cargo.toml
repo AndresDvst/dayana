@@ -48,6 +48,8 @@ landlock = "0.4.7"
 # Solo de Windows (ADR-72): el `unsafe` de Win32 vive en este crate; ya está en el workspace.
 [target.'cfg(windows)'.dependencies]
 dayana-win32 = { path = "../dayana-win32" }
+# La parte portable de la voz (captura WASAPI y transcripción remota) también compila en Windows (W-09b).
+dayana-voice = { path = "../dayana-voice" }
 # La tubería con nombre (`NamedPipeServer`, W-05); ya la trae dayana-win32.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
 # La bandeja (W-08b, ADR-64). Se fija la 0.26 porque usa `muda` 0.21, el mismo que ya trae Slint: la 0.27 y
