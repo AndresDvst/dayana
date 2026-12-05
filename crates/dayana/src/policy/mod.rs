@@ -89,6 +89,8 @@
 pub mod approval;
 pub mod blacklist;
 pub mod caller;
+// En Windows mandan `windows::elevate::open_url_risk` y `open_path_risk`; `opens` (gio y .desktop) es solo de Linux.
+#[cfg(not(windows))]
 pub(crate) mod opens;
 pub mod paths;
 pub mod recipients;

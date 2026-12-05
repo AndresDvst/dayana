@@ -5,11 +5,13 @@
 //! `Path::new(r"C:\Users\x")` es un solo componente.
 //!
 //! - [`command`]: la clasificación de una línea de órdenes de Windows y el plan de ejecución.
+//! - [`elevate`]: `sudo` con UAC, `open` y la papelera: las decisiones puras de W-08a.
 //! - [`paths`]: las rutas protegidas y la normalización detrás de [`paths::PathResolver`].
 //! - [`wiring`]: la conexión con `risk::classify` y con `run_command` (W-07b T3): la política instalada
 //!   una vez, el plan de ejecución y el `CmdSpec` que se lanza con la barrera.
 
 pub mod command;
+pub mod elevate;
 pub mod paths;
 pub mod wiring;
 
