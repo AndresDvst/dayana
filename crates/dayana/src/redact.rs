@@ -25,11 +25,26 @@ const WORD_SEPARATORS: &str = ";&|()<>`";
 /// `Authorization:`, los `clave=valor` y `clave: valor` de `SECRET_NAMES` (también en la *query* de
 /// una URL), el usuario y la contraseña de una URL (`esquema://***@`) y la contraseña de las
 /// opciones de usuario de curl (`-u ana:***`).
-// shortcut: un secreto como argumento suelto (--token abc, mysql -pclave, docker login … clave) queda a la vista, y también la contraseña de un `-u` en un grupo que acaba en `=` (`-uana=x:clave`, se toma por una opción larga de un guion como `-url=`) o escrita con `$VAR`; se tapa de más el valor con `:` de otros `-u`/`-U` (`docker -u 1000:1000`, `ls -lu a:b`, `grep -U 'a:b'`); ampliar si aparece en actions
+// shortcut: un secreto como argumento suelto (--token abc, mysql -pclave, docker login … clave) queda a la vista, y también la contraseña de un `-u` en un grupo que acaba en `=` (`-uana=x:clave`, se toma por una opción larga de un guion como `-url=`) o escrita con `$VAR`; se tapa de más el valor con `:` de otros `-u`/`-U` (`docker -u 1000:1000`, `ls -lu a:b`, `grep -U 'a:b'`); en Windows, `cmdkey`, `net use` sin `/password` y contraseñas sueltas fuera de las órdenes anteriores; ampliar si aparece en actions
 pub(crate) fn hide_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
+        let line = line_context(text, rest);
+        if at_windows_cmd_boundary(&out)
+            && let Some(tail) = hide_reg_add_command(&mut out, rest)
+                .or_else(|| hide_net_user_password(&mut out, rest))
+        {
+            rest = tail;
+            continue;
+        }
+        if at_token_boundary(&out)
+            && let Some(tail) = hide_windows_slash_value(&mut out, rest, line)
+                .or_else(|| hide_psexec_password(&mut out, rest, line))
+        {
+            rest = tail;
+            continue;
+        }
         if let Some(after) = rest.strip_prefix("://") {
             out.push_str("://");
             let end = after
@@ -141,6 +156,224 @@ fn word_end(text: &str) -> usize {
 
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Inicio de una orden de `cmd` en el registro: tras `;|&()` o tras `/c` (no un espacio suelto en prosa).
+fn at_windows_cmd_boundary(out: &str) -> bool {
+    if out.is_empty() || out.ends_with(|c: char| WORD_SEPARATORS.contains(c)) {
+        return true;
+    }
+    let tail = out.trim_end_matches([' ', '\t']);
+    tail.ends_with("/c") || tail.ends_with("/C")
+}
+
+fn at_token_boundary(out: &str) -> bool {
+    out.is_empty() || out.ends_with(|c: char| c.is_whitespace() || WORD_SEPARATORS.contains(c))
+}
+
+fn line_context<'a>(text: &'a str, rest: &'a str) -> &'a str {
+    let pos = text.len() - rest.len();
+    let start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = rest.find('\n').map(|i| pos + i).unwrap_or(text.len());
+    &text[start..end]
+}
+
+fn line_has_windows_password_context(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("schtasks")
+        || lower.contains("net use")
+        || lower.contains("runas")
+        || lower.contains("psexec")
+}
+
+fn match_prefix_ci<'a>(word: &'a str, prefix: &str) -> Option<&'a str> {
+    word.get(..prefix.len())
+        .filter(|h| h.eq_ignore_ascii_case(prefix))
+        .map(|_| &word[prefix.len()..])
+}
+
+/// Sustituye la siguiente palabra de shell por `***` y devuelve lo que sigue.
+fn hide_next_shell_word<'t>(out: &mut String, rest: &'t str) -> &'t str {
+    let value = rest.trim_start_matches([' ', '\t']);
+    out.push_str(&rest[..rest.len().saturating_sub(value.len())]);
+    let end = word_end(value);
+    if end > 0 {
+        out.push_str(HIDDEN);
+    }
+    &value[end..]
+}
+
+fn after_net_executable(word: &str) -> Option<&str> {
+    if let Some(tail) = match_prefix_ci(word, "net1") {
+        if tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with('.') {
+            return Some(tail.trim_start());
+        }
+        return None;
+    }
+    if let Some(tail) = match_prefix_ci(word, "net.exe") {
+        return Some(tail.trim_start());
+    }
+    let tail = match_prefix_ci(word, "net")?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) && !tail.starts_with('.') {
+        return None;
+    }
+    Some(tail.trim_start())
+}
+
+/// Si `rest` es `net user <usuario> <clave>…`, devuelve lo que sigue a la clave.
+fn hide_net_user_password<'t>(out: &mut String, rest: &'t str) -> Option<&'t str> {
+    let gap = rest.len() - rest.trim_start().len();
+    let word = rest.trim_start();
+    let after_net = after_net_executable(word)?;
+    let after_user = match_prefix_ci(after_net, "user")?;
+    if !after_user.is_empty() && !after_user.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_user = after_user.trim_start();
+    let user_len = word_end(after_user);
+    if user_len == 0 {
+        return None;
+    }
+    let after_name = after_user[user_len..].trim_start();
+    if after_name.is_empty() {
+        return None;
+    }
+    let pwd_len = word_end(after_name);
+    if pwd_len == 0 {
+        return None;
+    }
+    let pwd = &after_name[..pwd_len];
+    if pwd == "*"
+        || pwd.len() >= 2 && pwd.starts_with('/') && match_prefix_ci(pwd, "/add").is_some()
+        || match_prefix_ci(pwd, "/delete").is_some()
+        || match_prefix_ci(pwd, "/domain").is_some()
+    {
+        return None;
+    }
+    let pwd_off = gap + (word.len() - after_name.len());
+    out.push_str(&rest[..pwd_off]);
+    Some(hide_next_shell_word(out, &rest[pwd_off..]))
+}
+
+fn hide_windows_slash_value<'t>(out: &mut String, rest: &'t str, line: &str) -> Option<&'t str> {
+    if !line_has_windows_password_context(line) {
+        return None;
+    }
+    let gap = rest.len() - rest.trim_start().len();
+    let word = rest.trim_start();
+    let (pfx, colon) = if let Some(tail) = match_prefix_ci(word, "/password:") {
+        ("/password:", tail)
+    } else if let Some(tail) = match_prefix_ci(word, "/pass:") {
+        ("/pass:", tail)
+    } else if let Some(tail) = match_prefix_ci(word, "/rp:") {
+        ("/rp:", tail)
+    } else if match_prefix_ci(word, "/rp").is_some() {
+        let tail = &word["/rp".len()..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        out.push_str(&rest[..gap + word.len() - tail.len()]);
+        return Some(hide_next_shell_word(out, tail));
+    } else if let Some(tail) = match_prefix_ci(word, "/p:") {
+        ("/p:", tail)
+    } else if match_prefix_ci(word, "/p").is_some() {
+        let tail = &word["/p".len()..];
+        if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        out.push_str(&rest[..gap + word.len() - tail.len()]);
+        return Some(hide_next_shell_word(out, tail));
+    } else {
+        return None;
+    };
+    if !colon.is_empty() && !colon.starts_with(char::is_whitespace) {
+        let end = word_end(colon);
+        out.push_str(&rest[..gap + pfx.len()]);
+        if end > 0 {
+            out.push_str(HIDDEN);
+        }
+        return Some(&rest[gap + pfx.len() + end..]);
+    }
+    out.push_str(&rest[..gap + pfx.len()]);
+    Some(hide_next_shell_word(out, colon))
+}
+
+fn hide_psexec_password<'t>(out: &mut String, rest: &'t str, line: &str) -> Option<&'t str> {
+    if !line.to_ascii_lowercase().contains("psexec") {
+        return None;
+    }
+    let gap = rest.len() - rest.trim_start().len();
+    let word = rest.trim_start();
+    let tail = match_prefix_ci(word, "-p")?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    out.push_str(&rest[..gap + word.len() - tail.len()]);
+    Some(hide_next_shell_word(out, tail))
+}
+
+fn reg_value_name_is_secret(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["password", "passwd", "pwd", "secret"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn reg_add_has_secret_value_name(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(rel) = lower[at..].find("/v") {
+        let i = at + rel + 2;
+        let after = cmd[i..].trim_start_matches([' ', '\t']);
+        let end = word_end(after);
+        if reg_value_name_is_secret(&after[..end]) {
+            return true;
+        }
+        at = i;
+    }
+    false
+}
+
+fn hide_reg_add_d_values(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut rest = cmd;
+    while !rest.is_empty() {
+        let pad = rest.len() - rest.trim_start().len();
+        let word = rest.trim_start();
+        if match_prefix_ci(word, "/d").is_some() {
+            let taken = pad + "/d".len();
+            out.push_str(&rest[..taken]);
+            rest = hide_next_shell_word(&mut out, &rest[taken..]);
+            continue;
+        }
+        let end = word_end(word);
+        out.push_str(&rest[..pad + end]);
+        rest = &rest[pad + end..];
+    }
+    out
+}
+
+fn hide_reg_add_command<'t>(out: &mut String, rest: &'t str) -> Option<&'t str> {
+    let word = rest.trim_start();
+    let after_reg = match_prefix_ci(word, "reg")?;
+    if !after_reg.is_empty() && !after_reg.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_add = match_prefix_ci(after_reg.trim_start(), "add")?;
+    if !after_add.is_empty() && !after_add.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let cmd_end = rest.find(['\n', ';']).unwrap_or(rest.len());
+    let segment = &rest[..cmd_end];
+    let inner = segment.trim_start();
+    let inner_gap = segment.len() - inner.len();
+    if !reg_add_has_secret_value_name(inner) {
+        return None;
+    }
+    let redacted = hide_reg_add_d_values(inner);
+    out.push_str(&segment[..inner_gap]);
+    out.push_str(&redacted);
+    Some(&rest[cmd_end..])
 }
 
 /// Si `out` acaba en un nombre secreto (quizá con una comilla de cierre y espacios detrás), da
@@ -295,5 +528,108 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(hide_secrets(input), expected, "{input}");
         }
+    }
+
+    // #107: contraseñas en órdenes habituales de Windows (RF-08.3).
+    #[test]
+    fn hides_the_password_in_net_user_commands() {
+        let cases = [
+            ("net user alice MyP@ss", "net user alice ***"),
+            ("NET USER alice MyP@ss", "NET USER alice ***"),
+            ("net1 user bob secret", "net1 user bob ***"),
+            ("net.exe user carol clave", "net.exe user carol ***"),
+            ("cmd /c net user dave pass", "cmd /c net user dave ***"),
+            ("a & net user eve pw", "a & net user eve ***"),
+            (r#"net user fred "p w""#, r#"net user fred ***"#),
+            ("net user", "net user"),
+            ("net user alice", "net user alice"),
+            ("net user alice /add", "net user alice /add"),
+            ("net user alice /delete", "net user alice /delete"),
+            ("net user alice /domain", "net user alice /domain"),
+            ("net user alice *", "net user alice *"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(hide_secrets(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn hides_password_switches_on_windows_task_lines() {
+        let cases = [
+            (
+                r"schtasks /create /tn x /tr y /ru u /rp MyPass",
+                r"schtasks /create /tn x /tr y /ru u /rp ***",
+            ),
+            (
+                r"schtasks /create /rp:MyPass /tn x",
+                r"schtasks /create /rp:*** /tn x",
+            ),
+            (
+                r"SCHTASKS /CREATE /PASSWORD:sec /tn x",
+                r"SCHTASKS /CREATE /PASSWORD:*** /tn x",
+            ),
+            (
+                r"schtasks /create /pass:sec /tn x",
+                r"schtasks /create /pass:*** /tn x",
+            ),
+            (
+                r"net use \\srv\share /user:dom\user /password:sec",
+                r"net use \\srv\share /user:dom\user /password:***",
+            ),
+            (
+                r"net use z: \\srv\share /p:clave",
+                r"net use z: \\srv\share /p:***",
+            ),
+            (
+                r"runas /user:dom\user /password:sec /savecred",
+                r"runas /user:dom\user /password:*** /savecred",
+            ),
+            (r"runas /user:x /p sec cmd", r"runas /user:x /p *** cmd"),
+            (
+                r"psexec \\srv -u dom\user -p MySecret cmd.exe",
+                r"psexec \\srv -u dom\user -p *** cmd.exe",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(hide_secrets(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn hides_reg_add_password_values() {
+        let cases = [
+            (
+                r"reg add HKCU\Software\Foo /v MyPassword /d secret123",
+                r"reg add HKCU\Software\Foo /v MyPassword /d ***",
+            ),
+            (
+                r"reg add HKCU\Foo /d secret123 /v pwd",
+                r"reg add HKCU\Foo /d *** /v pwd",
+            ),
+            (
+                r"reg add HKCU\Foo /v Name /d value",
+                r"reg add HKCU\Foo /v Name /d value",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(hide_secrets(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn leaves_unrelated_windows_text_alone() {
+        let cases = [
+            "findstr /p pattern file.txt",
+            "msbuild /p:Configuration=Release",
+            "The net user account was locked.",
+            "Hi,\nplease review the password policy.\nThanks",
+            "network user agent",
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|input| (input, hide_secrets(input)))
+            .filter(|(input, got)| got != *input)
+            .collect();
+        assert!(wrong.is_empty(), "(entrada, sale): {wrong:#?}");
     }
 }
