@@ -171,6 +171,7 @@ impl Settings {
             apps_off: plan.apps_off,
             island_position: dayana_ui::island_position_to_save(&self.loaded.borrow(), now),
             accent: dayana_ui::accent_to_save(&self.loaded.borrow(), now),
+            ram_total_mb: None,
         };
         let written = draft.save(&paths.config_file).map_err(|e| {
             format!(

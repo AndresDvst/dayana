@@ -740,10 +740,10 @@ Se instala con `install.ps1` de W-08c (D-86).
 ### W-12a · Meet con *loopback* por proceso
 - **Requisitos:** RF-07.13, RF-06.5 y CC-01.3 · ADR-69 y ADR-68 (B2) · R-148. **Riesgo:** medio.
 - **Entra:**
-  - `Sink` con dos capturas: micrófono y `new_application_loopback_client(pid, true)`;
+  - dos capturas que implementan `Source`: el micrófono y `new_application_loopback_client(pid, true)`. El `Sink` (el `.md`) ordena los canales «Tú» y «Otros», sin sumar muestras;
   - el PID de la ventana que elija el usuario;
   - si no se puede, *loopback* de todo el sistema con aviso;
-  - Meet se inicia desde la isla o la ventana (**no desde la bandeja**, M10);
+  - Meet se inicia **solo desde la isla** (RF-06.5 y RF-07.13; ni la bandeja ni la ventana, M10);
   - **aviso de OneDrive (B2):** si `Documents\Reuniones` está bajo una carpeta de OneDrive, se avisa **una vez** de que las reuniones se suben a la nube.
 - **Pruebas:**
   - la mezcla y el aviso cuando se pasa a todo el sistema (con dobles);
@@ -811,6 +811,16 @@ Se instala con `install.ps1` de W-08c (D-86).
 - **Cambio de orden (orquestadora, 2026-12-04):** W-13a depende de **W-04b** (no de W-08c) y va antes que W-08c, que la usa. La lleva E4.
 
 ### W-13b · `install.ps1` completo
+- **Se parte en dos (2026-12-04, aceptado por la orquestadora; detalle en el #52):**
+  - **W-13b-1 (#52), primero:**
+    - las preguntas de CC-05;
+    - `dayana --set-key <proveedor>`, con la clave por stdin y nunca en argv, guardada con `save_key` y DPAPI, sin registro ni eco;
+    - `dayana --init-config` (respuestas por stdin, solo si `config.toml` no existe), en Rust;
+    - el aviso de RAM;
+    - si arranca al iniciar sesión, con «sí» por defecto;
+    - el AUMID de los *toasts* (W-08b): `HKCU\Software\Classes\AppUserModelId\io.github.andresdvst.Dayana`, con `DisplayName` = `Dayana` e `IconUri` = el `dayana.ico` instalado. El `.ico` sale de W-08b, así que W-13b-1 va después de W-08b;
+    - la desinstalación completa: no borra `Documents\Reuniones`, solo avisa. `wake_threshold` no se escribe.
+  - **W-13b-2 (#88), después de W-09b y W-12c:** las descargas de terceros y los modelos.
 - **Requisitos:** CC-05, RF-06.6 y RF-05 · ADR-66, ADR-67, ADR-68 y ADR-73 · D-84 (M8). **Riesgo:** RF-05.
 - **Entra (sobre W-08c, con las mismas dos fases):**
   - **descargas con sha256 fijado**, verificado sobre la copia ya protegida en la fase elevada: `piper.exe`, `onnxruntime.dll`, `pdftotext.exe` (Xpdf) y, según R-136, `whisper-cli.exe`;

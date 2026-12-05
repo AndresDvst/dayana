@@ -4,8 +4,16 @@
 use dayana::policy::risk::PolicyEnv;
 use std::path::Path;
 
+/// En Windows, `run_command` falla cerrado sin la política instalada (W-07b T3): toda prueba que
+/// clasifica comandos la instala aquí, una vez por binario. En Linux no hace nada.
+pub fn ensure_windows_policy() {
+    #[cfg(windows)]
+    super::real_policy::install();
+}
+
 /// uid 1000, sin texto ajeno y las carpetas de Dayana donde las pone XDG bajo `home`.
 pub fn env_at(home: impl AsRef<Path>, daemon_pid: u32) -> PolicyEnv {
+    ensure_windows_policy();
     let home = home.as_ref();
     PolicyEnv {
         home: home.to_path_buf(),

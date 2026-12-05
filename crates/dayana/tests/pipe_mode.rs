@@ -94,6 +94,40 @@ fn main_windows_gives_the_pipe_mode_real_approvals() {
     );
 }
 
+/// Producción de un archivo: hasta el primer `#[cfg(test)]`, para que la propia prueba no cuente.
+fn production_of(source: &str) -> &str {
+    source
+        .split(concat!("#[cfg", "(test)]"))
+        .next()
+        .unwrap_or(source)
+}
+
+/// W-06b C: el nombre de la tubería sale de UNA función común, la que también usa la ventana; y el hijo
+/// se lanza con el PID del demonio (D3). Prueba de texto: esos archivos solo compilan en Windows.
+#[test]
+fn the_daemon_names_the_pipe_with_the_shared_function_and_hands_its_pid_to_the_child() {
+    let main = production_of(include_str!("../src/main_windows.rs"));
+    assert!(
+        main.contains(concat!("pipe::", "pipe_name(")),
+        "main_windows.rs usa dayana_common::pipe::pipe_name"
+    );
+    assert!(
+        !main.contains(concat!(r"\\.\pipe\", "dayana-{")),
+        "main_windows.rs no arma el nombre a mano"
+    );
+    let os = production_of(include_str!("../src/pipe_server/os.rs"));
+    assert_eq!(
+        os.matches(concat!("window_args", "(")).count(),
+        2,
+        "`window_args` se define y se usa en `spawn_ui`, el paso común de la ventana y de la isla"
+    );
+    assert_eq!(
+        os.matches(concat!("\"--server-", "pid\"")).count(),
+        1,
+        "el PID del demonio va al hijo, en un solo sitio"
+    );
+}
+
 /// Las ids de Windows parten de los milisegundos de `SystemTime`: tras reiniciar el demonio, una
 /// ventana vieja no puede contestar con su id una aprobación nueva.
 #[cfg(windows)]

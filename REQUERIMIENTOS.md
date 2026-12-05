@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.40 |
+| Versión | 0.42 |
 | Fecha | 2026-12-04 |
 | Estado | **Fase W (Windows): aprobada en el G0 (#4) el 2026-12-04**; el plan está en `docs/planes/fase-W.md` y las unidades, en los issues #24 a #52. **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Multi-SO (RNF-01): **Windows 11** primero → Debian 13 (trixie) · GNOME 48 · Wayland → macOS |
@@ -221,7 +221,7 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 
 **RF-06.11 Icono del adjunto** *(PN-7)*. La burbuja del adjunto muestra un icono por tipo (texto, imagen, PDF u otro) y un nombre accesible ("PDF: x.pdf").
 
-**RF-06.12 Posición de la isla** *(PN-8)*. En Ajustes se elige dónde va la isla: `[ui] island_position = "top" | "right" | "bottom" | "left"`, con `top` por defecto. Siempre horizontal, centrada en el borde elegido y dentro del área de trabajo. Un valor desconocido se trata como `top`. Vale para todos los SO (ADR-76).
+**RF-06.12 Posición de la isla** *(PN-8)*. En Ajustes se elige dónde va la isla: `[ui] island_position = "top" | "right" | "bottom" | "left"`, con `top` por defecto. Siempre horizontal, centrada en el borde elegido y dentro del área de trabajo. Un valor desconocido se trata como `top`. Vale para todos los SO (ADR-76). **En Windows va pegada al borde, sin margen; en GNOME, a 8 px** por la línea superior de Wayland (decisión del mantenedor, 2026-12-05).
 
 ### RF-07 · Tareas del agente
 
@@ -522,6 +522,7 @@ El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, 
 - El código se guarda en un **repositorio privado en GitHub**.
 - Requiere instalar `gh` e iniciar sesión (5.6). El repositorio se crea cuando el usuario dé la señal.
 - **Creado el 2026-11-04:** https://github.com/AndresDvst/Dayana-Agent (privado). El nombre "Dayana Agent" lo eligió el usuario; GitHub no admite espacios. Se sube solo al cerrar cada fase y con aprobación del usuario.
+- **Código abierto (decidido el 2026-12-04, #96):** Dayana se publica en `AndresDvst/dayana` con la historia completa limpiada con `git filter-repo`, licencia GPL-3.0-or-later con atribución y CLA para las contribuciones (la consulta legal del CLA, antes de aceptar la primera contribución de fuera). El público pasa a ser el repositorio principal y `AndresDvst/Dayana-Agent` se archiva. **Publicado el 2026-12-04** con el visto bueno del mantenedor. El contacto del código de conducta y de la seguridad es, de momento, un correo personal del mantenedor (decisión del 2026-12-04); se cambiará por uno corporativo. Lista de comprobación: [`docs/planes/publicacion.md`](docs/planes/publicacion.md).
 
 ### CC-05 · Instalador *(pedido por el usuario, 2026-11-04)*
 
@@ -757,3 +758,5 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 | 0.38 | 2026-11-25 | **CC-13.6 y CC-13.7:** los comandos con `/ ~ - \|` nunca se aprueban por voz (R10); primera vuelta del G0 de PN-1 a PN-4: retomar dentro de la sesión vieja y siempre `tainted`, isla con alto fijo, PDF con `pdftotext` y solo dictar |
 | 0.39 | 2026-11-25 | **CC-13.8, G0 final de PN-1 a PN-4 aprobado:** retomar también las de voz, PDF de 32 KiB, y R10 ampliado a las rutas de las acciones de archivos (R10b). `poppler-utils` en el instalador |
 | 0.40 | 2026-12-04 | **Multi-SO, Windows primero** (ADR-62 a 76, ronda de seguridad incluida; G0 de la fase W): plataforma Windows en RNF-01; CC-05 con install.ps1 en dos fases (básico en la entrega 1), detección común y tope de RAM de 1 GB; RF-05.5 con UAC (solo .exe, sin salida, rechazo sin UAC); la isla siempre visible también en Windows (D-79 = no); CC-01, CC-03.5 y CC-07.1 para Windows; RNF-04 con la tubería (DACL, nonce y digest); PN-5 a PN-8 pasan a RF-06.9 a RF-06.12 |
+| 0.41 | 2026-12-04 | **Código abierto (#96):** CC-04 añade la publicación en `AndresDvst/dayana` (historia limpiada, GPL-3.0 con atribución, CLA, el público pasa a principal) y sus condiciones (correo corporativo y visto bueno del mantenedor). G0 de la fase 6 aprobado (#54, D-F6-1 aceptada). | Después, ese mismo día: el contacto público es, de momento, un correo personal del mantenedor, y la publicación ya solo espera su visto bueno.
+| 0.42 | 2026-12-05 | **RF-06.12:** en Windows la isla va pegada al borde elegido, sin margen; en GNOME sigue a 8 px por la línea superior de Wayland (decisión del mantenedor al ver la isla en el PC, #43; ADR-76). En Windows, `open` pasa a una **lista blanca de datos** (ADR-70, #38) y los exe no abren consola (ADR-77, #104). |

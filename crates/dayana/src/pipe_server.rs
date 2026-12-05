@@ -9,6 +9,7 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use dayana_common::accent::Accent;
 use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::pipe::{
@@ -16,13 +17,13 @@ use dayana_common::pipe::{
     parse_call, parse_opening,
 };
 use dayana_common::ui_text::{approval_card, shown_digest};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{self, Reply, Request, TurnSlot, lock_recovering};
+use crate::daemon::{self, Reply, Request, State, TurnSlot, lock_recovering, state_str};
 use crate::policy::approval::{ApprovalView, Approvals, ApprovedBy};
 use crate::policy::caller::{Method, allowed, approver};
 
@@ -32,6 +33,31 @@ pub const MAX_CONNECTIONS: usize = 8;
 
 /// Sin mensajes durante este tiempo, la conexión se cierra (salvo la ventana y la isla).
 pub const IDLE_LIMIT: Duration = Duration::from_secs(300);
+
+/// #84: plazo de cada escritura al cliente. Una ventana o isla que deja de leer no retiene su instancia
+/// más tiempo: al vencer, la conexión se cierra (`Closed::Eof`) con un `warn!` sin datos del cliente.
+pub const WRITE_LIMIT: Duration = Duration::from_secs(10);
+
+/// #84: pausa tras el primer fallo de `connect` y tope de la pausa creciente.
+pub const BACKOFF_MIN: Duration = Duration::from_millis(100);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// #84: la pausa siguiente a `prev`. `Duration::ZERO` (sin fallos previos o tras un éxito) da
+/// `BACKOFF_MIN`; después se dobla y se queda en `BACKOFF_MAX`.
+pub fn next_backoff(prev: Duration) -> Duration {
+    // `min` antes de doblar: con `Duration::MAX` no desborda.
+    if prev.is_zero() {
+        BACKOFF_MIN
+    } else {
+        prev.min(BACKOFF_MAX).saturating_mul(2).min(BACKOFF_MAX)
+    }
+}
+
+/// #84: si el fallo número `failures` seguido de `connect` (1 el primero) se registra con `warn!`:
+/// el primero y después uno de cada diez, para no llenar el registro.
+pub fn should_log_failure(failures: u32) -> bool {
+    failures == 1 || failures.is_multiple_of(10)
+}
 
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +135,10 @@ pub struct Ctx<'a> {
     pub requests: &'a mpsc::Sender<Request>,
     pub shutdown: &'a CancellationToken,
     pub slot: &'a TurnSlot,
+    /// El estado que publica el demonio (`daemon::combined`): se manda a la ventana y a la isla (W-10a).
+    pub state: &'a watch::Receiver<State>,
+    /// `[ui] accent`: se manda a la ventana y a la isla (W-10a).
+    pub accent: Accent,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -130,7 +160,16 @@ pub enum Closed {
 
 async fn send<T: Transport, M: serde::Serialize>(conn: &mut T, msg: &M) -> io::Result<()> {
     let line = encode_line(msg).map_err(io::Error::other)?;
-    conn.write_line(&line).await
+    // Sin datos del cliente en el registro (ni nonce ni texto).
+    match tokio::time::timeout(WRITE_LIMIT, conn.write_line(&line)).await {
+        Ok(written) => written,
+        Err(_elapsed) => {
+            tracing::warn!(
+                "tubería: el cliente no lee; se cierra la conexión por el plazo de escritura"
+            );
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
 }
 
 enum Next {
@@ -218,11 +257,33 @@ pub async fn handle_connection<T: Transport>(
     {
         return Closed::Eof;
     }
+    // El estado y el acento solo son de la ventana y la isla: la ventana de `sudo` no los recibe (RF-05).
+    let wants_state = keeps_open;
+    let mut state = ctx.state.clone();
+    let mut last_state = None;
+    if wants_state {
+        let now = *state.borrow_and_update();
+        let accent = ctx.accent.as_config_str();
+        if send(
+            conn,
+            &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
+        )
+        .await
+        .is_err()
+            || send(conn, &ServerMsg::Prop(Prop::Accent(accent)))
+                .await
+                .is_err()
+        {
+            return Closed::Eof;
+        }
+        last_state = Some(now);
+    }
     let mut turns: JoinSet<Result<Reply, oneshot::error::RecvError>> = JoinSet::new();
     loop {
         enum Event {
             Line(Next),
             Approval,
+            State,
             Turn(Reply),
         }
         let event = tokio::select! {
@@ -232,6 +293,12 @@ pub async fn handle_connection<T: Transport>(
                     return Closed::Eof;
                 }
                 Event::Approval
+            }
+            changed = state.changed(), if wants_state => {
+                if changed.is_err() {
+                    return Closed::Eof;
+                }
+                Event::State
             }
             Some(done) = turns.join_next(), if !turns.is_empty() => match done {
                 Ok(Ok(reply)) => Event::Turn(reply),
@@ -247,6 +314,22 @@ pub async fn handle_connection<T: Transport>(
                     if send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone())))
                         .await
                         .is_err()
+                    {
+                        return Closed::Eof;
+                    }
+                }
+            }
+            Event::State => {
+                let now = *state.borrow_and_update();
+                // Un valor repetido no es un cambio.
+                if last_state != Some(now) {
+                    last_state = Some(now);
+                    if send(
+                        conn,
+                        &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
+                    )
+                    .await
+                    .is_err()
                     {
                         return Closed::Eof;
                     }

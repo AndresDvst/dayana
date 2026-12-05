@@ -4,24 +4,30 @@
 //! padre y se prueba en Linux con dobles; aquí solo se enchufa a Win32.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dayana_common::accent::Accent;
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_win32::{
-    Child, nonce_pipe, pipe_client_exe, process_creation_time, process_id, same_image, spawn_child,
+    Child, disconnect_pipe, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
+    same_image, spawn_child,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::{ClientInfo, Ctx, NonceTable, Transport, handle_connection};
-use crate::daemon::{Request, TurnSlot, lock_recovering};
+use super::{
+    ClientInfo, Ctx, NonceTable, Transport, handle_connection, next_backoff, should_log_failure,
+};
+use crate::daemon::{Request, State, TurnSlot, lock_recovering};
+use crate::island::{IslandChild, IslandLauncher};
 use crate::policy::approval::Approvals;
 
 /// Una conexión de la tubería como líneas. Lo leído y aún no entregado vive en `buf`, así que
@@ -106,6 +112,40 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     })
 }
 
+/// Qué hijo de `dayana-win-ui` se lanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildMode {
+    Window,
+    Island,
+}
+
+/// Los argumentos del hijo: `--window` (o `--island`) `--nonce-handle <n> --server-pid <p>` (D3,
+/// W-06b C). El PID del demonio no es secreto (un lanzador falso no tiene el *nonce*): el hijo lo
+/// compara con el del servidor de la tubería ANTES de darle el *nonce*.
+fn window_args(mode: ChildMode, read_handle: usize, server_pid: u32) -> Vec<OsString> {
+    vec![
+        OsString::from(match mode {
+            ChildMode::Window => "--window",
+            ChildMode::Island => "--island",
+        }),
+        OsString::from("--nonce-handle"),
+        OsString::from(read_handle.to_string()),
+        OsString::from("--server-pid"),
+        OsString::from(server_pid.to_string()),
+    ]
+}
+
+/// Lanza `dayana-win-ui` en `mode` con la lectura de una tubería anónima como único *handle* heredado y
+/// la suelta. Devuelve el hijo y la escritura, para dar el *nonce* cuando ya se sabe su PID y su hora de
+/// creación. Es el paso común de la ventana y de la isla (ADR-65, M11).
+fn spawn_ui(ui_exe: &Path, mode: ChildMode) -> io::Result<(Child, File)> {
+    let (read, write) = nonce_pipe()?;
+    let args = window_args(mode, read.as_raw_handle() as usize, std::process::id());
+    let child = spawn_child(ui_exe, &args, &[read.as_handle()])?;
+    drop(read);
+    Ok((child, write))
+}
+
 /// Lanza `dayana-win-ui --window` con su *nonce* (ADR-65, M11) y no deja más de una ventana viva.
 pub struct WindowLauncher {
     ui_exe: PathBuf,
@@ -141,14 +181,7 @@ impl WindowLauncher {
                 Ok(_) => *slot = None,
             }
         }
-        let (read, mut write) = nonce_pipe()?;
-        let args = [
-            OsString::from("--window"),
-            OsString::from("--nonce-handle"),
-            OsString::from((read.as_raw_handle() as usize).to_string()),
-        ];
-        let child = spawn_child(&self.ui_exe, &args, &[read.as_handle()])?;
-        drop(read);
+        let (child, mut write) = spawn_ui(&self.ui_exe, ChildMode::Window)?;
         let (pid, born) = (child.pid, child.creation_time);
         *slot = Some(child);
         let nonce = lock_recovering(nonces, "de los nonce de la tubería").issue(
@@ -161,51 +194,142 @@ impl WindowLauncher {
     }
 }
 
+/// El lanzador real de la isla (`dayana-win-ui --island`) para [`crate::island::supervise`].
+pub struct IslandSpawner {
+    ui_exe: PathBuf,
+}
+
+impl IslandSpawner {
+    /// `ui_exe`: la misma imagen que lanza `WindowLauncher`.
+    pub fn new(ui_exe: PathBuf) -> Self {
+        Self { ui_exe }
+    }
+}
+
+/// La isla lanzada. La escritura de su tubería del *nonce* se suelta al dárselo, para que el hijo vea el
+/// final.
+pub struct IslandProcess {
+    child: Arc<Child>,
+    write: Option<File>,
+}
+
+impl IslandLauncher for IslandSpawner {
+    type Child = IslandProcess;
+
+    fn launch(&mut self) -> io::Result<IslandProcess> {
+        let (child, write) = spawn_ui(&self.ui_exe, ChildMode::Island)?;
+        Ok(IslandProcess {
+            child: Arc::new(child),
+            write: Some(write),
+        })
+    }
+}
+
+impl IslandChild for IslandProcess {
+    fn pid(&self) -> u32 {
+        self.child.pid
+    }
+
+    fn creation_time(&self) -> u64 {
+        self.child.creation_time
+    }
+
+    fn give_nonce(&mut self, nonce: &[u8; 32]) -> io::Result<()> {
+        let mut write = self
+            .write
+            .take()
+            .ok_or_else(|| io::Error::other("el nonce de la isla ya se dio"))?;
+        write.write_all(nonce)
+    }
+
+    async fn exited(&mut self) -> io::Result<u32> {
+        let child = Arc::clone(&self.child);
+        // La espera bloquea un hilo: fuera del runtime, que es de un solo hilo.
+        tokio::task::spawn_blocking(move || {
+            loop {
+                match child.wait(Duration::MAX) {
+                    // `wait` tiene un tope (unos 49 días): se vuelve a esperar.
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                    done => return done,
+                }
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
 /// Todo lo que las conexiones comparten con el demonio. Va en un `Arc` porque cada conexión es una tarea.
 pub struct Shared {
-    pub nonces: Mutex<NonceTable>,
+    /// En un `Arc` porque el supervisor de la isla también emite *nonce* (W-10a).
+    pub nonces: Arc<Mutex<NonceTable>>,
     pub approvals: Arc<Approvals>,
     pub requests: mpsc::Sender<Request>,
     pub shutdown: CancellationToken,
     pub slot: Arc<TurnSlot>,
     pub launcher: WindowLauncher,
+    /// El estado que se manda a la ventana y a la isla (W-10a).
+    pub state: watch::Receiver<State>,
+    /// `[ui] accent`, para la ventana y la isla (W-10a).
+    pub accent: Accent,
 }
-
-/// Pausa tras un fallo de `connect`, para no girar en caliente si falla siempre.
-const CONNECT_RETRY: Duration = Duration::from_millis(100);
 
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
 /// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
-/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Solo devuelve (con `Err`) cuando ya no
-/// queda ninguna instancia viva.
+/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
+/// `Err` solo cuando ya no queda ninguna instancia viva.
 pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::Result<()> {
     let mut instances: JoinSet<()> = JoinSet::new();
     for pipe in pool {
         instances.spawn(serve_instance(pipe, Arc::clone(&shared)));
     }
-    while let Some(done) = instances.join_next().await {
-        if let Err(e) = done {
-            tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
+    loop {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return Ok(()),
+            done = instances.join_next() => match done {
+                Some(Err(e)) => {
+                    tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
+                }
+                Some(Ok(())) => {}
+                None => {
+                    return Err(io::Error::other(
+                        "ya no queda ninguna instancia de la tubería",
+                    ));
+                }
+            },
         }
     }
-    Err(io::Error::other(
-        "ya no queda ninguna instancia de la tubería",
-    ))
 }
 
 /// Una instancia: espera un cliente, lo atiende, la desconecta y vuelve a esperar. Termina solo si no
-/// se puede desconectar: sin recrearla, esa instancia se pierde y las demás siguen.
+/// se puede desconectar (sin recrearla, esa instancia se pierde y las demás siguen) o al apagar. Si
+/// `connect` falla seguido, la pausa crece hasta `BACKOFF_MAX` y solo se registra de vez en cuando.
 async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
+    let mut failures: u32 = 0;
+    let mut pause = Duration::ZERO;
     loop {
-        if let Err(e) = pipe.connect().await {
-            tracing::warn!(error = %e, "tubería: falló connect; se reintenta");
-            if let Err(e) = pipe.disconnect() {
+        let connected = tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            connected = pipe.connect() => connected,
+        };
+        if let Err(e) = connected {
+            failures = failures.saturating_add(1);
+            pause = next_backoff(pause);
+            if should_log_failure(failures) {
+                tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
+            }
+            if let Err(e) = disconnect_pipe(&pipe) {
                 tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
                 return;
             }
-            tokio::time::sleep(CONNECT_RETRY).await;
+            tokio::select! {
+                () = shared.shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
             continue;
         }
+        failures = 0;
+        pause = Duration::ZERO;
         let info = client_info(&pipe, shared.launcher.ui_exe());
         let mut transport = PipeTransport::new(pipe);
         let open = || shared.launcher.open(&shared.nonces);
@@ -215,12 +339,14 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             requests: &shared.requests,
             shutdown: &shared.shutdown,
             slot: &shared.slot,
+            state: &shared.state,
+            accent: shared.accent,
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
         tracing::debug!(?closed, "tubería: conexión cerrada");
         pipe = transport.into_inner();
-        if let Err(e) = pipe.disconnect() {
+        if let Err(e) = disconnect_pipe(&pipe) {
             tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
             return;
         }
@@ -347,6 +473,100 @@ mod tests {
         // Otra imagen (la del demonio en vez de la de la interfaz, por ejemplo): se rechaza.
         let other = WindowLauncher::new(dir.path().join("dayana-win-ui.exe"));
         assert!(!client_info(&transport.pipe, other.ui_exe()).exe_ok);
+    }
+
+    /// Un `Shared` mínimo para `serve_pipe`: sin trabajador (la cola nadie la lee) y con una ruta de
+    /// interfaz que no existe (estas pruebas no abren ninguna ventana).
+    fn shared(shutdown: &CancellationToken) -> Arc<Shared> {
+        let (requests, _rx) = mpsc::channel(1);
+        let (_state_tx, state) = watch::channel(State::Idle);
+        Arc::new(Shared {
+            nonces: Arc::new(Mutex::new(NonceTable::new(
+                dayana_win32::random_bytes::<32>,
+            ))),
+            approvals: Approvals::new(),
+            requests,
+            shutdown: shutdown.clone(),
+            slot: Arc::new(TurnSlot::default()),
+            launcher: WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
+            state,
+            accent: Accent::default(),
+        })
+    }
+
+    /// #84: cancelar `shutdown` hace que `serve_pipe` vuelva con `Ok`, aunque todas las instancias estén
+    /// esperando en `connect`. Sin esto, el `join!` del demonio no termina.
+    #[tokio::test]
+    async fn serve_pipe_returns_ok_soon_after_shutdown_with_instances_waiting() {
+        let name = pipe_name("apagado");
+        let pool = create_pipe_pool(&name, 2).expect("conjunto");
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn(serve_pipe(pool, shared(&shutdown)));
+        // Que las dos instancias lleguen a su `connect`.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !serving.is_finished(),
+            "no debía terminar antes de cancelar"
+        );
+        shutdown.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(2), serving)
+            .await
+            .expect("serve_pipe sigue esperando conexiones tras cancelar shutdown")
+            .expect("la tarea no entra en pánico");
+        assert!(done.is_ok(), "al apagar es Ok, no un error: {done:?}");
+    }
+
+    /// Con `shutdown` ya cancelado al empezar, vuelve igual (no se queda esperando a un cliente).
+    #[tokio::test]
+    async fn serve_pipe_returns_ok_if_shutdown_was_already_cancelled() {
+        let name = pipe_name("apagado-ya");
+        let pool = create_pipe_pool(&name, 1).expect("conjunto");
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let done =
+            tokio::time::timeout(Duration::from_secs(2), serve_pipe(pool, shared(&shutdown)))
+                .await
+                .expect("serve_pipe sigue esperando conexiones con shutdown ya cancelado");
+        assert!(done.is_ok(), "{done:?}");
+    }
+
+    /// D3 (W-06b C): la ventana recibe el PID del demonio, para comprobar al servidor antes de darle el
+    /// *nonce*. El orden y la forma son los que entiende `parse_args` de `dayana-win-ui`.
+    #[test]
+    fn the_child_gets_the_handle_and_the_daemons_own_pid() {
+        let me = std::process::id();
+        let args = window_args(ChildMode::Window, 1234, me);
+        let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            [
+                "--window",
+                "--nonce-handle",
+                "1234",
+                "--server-pid",
+                &me.to_string()
+            ]
+        );
+    }
+
+    /// W-10a: la isla recibe lo mismo que la ventana, con `--island` en lugar de `--window`.
+    #[test]
+    fn the_island_gets_island_instead_of_window_and_the_same_rest() {
+        let me = std::process::id();
+        let args = window_args(ChildMode::Island, 1234, me);
+        let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            [
+                "--island",
+                "--nonce-handle",
+                "1234",
+                "--server-pid",
+                &me.to_string()
+            ]
+        );
     }
 
     #[tokio::test]

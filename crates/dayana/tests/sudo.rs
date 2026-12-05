@@ -34,6 +34,10 @@ use dayana_common::db::Outcome;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+/// Una orden de solo lectura de cada sistema: `ls` en Linux; en Windows, la interna `dir` (la política de
+/// Windows no conoce `ls`).
+const READ_ONLY: &str = if cfg!(windows) { "dir" } else { "ls" };
+
 const INSTALL: &str = "sudo apt-get install -y wl-clipboard";
 
 fn env() -> PolicyEnv {
@@ -615,5 +619,5 @@ async fn if_the_argv_differs_from_what_the_window_showed_nothing_runs() {
 #[tokio::test]
 async fn a_command_that_is_not_a_sudo_one_never_reaches_pkexec() {
     let fx = Fixture::new(INSTALL);
-    nothing_runs("ls", &fx.shown, &fx.dirs(), None).await;
+    nothing_runs(READ_ONLY, &fx.shown, &fx.dirs(), None).await;
 }

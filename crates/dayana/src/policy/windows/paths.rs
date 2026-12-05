@@ -85,6 +85,16 @@ impl KnownFolders {
     pub fn profile(&self) -> &str {
         &self.profile
     }
+
+    /// `C:\Windows\System32` (`GetSystemDirectoryW`): donde está el `cmd.exe` de las órdenes internas.
+    pub fn system32(&self) -> &str {
+        &self.system32
+    }
+
+    /// `%ProgramFiles%`: cuelga de ella `Git\cmd` en el PATH del sistema.
+    pub fn program_files(&self) -> &str {
+        &self.program_files
+    }
 }
 
 /// `p` es una letra de unidad, `:` y una barra (`C:\x`, `C:/x`).

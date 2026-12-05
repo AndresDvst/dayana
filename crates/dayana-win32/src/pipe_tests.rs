@@ -25,7 +25,7 @@
 use std::ffi::{OsString, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::path::Path;
 use std::time::Duration;
 
@@ -35,8 +35,9 @@ use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::GetProcessId;
 
 use crate::{
-    MARKER_SID, create_pipe_pool, current_user_sid, nonce_pipe, pipe_client_exe, pipe_dacl_sddl,
-    pipe_server_sddl, process_creation_time, process_id, random_bytes, same_image, spawn_child,
+    MARKER_SID, create_pipe_pool, current_user_sid, disconnect_pipe, inherited_pipe, nonce_pipe,
+    open_pipe_client, pipe_client_exe, pipe_dacl_sddl, pipe_server_pid, pipe_server_sddl,
+    process_creation_time, process_id, random_bytes, same_image, spawn_child,
 };
 
 /// Un conjunto de una sola instancia.
@@ -413,4 +414,193 @@ fn process_id_is_the_one_of_the_handle_and_matches_what_spawn_child_reports() {
     let child = spawn_child(&exe, &args, &[]).expect("spawn_child");
     assert_eq!(process_id(&child.handle).expect("GetProcessId"), child.pid);
     assert_eq!(child.wait(Duration::from_secs(60)).expect("termina"), 0);
+}
+
+// ---- #84: tope de instancias y desconexión ----
+
+/// #84: `.max_instances(count)` cierra la ventana del arranque. Con el conjunto de 2 hecho, ninguna
+/// instancia más cabe, tenga la DACL que tenga. (Wine no mira la DACL, así que aquí solo habla el tope;
+/// en el PC la DACL cerrada ya da 5 antes, y el tope vale para la ventana del arranque.)
+#[tokio::test]
+async fn once_the_pool_is_full_no_third_instance_fits() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let name = pipe_name("tope");
+    let _pool = create_pipe_pool(&name, 2).expect("conjunto de 2");
+    for max in [2, 254] {
+        let err = ServerOptions::new()
+            .first_pipe_instance(false)
+            .max_instances(max)
+            .create(&name)
+            .expect_err("una tercera instancia con el conjunto lleno");
+        // ERROR_PIPE_BUSY (231); en el PC también puede ser 5 por la DACL cerrada.
+        assert!(
+            matches!(err.raw_os_error(), Some(231 | 5)),
+            "max_instances({max}): {err}"
+        );
+    }
+}
+
+/// `tokio` entra en pánico con más de 254 instancias: un conjunto así es un error, no un pánico.
+#[tokio::test]
+async fn a_pool_over_the_system_limit_is_refused_instead_of_panicking() {
+    // (Sin `expect_err`: si saliera `Ok`, imprimiría 255 instancias.)
+    let Err(err) = create_pipe_pool(&pipe_name("grande"), 255) else {
+        panic!("255 instancias: tokio solo admite 254 y entra en pánico");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// #84: una instancia en escucha, sin cliente, se desconecta sin error (233 = éxito). Una instancia
+/// recién creada ya escucha, sin `connect`.
+#[tokio::test]
+async fn disconnecting_a_listening_instance_without_a_client_is_ok() {
+    let name = pipe_name("sin-cliente");
+    let pool = create_pipe_pool(&name, 1).expect("conjunto");
+    disconnect_pipe(&pool[0]).expect("sin cliente no es un error");
+}
+
+/// Con cliente, `disconnect_pipe` hace lo de siempre y la instancia se puede volver a conectar.
+#[tokio::test]
+async fn disconnecting_a_connected_instance_lets_it_accept_again() {
+    let name = pipe_name("con-cliente");
+    let pool = create_pipe_pool(&name, 1).expect("conjunto");
+    let first = open_client(&name).expect("cliente 1");
+    pool[0].connect().await.expect("connect");
+    disconnect_pipe(&pool[0]).expect("desconectar");
+    drop(first);
+    // Una desconexión repetida sobre la misma instancia ya sin cliente tampoco falla.
+    disconnect_pipe(&pool[0]).expect("sin cliente no es un error");
+}
+
+/// `disconnect` crudo sobre una instancia en escucha, sin cliente: en Windows real da éxito (visto en el
+/// PC); Wine da 536 (`ERROR_PIPE_LISTENING`) y una segunda desconexión da 233. Cualquiera de los tres
+/// vale en crudo, y `disconnect_pipe` tiene que dar siempre `Ok`.
+#[tokio::test]
+async fn a_listening_instance_disconnects_ok_raw_or_wrapped() {
+    let name = pipe_name("raw-escucha");
+    let pool = create_pipe_pool(&name, 1).expect("conjunto");
+    match pool[0].disconnect() {
+        Ok(()) => {}
+        Err(e) => assert!(
+            matches!(e.raw_os_error(), Some(233 | 536)),
+            "en crudo: éxito, 233 o 536; salió {e}"
+        ),
+    }
+    disconnect_pipe(&pool[0]).expect("el envoltorio da Ok");
+}
+
+// ---- W-06b C (#34): pipe_server_pid y inherited_pipe ----
+//
+// FIRMAS que la implementación ofrece (todo el `unsafe` va en `lib.rs`, ADR-72):
+//   pub fn pipe_server_pid(pipe: &impl AsRawHandle) -> io::Result<u32>   // GetNamedPipeServerProcessId
+//   pub fn inherited_pipe(handle: usize) -> io::Result<File>
+//       // GetFileType == FILE_TYPE_PIPE; el handle se cierra al soltar el File, o ya si no es una tubería.
+//       // Los 32 bytes exactos y el plazo los pone `dayana_win_ui::read_nonce`.
+// Las dos siguen la documentación de Microsoft: `GetNamedPipeServerProcessId` no pide tamaños. Wine no
+// demuestra los casos límite (lección del 2026-12-04): se pasan en el PC con `--include-ignored`.
+
+#[tokio::test]
+#[ignore = "los casos límite de GetNamedPipeServerProcessId se comprueban en el PC (#34)"]
+async fn pipe_server_pid_is_the_real_server_pid_and_refuses_what_is_not_a_pipe() {
+    let name = pipe_name("pidserver");
+    let _server = one(&name);
+    let client = open_client(&name).expect("cliente");
+    // El servidor es este mismo proceso.
+    assert_eq!(pipe_server_pid(&client).expect("PID"), std::process::id());
+    // Un archivo corriente no es una tubería: error, no 0 ni pánico.
+    let file = File::open(std::env::current_exe().expect("current_exe")).expect("abrir el exe");
+    assert!(pipe_server_pid(&file).is_err());
+}
+
+const NONCE_CHILD_TEST: &str = "pipe_tests::child_probe_inherited_pipe";
+const NONCE_CHILD_MARK: &str = "w06bc-child-probe";
+
+/// El otro lado de `inherited_pipe_gives_the_nonce_to_a_real_child`: el binario de pruebas se
+/// relanza con este test, el marcador y el número del *handle*. Lanzado a secas no hace nada.
+#[test]
+fn child_probe_inherited_pipe() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == NONCE_CHILD_MARK) {
+        return;
+    }
+    let handle: usize = args
+        .iter()
+        .find_map(|a| a.parse().ok())
+        .expect("el número del handle");
+    let mut file = inherited_pipe(handle).expect("el hijo toma el handle heredado");
+    let mut got = Vec::new();
+    file.read_to_end(&mut got)
+        .expect("el hijo lee hasta el final");
+    assert_eq!(got, CHILD_NONCE);
+}
+
+#[test]
+#[ignore = "la herencia estricta de handles se comprueba en el PC (#34)"]
+fn inherited_pipe_gives_the_nonce_to_a_real_child() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let (listed, mut write) = nonce_pipe().expect("nonce_pipe");
+    let args: Vec<OsString> = [
+        NONCE_CHILD_TEST,
+        "--exact",
+        NONCE_CHILD_MARK,
+        &(listed.as_raw_handle() as usize).to_string(),
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let child = spawn_child(&exe, &args, &[listed.as_handle()]).expect("spawn_child");
+    // El flujo real del demonio: suelta su lectura y escribe el nonce con el hijo ya lanzado.
+    drop(listed);
+    write.write_all(&CHILD_NONCE).expect("escribir el nonce");
+    drop(write);
+    let code = child
+        .wait(Duration::from_secs(60))
+        .expect("el hijo termina");
+    assert_eq!(code, 0, "el hijo no leyó el nonce (código {code})");
+}
+
+#[test]
+#[ignore = "los casos límite de los handles se comprueban en el PC (#34)"]
+fn inherited_pipe_takes_a_pipe_and_closes_what_is_not_one_without_panicking() {
+    // Una tubería: se toma, y soltar el File cierra el handle (la escritura ya no tiene lector).
+    let (read, mut write) = nonce_pipe().expect("nonce_pipe");
+    let file = inherited_pipe(read.into_raw_handle() as usize).expect("una tubería");
+    drop(file);
+    assert!(write.write_all(&[0]).is_err(), "el handle no se cerró");
+    // Un archivo corriente no es una tubería: Err, y el handle se cierra.
+    let file = File::open(std::env::current_exe().expect("current_exe")).expect("abrir el exe");
+    assert!(inherited_pipe(file.into_raw_handle() as usize).is_err());
+    // Un número que no es ningún handle.
+    assert!(inherited_pipe(usize::MAX).is_err());
+    assert!(inherited_pipe(0).is_err());
+}
+
+/// El cliente real (`open_pipe_client`) abre con los derechos de la DACL, ve al servidor y habla por la
+/// tubería. En el PC, además, demuestra que `GENERIC_READ | GENERIC_WRITE` no era necesario.
+#[tokio::test]
+async fn the_real_client_opens_with_the_dacl_rights_and_talks_to_the_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let name = pipe_name("clientereal");
+    let mut pool = create_pipe_pool(&name, 1).expect("conjunto de 1");
+    let mut server = pool.remove(0);
+    let accepting = tokio::spawn(async move {
+        server.connect().await.expect("connect");
+        server.write_all(b"hola").await.expect("escribir");
+        let mut got = [0u8; 4];
+        server.read_exact(&mut got).await.expect("leer");
+        got
+    });
+    let mut client = open_pipe_client(&name).expect("el cliente con los derechos de la DACL");
+    assert_eq!(pipe_server_pid(&client).expect("PID"), std::process::id());
+    let mut got = [0u8; 4];
+    client
+        .read_exact(&mut got)
+        .await
+        .expect("leer del servidor");
+    assert_eq!(&got, b"hola");
+    client
+        .write_all(b"ecos")
+        .await
+        .expect("escribir al servidor");
+    assert_eq!(&accepting.await.expect("tarea"), b"ecos");
 }
