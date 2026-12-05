@@ -183,7 +183,26 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             FsAction::Write { path, .. } => {
                 Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
+            #[cfg(not(windows))]
             FsAction::Trash { path } => Risk::Confirm(Reason::Delete).worst(on_target(path, env)),
+            // En Windows, rutas de Windows (ADR-68). El texto va primero: `touches_config` mira el
+            // disco, y un `stat` de una UNC filtra NTLM.
+            #[cfg(windows)]
+            FsAction::Trash { path } => {
+                let text = path.to_string_lossy();
+                if text.chars().any(char::is_control)
+                    || super::windows::paths::text_check(&text).is_some()
+                    || paths::touches_config(path, env, false)
+                {
+                    Risk::Deny("ruta prohibida")
+                } else {
+                    Risk::Confirm(Reason::Delete).worst(super::windows::wiring::path_risk(
+                        &text,
+                        Access::Write,
+                        super::windows::wiring::get(),
+                    ))
+                }
+            }
         },
         Action::Desktop(d) => match d {
             // En Windows, además, `open` solo abre sin preguntar una URL http(s) válida (A6, W-08a).
@@ -207,13 +226,25 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // negando por extensión o por el `.desktop` que resuelva `opens_as`.
             DesktopAction::OpenPath { path } => {
                 #[cfg(windows)]
-                let opens =
-                    super::windows::elevate::open_path_risk(&path.to_string_lossy(), &|| {
-                        path.is_dir()
-                    });
+                {
+                    let text = path.to_string_lossy();
+                    // `is_dir` hace un `stat`: nunca sobre lo que el texto ya rechaza (`\\??\UNC\…`).
+                    let is_dir =
+                        || super::windows::paths::text_check(&text).is_none() && path.is_dir();
+                    match super::windows::elevate::open_path_risk(&text, &is_dir) {
+                        deny @ Risk::Deny(_) => deny,
+                        opens => opens.worst(super::windows::wiring::path_risk(
+                            &text,
+                            Access::Read,
+                            super::windows::wiring::get(),
+                        )),
+                    }
+                }
                 #[cfg(not(windows))]
-                let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
-                on_path(path, Access::Read, env).worst(opens)
+                {
+                    let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
+                    on_path(path, Access::Read, env).worst(opens)
+                }
             }
             DesktopAction::MediaPlay
             | DesktopAction::MediaPause
@@ -351,6 +382,8 @@ fn on_target(path: &Path, env: &PolicyEnv) -> Risk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::policy::windows::wiring::NO_POLICY_PATH;
 
     /// De más a menos grave. `slot` está ligada a un `match` sin `_ =>`.
     const ORDER: [Risk; 12] = [
@@ -490,35 +523,11 @@ mod tests {
             classify(&url("https://example.com/a"), &tainted),
             Risk::Confirm(Reason::External)
         );
-        // Una ruta local: un `.wsf` pide aprobación; una foto, no.
-        assert_eq!(
-            classify(&path(dir.path().join("x.wsf")), &env),
-            Risk::Confirm(Reason::Execute)
-        );
-        assert_eq!(
-            classify(&path(dir.path().join("x.EXE")), &env),
-            Risk::Confirm(Reason::Execute)
-        );
+        // Una ruta local sin la política instalada (en este binario nadie la instala) se niega; con
+        // ella, `Execute` y `Allow` se prueban en `tests/security.rs`.
         assert_eq!(
             classify(&path(dir.path().join("foto.png")), &env),
-            Risk::Allow
-        );
-    }
-
-    /// A6 (W-08a): abrir una carpeta NO suma `Execute`. `classify` pasa `path.is_dir()`.
-    #[cfg(windows)]
-    #[test]
-    fn en_windows_open_de_una_carpeta_no_suma_execute() {
-        let dir = tempfile::tempdir().expect("tempdir de pruebas");
-        let env = PolicyEnv::for_tests(dir.path(), 4242);
-        let carpeta = dir.path().join("carpeta");
-        std::fs::create_dir(&carpeta).expect("crear carpeta de pruebas");
-        assert_eq!(
-            classify(
-                &Action::Desktop(DesktopAction::OpenPath { path: carpeta }),
-                &env
-            ),
-            Risk::Allow
+            Risk::Deny(NO_POLICY_PATH)
         );
     }
 
@@ -527,6 +536,11 @@ mod tests {
     #[test]
     fn lo_critico_se_clasifica_igual_en_todas_las_plataformas() {
         use crate::tools::SystemAction;
+        // En Windows, borrar sin la política instalada (en este binario nadie la instala) se niega.
+        #[cfg(windows)]
+        let trash = Risk::Deny(NO_POLICY_PATH);
+        #[cfg(not(windows))]
+        let trash = Risk::Confirm(Reason::Delete);
         let home = tempfile::tempdir().expect("tempdir de pruebas");
         let env = PolicyEnv::for_tests(home.path(), 4242);
         let file = home.path().join("a.txt");
@@ -543,10 +557,7 @@ mod tests {
                 Action::System(SystemAction::Logout),
                 Risk::Confirm(Reason::Power),
             ),
-            (
-                Action::Fs(FsAction::Trash { path: file.clone() }),
-                Risk::Confirm(Reason::Delete),
-            ),
+            (Action::Fs(FsAction::Trash { path: file.clone() }), trash),
             (
                 Action::Fs(FsAction::write(file, "x")),
                 Risk::Confirm(Reason::WriteFile),
