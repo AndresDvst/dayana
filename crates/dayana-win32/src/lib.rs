@@ -16,11 +16,13 @@ pub mod notify;
 mod pipe;
 pub mod power;
 pub mod session_lock;
+pub mod window_list;
 pub mod window_style;
 
+pub use com::keep_mta_alive;
 pub use pipe::{
-    Child, create_pipe_pool, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl, process_creation_time,
-    process_id, same_image, spawn_child,
+    Child, create_pipe_pool, disconnect_pipe, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl,
+    process_creation_time, process_id, same_image, spawn_child,
 };
 
 use std::ffi::{OsStr, OsString, c_void};

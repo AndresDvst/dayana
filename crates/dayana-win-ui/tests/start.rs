@@ -185,9 +185,53 @@ fn a_server_mismatch_returns_the_error_and_shows_nothing() {
     );
 }
 
+/// W-10a: la isla lanzada por el demonio se conecta como la ventana (con su nonce y el PID esperado) y se
+/// muestra; ni abre la ventana ni hace nada más con la tubería.
+#[test]
+fn island_with_a_launch_connects_once_and_shows() {
+    let (connector, log) = fake();
+    let Ok(Start::Show(mut link)) = start(Mode::Island, Some(launch()), &connector) else {
+        panic!("`--island` lanzada por el demonio debía mostrarse");
+    };
+    assert_eq!(
+        calls(&log),
+        [Call::Connect {
+            server_pid: SERVER_PID,
+            nonce: [7; 32]
+        }]
+    );
+    // El enlace es el que dio `connect`.
+    assert!(link.send_text("hola").is_ok());
+    assert_eq!(calls(&log).last(), Some(&Call::SendText("hola".to_owned())));
+}
+
+/// W-10a: sin demonio que la lance no hay isla: no muestra nada ni pide abrir la ventana.
+#[test]
+fn island_without_a_launch_shows_nothing_and_does_not_open_the_window() {
+    let (connector, log) = fake();
+    let started = start(Mode::Island, None, &connector);
+    assert!(matches!(started, Ok(Start::Exit)));
+    assert_eq!(calls(&log), [], "ni conectar ni `OpenWindow`");
+}
+
+#[test]
+fn island_with_a_server_mismatch_returns_the_error_and_shows_nothing() {
+    let (mut connector, log) = fake();
+    connector.mismatch = true;
+    let started = start(Mode::Island, Some(launch()), &connector);
+    assert!(matches!(started, Err(LinkError::ServerMismatch)));
+    assert_eq!(
+        calls(&log),
+        [Call::Connect {
+            server_pid: SERVER_PID,
+            nonce: [7; 32]
+        }]
+    );
+}
+
 #[test]
 fn unsupported_modes_exit_without_calling_the_connector() {
-    for mode in [sudo_mode(), Mode::Island, Mode::ShellOp] {
+    for mode in [sudo_mode(), Mode::ShellOp] {
         for launch in [Some(launch()), None] {
             let (connector, log) = fake();
             let started = start(mode.clone(), launch, &connector);

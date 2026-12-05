@@ -1,0 +1,209 @@
+//! Ventanas de primer nivel y vida de un proceso (W-12a, RF-07.13, ADR-69): de aquí sale el PID de la app
+//! de la reunión para el loopback por proceso. Solo lee; no toca ninguna ventana ni proceso.
+
+use std::io;
+use std::num::NonZeroIsize;
+use std::os::windows::io::AsRawHandle;
+
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+};
+
+use crate::{last_error, owned_handle, with_api};
+
+/// Una ventana visible con título.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub pid: u32,
+    /// Es de terceros: quien lo muestre lo sanea.
+    pub title: String,
+    /// El asa de la ventana (p. ej. para mirar sus estilos con `window_style`).
+    pub hwnd: NonZeroIsize,
+}
+
+/// Lo que se sabe de `hwnd` si es visible, tiene título y pertenece a un proceso.
+fn window_info(hwnd: HWND) -> Option<WindowInfo> {
+    // SAFETY: `hwnd` lo entrega `EnumWindows`; la función solo lee y acepta un HWND ya destruido.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return None;
+    }
+    // SAFETY: como arriba; solo lee.
+    let len = usize::try_from(unsafe { GetWindowTextLengthW(hwnd) }).ok()?;
+    if len == 0 {
+        return None;
+    }
+    // Tamaño variable: se pide la longitud antes (lo documentado) y se deja sitio para el NUL.
+    let mut buf = vec![0u16; len + 1];
+    // SAFETY: `buf` tiene `len + 1` elementos y `GetWindowTextW` no escribe más que ese tamaño.
+    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), i32::try_from(buf.len()).ok()?) };
+    let title = String::from_utf16_lossy(&buf[..usize::try_from(copied).ok()?.min(len)]);
+    if title.is_empty() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` es un `u32` válido para escribir durante la llamada.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    let hwnd = NonZeroIsize::new(hwnd as isize)?;
+    (pid != 0).then_some(WindowInfo { pid, title, hwnd })
+}
+
+/// Callback de `EnumWindows`: `lparam` es el `&mut Vec<WindowInfo>` de `visible_windows`. Sin pánicos:
+/// un pánico no puede cruzar FFI.
+unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: `visible_windows` pasa un `&mut Vec` vivo, y `EnumWindows` llama en su mismo hilo y
+    // mientras dura su llamada.
+    let out = unsafe { &mut *(lparam as *mut Vec<WindowInfo>) };
+    if let Some(info) = window_info(hwnd) {
+        out.push(info);
+    }
+    1
+}
+
+/// Ventanas de primer nivel visibles y con título (`EnumWindows` + `IsWindowVisible` + `GetWindowTextW`
+/// + `GetWindowThreadProcessId`).
+pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
+    let mut out: Vec<WindowInfo> = Vec::new();
+    // SAFETY: `collect` solo usa `lparam` como el `&mut Vec` que se le pasa, vivo durante la llamada.
+    let ok = unsafe { EnumWindows(Some(collect), std::ptr::from_mut(&mut out) as LPARAM) };
+    if ok == 0 {
+        return Err(last_error("EnumWindows"));
+    }
+    Ok(out)
+}
+
+/// Si el proceso sigue vivo (`OpenProcess` + `WaitForSingleObject(0)`). Un PID que no existe da
+/// `Ok(false)`; acceso denegado da `Ok(true)` (existe).
+pub fn process_alive(pid: u32) -> io::Result<bool> {
+    // `SYNCHRONIZE`: sin él, `WaitForSingleObject` falla con acceso denegado.
+    // SAFETY: sin precondiciones de memoria; el handle devuelto se comprueba en `owned_handle`.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    let process = match owned_handle(raw) {
+        Ok(p) => p,
+        Err(e) => {
+            // Se decide con el código ANTES de envolver el error: `with_api` lo pierde.
+            let code = e.raw_os_error().map(i32::cast_unsigned);
+            return code
+                .and_then(alive_from_open_error)
+                .ok_or_else(|| with_api("OpenProcess", e));
+        }
+    };
+    // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`; el tiempo de espera es 0.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+    match waited {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_FAILED => Err(last_error("WaitForSingleObject")),
+        // Señalado: el proceso terminó.
+        _ => Ok(false),
+    }
+}
+
+/// Qué dice el error de `OpenProcess`: `ERROR_INVALID_PARAMETER` → no existe, `ERROR_ACCESS_DENIED` →
+/// existe; cualquier otro código no decide nada. Se decide con el código ANTES de envolver el error.
+fn alive_from_open_error(code: u32) -> Option<bool> {
+    match code {
+        ERROR_INVALID_PARAMETER => Some(false),
+        ERROR_ACCESS_DENIED => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, SetLastError,
+    };
+
+    use super::*;
+
+    /// Un PID que no puede existir (los PID de Windows son múltiplos de 4 y pequeños).
+    const MISSING_PID: u32 = 0xFFFF_FFF0;
+
+    #[test]
+    fn the_own_process_is_alive() {
+        assert!(process_alive(std::process::id()).unwrap());
+    }
+
+    // Se espera al hijo en la misma prueba: no hay nada que registrar en el reaper.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a_child_that_exited_is_not_alive() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_alive(pid).unwrap());
+    }
+
+    #[test]
+    fn a_pid_that_does_not_exist_is_not_alive() {
+        assert!(!process_alive(MISSING_PID).unwrap());
+    }
+
+    #[test]
+    fn visible_windows_does_not_fail() {
+        // En Wine puede venir vacía.
+        assert!(visible_windows().is_ok());
+    }
+
+    #[test]
+    fn the_open_error_code_decides_existence() {
+        assert_eq!(alive_from_open_error(ERROR_INVALID_PARAMETER), Some(false));
+        assert_eq!(alive_from_open_error(ERROR_ACCESS_DENIED), Some(true));
+        assert_eq!(alive_from_open_error(ERROR_NOT_FOUND), None);
+    }
+
+    /// Mismo camino que producción: el código sale de `last_os_error()` tras un fallo del sistema,
+    /// no de un error fabricado aparte (lección de #92).
+    #[test]
+    fn the_decision_reads_the_code_the_way_production_does() {
+        for (code, expected) in [
+            (ERROR_INVALID_PARAMETER, Some(false)),
+            (ERROR_ACCESS_DENIED, Some(true)),
+            (ERROR_NOT_FOUND, None),
+        ] {
+            // SAFETY: `SetLastError` solo escribe el código de error del hilo actual.
+            unsafe { SetLastError(code) };
+            let read = io::Error::last_os_error()
+                .raw_os_error()
+                .map(i32::cast_unsigned);
+            assert_eq!(read.and_then(alive_from_open_error), expected, "{code}");
+        }
+    }
+
+    /// Una ventana con título y PID de verdad. 3 veces en el mismo hilo y 2 en hilos nuevos, por si la
+    /// segunda llamada se cae (lección de W-12b).
+    #[test]
+    #[ignore = "PC real: lista las ventanas del escritorio interactivo"]
+    fn visible_windows_lists_some_titled_window() {
+        fn once() {
+            let windows = visible_windows().unwrap();
+            assert!(
+                windows.iter().any(|w| w.pid > 0 && !w.title.is_empty()),
+                "{} ventanas, ninguna con PID y título",
+                windows.len()
+            );
+        }
+        for _ in 0..3 {
+            once();
+        }
+        for _ in 0..2 {
+            std::thread::spawn(once).join().unwrap();
+        }
+    }
+}

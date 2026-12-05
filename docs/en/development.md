@@ -5,7 +5,7 @@ Index of documentation for those who contribute code to the Dayana project.
 ## Content
 
 - **[Contributing](../../CONTRIBUTING.en.md)** — General rules, gates, and security
-- **[Project Structure](../desarrollo/estructura.md)** — Cargo workspace, crates, and responsibilities
+- **[Project Structure](../desarrollo/estructura.md)** (in Spanish) — Cargo workspace, crates, and responsibilities
 - **[Build and Test](../desarrollo/compilacion.md)** — Commands, verification, and measurements
 - **[Architecture](../arquitectura.md)** — Diagrams, processes, RAM, and components
 - **[Work Board](../planes/tablero.md)** — Units, gates, and issue states
@@ -30,6 +30,13 @@ cargo test --workspace
 cargo deny check
 ```
 
+## Island Tests (GJS)
+
+```bash
+# From extension/dayana@andresdvst.github.io/
+for t in tests/*.test.js; do gjs -m "$t" || exit 1; done
+```
+
 ## Measuring RAM (CC-01)
 
 Dayana must use **≤ 100 MB RAM at rest**. The script `scripts/measure-ram.sh` measures the RSS total of the `dayana.service` cgroup:
@@ -45,7 +52,11 @@ scripts/measure-ram.sh
 scripts/test-measure-ram.sh
 ```
 
-For interpretation of the script, see its help.
+### Interpreting the Script
+
+- **Exit 0**: within the limit
+- **Exit 1**: limit exceeded
+- **Exit 2**: measurement error or invalid arguments
 
 ## Toolchains
 
@@ -64,14 +75,14 @@ All dependencies must pass security analysis (`cargo deny check`) and be justifi
 Wake-word detector benchmark:
 
 ```bash
-cargo run --release -p dayana-voice --features bench --example wake_bench <folder> [--threshold <0-1>]
+cargo run --release -p dayana-voice --features bench --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
 ```
 
-The folder should contain subdirectories:
-- `training/`
-- `positives/`
-- `similar/` (optional)
-- `ambient/`
+The folder must contain these subdirectories:
+- `entrenamiento/` (training, 1 to 8 recordings)
+- `positivos/` (positives)
+- `parecidas/` (similar words, optional)
+- `ambiente/` (ambient audio)
 
 Recordings: WAV, 16 kHz, mono, 16-bit. Get help with `-- --help`.
 
@@ -81,26 +92,19 @@ Recordings: WAV, 16 kHz, mono, 16-bit. Get help with `-- --help`.
 cargo test -p dayana-voice --features bench
 ```
 
-Tests measuring detection, false activations, and latency.
+These are the tests of the voice crate and of the benchmark itself; detection measurements come from `wake_bench` (above).
 
-## System Dependencies (Debian/Ubuntu)
+## System Dependencies (Debian 13)
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y \
-  git \
-  libgtk-4-dev libadwaita-1-dev \
-  libpipewire-0.3-dev libspa-0.2-dev \
-  libdbus-1-dev libssl-dev \
-  pkg-config cmake clang libclang-dev \
-  gnome-shell-extension-prefs \
-  pipewire-audio-client-libraries \
-  wireplumber libwireplumber-0.4-dev \
-  wl-clipboard \
-  rustfmt clippy
+sudo apt-get update && sudo apt-get install -y \
+  git curl build-essential pkg-config cmake clang libclang-dev \
+  libgtk-4-dev libadwaita-1-dev rustup \
+  pipewire-bin wireplumber wl-clipboard \
+  libonnxruntime1.21 poppler-utils
 ```
 
-> For `cargo` and `rustup`, use the official Rust install script: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+> `cargo` comes from `rustup`, with the toolchain in `rust-toolchain.toml` (see Toolchains).
 
 ## Known Issues
 

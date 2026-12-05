@@ -1,16 +1,17 @@
 //! La bandeja y los *toasts* del demonio de Windows (W-08b, #39, ADR-64). La lógica pura (menú, XML,
 //! avisos pendientes) vive en `dayana::tray`; aquí solo se cablea con `tray-icon` y `dayana-win32`.
-//! RF-05: la bandeja abre la ventana o silencia los avisos; nada más, y un *toast* nunca aprueba nada.
+//! RF-05: la bandeja abre la ventana, relanza la isla o silencia los avisos; nada más, y un *toast* nunca aprueba nada.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dayana::alerts::AlertStore;
+use dayana::island::IslandCommand;
 use dayana::pipe_server::os::Shared;
 use dayana::tray::{self, TrayAction};
 use dayana_win32::notify::{MessageLoop, session_locked, show_toast};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -50,8 +51,12 @@ impl Drop for TrayLoop {
 }
 
 /// Arranca la bandeja. Si no se puede, el demonio sigue sin ella: no es crítica.
-pub(crate) fn start(shared: Arc<Shared>, muted: Muted) -> TrayLoop {
-    match MessageLoop::spawn(move || build(shared, muted)) {
+pub(crate) fn start(
+    shared: Arc<Shared>,
+    muted: Muted,
+    island: mpsc::Sender<IslandCommand>,
+) -> TrayLoop {
+    match MessageLoop::spawn(move || build(shared, muted, island)) {
         Ok(looped) => TrayLoop(Some(looped)),
         Err(e) => {
             tracing::warn!(error = %e, "no se pudo iniciar el hilo de la bandeja");
@@ -61,9 +66,9 @@ pub(crate) fn start(shared: Arc<Shared>, muted: Muted) -> TrayLoop {
 }
 
 /// Corre en el hilo del bucle: los eventos del menú llegan a ese mismo hilo.
-fn build(shared: Arc<Shared>, muted: Muted) {
+fn build(shared: Arc<Shared>, muted: Muted, island: mpsc::Sender<IslandCommand>) {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        on_event(&shared, &muted, &event);
+        on_event(&shared, &muted, &island, &event);
     }));
     if let Err(e) = create() {
         tracing::warn!(error = %e, "no se pudo crear la bandeja");
@@ -72,11 +77,18 @@ fn build(shared: Arc<Shared>, muted: Muted) {
 
 fn create() -> Result<(), String> {
     let icon = Icon::from_resource(ICON_RESOURCE, None).map_err(|e| format!("icono: {e}"))?;
-    let [(open, open_text), (mute, mute_text)] = tray::menu(false);
+    let [
+        (open, open_text),
+        (open_island, island_text),
+        (mute, mute_text),
+    ] = tray::menu(false);
     let open_item = MenuItem::with_id(tray::action_id(open), open_text, true, None);
+    let island_item = MenuItem::with_id(tray::action_id(open_island), island_text, true, None);
     let mute_item = MenuItem::with_id(tray::action_id(mute), mute_text, true, None);
     let menu = Menu::new();
     menu.append(&open_item).map_err(|e| format!("menú: {e}"))?;
+    menu.append(&island_item)
+        .map_err(|e| format!("menú: {e}"))?;
     menu.append(&mute_item).map_err(|e| format!("menú: {e}"))?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -93,11 +105,22 @@ fn create() -> Result<(), String> {
     Ok(())
 }
 
-fn on_event(shared: &Shared, muted: &Muted, event: &MenuEvent) {
+fn on_event(
+    shared: &Shared,
+    muted: &Muted,
+    island: &mpsc::Sender<IslandCommand>,
+    event: &MenuEvent,
+) {
     match tray::action_from_id(event.id().as_ref()) {
         Some(TrayAction::OpenWindow) => {
             if let Err(e) = shared.launcher.open(&shared.nonces) {
                 tracing::warn!(error = %e, "la bandeja no pudo abrir la ventana");
+            }
+        }
+        // Sin esperar: la bandeja no se bloquea si el supervisor está ocupado o ya terminó.
+        Some(TrayAction::OpenIsland) => {
+            if let Err(e) = island.try_send(IslandCommand::Open) {
+                tracing::warn!(error = %e, "la bandeja no pudo pedir la isla");
             }
         }
         Some(TrayAction::ToggleMute) => {
@@ -109,7 +132,7 @@ fn on_event(shared: &Shared, muted: &Muted, event: &MenuEvent) {
             // shortcut: silenciar solo apaga los toasts; la voz de Windows llega en W-09.
             PARTS.with_borrow(|parts| {
                 if let Some(parts) = parts {
-                    parts.mute_item.set_text(tray::menu(now)[1].1);
+                    parts.mute_item.set_text(tray::menu(now)[2].1);
                 }
             });
         }

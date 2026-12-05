@@ -1,6 +1,6 @@
 # Fase 6: instalador de Linux (`install.sh`)
 
-> **Estado:** propuesto (#18), 2026-12-04. Sustituye al plan aprobado el 2026-11-16 (G0 de CC-12.7), que era un `install.sh` solo para Debian y GNOME. Lo que sigue valiendo de aquel plan (ADR-53 a ADR-57 y CC-12) se conserva aquí. El texto anterior está en `git show 17f3841:docs/planes/fase-6.md`.
+> **Estado:** **aprobado en el G0 (#54) el 2026-12-04, con D-F6-1 aceptada.** Propuesto en el #18 el mismo día. Sustituye al plan aprobado el 2026-11-16 (G0 de CC-12.7), que era un `install.sh` solo para Debian y GNOME. Lo que sigue valiendo de aquel plan (ADR-53 a ADR-57 y CC-12) se conserva aquí. El texto anterior está en `git show 17f3841:docs/planes/fase-6.md`.
 >
 > **Windows:** su instalador (`install.ps1`) y la detección común están en [`fase-W.md`](fase-W.md): W-08c (#40), **W-13a (#51)** y W-13b (#52). Este plan no los repite.
 >

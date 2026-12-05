@@ -22,7 +22,7 @@ After activating, Dayana **continues listening** while you speak. After her resp
 The island is always visible on the edge of the screen (default: top; configurable in Settings → position: `top | right | bottom | left`).
 
 **Displays:**
-- **Status:** `listening` · `thinking` · `speaking` · `approval` · `muted` · `paused_locked`
+- **Status** (shown in Spanish): «Dayana» (idle) · «Escuchando» (listening) · «Pensando» (thinking) · «Esperando aprobación» (waiting for approval) · «Hablando» (speaking) · «Silenciada» (muted) · «En pausa» (paused) · «Micrófono sin audio» (microphone without audio) · «Voz no disponible» (voice unavailable)
 - **What it understood** (transcription of last command)
 - **Quick approvals** (yes / no by voice or click)
 - **Alerts** (info / warn)
@@ -39,10 +39,10 @@ The window (GTK4 + libadwaita, dark theme, violet accent `#A78BFA`) has a sideba
 
 | Entry | What it Shows |
 |-------|---------------|
-| **Conversation** | 3 cards at top: next meeting, unread alerts, next reminder. Below, messages. The **approval card** is inside. Button **"By voice"** (off when opening): Dayana speaks the response aloud; only in idle, never with screen locked or during Meet; silenced by "Dayana, stop". **Never** used to approve by voice. |
-| **History** | Past conversations (add-only, compacted by session) |
+| **Conversation** | 3 cards at top: next meeting, unread alerts, next reminder. Below, messages. The **approval card** is inside. Button **"Con voz"** ("with voice") (off when opening): Dayana speaks the response aloud; only in idle, never with screen locked or during Meet; silenced by "Dayana, stop". **Never** used to approve by voice. |
+| **History** | Past conversations |
 | **Notes** | Regular notes and "about me" notes (load at conversation start) |
-| **Alerts** | List with "Acknowledged" to dismiss |
+| **Alerts** | List with "Entendido" ("got it") to dismiss |
 | **Log** | Action history: what, when, if approved (summary, not full output) |
 | **Settings** | 4 tabs: Providers, Voice, Apps, Alerts |
 
@@ -66,7 +66,8 @@ At the bottom of the sidebar: **Mute / Activate listening** and **current provid
 **Automatic fallback:** if the active provider runs out of quota or fails, Dayana passes to the next **without user intervention**.
 
 - **Per-minute limit** → short cooldown (retry-after or 60s).
-- **Daily quota exhausted / auth / payment error** → long cooldown (1h, then retry; auth/payment deactivates until reload + island notification).
+- **Quota exhausted** → long cooldown (1h, then retry).
+- **Authentication, payment or model error** → the provider is disabled; it is tried again after 30 min or on restart.
 - **413 RequestTooLarge (Groq TPM)** → skip **without cooling down**.
 - **Refusal** → no fallback; communicated to user.
 
@@ -103,7 +104,7 @@ The conversation history is stored in **neutral format + native format** of the 
 
 **Expiration:** 2 min (`sudo`: 5 min). Expiration = reject, never approve.
 
-**Protected paths:** Routes like `~/.ssh`, `~/.gnupg`, llaveros, `.env`, config de Dayana y credenciales no se pueden leer nunca con herramientas, ni siquiera con aprobación por voz.
+**Sensitive paths** (`~/.ssh`, `~/.gnupg`, keyrings, `.env`, Dayana configuration) require confirmation even to be read. Dayana's secrets file and `~/.config/gcloud` are never read, not even with approval.
 
 ---
 
@@ -129,7 +130,7 @@ The conversation history is stored in **neutral format + native format** of the 
 
 ## Text Mode (RF-08.4)
 
-Type in the window (conversation text input) when you cannot speak. Works the same as voice but without TTS (unless you turn on "By voice"). Useful in meetings, noisy environments, or for accessibility.
+Type in the window (conversation text input) when you cannot speak. Works the same as voice but without TTS (unless you turn on "Con voz"). Useful in meetings, noisy environments, or for accessibility.
 
 ---
 
@@ -140,5 +141,5 @@ Type in the window (conversation text input) when you cannot speak. Works the sa
 | "Dayana" / "Dayana, are you there?" | Activates |
 | "Dayana, stop" | Instantly cuts everything |
 | "Yes" / "No" (during approval) | Approves / rejects |
-| "Mute" (or island button) | Pauses listening |
-| "Activate listening" (or island button) | Resumes listening |
+
+To mute or resume listening, use the buttons on the island or in the window.

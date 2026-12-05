@@ -23,6 +23,8 @@ impl ComGuard {
     pub(crate) fn init() -> std::io::Result<ComGuard> {
         /// `RPC_E_CHANGED_MODE`: el hilo ya es STA.
         const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32.cast_signed();
+        // Si el MTA muriese entre dos aperturas, la segunda llamada cae con 0xC0000005 (lección de W-12b).
+        dayana_win32::keep_mta_alive()?;
         let hr = wasapi::initialize_mta();
         if hr.is_ok() {
             Ok(ComGuard)
@@ -52,6 +54,5 @@ pub(crate) fn wasapi_err(what: &str, e: wasapi::WasapiError) -> std::io::Error {
     std::io::Error::other(format!("{what}: {e}"))
 }
 
-/// Si pasa tanto tiempo sin ningún evento del dispositivo, se da por muerto.
-#[cfg(windows)]
+/// Si pasa tanto tiempo sin ningún evento del micrófono, se da por muerto.
 pub(crate) const NO_EVENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);

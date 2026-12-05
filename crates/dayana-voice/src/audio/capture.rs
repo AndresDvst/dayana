@@ -135,6 +135,99 @@ impl CaptureBuffer {
     }
 }
 
+/// Qué se captura. El micrófono conserva su vigilancia de «dispositivo muerto»; un loopback no la tiene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTarget {
+    Microphone,
+    /// Solo el audio de este proceso y los suyos (por PID).
+    App(u32),
+    /// Todo lo que suena por la salida por defecto.
+    WholeSystem,
+}
+
+/// Cuánto se espera sin eventos antes de dar el dispositivo por muerto: el micro, 2 s; un loopback,
+/// nunca (en silencio no hay eventos).
+#[must_use]
+pub fn idle_limit(target: CaptureTarget) -> Option<Duration> {
+    match target {
+        CaptureTarget::Microphone => Some(super::NO_EVENT_LIMIT),
+        CaptureTarget::App(_) | CaptureTarget::WholeSystem => None,
+    }
+}
+
+/// Cada cuánto se sondea un loopback en silencio, para detectar que el dispositivo se fue.
+#[cfg(any(windows, test))]
+const PROBE_EVERY: Duration = Duration::from_secs(2);
+
+/// Qué hacer cuando `wait_for_event` vuelve sin evento.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Idle {
+    /// Seguir esperando: no ha pasado nada que merezca atención.
+    Keep,
+    /// Loopback: sondear con `get_next_packet_size`, que es lo que detecta el dispositivo muerto.
+    Probe,
+    /// El micro lleva demasiado sin eventos: se da por muerto (RF-03.4).
+    Dead,
+    /// La espera volvió demasiado pronto: no es un tiempo agotado, es un fallo de `WaitForSingleObject`.
+    WaitFailed,
+}
+
+/// Qué hacer cuando `wait_for_event` vuelve sin evento.
+/// `waited`: lo que tardó esta espera de 100 ms; `idle`: tiempo desde el último evento;
+/// `since_probe`: tiempo desde la última sonda.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn on_idle(
+    limit: Option<Duration>,
+    waited: Duration,
+    idle: Duration,
+    since_probe: Duration,
+) -> Idle {
+    // La espera es de 100 ms y el reloj tiene unos 16 ms de granularidad: volver antes de 50 ms no
+    // es un tiempo agotado, es que `WaitForSingleObject` falló al momento. Vale también para el micro.
+    if waited < Duration::from_millis(50) {
+        return Idle::WaitFailed;
+    }
+    match limit {
+        Some(l) if idle > l => Idle::Dead,
+        None if since_probe >= PROBE_EVERY => Idle::Probe,
+        _ => Idle::Keep,
+    }
+}
+
+/// Cómo se llama lo que se captura, para los errores y el nombre del hilo (sin el PID).
+#[cfg(windows)]
+fn target_name(target: CaptureTarget) -> &'static str {
+    match target {
+        CaptureTarget::Microphone => "micrófono",
+        CaptureTarget::App(_) => "audio de una app",
+        CaptureTarget::WholeSystem => "audio del equipo",
+    }
+}
+
+/// Comprueba, antes de tocar WASAPI, que el PID del loopback existe. Windows no lo valida al abrir
+/// el loopback por proceso: sin esto, un PID muerto colgaría o daría un error confuso en vez de
+/// fallar al momento. El PID 0 no es un proceso válido. `alive` es el resultado crudo de la
+/// comprobación de vida: un `Err` se propaga (falla cerrado) y `Ok(false)` significa proceso muerto.
+#[cfg(any(windows, test))]
+fn ensure_app_process(pid: u32, alive: io::Result<bool>) -> io::Result<()> {
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio de una app: el PID 0 no es un proceso",
+        ));
+    }
+    match alive {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "audio de una app: el proceso no existe",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Muestras de la cola de la fuente real: ~2 s a 16 kHz (128 KB), para respetar CC-01.
 #[cfg(windows)]
 const QUEUE_SAMPLES: usize = 2 * CAPTURE_RATE as usize;
@@ -145,7 +238,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const BUFFER_HNS: i64 = 1_000_000;
 
-/// Fuente WASAPI: abre el micrófono por defecto en un hilo propio (COM en MTA) que alimenta la cola.
+/// Fuente WASAPI: abre el micrófono por defecto (o un loopback) en un hilo propio (COM en MTA) que alimenta la cola.
 /// `Drop` pide parar y espera al hilo (`join`). `impl Source` va en W-09b.
 #[cfg(windows)]
 pub struct WasapiSource {
@@ -159,6 +252,23 @@ impl WasapiSource {
     /// Abre el micrófono por defecto. Error claro (nunca un pánico) si no hay dispositivo o audio.
     /// No devuelve `Ok` hasta que el flujo arrancó.
     pub fn open() -> io::Result<WasapiSource> {
+        Self::open_target(CaptureTarget::Microphone)
+    }
+
+    /// Captura solo el audio del proceso `pid` (y sus hijos), a 16 kHz mono f32. Error claro si el PID
+    /// no existe o Windows es anterior al build 20348.
+    pub fn open_app_loopback(pid: u32) -> io::Result<WasapiSource> {
+        // Windows no comprueba el PID al abrir el loopback: se verifica antes, aquí.
+        ensure_app_process(pid, dayana_win32::window_list::process_alive(pid))?;
+        Self::open_target(CaptureTarget::App(pid))
+    }
+
+    /// Captura todo lo que suena por la salida por defecto, a 16 kHz mono f32. No da eventos en silencio.
+    pub fn open_system_loopback() -> io::Result<WasapiSource> {
+        Self::open_target(CaptureTarget::WholeSystem)
+    }
+
+    fn open_target(target: CaptureTarget) -> io::Result<WasapiSource> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, mpsc};
 
@@ -168,8 +278,8 @@ impl WasapiSource {
         let thread = {
             let (buffer, stop) = (Arc::clone(&buffer), Arc::clone(&stop));
             std::thread::Builder::new()
-                .name("dayana-wasapi-capture".into())
-                .spawn(move || capture_thread(&buffer, &stop, &tx))?
+                .name(format!("dayana-wasapi-{}", target_name(target)))
+                .spawn(move || capture_thread(target, &buffer, &stop, &tx))?
         };
         match rx.recv_timeout(OPEN_TIMEOUT) {
             Ok(Ok(())) => Ok(WasapiSource {
@@ -191,7 +301,7 @@ impl WasapiSource {
                 stop.store(true, Ordering::SeqCst);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "el micrófono no respondió al abrirlo",
+                    format!("{}: no respondió al abrirlo", target_name(target)),
                 ))
             }
         }
@@ -233,6 +343,7 @@ impl Drop for WasapiSource {
 /// Cuerpo del hilo: COM, abrir, avisar a `open` y capturar hasta `stop` o error.
 #[cfg(windows)]
 fn capture_thread(
+    target: CaptureTarget,
     buffer: &CaptureBuffer,
     stop: &std::sync::atomic::AtomicBool,
     started: &std::sync::mpsc::Sender<io::Result<()>>,
@@ -247,7 +358,7 @@ fn capture_thread(
             return;
         }
     };
-    let result = run_capture(buffer, stop, started);
+    let result = run_capture(target, buffer, stop, started);
     match result {
         Ok(()) => buffer.finish(),
         Err(e) => buffer.fail(e),
@@ -256,6 +367,7 @@ fn capture_thread(
 
 #[cfg(windows)]
 fn run_capture(
+    target: CaptureTarget,
     buffer: &CaptureBuffer,
     stop: &std::sync::atomic::AtomicBool,
     started: &std::sync::mpsc::Sender<io::Result<()>>,
@@ -263,17 +375,24 @@ fn run_capture(
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
-    use super::{NO_EVENT_LIMIT, wasapi_err as werr};
+    use super::wasapi_err as werr;
 
     let opened = (|| {
-        let device = DeviceEnumerator::new()
-            .and_then(|e| e.get_default_device(&Direction::Capture))
-            .map_err(|e| werr("micrófono por defecto", e))?;
-        let mut client = device
-            .get_iaudioclient()
-            .map_err(|e| werr("IAudioClient", e))?;
+        let name = target_name(target);
+        let mut client = match target {
+            CaptureTarget::Microphone => DeviceEnumerator::new()
+                .and_then(|e| e.get_default_device(&Direction::Capture))
+                .and_then(|d| d.get_iaudioclient()),
+            // Solo admite `initialize_client`: ni `get_mixformat` ni `get_device_period` sirven aquí.
+            CaptureTarget::App(pid) => AudioClient::new_application_loopback_client(pid, true),
+            // `initialize_client` pone solo el indicador LOOPBACK: dispositivo de salida pedido como captura.
+            CaptureTarget::WholeSystem => DeviceEnumerator::new()
+                .and_then(|e| e.get_default_device(&Direction::Render))
+                .and_then(|d| d.get_iaudioclient()),
+        }
+        .map_err(|e| werr(name, e))?;
         let format = WaveFormat::new(32, 32, &SampleType::Float, CAPTURE_RATE as usize, 1, None);
         let mode = StreamMode::EventsShared {
             autoconvert: true,
@@ -304,21 +423,45 @@ fn run_capture(
     }
 
     let mut idle = Instant::now();
+    let mut since_probe = Instant::now();
     let mut raw: Vec<u8> = Vec::new();
     let mut samples: Vec<f32> = Vec::new();
+    let limit = idle_limit(target);
     let result = (|| {
         while !stop.load(Ordering::SeqCst) {
-            // `Err` = no hubo evento en 100 ms (u otro retorno): se mira la parada y se sigue.
-            if event.wait_for_event(100).is_err() {
-                if idle.elapsed() > NO_EVENT_LIMIT {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "el dispositivo de audio no responde",
-                    ));
+            // `Err` = no hubo evento en 100 ms (u otro retorno): lo decide `on_idle`.
+            let waited = Instant::now();
+            if event.wait_for_event(100).is_ok() {
+                idle = Instant::now();
+            } else {
+                match on_idle(
+                    limit,
+                    waited.elapsed(),
+                    idle.elapsed(),
+                    since_probe.elapsed(),
+                ) {
+                    Idle::WaitFailed => {
+                        return Err(io::Error::other(format!(
+                            "{}: falló la espera de eventos del audio",
+                            target_name(target)
+                        )));
+                    }
+                    Idle::Dead => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "{}: el dispositivo de audio no responde",
+                                target_name(target)
+                            ),
+                        ));
+                    }
+                    // La sonda es el `GetNextPacketSize` del bucle de abajo: falla si la salida
+                    // desaparece o cambia, y `get_current_padding` no funciona en el loopback por
+                    // proceso. La muerte del proceso de `App(pid)` no da error: la vigila la tanda B.
+                    Idle::Probe => since_probe = Instant::now(),
+                    Idle::Keep => continue,
                 }
-                continue;
             }
-            idle = Instant::now();
             loop {
                 let frames = reader
                     .get_next_packet_size()
@@ -533,6 +676,167 @@ mod tests {
         assert_eq!(drain(&b), le(&[3.0, 4.0, 5.0])[2..]);
     }
 
+    // --- Qué vigilar según lo que se captura (W-12a) ---
+
+    #[test]
+    fn only_the_microphone_has_an_idle_limit() {
+        assert_eq!(
+            idle_limit(CaptureTarget::Microphone),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(idle_limit(CaptureTarget::App(1234)), None);
+        assert_eq!(idle_limit(CaptureTarget::WholeSystem), None);
+    }
+
+    // --- El PID del loopback debe existir antes de abrir WASAPI (W-12a) ---
+
+    #[test]
+    fn app_process_rejects_pid_zero() {
+        let e = ensure_app_process(0, Ok(true)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn app_process_rejects_missing_process() {
+        let e = ensure_app_process(1234, Ok(false)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!e.to_string().contains("1234"));
+    }
+
+    #[test]
+    fn app_process_propagates_check_error() {
+        let e = ensure_app_process(1234, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn app_process_accepts_live_process() {
+        assert!(ensure_app_process(std::process::id(), Ok(true)).is_ok());
+    }
+
+    // --- Qué hacer sin evento (W-12a): micro muerto, loopback vivo y espera fallida ---
+
+    // --- micro ---
+
+    #[test]
+    fn microphone_keeps_while_idle_is_below_the_limit() {
+        let limit = idle_limit(CaptureTarget::Microphone);
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+            ),
+            Idle::Keep
+        );
+    }
+
+    #[test]
+    fn microphone_dies_once_idle_passes_the_limit() {
+        let limit = idle_limit(CaptureTarget::Microphone);
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_millis(2100),
+                Duration::from_secs(60),
+            ),
+            Idle::Dead
+        );
+    }
+
+    #[test]
+    fn microphone_never_probes_even_with_a_huge_since_probe() {
+        let limit = idle_limit(CaptureTarget::Microphone);
+        for since_probe in [
+            Duration::from_secs(0),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        ] {
+            let idle = on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(0),
+                since_probe,
+            );
+            assert_ne!(idle, Idle::Probe, "el micro no sondea: {since_probe:?}");
+        }
+    }
+
+    // --- loopback ---
+
+    #[test]
+    fn loopback_never_dies_even_after_an_hour_without_events() {
+        let limit = idle_limit(CaptureTarget::WholeSystem);
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(3600),
+                Duration::from_secs(1),
+            ),
+            Idle::Keep
+        );
+    }
+
+    #[test]
+    fn loopback_probes_once_the_probe_clock_reaches_the_interval() {
+        let limit = idle_limit(CaptureTarget::App(1234));
+        assert_eq!(
+            on_idle(
+                limit,
+                Duration::from_millis(100),
+                Duration::from_secs(3600),
+                Duration::from_secs(2),
+            ),
+            Idle::Probe
+        );
+    }
+
+    // --- espera fallida (los dos objetivos) ---
+
+    #[test]
+    fn a_wait_that_returns_at_once_is_a_failure_for_both_targets() {
+        for target in [
+            CaptureTarget::Microphone,
+            CaptureTarget::App(1234),
+            CaptureTarget::WholeSystem,
+        ] {
+            assert_eq!(
+                on_idle(
+                    idle_limit(target),
+                    Duration::from_millis(1),
+                    Duration::from_secs(3600),
+                    Duration::from_secs(3600),
+                ),
+                Idle::WaitFailed,
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_wait_interval_is_never_a_failure() {
+        for target in [
+            CaptureTarget::Microphone,
+            CaptureTarget::App(1234),
+            CaptureTarget::WholeSystem,
+        ] {
+            assert_ne!(
+                on_idle(
+                    idle_limit(target),
+                    Duration::from_millis(100),
+                    Duration::from_secs(0),
+                    Duration::from_secs(0),
+                ),
+                Idle::WaitFailed,
+                "{target:?}"
+            );
+        }
+    }
+
     // --- Wine (sin audio real) ---
 
     #[cfg(windows)]
@@ -595,5 +899,124 @@ mod tests {
             t.elapsed() < Duration::from_secs(2),
             "Drop cierra y espera al hilo"
         );
+    }
+
+    // --- PC real: loopbacks (W-12a; sin elevar) ---
+
+    /// Abre, espera 3 s sin que suene nada y cierra: ninguna espera da `Err`. 5 veces seguidas en el
+    /// mismo hilo y 3 en hilos nuevos (la lección de W-12b: la segunda apertura es la que se cae).
+    #[cfg(windows)]
+    fn survives_silence(open: fn() -> io::Result<WasapiSource>) {
+        use std::io::Read;
+        fn once(open: fn() -> io::Result<WasapiSource>) {
+            let mut s = open().unwrap();
+            let start = Instant::now();
+            let mut buf = [0u8; 4096];
+            while start.elapsed() < Duration::from_secs(3) {
+                if s.wait_readable(Duration::from_millis(200)).unwrap() {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n <= buf.len());
+                }
+            }
+            drop(s);
+        }
+        for _ in 0..5 {
+            once(open);
+        }
+        for _ in 0..3 {
+            thread::spawn(move || once(open)).join().unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: abre el loopback de todo el sistema 8 veces, 3 s cada una"]
+    fn system_loopback_survives_silence() {
+        survives_silence(WasapiSource::open_system_loopback);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: abre el loopback del propio proceso 8 veces, 3 s cada una"]
+    fn app_loopback_of_own_process_survives_silence() {
+        survives_silence(|| WasapiSource::open_app_loopback(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: reproduce 2 s de un tono de 440 Hz por la salida por defecto"]
+    fn app_loopback_captures_own_tone_at_16k() {
+        use std::io::Read;
+        use std::sync::Arc;
+
+        use super::super::player::WasapiPlayer;
+
+        let rate = 22_050u32;
+        let seconds = 2usize;
+        let pcm: Vec<u8> = (0..rate as usize * seconds)
+            .flat_map(|n| {
+                let t = n as f32 / rate as f32;
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.3;
+                ((v * f32::from(i16::MAX)) as i16).to_le_bytes()
+            })
+            .collect();
+        let mut s = WasapiSource::open_app_loopback(std::process::id()).unwrap();
+        let player = Arc::new(WasapiPlayer::new(pcm, rate));
+        let p = Arc::clone(&player);
+        let playing = thread::spawn(move || p.play());
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Se lee mientras suena y un poco más, para vaciar lo que quede en la cola.
+        let mut tail = None;
+        while tail.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(300)) {
+            if playing.is_finished() && tail.is_none() {
+                tail = Some(Instant::now());
+            }
+            if s.wait_readable(Duration::from_millis(100)).unwrap() {
+                let n = s.read(&mut buf).unwrap();
+                bytes.extend_from_slice(&buf[..n]);
+            }
+        }
+        playing.join().unwrap().unwrap();
+        assert_eq!(bytes.len() % SAMPLE_BYTES, 0, "muestras enteras");
+        let samples: Vec<f32> = bytes
+            .as_chunks::<SAMPLE_BYTES>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert!(samples.iter().any(|v| v.abs() > 0.0), "hay señal capturada");
+        // Se mide solo el tramo con señal: el arranque y el vaciado añaden
+        // muestras sin tono y hacían la cuenta total intermitente.
+        const TONE_THRESHOLD: f32 = 0.01;
+        let first = samples.iter().position(|v| v.abs() > TONE_THRESHOLD);
+        let last = samples.iter().rposition(|v| v.abs() > TONE_THRESHOLD);
+        let (Some(first), Some(last)) = (first, last) else {
+            panic!("no se encontró ningún tramo con señal");
+        };
+        let tone_len = last - first + 1;
+        // 16 kHz mono: 2 s de tono son unas 32 000 muestras (±20 %).
+        let expected = CAPTURE_RATE as usize * seconds;
+        assert!(
+            (expected * 8 / 10..=expected * 12 / 10).contains(&tone_len),
+            "{} muestras de tono para {} esperadas",
+            tone_len,
+            expected
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: pide el loopback de un PID que no existe, 3 veces"]
+    fn app_loopback_of_missing_pid_fails_fast() {
+        for _ in 0..3 {
+            let t = Instant::now();
+            assert!(WasapiSource::open_app_loopback(0xFFFF_FFF0).is_err());
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "tarda {:?}",
+                t.elapsed()
+            );
+        }
     }
 }

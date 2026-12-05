@@ -10,9 +10,12 @@ pub mod drive;
 pub mod exec;
 pub mod gmail;
 pub mod google;
+#[cfg(any(windows, test))]
+pub mod island;
 pub mod logging;
 #[cfg(target_os = "linux")]
 pub mod meet;
+pub mod meet_win;
 #[cfg(any(windows, test))]
 pub mod pipe_server;
 pub mod platform;

@@ -524,6 +524,32 @@ mod tests {
     }
 
     #[test]
+    fn dir_de_un_archivo_de_system32_con_enlaces_duros_pide_confirmacion_y_la_carpeta_no() {
+        // En Windows real, System32 son enlaces duros con WinSxS: se confirma (ADR-68). La carpeta no.
+        let file = format!(r"{}\cmd.exe", kf().system32());
+        let line = format!("dir {file}");
+        let with_links = |links| wp_with(FakeResolver::identity().map(&file, &file, links));
+        assert!(
+            matches!(
+                classify_action(&line, &with_links(2), AppsOff::default(), &none),
+                Risk::Confirm(_)
+            ),
+            "links 2 pide confirmación"
+        );
+        assert_eq!(
+            classify_action(&line, &with_links(1), AppsOff::default(), &none),
+            Risk::Allow,
+            "links 1 se permite"
+        );
+        let folder = format!("dir {}", kf().system32());
+        assert_eq!(
+            classify_action(&folder, &wp(), AppsOff::default(), &none),
+            Risk::Allow,
+            "la carpeta se permite"
+        );
+    }
+
+    #[test]
     fn un_programa_de_una_app_apagada_se_niega_con_cualquier_extension_y_mayuscula() {
         for (app, line) in [
             (App::Github, "gh auth status"),

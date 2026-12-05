@@ -258,7 +258,7 @@ Si la esperas demasiado, caduca y debes pedirla de nuevo.
 1. **Reinicia el proceso:**
    - Vuelve a compilar desde el código fuente:
    ```bash
-   cd Dayana-Agent
+   cd dayana
    cargo build --release --workspace
    ```
 

@@ -241,19 +241,23 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
         sent.map(|()| id).map_err(|e| self.fail(e))
     }
 
-    /// De un mensaje del servidor al evento; lo que no es del protocolo es [`LinkError::Protocol`].
-    fn event_of(&self, msg: ServerMsg) -> Result<Event, LinkError> {
+    /// De un mensaje del servidor al evento (`None` si la ventana lo ignora); lo que no es del protocolo
+    /// es [`LinkError::Protocol`].
+    fn event_of(&self, msg: ServerMsg) -> Result<Option<Event>, LinkError> {
         match msg {
-            ServerMsg::Prop(Prop::Approval(approval)) => Ok(Event::Approval(approval)),
+            ServerMsg::Prop(Prop::Approval(approval)) => Ok(Some(Event::Approval(approval))),
+            // El estado y el acento son de la isla (W-10a): llegan como eventos tal cual, sin validar.
+            ServerMsg::Prop(Prop::State(state)) => Ok(Some(Event::State(state))),
+            ServerMsg::Prop(Prop::Accent(accent)) => Ok(Some(Event::Accent(accent))),
             ServerMsg::Message { role, text } => match role.as_str() {
                 "assistant" => Ok(MessageRole::Assistant),
                 "error" => Ok(MessageRole::Error),
                 _ => Err(LinkError::Protocol),
             }
-            .map(|role| Event::Message { role, text }),
+            .map(|role| Some(Event::Message { role, text })),
             ServerMsg::Reply { id, ok, error } => {
                 if self.state().pending.remove(&id) {
-                    Ok(Event::Reply { id, ok, error })
+                    Ok(Some(Event::Reply { id, ok, error }))
                 } else {
                     Err(LinkError::Protocol)
                 }
@@ -284,12 +288,17 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
         if self.state().closed {
             return Err(LinkError::Closed);
         }
-        // Sin plazo: el servidor puede callar un rato. No se mantiene ningún candado mientras se espera.
-        let line = line_or_error(self.transport.read_line(None)).map_err(|e| self.fail(e))?;
-        parse_server_msg(&line)
-            .map_err(|_| LinkError::Protocol)
-            .and_then(|msg| self.event_of(msg))
-            .map_err(|e| self.fail(e))
+        loop {
+            // Sin plazo: el servidor puede callar un rato. No se mantiene ningún candado mientras se espera.
+            let line = line_or_error(self.transport.read_line(None)).map_err(|e| self.fail(e))?;
+            let event = parse_server_msg(&line)
+                .map_err(|_| LinkError::Protocol)
+                .and_then(|msg| self.event_of(msg))
+                .map_err(|e| self.fail(e))?;
+            if let Some(event) = event {
+                return Ok(event);
+            }
+        }
     }
 
     fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
