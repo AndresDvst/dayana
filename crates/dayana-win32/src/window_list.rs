@@ -23,7 +23,7 @@ pub struct WindowInfo {
     pub pid: u32,
     /// Es de terceros: quien lo muestre lo sanea.
     pub title: String,
-    /// El asa de la ventana, para operaciones posteriores del mismo proceso.
+    /// El asa de la ventana (p. ej. para mirar sus estilos con `window_style`).
     pub hwnd: NonZeroIsize,
 }
 

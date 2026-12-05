@@ -15,8 +15,12 @@ use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, M
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic,
     IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetProcessDPIAware, SetWindowLongPtrW,
+    SetWindowPos, SystemParametersInfoW,
+};
+/// Los bits de [`window_ex_style`] que mira la isla.
+pub use windows_sys::Win32::UI::WindowsAndMessaging::{
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 /// Los estilos de la isla (W-10a, ADR-64): siempre encima, sin foco y fuera de Alt+Tab y de la barra
@@ -132,11 +136,26 @@ pub fn window_rect(hwnd: NonZeroIsize) -> io::Result<(i32, i32, i32, i32)> {
     Ok((rect.left, rect.top, rect.right, rect.bottom))
 }
 
+/// La ventana en primer plano; `None` si ahora no hay ninguna (sesión bloqueada o sin escritorio).
+pub fn foreground_window() -> Option<NonZeroIsize> {
+    // SAFETY: `GetForegroundWindow` no tiene precondiciones.
+    NonZeroIsize::new(unsafe { GetForegroundWindow() } as isize)
+}
+
 /// ¿Es la ventana en primer plano? Un HWND inválido da `false`.
 pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
-    // SAFETY: `GetForegroundWindow` no tiene precondiciones.
-    let foreground = unsafe { GetForegroundWindow() };
-    foreground as isize == hwnd.get()
+    foreground_window() == Some(hwnd)
+}
+
+/// Declara el proceso consciente del DPI del sistema: sin ello Windows le escala las coordenadas y no
+/// coinciden con las que usa la isla. Lo usa su prueba real.
+// shortcut: DPI del sistema, no por monitor; si cambia la escala sin cerrar sesión, pasar a `Win32_UI_HiDpi`
+pub fn set_process_dpi_aware() -> io::Result<()> {
+    // SAFETY: `SetProcessDPIAware` no tiene precondiciones.
+    if unsafe { SetProcessDPIAware() } == 0 {
+        return Err(io::Error::other("SetProcessDPIAware falló"));
+    }
+    Ok(())
 }
 
 /// Los estilos extendidos (`GWL_EXSTYLE`) de la ventana, para comprobarlos (W-10a). Un HWND inválido,
@@ -164,20 +183,8 @@ pub fn window_ex_style(hwnd: NonZeroIsize) -> io::Result<u32> {
 /// ventanas superiores (`HWND_TOPMOST`) sin activarla. Quita `WS_EX_APPWINDOW`, que winit pone a las
 /// ventanas sin dueño y las fuerza a la barra de tareas. Un HWND inválido da `Err`.
 pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
+    let current = window_ex_style(hwnd)? as isize;
     let hwnd = ensure_window(hwnd)?;
-    // `GetWindowLongPtrW` puede devolver 0 tanto por un estilo nulo como por un fallo; se limpia el
-    // error antes para distinguirlos (documentación de Microsoft).
-    // SAFETY: `SetLastError` no tiene precondiciones.
-    unsafe { SetLastError(0) };
-    // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` no tiene más precondiciones.
-    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    if current == 0 {
-        // SAFETY: `GetLastError` no tiene precondiciones.
-        let code = unsafe { GetLastError() };
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code as i32));
-        }
-    }
     // `WS_EX_TOPMOST` solo se pone con `SetWindowPos` (documentación de «Extended Window Styles»).
     let wanted = (current & !(WS_EX_APPWINDOW as isize)) | (ISLAND_BITS & !WS_EX_TOPMOST) as isize;
     // SAFETY: `SetLastError` no tiene precondiciones.

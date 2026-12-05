@@ -3,235 +3,252 @@
 //! la tubería (`dayana_common::pipe::pipe_name` con el SID del usuario), el MISMO que calcula `main.rs`:
 //! **hay que tener el demonio parado** antes de pasar esta prueba o su instancia ocupará el nombre.
 //!
-//! Solo Windows y solo en el PC (`--include-ignored`): lanza `dayana-win-ui.exe` con `--island`,
-//! `--nonce-handle` y `--server-pid`, y comprueba la ventana real (estilos, primer plano y posición) y
-//! que al cerrar la tubería el proceso sale en menos de dos segundos. `DAYANA_WIN_UI_EXE` no hace falta:
-//! el binario lo pone `CARGO_BIN_EXE_dayana-win-ui`.
+//! Solo en el PC (`--include-ignored`), en la sesión interactiva y desbloqueada, sin tocar ratón ni
+//! teclado mientras corre. Lanza `dayana-win-ui.exe --island` y comprueba la ventana real (estilos,
+//! primer plano y posición) y que al cerrar la tubería el proceso sale en menos de dos segundos.
+//!
+//! Compilada en otro equipo, la ruta de `CARGO_BIN_EXE_dayana-win-ui` no existe en el PC: se pone
+//! `DAYANA_WIN_UI_EXE` con la ruta absoluta del ejecutable (como en `island_process.rs` de `dayana`).
 #![cfg(windows)]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
-#![allow(clippy::disallowed_methods)] // `tasklist` no se usa; el hijo se espera por su asa
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::num::NonZeroIsize;
 use std::os::windows::io::{AsHandle, AsRawHandle};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::path::PathBuf;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use dayana_common::island::{IslandPosition, Point, Rect, Size, island_origin};
+use dayana_common::island::{IslandPosition, Size, island_origin};
 use dayana_common::pipe::{Opening, Prop, ServerMsg, encode_line, parse_opening, pipe_name};
-use dayana_win32::pipe::Child;
-use dayana_win32::{
-    create_pipe_pool, nonce_pipe, spawn_child, window_list::visible_windows,
-    window_style::{
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, is_foreground,
-        primary_work_area, window_ex_style, window_rect,
-    },
+use dayana_win_ui::work_area_rect;
+use dayana_win32::window_list::visible_windows;
+use dayana_win32::window_style::{
+    self, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+use dayana_win32::{Child, create_pipe_pool, nonce_pipe, spawn_child};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::runtime::Runtime;
 
 const NONCE: [u8; 32] = [0x5A; 32];
-/// La isla pide 240x40; su origen depende del área de trabajo y del borde superior.
-const ISLAND_SIZE: Size = Size { w: 240, h: 40 };
-/// El proceso sale solo cuando el demonio cierra la tubería; si no, se le mata por su asa.
-const EXIT_WITHIN: Duration = Duration::from_secs(2);
-/// Plazo para que la ventana aparezca y sus estilos y posición estén aplicados.
+/// Plazo para el saludo, y para que la ventana aparezca o vuelva a su sitio.
 const READY_WITHIN: Duration = Duration::from_secs(15);
+/// El proceso tiene que salir solo en este plazo cuando el demonio cierra la tubería.
+const EXIT_WITHIN: Duration = Duration::from_secs(2);
 const POLL_STEP: Duration = Duration::from_millis(50);
+/// Tiempo en reposo tras el que se vuelve a mirar: mucho más que los 25 ms con que la isla se coloca.
+const SETTLED: Duration = Duration::from_millis(500);
+/// Cuánto se saca la isla de su sitio antes de cada `State`.
+const OFFSET: i32 = 150;
 
-fn ui_exe() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_BIN_EXE_dayana-win-ui"))
+type Rect = (i32, i32, i32, i32);
+
+fn ui_exe() -> PathBuf {
+    let exe = std::env::var_os("DAYANA_WIN_UI_EXE")
+        .map_or_else(|| env!("CARGO_BIN_EXE_dayana-win-ui").into(), PathBuf::from);
+    assert!(
+        exe.is_absolute() && exe.is_file(),
+        "no está {exe:?}: pon en DAYANA_WIN_UI_EXE la ruta absoluta de dayana-win-ui.exe"
+    );
+    exe
 }
 
-/// El HWND del proceso `pid` que `visible_windows` ve con el título de la isla.
-fn island_window(pid: u32) -> Option<NonZeroIsize> {
-    let windows = visible_windows().expect("enumerar ventanas");
-    windows
-        .iter()
-        .find(|w| w.pid == pid && w.title == "Dayana")
-        .map(|w| w.hwnd)
-}
+/// La isla lanzada: si la prueba falla a medias, se mata por su asa al soltarla.
+struct Island(Child);
 
-/// Espera hasta `deadline` a que la isla del `pid` exista; `None` si no aparece.
-fn wait_for_window(pid: u32, deadline: Instant) -> Option<NonZeroIsize> {
-    while Instant::now() < deadline {
-        if let Some(hwnd) = island_window(pid) {
-            return Some(hwnd);
+impl Drop for Island {
+    fn drop(&mut self) {
+        if self.0.wait(Duration::ZERO).is_err()
+            && let Err(e) = self.0.terminate()
+        {
+            eprintln!("no se pudo matar la isla (PID {}): {e}", self.0.pid);
         }
-        std::thread::sleep(POLL_STEP);
     }
-    None
 }
 
-/// Espera hasta `deadline` a que los estilos de la isla estén aplicados; devuelve el estilo o falla.
-fn wait_for_style(hwnd: NonZeroIsize, deadline: Instant) -> u32 {
-    let wanted = (WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as u32;
-    let mut last = 0u32;
-    while Instant::now() < deadline {
-        if let Ok(style) = window_ex_style(hwnd) {
-            last = style;
-            if style & wanted == wanted && style & WS_EX_APPWINDOW as u32 == 0 {
-                return style;
-            }
-        }
-        std::thread::sleep(POLL_STEP);
-    }
-    panic!("los estilos de la isla no llegaron a aplicarse: {last:#x}");
-}
-
-/// Crea la tubería (de `count` instancias) y ejecuta `script` con la primera ya conectada. `server_pid`
-/// sale del proceso de la prueba: la tubería vive en él. Devuelve cuando la tubería existe.
-fn spawn_server<T, F, Fut>(name: &str, count: usize, script: F) -> JoinHandle<T>
-where
-    T: Send + 'static,
-    F: FnOnce(NamedPipeServer) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = T>,
-{
-    let name = name.to_owned();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime del servidor doble");
-        runtime.block_on(async move {
-            let server = create_pipe_pool(&name, count)
-                .expect("servidor doble")
-                .remove(0);
-            ready_tx.send(()).expect("avisar de que la tubería existe");
-            server.connect().await.expect("conexión del cliente");
-            script(server).await
+fn send(runtime: &Runtime, pipe: &mut BufReader<NamedPipeServer>, prop: Prop) {
+    let line = encode_line(&ServerMsg::Prop(prop)).expect("codificar");
+    runtime
+        .block_on(async {
+            tokio::time::timeout(READY_WITHIN, pipe.get_mut().write_all(&line)).await
         })
-    });
-    ready_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("la tubería del servidor doble se creó");
-    handle
+        .expect("la isla no admitió la línea a tiempo")
+        .expect("escribir en la tubería");
 }
 
-/// Una línea del cliente, con plazo, sin su `\n`.
-async fn hello_from<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Vec<u8> {
-    let mut line = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), reader.read_until(b'\n', &mut line))
-        .await
-        .expect("el cliente escribió a tiempo")
-        .expect("leer");
-    line
+/// Espera a que exista la ventana visible «Dayana» del proceso de la isla.
+fn wait_for_window(island: &Island) -> NonZeroIsize {
+    let deadline = Instant::now() + READY_WITHIN;
+    loop {
+        let found = visible_windows()
+            .expect("enumerar ventanas")
+            .into_iter()
+            .find(|w| w.pid == island.0.pid && w.title == "Dayana");
+        if let Some(window) = found {
+            return window.hwnd;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "la isla no apareció a tiempo; proceso: {:?}",
+            island.0.wait(Duration::ZERO)
+        );
+        sleep(POLL_STEP);
+    }
 }
 
-fn line_of(msg: &ServerMsg) -> Vec<u8> {
-    encode_line(msg).expect("codificar")
+/// Lo que tiene que cumplirse siempre, esté donde esté: sus estilos y no ser el primer plano.
+fn assert_never_steals(hwnd: NonZeroIsize, step: &str) {
+    assert_ne!(
+        window_style::foreground_window(),
+        Some(hwnd),
+        "{step}: la isla tomó el primer plano"
+    );
 }
 
-/// Cierra el padre: escribe el *nonce* en la tubería anónima y la suelta, para que el hijo lo lea.
-fn give_nonce(write: std::fs::File) {
-    use std::io::Write;
-    let mut write = write;
-    write.write_all(&NONCE).expect("escribir el nonce");
-    // Al soltarlo el hijo ve el final y sigue con el saludo.
+fn styles_ok(style: u32) -> bool {
+    let wanted = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    style & wanted == wanted && style & WS_EX_APPWINDOW == 0
+}
+
+/// El rect de la isla si tiene sus estilos y está arriba al centro del área de trabajo; si no, qué hay.
+fn docked(hwnd: NonZeroIsize) -> Result<Rect, String> {
+    let style = window_style::window_ex_style(hwnd).expect("estilos de la isla");
+    let rect = window_style::window_rect(hwnd).expect("rect de la isla");
+    let (left, top, right, bottom) = window_style::primary_work_area().expect("área de trabajo");
+    let size = Size {
+        w: rect.2 - rect.0,
+        h: rect.3 - rect.1,
+    };
+    let origin = island_origin(
+        work_area_rect(left, top, right, bottom),
+        size,
+        IslandPosition::Top,
+    );
+    // 240x40 lógicos: en píxeles físicos nunca menos, y como mucho a escala 400 %.
+    let sized = (240..=960).contains(&size.w) && (40..=160).contains(&size.h);
+    if styles_ok(style) && sized && (rect.0, rect.1) == (origin.x, origin.y) {
+        Ok(rect)
+    } else {
+        Err(format!(
+            "estilos {style:#x}, rect {rect:?}, origen esperado {origin:?}"
+        ))
+    }
+}
+
+fn wait_docked(hwnd: NonZeroIsize, step: &str) -> Rect {
+    let deadline = Instant::now() + READY_WITHIN;
+    loop {
+        assert_never_steals(hwnd, step);
+        match docked(hwnd) {
+            Ok(rect) => return rect,
+            Err(seen) => assert!(
+                Instant::now() < deadline,
+                "{step}: la isla no quedó colocada: {seen}"
+            ),
+        }
+        sleep(POLL_STEP);
+    }
+}
+
+/// Tras un rato en reposo la isla sigue colocada y sin el primer plano.
+fn still_docked(hwnd: NonZeroIsize, step: &str) -> Rect {
+    sleep(SETTLED);
+    assert_never_steals(hwnd, step);
+    docked(hwnd).unwrap_or_else(|seen| panic!("{step}: la isla no siguió colocada: {seen}"))
 }
 
 #[test]
-#[ignore = "PC real: demonio parado"]
-fn the_real_island_shows_styled_and_leaves_when_the_pipe_closes() {
-    let sid = dayana_win32::current_user_sid().expect("SID del usuario");
-    let name = pipe_name(&sid);
-    // El servidor doble corre en este mismo proceso: su PID es el que `--server-pid` espera.
-    let server_pid = std::process::id();
+#[ignore = "PC real: demonio parado, sesión interactiva y desbloqueada"]
+fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
+    window_style::set_process_dpi_aware().expect("coordenadas sin escalar");
+    let name = pipe_name(&dayana_win32::current_user_sid().expect("SID del usuario"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime del demonio doble");
+    let server = runtime
+        .block_on(async { create_pipe_pool(&name, 1) })
+        .expect("no se pudo crear la tubería: ¿está parado el demonio?")
+        .remove(0);
+    // Sin nada en primer plano, «la isla no lo toma» no probaría nada.
+    let before = window_style::foreground_window()
+        .expect("no hay ventana en primer plano: sesión bloqueada o sin escritorio");
 
-    // El servidor saluda, envía la primera `Prop` y luego 3 estados, avisando a la prueba tras cada uno;
-    // después espera la señal de cierre para soltar la tubería y que el hijo vea el final.
-    let (states_tx, states_rx) = mpsc::channel::<()>();
-    let (close_tx, close_rx) = mpsc::channel::<()>();
-    let server = spawn_server(&name, 1, move |server| async move {
-        let (read, mut write) = tokio::io::split(server);
-        let mut read = BufReader::new(read);
-        let hello = hello_from(&mut read).await;
-        assert_eq!(
-            parse_opening(&hello[..hello.len() - 1]).expect("Hello"),
-            Opening::Hello { nonce: NONCE }
-        );
-        write
-            .write_all(&line_of(&ServerMsg::Prop(Prop::Approval(None))))
-            .await
-            .expect("propuesta inicial");
-        for step in 0..3u8 {
-            write
-                .write_all(&line_of(&ServerMsg::Prop(Prop::State(
-                    format!("estado-{step}"),
-                ))))
-                .await
-                .expect("estado");
-            states_tx.send(()).expect("avisar del estado");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        // Se mantiene la tubería abierta hasta que la prueba pida cerrarla.
-        close_rx.recv_timeout(Duration::from_secs(30)).ok();
-    });
-
-    let (read, write) = nonce_pipe().expect("tubería del nonce");
-    let args: Vec<OsString> = vec![
+    let (read, mut write) = nonce_pipe().expect("tubería del nonce");
+    let args = [
         OsString::from("--island"),
         OsString::from("--nonce-handle"),
         OsString::from((read.as_raw_handle() as usize).to_string()),
         OsString::from("--server-pid"),
-        OsString::from(server_pid.to_string()),
+        // El demonio doble vive en este proceso.
+        OsString::from(std::process::id().to_string()),
     ];
-    let child: Child = spawn_child(&ui_exe(), &args, &[read.as_handle()]).expect("lanzar la isla");
+    let island =
+        Island(spawn_child(&ui_exe(), &args, &[read.as_handle()]).expect("lanzar la isla"));
     drop(read);
-    give_nonce(write);
-    let pid = child.pid;
+    write.write_all(&NONCE).expect("escribir el nonce");
+    drop(write); // el hijo lee el *nonce* hasta el final
 
-    let deadline = Instant::now() + READY_WITHIN;
-    let hwnd = wait_for_window(pid, deadline).expect("la isla no apareció a tiempo");
-
-    // El origen y el tamaño salen del rect real, como los calcula `dock`: la esquina superior del área
-    // de trabajo con margen, borde superior, centrada en el otro eje.
-    let work = primary_work_area().expect("área de trabajo");
-    let work_area = Rect {
-        x: work.0,
-        y: work.1,
-        w: work.2 - work.0,
-        h: work.3 - work.1,
-    };
-
-    // Antes y después de cada `State`: estilos, primer plano y posición siguen.
-    for step in 0..3 {
-        states_rx
-            .recv_timeout(READY_WITHIN)
-            .expect("el servidor envió un estado");
-        wait_for_style(hwnd, deadline);
-        assert!(!is_foreground(hwnd), "la isla no debe tener el primer plano (paso {step})");
-        let (left, top, right, bottom) = window_rect(hwnd).expect("rect de la isla");
-        let size = Size {
-            w: right - left,
-            h: bottom - top,
-        };
-        let origin: Point = island_origin(work_area, size, IslandPosition::Top);
-        assert_eq!((left, top), (origin.x, origin.y), "origen de la isla (paso {step})");
-        assert_eq!(size, ISLAND_SIZE, "tamaño de la isla (paso {step})");
-    }
-
-    // Cerrar la tubería: el hijo ve el final y sale solo en menos de dos segundos.
-    close_tx.send(()).expect("pedir el cierre");
-    server.join().expect("el servidor doble termina");
-    let started = Instant::now();
-    match child.wait(EXIT_WITHIN) {
-        Ok(code) => {
-            assert_eq!(code, 0, "la isla sale limpia al cerrarse la tubería");
-        }
-        Err(e) => {
-            if child.terminate().is_err() {
-                // El proceso ya se va a declarar fallido; el error de matarlo no cambia el veredicto.
-                eprintln!("la isla {pid} no se pudo matar por su asa");
-            }
-            panic!("la isla no salió en {EXIT_WITHIN:?} tras cerrar la tubería: {e}");
-        }
-    }
-    assert!(
-        started.elapsed() < EXIT_WITHIN,
-        "el cierre tardó {:?}",
-        started.elapsed()
+    let mut pipe = BufReader::new(server);
+    let hello = runtime
+        .block_on(async {
+            tokio::time::timeout(READY_WITHIN, async {
+                pipe.get_ref().connect().await?;
+                let mut line = Vec::new();
+                pipe.read_until(b'\n', &mut line).await?;
+                std::io::Result::Ok(line)
+            })
+            .await
+        })
+        .expect("la isla no saludó a tiempo")
+        .expect("conexión de la isla");
+    let hello = hello.strip_suffix(b"\n").expect("una línea entera");
+    assert_eq!(
+        parse_opening(hello).expect("Hello"),
+        Opening::Hello { nonce: NONCE }
     );
+    send(&runtime, &mut pipe, Prop::Approval(None));
+
+    let hwnd = wait_for_window(&island);
+    wait_docked(hwnd, "al arrancar");
+    assert!(window_style::is_shown(hwnd), "la isla no se ve");
+
+    for state in ["listening", "thinking", "idle"] {
+        let rect = still_docked(hwnd, state);
+        // Se saca de su sitio y se comprueba que no vuelve sola: así, que vuelva tras el `State`
+        // demuestra que la isla lo recibió y se recolocó.
+        let moved = (rect.0 + OFFSET, rect.1 + OFFSET);
+        window_style::move_window(hwnd, moved.0, moved.1).expect("mover la isla");
+        sleep(SETTLED);
+        let now = window_style::window_rect(hwnd).expect("rect de la isla");
+        assert_eq!((now.0, now.1), moved, "{state}: volvió sin ningún `State`");
+        let style = window_style::window_ex_style(hwnd).expect("estilos de la isla");
+        assert!(styles_ok(style), "{state}: estilos antes: {style:#x}");
+        assert_never_steals(hwnd, state);
+
+        send(&runtime, &mut pipe, Prop::State(state.to_owned()));
+        wait_docked(hwnd, state);
+    }
+    let rect = still_docked(hwnd, "tras el último estado");
+    println!(
+        "isla en {rect:?}; primer plano antes {before}, ahora {:?}, isla {hwnd}",
+        window_style::foreground_window()
+    );
+
+    assert!(
+        island.0.wait(Duration::ZERO).is_err(),
+        "la isla salió antes de cerrar la tubería"
+    );
+    let closed = Instant::now();
+    drop(pipe);
+    // La instancia se cierra de verdad cuando el *runtime* recoge la lectura cancelada.
+    runtime.block_on(tokio::time::sleep(POLL_STEP));
+    let code = island
+        .0
+        .wait(EXIT_WITHIN.saturating_sub(closed.elapsed()))
+        .unwrap_or_else(|e| panic!("la isla no salió en {EXIT_WITHIN:?} tras cerrar: {e}"));
+    println!("la isla salió con {code} en {:?}", closed.elapsed());
+    assert_eq!(code, 0, "la isla sale limpia al cerrarse la tubería");
 }
