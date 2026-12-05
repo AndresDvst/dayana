@@ -498,20 +498,32 @@ fn has_combined_s(arg: &str) -> bool {
 }
 
 /// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
-/// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva).
+/// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva);
+/// con valor, también letras sueltas en cadena (`-s/c:x`).
 /// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
 fn as_slash(eff: &str, arg: &str) -> String {
     match arg.strip_prefix('-') {
         Some(r)
             if matches!(eff, "findstr" | "where")
                 && r.split([':', '=']).next().is_some_and(|h| {
-                    !h.is_empty() && h.chars().all(|c| c.is_ascii_alphabetic())
+                    let letters =
+                        |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
+                    letters(h)
+                        || (h.len() < r.len() && h.split('/').all(|s| s.len() == 1 && letters(s)))
                 }) =>
         {
             format!("/{r}")
         }
         _ => arg.to_string(),
     }
+}
+
+/// Las letras de un interruptor de `findstr` con `:` o `=` (`/sc:x`, `/si/c:x`), sin el valor.
+fn findstr_switch_head(arg: &str) -> Option<&str> {
+    let (head, _) = arg.split_once([':', '='])?;
+    head.strip_prefix('/')
+        .is_some_and(|f| f.chars().all(|c| c.is_ascii_alphabetic() || c == '/'))
+        .then_some(head)
 }
 
 /// En `findstr`, la última letra de `/s/f:x` o `/ig:archivo` indica qué hace el valor.
@@ -543,16 +555,12 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         return out;
     }
     let path_prog = matches!(eff, "type" | "dir" | "findstr" | "where");
-    let findstr_plain_switch =
-        |a: &str| eff != "findstr" || findstr_value_switch_letter(a).is_none();
-    let search_all = RECURSIVE.contains(&eff)
-        || args
-            .iter()
-            .any(|a| is_recursive_switch(a) && findstr_plain_switch(a))
-        || (matches!(eff, "dir" | "findstr")
-            && args
-                .iter()
-                .any(|a| has_combined_s(a) && findstr_plain_switch(a)));
+    // En un interruptor de `findstr` con valor, el recorrido lo dicen sus letras, nunca el valor.
+    let recurses = |a: &str| match findstr_switch_head(a).filter(|_| eff == "findstr") {
+        Some(head) => is_recursive_switch(head) || head.contains(['s', 'S']),
+        None => is_recursive_switch(a) || (matches!(eff, "dir" | "findstr") && has_combined_s(a)),
+    };
+    let search_all = RECURSIVE.contains(&eff) || args.iter().any(|a| recurses(a));
     // Con recorrido, tanto los operandos como los valores de `--x=v` se miran como búsqueda.
     let walks = search_all && eff != "where";
     let walk_access = if walks { Access::Search } else { Access::Read };
@@ -2724,8 +2732,6 @@ mod tests {
         for line in [
             r"findstr /if:C:\Users\x\Documents\lista.txt x",
             r"findstr /sf:x C:\Users\x\Documents\a.txt",
-            r"findstr /s/f:x a.txt",
-            r"findstr -sf:x a.txt",
             r"findstr /vig:C:\Users\x\Documents\p.txt x",
             r"findstr /f=C:\Users\x\Documents\lista.txt x",
             r"findstr /g=C:\Users\x\Documents\p.txt x",
@@ -2738,6 +2744,22 @@ mod tests {
             "el operando es archivo, no texto del patrón"
         );
         assert_eq!(risk(r"findstr /s/c:KEY C:\Users\x\.ssh\id_rsa"), PROT);
+        all(
+            &[
+                r"findstr /i/c:x C:\Users\x\.ssh\id_rsa",
+                r"findstr /IC:x C:\Users\x\.ssh\id_rsa",
+                r"findstr -ic:x C:\Users\x\.ssh\id_rsa",
+                r"findstr -i/c:x C:\Users\x\.ssh\id_rsa",
+            ],
+            PROT,
+        );
+        all(
+            &[
+                r"findstr /IF:C:\Users\x\Documents\lista.txt x",
+                r"findstr -if:C:\Users\x\Documents\lista.txt x",
+            ],
+            UNV,
+        );
         assert_eq!(
             risk(r"findstr /ig:C:\Users\x\Documents\p.txt C:\Users\x\.ssh\id_rsa"),
             PROT
@@ -2753,6 +2775,40 @@ mod tests {
         assert_eq!(
             risk(r"findstr /c:a.b C:\Users\x\Documents\a.txt"),
             Risk::Allow
+        );
+    }
+
+    /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
+    #[test]
+    fn findstr_con_s_pegada_a_un_interruptor_con_valor_recorre() {
+        all(
+            &[
+                r"findstr /s/c:clave *.txt",
+                r"findstr /sc:clave *.txt",
+                r"findstr -sc:clave a.txt",
+                r"findstr /S/C:clave a.txt",
+                r"findstr /s/c:clave a.txt",
+                r"findstr -s/c:clave a.txt",
+                r"findstr /s/g:p.txt a.txt",
+                r"findstr /s/f:x a.txt",
+                r"findstr -sf:x a.txt",
+            ],
+            PROT,
+        );
+        assert_eq!(
+            risk(r"findstr /sc:clave C:\Users\x\Documents\a.txt"),
+            risk(r"findstr /s /c:clave C:\Users\x\Documents\a.txt")
+        );
+        all(
+            &[
+                r"findstr /c:s C:\Users\x\Documents\a.txt",
+                r"findstr /c:a.b C:\Users\x\Documents\a.txt",
+                r"findstr /c:s a.txt",
+                r"findstr /c:/s a.txt",
+                r"findstr /c:a/s a.txt",
+                r"findstr -c:a/spin a.txt",
+            ],
+            Risk::Allow,
         );
     }
 
