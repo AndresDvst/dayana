@@ -19,6 +19,7 @@ pub mod ram;
 pub mod secrets;
 pub mod sha256;
 pub mod ui_text;
+pub mod ui_views;
 
 /// Caracteres de control (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los
 /// separadores de línea y de párrafo, que cambian el orden visible del texto o lo parten. Es lo que

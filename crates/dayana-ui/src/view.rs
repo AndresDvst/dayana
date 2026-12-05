@@ -11,10 +11,17 @@ pub use dayana_common::ui_text::{
     state_view, strip_unsafe,
 };
 
-/// El texto que se puede enviar, sin los espacios de los bordes; `None` si queda vacío.
-pub fn sendable(text: &str) -> Option<&str> {
-    Some(text.trim()).filter(|t| !t.is_empty())
-}
+// Movidos a `dayana-common` (W-11a): los comparte la ventana de Windows.
+pub use dayana_common::ui_views::{
+    ABOUT_USER_LABEL, ABOUT_USER_NOTICE, CONTINUES_EARLIER, Cleaned, HISTORY_EMPTY,
+    HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ, HISTORY_PICK, NO_PREVIEW, NOTE_ALREADY_GONE,
+    NOTE_BODY_A11Y, NOTE_BODY_MAX, NOTE_DELETE_BODY, NOTE_DELETE_TITLE, NOTE_DELETED,
+    NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE, NOTE_NEW_LABEL, NOTE_REMIND_A11Y,
+    NOTE_REMIND_PLACEHOLDER, NOTE_SAVED, NOTE_TITLE_A11Y, NOTE_TITLE_MAX, NOTE_TITLE_PLACEHOLDER,
+    NOTE_UNTITLED, NOTES_EMPTY, NoteForm, RESUME_LABEL, RESUME_TOOLTIP, channel_label,
+    cleaned_notice, continues_from_text, editable_text, form_changed, more_text, note_error_text,
+    note_subtitle, note_too_long, reminder_input, sendable, skipped_text,
+};
 
 /// Tipo de una línea del detalle de una aprobación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,15 +90,6 @@ pub fn approve_wait(
     }
     let left = |since| RUN_DELAY.saturating_sub(since);
     Some(left(since_shown).max(left(since_activated)))
-}
-
-/// La nota bajo un turno con partes que no se pueden mostrar; `None` si no hay ninguna.
-pub fn skipped_text(skipped: usize) -> Option<String> {
-    match skipped {
-        0 => None,
-        1 => Some("(1 parte no se puede mostrar)".to_owned()),
-        n => Some(format!("({n} partes no se pueden mostrar)")),
-    }
 }
 
 /// El texto del aviso de la ventana cuando no hay un demonio verificado.
@@ -198,16 +196,6 @@ pub fn deliverable(order_epoch: u64, current: u64) -> bool {
 
 // ---------- Historial y Registro (F4-U06): textos puros ----------
 
-/// El canal de una sesión del Historial, en palabras. Uno desconocido se ve, limpio.
-pub fn channel_label(channel: &str) -> String {
-    match channel {
-        "voice" => "Voz".to_owned(),
-        "text" => "Texto".to_owned(),
-        "meet_summary" => "Resumen de Meet".to_owned(),
-        other => format!("Canal: {}", one_line(&strip_unsafe(other))),
-    }
-}
-
 /// La segunda línea de una fila del Registro: hora, herramienta, riesgo, quién aprobó, resultado y
 /// código. Lo que viene de la BD pasa por `strip_unsafe`; los valores que no conoce, también. Una
 /// fila incoherente (aprobada sin aprobador, o un aprobador sin aprobación) lo dice.
@@ -251,152 +239,6 @@ pub fn action_subtitle(row: &dayana_common::db::ActionRow) -> String {
         clean(&row.tool),
         clean(&row.risk)
     )
-}
-
-// ---------- Notas (F4-U07): textos y validación puros ----------
-
-/// El aviso escrito en el editor: vacío → sin aviso; si no, `AAAA-MM-DD HH:MM`. Solo mira la
-/// forma: si esa hora existe lo decide la BD (`InvalidReminder`).
-pub fn reminder_input(text: &str) -> Result<Option<&str>, &'static str> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let shape = text.len() == 16
-        && text.bytes().enumerate().all(|(i, b)| match i {
-            4 | 7 => b == b'-',
-            10 => b == b' ',
-            13 => b == b':',
-            _ => b.is_ascii_digit(),
-        });
-    if shape {
-        Ok(Some(text))
-    } else {
-        Err("El aviso va como AAAA-MM-DD HH:MM, por ejemplo 2026-11-20 09:30")
-    }
-}
-
-/// La segunda línea de una nota en la lista: cuándo se creó, su aviso y si es «sobre ti».
-pub fn note_subtitle(note: &dayana_common::db::StoredNote) -> String {
-    let clean = |s: &str| one_line(&strip_unsafe(s));
-    let mut out = format!("creada {}", clean(&note.created_at));
-    if let Some(remind) = &note.remind_local {
-        out.push_str(&format!(" · aviso {}", clean(remind)));
-    }
-    if note.about_user {
-        out.push_str(" · sobre ti");
-    }
-    out
-}
-
-/// Lo que dice el editor cuando falla `what` («guardar», «borrar»). Con la BD ocupada por el
-/// demonio (más de 2 s), que se reintente: lo escrito sigue en el formulario.
-pub fn note_error_text(e: &dayana_common::db::NoteFailure, what: &str) -> String {
-    use dayana_common::db::NoteFailure;
-    match e {
-        NoteFailure::Busy => "Dayana está guardando; inténtalo de nuevo".to_owned(),
-        NoteFailure::InvalidReminder => {
-            "El aviso no vale: esa hora local no existe o no es válida".to_owned()
-        }
-        NoteFailure::Denied => "Dayana bloqueó una escritura fuera de las notas".to_owned(),
-        NoteFailure::Other(why) => format!(
-            "No se pudo {what} la nota: {}",
-            one_line(&strip_unsafe(why))
-        ),
-    }
-}
-
-/// Lo que [`editable_text`] quitó: los `\r` de cada `\r\n` y los demás controles C0.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Cleaned {
-    pub line_ends: usize,
-    pub controls: usize,
-}
-
-impl std::ops::Add for Cleaned {
-    type Output = Cleaned;
-    fn add(self, other: Cleaned) -> Cleaned {
-        Cleaned {
-            line_ends: self.line_ends + other.line_ends,
-            controls: self.controls + other.controls,
-        }
-    }
-}
-
-/// Lo que va al editor de una nota: el texto tal cual (un `Entry` o un `TextView` no interpretan
-/// markup), salvo los controles C0 que no son `\n` ni `\t`. Devuelve también qué se quitó, para
-/// avisarlo: al guardar ya no estará.
-pub fn editable_text(text: &str) -> (String, Cleaned) {
-    let mut out = String::with_capacity(text.len());
-    let mut cleaned = Cleaned::default();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' if chars.peek() == Some(&'\n') => cleaned.line_ends += 1,
-            '\n' | '\t' => out.push(c),
-            c if c < ' ' => cleaned.controls += 1,
-            c => out.push(c),
-        }
-    }
-    (out, cleaned)
-}
-
-/// El aviso del editor tras [`editable_text`]; `None` si no se quitó nada.
-pub fn cleaned_notice(cleaned: Cleaned) -> Option<String> {
-    match cleaned {
-        Cleaned {
-            line_ends: 0,
-            controls: 0,
-        } => None,
-        Cleaned { controls: 0, .. } => Some(
-            "Se normalizaron los saltos de línea de esta nota; al guardar quedarán así.".to_owned(),
-        ),
-        Cleaned {
-            line_ends,
-            controls,
-        } => Some(format!(
-            "Se quitaron {} caracteres de control de esta nota; al guardar ya no estarán.",
-            line_ends + controls
-        )),
-    }
-}
-
-/// Lo que hay en el formulario de una nota (o lo que se cargó en él).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NoteForm {
-    pub title: String,
-    pub body: String,
-    pub remind: String,
-    pub about_user: bool,
-}
-
-/// `true` si `now` tiene cambios sin guardar respecto a lo cargado. Los espacios alrededor del
-/// aviso no cuentan: al guardar se quitan.
-pub fn form_changed(loaded: &NoteForm, now: &NoteForm) -> bool {
-    loaded.title != now.title
-        || loaded.body != now.body
-        || loaded.about_user != now.about_user
-        || loaded.remind.trim() != now.remind.trim()
-}
-
-/// Caracteres (puntos de código) que admite el editor en el título y en el cuerpo.
-pub const NOTE_TITLE_MAX: usize = 200;
-pub const NOTE_BODY_MAX: usize = 8000;
-
-/// `Some(aviso)` si el título o el cuerpo pasan de su tope; entonces no se guarda.
-pub fn note_too_long(title: &str, body: &str) -> Option<String> {
-    let (t, b) = (title.chars().count(), body.chars().count());
-    if t > NOTE_TITLE_MAX {
-        Some(format!(
-            "El título pasa de {NOTE_TITLE_MAX} caracteres (tiene {t})."
-        ))
-    } else if b > NOTE_BODY_MAX {
-        Some(format!(
-            "El cuerpo pasa de {NOTE_BODY_MAX} caracteres (tiene {b})."
-        ))
-    } else {
-        None
-    }
 }
 
 mod accent;

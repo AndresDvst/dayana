@@ -7,7 +7,8 @@ use adw::prelude::*;
 use dayana_common::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
 use dayana_ui::{
     AttachKind, BubbleSide, attach_a11y, attach_icon, attach_line, bubble_attachments, bubble_side,
-    bubble_visible, markdown_markup, one_line, skipped_text, strip_unsafe, tool_line, turn_time,
+    bubble_visible, markdown_markup, more_text, one_line, skipped_text, strip_unsafe, tool_line,
+    turn_time,
 };
 
 use super::character::avatar;
@@ -67,10 +68,7 @@ pub fn open_with(
 
 /// La fila final de una lista con tope: hay más antiguas que no se muestran.
 pub fn more_note(shown: i64) -> gtk::Label {
-    let note = text(
-        &format!("Se muestran las {shown} más recientes; hay más antiguas."),
-        &["caption", "dim-label"],
-    );
+    let note = text(&more_text(shown), &["caption", "dim-label"]);
     note.set_halign(gtk::Align::Center);
     note.set_margin_top(8);
     note.set_margin_bottom(8);
