@@ -14,7 +14,8 @@ use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_voice::audio::capture::WasapiSource;
-use tokio::sync::{Semaphore, mpsc};
+use dayana_voice::audio::lock::LockWatcher;
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::voice::capture::{Launcher, Source};
 use crate::voice::helper::BarrierLauncher;
@@ -25,6 +26,7 @@ use crate::voice::stt::local_threads;
 use crate::voice::tts::speaker_win::{PIPER_EXE, PiperFiles, WasapiOutput, WinSpeaker};
 use crate::voice::tts::{SpeakEvent, Speaker};
 use crate::voice::verified::{check_bin_dir, d95_reason};
+use crate::voice::voice_loop::LockState;
 use crate::voice::{LauncherFactory, VoiceError};
 
 /// Carpeta de `whisper-cli.exe` y sus DLL, junto al ejecutable del demonio.
@@ -138,4 +140,121 @@ pub fn speaker(
         .map_err(VoiceError::Unpinned)?;
     let (speaker, events) = WinSpeaker::new(BarrierLauncher, WasapiOutput, files, voice.clone());
     Ok((Box::new(speaker), events))
+}
+
+/// El bloqueo de la sesión para `Controller::lock`. El vigilante se guarda mientras viva la voz:
+/// soltarlo la deja como bloqueada. En Windows falla cerrado (RF-05): si no arranca, muere o no se
+/// sabe el estado (también con la sesión desconectada), la voz lo trata como bloqueada y suelta el
+/// micrófono.
+// shortcut: si WTS no arranca no se reintenta y la voz queda sin micrófono hasta reiniciar el demonio;
+// reintentar como en Linux si se ve en el PC.
+pub fn lock_watch() -> (Option<LockWatcher>, watch::Receiver<LockState>) {
+    lock_watch_from(LockWatcher::start)
+}
+
+type LockEmit = Box<dyn Fn(LockState) + Send + Sync>;
+
+fn lock_watch_from<W>(
+    start: impl FnOnce(LockEmit) -> io::Result<W>,
+) -> (Option<W>, watch::Receiver<LockState>) {
+    let (tx, rx) = watch::channel(LockState::Unknown);
+    let feed = LockSink(tx);
+    let watcher = match start(Box::new(move |state| feed.send(state))) {
+        Ok(watcher) => Some(watcher),
+        Err(e) => {
+            tracing::error!(
+                "voz: no arrancó el vigilante del bloqueo; se suelta el micrófono: {e}"
+            );
+            None
+        }
+    };
+    (watcher, rx)
+}
+
+/// El extremo que escribe el vigilante.
+struct LockSink(watch::Sender<LockState>);
+
+impl LockSink {
+    fn send(&self, state: LockState) {
+        let state = match state {
+            LockState::Unknown => {
+                tracing::warn!(
+                    "voz: no se sabe si la sesión está bloqueada; se suelta el micrófono"
+                );
+                LockState::Locked
+            }
+            known => known,
+        };
+        // `send_replace` no falla aunque la voz ya no escuche.
+        self.0.send_replace(state);
+    }
+}
+
+impl Drop for LockSink {
+    /// El vigilante soltó su aviso (se paró o su hilo cayó): que lo último no sea «desbloqueada».
+    fn drop(&mut self) {
+        tracing::info!("voz: el vigilante del bloqueo se paró; se suelta el micrófono");
+        self.0.send_replace(LockState::Locked);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use LockState::{Locked, Unknown, Unlocked};
+
+    type Emit = Box<dyn Fn(LockState) + Send + Sync>;
+
+    /// El doble del vigilante: guarda el aviso, como el hilo real, hasta que se suelta.
+    fn watching(first: LockState) -> (Option<Emit>, watch::Receiver<LockState>) {
+        lock_watch_from(move |emit: Emit| {
+            emit(first);
+            Ok(emit)
+        })
+    }
+
+    #[test]
+    fn lo_que_dice_el_vigilante_llega_y_lo_desconocido_cuenta_como_bloqueada() {
+        let (watcher, rx) = watching(Unlocked);
+        let emit = watcher.expect("arrancó");
+        assert_eq!(*rx.borrow(), Unlocked);
+        for (said, seen) in [(Locked, Locked), (Unlocked, Unlocked), (Unknown, Locked)] {
+            emit(said);
+            assert_eq!(*rx.borrow(), seen, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn si_el_vigilante_no_arranca_queda_como_bloqueada() {
+        let (watcher, rx) = lock_watch_from(|emit: Emit| -> io::Result<()> {
+            emit(Unknown);
+            Err(io::Error::other("WTS"))
+        });
+        assert!(watcher.is_none());
+        assert_eq!(*rx.borrow(), Locked);
+    }
+
+    #[test]
+    fn si_el_vigilante_muere_sin_avisar_queda_como_bloqueada() {
+        let (watcher, rx) = watching(Unlocked);
+        drop(watcher);
+        assert_eq!(*rx.borrow(), Locked);
+        assert!(rx.has_changed().is_err(), "la fuente queda cerrada");
+    }
+
+    #[test]
+    #[ignore = "PC real: WTS en la sesión interactiva desbloqueada; no la bloquea"]
+    fn el_estado_real_es_unlocked_varias_veces_en_el_mismo_hilo_y_en_hilos_nuevos() {
+        fn read() {
+            let (watcher, rx) = lock_watch();
+            assert!(watcher.is_some(), "el vigilante no arrancó");
+            assert_eq!(*rx.borrow(), Unlocked);
+        }
+        for _ in 0..5 {
+            read();
+        }
+        for _ in 0..5 {
+            std::thread::spawn(read).join().expect("hilo nuevo");
+        }
+    }
 }

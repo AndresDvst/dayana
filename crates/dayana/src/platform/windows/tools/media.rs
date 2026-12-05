@@ -2,14 +2,19 @@
 //! sesiones de ese momento y elige una (CC-01: nada queda residente entre llamadas). Todo lo que manda
 //! la app (id, título, artista) se sanea con `clean_field` antes de llegar al modelo.
 
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::{Os, call, failed, raw};
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
 use crate::tools::validate::clean_field;
 use crate::tools::{Action, DesktopAction, done};
+use crate::voice::MediaPauser;
+use crate::voice::paused::{Order, PausedSet, PlaybackStatus, Players, Snapshot};
 use dayana_common::db::Outcome;
 use dayana_win32::media::{MediaOrder, MediaSession, MediaStatus};
 use tokio_util::sync::CancellationToken;
@@ -19,6 +24,146 @@ const GONE: &str = "el reproductor ya no está abierto";
 const REFUSED: &str = "el reproductor rechazó la orden";
 const NOT_CONFIRMED: &str = "el reproductor no confirmó la orden; pudo llegar: no la repitas sin comprobarlo con media_status";
 const MAYBE_SENT: &str = "cancelado; la orden pudo llegar ya al reproductor";
+
+/// Tope de cada llamada a SMTC desde la voz: `dayana-win32` ya se corta a los 2 s en las esperas, pero
+/// una llamada COM síncrona colgada no tiene plazo propio y la voz no puede quedarse esperándola.
+const VOICE_WAIT: Duration = Duration::from_secs(3);
+
+/// La pausa de la música al oír «Dayana» (MA-06) sobre SMTC. La lógica es [`PausedSet`].
+#[derive(Debug)]
+pub struct Pauser {
+    os: Arc<dyn Os>,
+    paused: PausedSet,
+}
+
+impl Pauser {
+    pub(crate) fn new(os: Arc<dyn Os>) -> Pauser {
+        Pauser {
+            os,
+            paused: PausedSet::default(),
+        }
+    }
+
+    /// Una orden de música del usuario manda sobre la reanudación.
+    pub(crate) fn forget_paused(&self) {
+        self.paused.forget_paused();
+    }
+
+    /// `job` en un hilo bloqueante, con [`VOICE_WAIT`]. Sin respuesta es `TimedOut` (la llamada sigue
+    /// por su cuenta). El error ya sale registrado.
+    async fn smtc<T: Send + 'static>(
+        &self,
+        what: &str,
+        job: impl FnOnce(&dyn Os) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let os = Arc::clone(&self.os);
+        let task = tokio::task::spawn_blocking(move || job(&*os));
+        let result = match tokio::time::timeout(VOICE_WAIT, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(io::Error::other(e)),
+            Err(_elapsed) => Err(io::Error::new(io::ErrorKind::TimedOut, "sin respuesta")),
+        };
+        if let Err(e) = &result {
+            tracing::warn!(
+                kind = ?e.kind(),
+                "media: no se pudo {what}: {}",
+                clean_field(&e.to_string())
+            );
+        }
+        result
+    }
+
+    /// Las sesiones de este momento; vacío si SMTC falla (ya registrado).
+    async fn sessions(&self) -> Vec<MediaSession> {
+        self.smtc("consultar los reproductores", |os| os.media_sessions())
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// La única sesión con ese `app_id`: `media_send` va a la primera que lo tenga, así que con dos no se
+/// sabe a cuál llegaría la orden.
+// shortcut: dos sesiones de la misma app (dos perfiles del navegador) no se pausan; identificar la
+// sesión en `dayana-win32` si en el PC pasa.
+fn only<'a>(sessions: &'a [MediaSession], app_id: &str) -> Option<&'a MediaSession> {
+    let mut same = sessions.iter().filter(|s| s.app_id == app_id);
+    same.next().filter(|_| same.next().is_none())
+}
+
+/// D-33. Edge de escritorio es `MSEdge`; el de la tienda, `Microsoft.MicrosoftEdge…`.
+// shortcut: una web instalada como app desde Edge lleva otro `app_id` y no cuenta como Edge; mirar en
+// el PC el de Meet instalado.
+fn is_edge(app_id: &str) -> bool {
+    let id = app_id.to_ascii_lowercase();
+    id.contains("msedge") || id.contains("microsoftedge")
+}
+
+fn playback(status: MediaStatus) -> PlaybackStatus {
+    match status {
+        MediaStatus::Playing => PlaybackStatus::Playing,
+        MediaStatus::Paused => PlaybackStatus::Paused,
+        MediaStatus::Stopped => PlaybackStatus::Stopped,
+        MediaStatus::Other => PlaybackStatus::Other,
+    }
+}
+
+impl Players for Pauser {
+    async fn list(&self) -> Vec<Snapshot> {
+        let sessions = self.sessions().await;
+        sessions
+            .iter()
+            .filter(|s| {
+                let alone = only(&sessions, &s.app_id).is_some();
+                if !alone {
+                    tracing::debug!("media: varias sesiones de la misma app; no se tocan");
+                }
+                alone
+            })
+            .map(|s| Snapshot {
+                id: s.app_id.clone(),
+                status: playback(s.status),
+                title: Some(clean_field(&s.title)).filter(|t| !t.is_empty()),
+                edge: is_edge(&s.app_id),
+            })
+            .collect()
+    }
+
+    async fn status(&self, id: &str) -> Option<PlaybackStatus> {
+        only(&self.sessions().await, id).map(|s| playback(s.status))
+    }
+
+    async fn send(&self, id: &str, order: Order) -> bool {
+        let order = match order {
+            Order::Pause => MediaOrder::Pause,
+            Order::Play => MediaOrder::Play,
+        };
+        let app_id = id.to_owned();
+        match self
+            .smtc("enviar la orden al reproductor", move |os| {
+                os.media_send(&app_id, order)
+            })
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!("media: el reproductor rechazó la orden");
+                false
+            }
+            // Sin confirmar pudo llegar: cuenta como enviada, para no dejar la música en pausa.
+            Err(e) => e.kind() == io::ErrorKind::TimedOut,
+        }
+    }
+}
+
+impl MediaPauser for Pauser {
+    fn pause_playing(&self, meet: bool) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.paused.pause_playing(self, meet).await })
+    }
+
+    fn resume_paused(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.paused.resume_paused(self).await })
+    }
+}
 
 pub(crate) async fn run(
     os: Option<&Arc<dyn Os>>,
