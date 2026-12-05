@@ -597,4 +597,117 @@ mod tests {
         assert_eq!(line.len(), MAX_LINE);
         client.join().expect("el cliente termina");
     }
+
+    /// Mata al hijo del lanzador al soltarse, aunque la prueba falle a medias.
+    struct KillChild<'a>(&'a WindowLauncher);
+
+    impl Drop for KillChild<'_> {
+        fn drop(&mut self) {
+            let child = lock_recovering(&self.0.child, "del hijo de la prueba");
+            if let Some(child) = child.as_ref()
+                && child.wait(Duration::ZERO).is_err()
+                && let Err(e) = child.terminate()
+            {
+                eprintln!("no se pudo matar el hijo (PID {}): {e}", child.pid);
+            }
+        }
+    }
+
+    /// W-10a: si el hijo sigue vivo y su ventana ya existe, `open` la trae al frente y no lanza otra
+    /// (RF-06.2). PC: abre una ventana de PowerShell minimizada.
+    #[test]
+    #[ignore = "PC: abre una ventana de PowerShell minimizada"]
+    fn open_brings_the_running_windows_window_to_front_without_relaunching() {
+        // `spawn_child` exige una ruta absoluta al ejecutable.
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot en el entorno");
+        let exe = Path::new(&system_root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let args = [
+            OsString::from("-NoProfile"),
+            OsString::from("-Command"),
+            OsString::from(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $f=New-Object Windows.Forms.Form; \
+                 $f.Text='dayana-prueba'; \
+                 $f.WindowState='Minimized'; \
+                 [Windows.Forms.Application]::Run($f)",
+            ),
+        ];
+        let child = spawn_child(&exe, &args, &[]).expect("lanzar PowerShell");
+        let pid = child.pid;
+        // Un lanzador con un exe inexistente: el hijo vivo impide que se lance otro.
+        let launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
+        *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(child);
+        let _kill = KillChild(&launcher);
+
+        // Se espera a que la ventana minimizada del hijo aparezca (su PID y su título).
+        let hwnd = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let found = window_list::visible_windows()
+                    .expect("enumerar ventanas")
+                    .into_iter()
+                    .find(|w| w.pid == pid && w.title == "dayana-prueba");
+                if let Some(window) = found {
+                    break window.hwnd;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "la ventana del hijo no apareció a tiempo"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        // Minimizada: todavía no se ve (o no de verdad).
+        assert!(!window_style::is_shown(hwnd), "la ventana parte minimizada");
+
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        // Acepta `Ok` o el fallo de primer plano (Windows no deja robar el foco): lo que no puede
+        // ser es un error del sistema con código.
+        match launcher.open(&nonces) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error().is_none() => {}
+            Err(e) => panic!("open con la ventana ya lanzada falló: {e}"),
+        }
+
+        // La ventana se restaura (deja de estar minimizada) con plazo.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !window_style::is_shown(hwnd) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "la ventana no volvió al frente a tiempo"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // No se relanzó: el mismo PID sigue en el lanzador.
+        let same = lock_recovering(&launcher.child, "de la ventana lanzada")
+            .as_ref()
+            .map(|c| c.pid);
+        assert_eq!(same, Some(pid), "open relanzó la ventana");
+    }
+
+    /// W-10a: con un hijo vivo sin ventana, `open` da `Ok` dos veces y no relanza (el PID no cambia).
+    /// Corre en Wine: `cmd.exe /c ping` no necesita escritorio.
+    #[test]
+    fn open_with_a_live_child_that_has_no_window_is_ok_and_does_not_relaunch() {
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        // `ping -n 30` mantiene el proceso vivo sin abrir ninguna ventana.
+        let child = spawn_child(
+            cmd,
+            &[OsString::from("/c"), OsString::from("ping -n 30 127.0.0.1")],
+            &[],
+        )
+        .expect("lanzar cmd");
+        let pid = child.pid;
+        let launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
+        *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(child);
+        let _kill = KillChild(&launcher);
+
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        assert!(launcher.open(&nonces).is_ok(), "1.ª llamada");
+        assert!(launcher.open(&nonces).is_ok(), "2.ª llamada");
+        let same = lock_recovering(&launcher.child, "de la ventana lanzada")
+            .as_ref()
+            .map(|c| c.pid);
+        assert_eq!(same, Some(pid), "open relanzó con el hijo vivo");
+    }
 }
