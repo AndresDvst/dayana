@@ -30,6 +30,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const NO_RUNNER: &str = "no hay proceso auxiliar para abrir ni mandar a la papelera; no se ejecutó";
 const NOT_APPROVED: &str = "no está aprobado; no se ejecutó";
 const UNKNOWN_END: &str = "no se sabe si llegó a hacerse";
+const NO_EXTENSION: &str = "el archivo no tiene extensión y Windows podría abrir otro con el mismo \
+     nombre (un .exe o un .cmd de al lado); no se ejecutó";
 
 /// Lanza el hijo de una orden. Es un trait para sustituirlo por un doble de prueba; no es una
 /// frontera de seguridad: lo es `Authorized`.
@@ -86,6 +88,15 @@ async fn run_with(
             Ok(op) => op,
             Err(why) => return done(Outcome::Error, format!("{why}; no se ejecutó")),
         };
+        // `ShellExecuteExW` probaría `x.exe` o `x.cmd` y lo aprobado fue `x` (ADR-70). Una carpeta ya
+        // lleva su `\` final.
+        if let (Action::Desktop(DesktopAction::OpenPath { path }), ShellOp::Open { target }) =
+            (&action, &op)
+            && !target.ends_with('\\')
+            && path.extension().is_none()
+        {
+            return done(Outcome::NotExecuted, NO_EXTENSION);
+        }
         // Un «para» durante la clasificación todavía llega a tiempo.
         if stop.is_cancelled() {
             return done(Outcome::Cancelled, CANCELLED);
@@ -365,6 +376,26 @@ mod tests {
                 target(file.to_str().expect("UTF-8").to_owned()),
             ]
         );
+    }
+
+    /// `ShellExecuteExW` puede resolver `x` a un `x.exe` o `x.cmd` de al lado: se aprobó `x`.
+    #[tokio::test]
+    async fn a_file_without_extension_is_never_handed_to_the_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = dir.path().join("x");
+        std::fs::write(&bare, "x").expect("archivo");
+        let rec = Rec::new(Ok(0));
+        let confirm = Risk::Confirm(Reason::Execute);
+        for risk in [Risk::Allow, confirm] {
+            let out = go(&rec, open(&bare), risk, risk).await;
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
+            assert!(
+                out.content.contains("no tiene extensión"),
+                "{}",
+                out.content
+            );
+        }
+        assert!(rec.ops().is_empty());
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@
 //! usuario) hasta W-08a, así que esa nota no se podría dar nunca. Se añade junto con W-08a.
 
 use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
-use super::paths::{KnownFolders, PathResolver, protection_via};
+use super::paths::{KnownFolders, PathResolver, protection_via, takes_never};
 use crate::exec::{CmdEnv, CmdMode, CmdSpec};
 use crate::policy::blacklist::word_off;
 use crate::policy::paths::{Access, Protection};
@@ -112,6 +112,15 @@ pub fn path_risk(path: &str, access: Access, wp: Option<&WinPolicy>) -> Risk {
         Protection::Confirm => Risk::Confirm(Reason::ProtectedPath),
         Protection::Never => Risk::Deny("ruta prohibida"),
     }
+}
+
+/// Riesgo de mandar `path` a la papelera: el de escribir en ella y, además, `Deny` si con ella se iría
+/// algo que no se toca nunca (la configuración de Dayana, `secrets.bin` o `gcloud`). Sin política, `Deny`.
+pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
+    if wp.is_some_and(|wp| takes_never(path, wp.kf(), wp.paths(), wp.resolver())) {
+        return Risk::Deny("ruta prohibida");
+    }
+    path_risk(path, Access::Write, wp)
 }
 
 /// Las palabras de `line`, partida por ` ` y por tab como lo hace `cmd` (sin vacías).
@@ -909,6 +918,46 @@ mod tests {
         fn resolve(&self, input: &str) -> std::io::Result<super::super::paths::Resolved> {
             panic!("no se debía resolver {input:?}")
         }
+    }
+
+    #[test]
+    fn trash_risk_denies_every_ancestor_of_what_is_never_touched() {
+        let short = r"C:\Users\x\APPDAT~1";
+        let wp = wp_with(FakeResolver::identity().map(short, r"\\?\C:\Users\x\AppData\Roaming", 1));
+        for path in [
+            r"C:\Users\x\AppData\Roaming",
+            r"c:\users\x\appdata\roaming",
+            r"C:\USERS\X\APPDATA\LOCAL",
+            r"c:\users\x\appdata\local\",
+            r"C:\Users\x\AppData\Local\Dayana",
+            r"C:\Users\x",
+            r"c:\USERS\x",
+            "C:/Users/x/AppData",
+            r"C:\",
+            short,
+        ] {
+            assert_eq!(
+                trash_risk(path, Some(&wp)),
+                Risk::Deny("ruta prohibida"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn trash_risk_does_not_deny_a_sibling_with_a_similar_prefix() {
+        for path in [
+            r"C:\Users\xavier",
+            r"C:\Users\x\AppData\Roaming2",
+            r"C:\Users\x\AppData\Loc",
+            r"C:\Users\x\Documents\a.txt",
+        ] {
+            assert_eq!(trash_risk(path, Some(&wp())), Risk::Allow, "{path}");
+        }
+        assert_eq!(
+            trash_risk(r"C:\Users\x\a.txt", None),
+            Risk::Deny(NO_POLICY_PATH)
+        );
     }
 
     #[test]

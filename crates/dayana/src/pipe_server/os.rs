@@ -692,6 +692,24 @@ mod tests {
         assert_eq!(code, u32::from(dayana_common::shell_op::EXIT_FAILED));
     }
 
+    /// El reparto de verdad: el hijo manda a la papelera un archivo temporal propio.
+    #[test]
+    #[ignore = "PC real: manda un .txt temporal propio a la papelera; necesita DAYANA_WIN_UI_EXE"]
+    fn the_real_child_sends_its_own_temporary_file_to_the_recycle_bin() {
+        let exe = std::env::var_os("DAYANA_WIN_UI_EXE").expect("falta DAYANA_WIN_UI_EXE");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("dayana-papelera-prueba.txt");
+        std::fs::write(&file, "prueba de Dayana").expect("archivo");
+        let op = ShellOp::Trash {
+            path: file.to_str().expect("UTF-8").to_owned(),
+        };
+        let code = ShellOpSpawner::new(PathBuf::from(exe))
+            .run(&op, Duration::from_secs(30))
+            .expect("el hijo termina");
+        assert_eq!(code, u32::from(dayana_common::shell_op::EXIT_OK));
+        assert!(!file.exists(), "el archivo sigue en su sitio");
+    }
+
     /// Mata al hijo del lanzador al soltarse, aunque la prueba falle a medias.
     struct KillChild<'a>(&'a WindowLauncher);
 

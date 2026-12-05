@@ -196,9 +196,8 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
                 {
                     Risk::Deny("ruta prohibida")
                 } else {
-                    Risk::Confirm(Reason::Delete).worst(super::windows::wiring::path_risk(
+                    Risk::Confirm(Reason::Delete).worst(super::windows::wiring::trash_risk(
                         &text,
-                        Access::Write,
                         super::windows::wiring::get(),
                     ))
                 }

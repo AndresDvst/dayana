@@ -34,13 +34,11 @@ fn main() -> ExitCode {
 
 /// `--shell-op --op-handle <n>` (RF-05, ADR-66): lee UNA orden de la tubería heredada y la ejecuta.
 /// Un fallo de lectura o una petición mal formada sale con [`EXIT_BAD_REQUEST`]; un fallo de la
-/// operación, con [`EXIT_FAILED`] y un aviso sin la ruta completa.
+/// operación, con `EXIT_FAILED` y un aviso sin la ruta completa ([`dayana_win_ui::perform`]).
 #[cfg(windows)]
 fn shell_op(op_handle: std::num::NonZeroU64) -> ExitCode {
-    use std::path::Path;
-
-    use dayana_common::shell_op::{EXIT_BAD_REQUEST, EXIT_FAILED, EXIT_OK, ShellOp};
-    use dayana_win_ui::{SHELL_OP_TIMEOUT, read_op};
+    use dayana_common::shell_op::EXIT_BAD_REQUEST;
+    use dayana_win_ui::{SHELL_OP_TIMEOUT, perform, read_op};
 
     let handle = match usize::try_from(op_handle.get()) {
         Ok(handle) => handle,
@@ -66,18 +64,11 @@ fn shell_op(op_handle: std::num::NonZeroU64) -> ExitCode {
             return ExitCode::from(EXIT_BAD_REQUEST);
         }
     };
-    // Falla la operación: se avisa sin la ruta completa y sale EXIT_FAILED. Nunca se muestra el texto.
-    let done = match op {
-        ShellOp::Trash { path } => dayana_win32::elevate::recycle(Path::new(&path)),
-        ShellOp::Open { target } => dayana_win32::elevate::shell_open(&target),
-    };
-    match done {
-        Ok(()) => ExitCode::from(EXIT_OK),
-        Err(e) => {
-            diag!("dayana-win-ui: la orden falló ({:?})", e.kind());
-            ExitCode::from(EXIT_FAILED)
-        }
-    }
+    ExitCode::from(perform(
+        op,
+        dayana_win32::elevate::recycle,
+        dayana_win32::elevate::shell_open,
+    ))
 }
 
 /// Fuera de Windows la orden no existe: mismo fallo cerrado que la ventana.

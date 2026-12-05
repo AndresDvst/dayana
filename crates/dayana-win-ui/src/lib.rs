@@ -3,10 +3,13 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
 use dayana_common::ui_text::{Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest};
 
 /// Qué papel tiene este proceso (M1, D-92). Lo elige quien lo lanza, con un argumento.
@@ -114,6 +117,26 @@ pub fn supported(mode: &Mode) -> Result<(), UsageError> {
         other => Err(UsageError(format!(
             "el modo {other:?} todavía no está disponible en esta versión"
         ))),
+    }
+}
+
+/// Ejecuta la orden de `--shell-op` con SU operación y da el código de salida. Las dos llegan por
+/// parámetro para fijar el reparto con dobles. El aviso de fallo no lleva la ruta ni el destino.
+pub fn perform(
+    op: ShellOp,
+    recycle: impl FnOnce(&Path) -> io::Result<()>,
+    open: impl FnOnce(&str) -> io::Result<()>,
+) -> u8 {
+    let done = match op {
+        ShellOp::Trash { path } => recycle(Path::new(&path)),
+        ShellOp::Open { target } => open(&target),
+    };
+    match done {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            crate::diag!("dayana-win-ui: la orden falló ({:?})", e.kind());
+            EXIT_FAILED
+        }
     }
 }
 
