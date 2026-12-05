@@ -87,9 +87,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, MeetControl,
-    NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, UiPrefs, UiSource,
-    WRITE_LIMIT, digest_matches, handle_connection, log_closed, next_backoff, should_log_failure,
+    BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_FATAL, ClientInfo, Closed, Ctx, IDLE_LIMIT,
+    MAX_CONNECTIONS, MeetControl, NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher,
+    Transport, UiPrefs, UiSource, WRITE_LIMIT, digest_matches, handle_connection, log_closed,
+    next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -1868,6 +1869,13 @@ fn only_the_first_failure_and_one_in_ten_are_logged() {
     assert!(should_log_failure(1), "el primer fallo siempre se registra");
     let logged: Vec<u32> = (1..=40).filter(|n| should_log_failure(*n)).collect();
     assert_eq!(logged, [1, 10, 20, 30, 40]);
+}
+
+#[test]
+fn many_connect_failures_use_the_fatal_threshold() {
+    assert_eq!(CONNECT_FAIL_FATAL, 20);
+    // El 20 también cumple should_log_failure; en os.rs el error! va antes y no se duplica el warn!.
+    assert!(should_log_failure(CONNECT_FAIL_FATAL));
 }
 
 // -- Meet por la tubería (W-12a, RF-06.5, RF-07.13) --

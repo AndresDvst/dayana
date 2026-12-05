@@ -426,18 +426,26 @@ async fn once_the_pool_is_full_no_third_instance_fits() {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = pipe_name("tope");
     let _pool = create_pipe_pool(&name, 2).expect("conjunto de 2");
-    for max in [2, 254] {
-        let err = ServerOptions::new()
-            .first_pipe_instance(false)
-            .max_instances(max)
-            .create(&name)
-            .expect_err("una tercera instancia con el conjunto lleno");
-        // ERROR_PIPE_BUSY (231); en el PC también puede ser 5 por la DACL cerrada.
-        assert!(
-            matches!(err.raw_os_error(), Some(231 | 5)),
-            "max_instances({max}): {err}"
-        );
-    }
+    let err = ServerOptions::new()
+        .first_pipe_instance(false)
+        .max_instances(2)
+        .create(&name)
+        .expect_err("una tercera instancia con el conjunto lleno");
+    // Wine distingue el tope del sistema; en el PC la DACL cerrada puede dar 5.
+    assert_eq!(
+        err.raw_os_error(),
+        Some(231),
+        "max_instances(2) con el conjunto lleno: {err}"
+    );
+    let err254 = ServerOptions::new()
+        .first_pipe_instance(false)
+        .max_instances(254)
+        .create(&name)
+        .expect_err("otra instancia con el conjunto lleno");
+    assert!(
+        matches!(err254.raw_os_error(), Some(231 | 5)),
+        "max_instances(254): {err254}"
+    );
 }
 
 /// `tokio` entra en pánico con más de 254 instancias: un conjunto así es un error, no un pánico.

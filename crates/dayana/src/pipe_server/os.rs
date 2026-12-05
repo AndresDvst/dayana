@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher, Transport, UiSource,
-    handle_connection, log_closed, next_backoff, should_log_failure,
+    CONNECT_FAIL_FATAL, ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher,
+    Transport, UiSource, handle_connection, log_closed, next_backoff, should_log_failure,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -423,6 +423,28 @@ pub struct Shared {
 /// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
 /// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
 /// `Err` solo cuando ya no queda ninguna instancia viva.
+/// #84: espera a que las tareas de instancia salgan del bucle tras cancelar `shutdown`; si no, las aborta.
+async fn drain_instances(instances: &mut JoinSet<()>) {
+    const DRAIN: Duration = Duration::from_secs(2);
+    match tokio::time::timeout(DRAIN, async {
+        while let Some(joined) = instances.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!(error = %e, "tubería: instancia al apagar");
+            }
+        }
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(_) => {
+            tracing::warn!(
+                "tubería: apagado: algunas instancias no terminaron a tiempo; se abortan"
+            );
+            instances.abort_all();
+        }
+    }
+}
+
 pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::Result<()> {
     let mut instances: JoinSet<()> = JoinSet::new();
     for pipe in pool {
@@ -430,7 +452,11 @@ pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::
     }
     loop {
         tokio::select! {
-            () = shared.shutdown.cancelled() => return Ok(()),
+            biased;
+            () = shared.shutdown.cancelled() => {
+                drain_instances(&mut instances).await;
+                return Ok(());
+            }
             done = instances.join_next() => match done {
                 Some(Err(e)) => {
                     tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
@@ -460,7 +486,9 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
         if let Err(e) = connected {
             failures = failures.saturating_add(1);
             pause = next_backoff(pause);
-            if should_log_failure(failures) {
+            if failures >= CONNECT_FAIL_FATAL {
+                tracing::error!(error = %e, failures, "tubería: connect falla seguido; se reintenta");
+            } else if should_log_failure(failures) {
                 tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
             }
             if let Err(e) = disconnect_pipe(&pipe) {

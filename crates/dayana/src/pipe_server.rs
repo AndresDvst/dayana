@@ -67,6 +67,10 @@ pub fn should_log_failure(failures: u32) -> bool {
     failures == 1 || failures.is_multiple_of(10)
 }
 
+/// #84: a partir de este número de fallos seguidos de `connect`, además del `warn!` espaciado
+/// se deja un `error!` (la instancia sigue reintentando).
+pub const CONNECT_FAIL_FATAL: u32 = 20;
+
 /// El hijo `dayana-win-ui --sudo <id>` recién lanzado (W-08a, ADR-65).
 pub trait SudoUiChild: WindowChild {
     fn creation_time(&self) -> u64;
@@ -359,7 +363,10 @@ fn visible(class: CallerClass, view: Option<ApprovalView>) -> Option<ApprovalWir
     let view = view?;
     match class {
         CallerClass::SudoWindow(_) if !may_read_sudo_request(class, view.id) => None,
-        _ => Some(ApprovalWire::from(&view)),
+        CallerClass::SudoWindow(_) => Some(ApprovalWire::from(&view)),
+        CallerClass::Window | CallerClass::Island | CallerClass::Terminal => {
+            Some(ApprovalWire::from(&view))
+        }
     }
 }
 
