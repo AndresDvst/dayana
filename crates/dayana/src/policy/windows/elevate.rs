@@ -193,6 +193,8 @@ pub fn winget_exe(
             dir.get(..prefix.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
                 && dir.len() > prefix.len()
+                // Hijo directo: nada más entre `WindowsApps\` y el nombre del paquete.
+                && !dir.as_bytes()[prefix.len()..].contains(&b'\\')
         });
     if !ok {
         return Err(WINGET_BAD_DIR);
@@ -296,6 +298,11 @@ pub fn open_path_risk(path: &str, is_dir: &dyn Fn() -> bool) -> Risk {
         // Una carpeta con `.{` es un CLSID del shell (ejecuta algo al abrirla) y una con `:` tras la
         // unidad lleva un flujo NTFS; ninguna de las dos se abre sin preguntar.
         if path.contains(".{") || has_stream(path) {
+            return Risk::Confirm(Reason::Execute);
+        }
+        // Windows recorta punto o espacio final: la carpeta abierta sería otra.
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        if trimmed.ends_with(['.', ' ']) {
             return Risk::Confirm(Reason::Execute);
         }
         return Risk::Allow;
@@ -824,6 +831,10 @@ mod tests {
             ),
             // Un paquete que no está dentro de `WindowsApps`.
             Some(r"C:\Program Files\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe"),
+            // `WindowsApps` anidado: el paquete tiene que ser hijo directo del del sistema.
+            Some(
+                r"C:\Program Files\WindowsApps\x\WindowsApps\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe",
+            ),
         ];
         for dir in bad {
             assert_eq!(
@@ -1070,6 +1081,30 @@ mod tests {
             assert_eq!(open_path_risk(dir, &yes), Risk::Allow, "{dir}");
         }
         assert_ne!(open_path_risk(r"C:\x:flujo", &yes), Risk::Allow);
+    }
+
+    /// Windows quita punto o espacio final en rutas de carpeta: abriría otra cosa distinta.
+    #[test]
+    fn open_path_de_carpeta_con_punto_o_espacio_final_pide_confirmacion() {
+        for dir in [
+            r"C:\Users\x\carpeta.",
+            r"C:\Users\x\carpeta.\",
+            r"C:\Users\x\carpeta.\\",
+            r"C:\Users\x\carpeta ",
+            r"C:\Users\x\carpeta \",
+            r"C:\Users\x\carpeta  ",
+            r"C:/Users/x/carpeta. /",
+        ] {
+            assert_eq!(open_path_risk(dir, &yes), EXEC, "{dir:?}");
+        }
+        for dir in [
+            r"C:\Users\x\Documents\",
+            r"C:\Users\x\Documents\\",
+            "C:/Users/x/c/",
+            "C:/Users/x/carpeta/",
+        ] {
+            assert_eq!(open_path_risk(dir, &yes), Risk::Allow, "{dir:?}");
+        }
     }
 
     /// Una carpeta con un CLSID del shell (`nombre.{GUID}`) pide confirmación: abrirla ejecuta algo.

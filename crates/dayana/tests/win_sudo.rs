@@ -674,3 +674,14 @@ fn el_sistema_real_valida_reg_y_winget_y_mide_el_exe() {
         }
     }
 }
+
+#[test]
+#[ignore = "PC real: la carpeta de winget es hija directa de WindowsApps"]
+fn winget_exe_acepta_la_carpeta_real_bajo_windowsapps() {
+    let el = RealElevator;
+    let always = |_: &str| true;
+    let dir = el
+        .appx_dir()
+        .expect("carpeta del paquete DesktopAppInstaller");
+    winget_exe(dir.as_deref(), el.program_files().as_deref(), &always).expect("winget");
+}
