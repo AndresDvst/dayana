@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use dayana_common::accent::{Rgb, contrast};
 use dayana_win_ui::{
     Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
     open_main_window, run_events, tint, work_area_rect,
@@ -98,14 +99,18 @@ fn a_known_state_is_kept_and_an_unknown_one_is_not() {
 
 // ---- el tinte del personaje ----
 
-/// El tinte con acento válido sale tal cual en los estados activos; con acento ausente, inválido o
-/// `"system"` da el violeta de Dayana (el del sistema llega con W-11b).
+/// En los estados activos, un acento válido y legible sale tal cual y uno oscuro se aclara hasta
+/// 4,5:1 sobre negro (RF-06.4); ausente, inválido o `"system"` da el violeta de Dayana (el del sistema
+/// llega con W-11b).
 #[test]
 fn tint_resolves_the_accent_and_falls_back_to_the_violet() {
     let violet = dayana_common::accent::VIOLET;
-    // Un acento válido se pinta en un estado activo.
-    let custom = tint(Some("listening"), Some("#123456"));
-    assert_eq!(custom.to_hex(), "#123456", "acento válido");
+    let legible = tint(Some("listening"), Some("#38BDF8"));
+    assert_eq!(legible.to_hex(), "#38BDF8", "acento legible");
+    let dark = tint(Some("listening"), Some("#123456"));
+    let black = Rgb { r: 0, g: 0, b: 0 };
+    assert!(contrast(dark, black) >= 4.5, "acento oscuro: {dark:?}");
+    assert_ne!(dark, violet, "el acento oscuro se aclara, no se descarta");
     // Ausente, inválido o `system` caen al violeta.
     for accent in [None, Some(""), Some("rojo"), Some("system")] {
         assert_eq!(tint(Some("listening"), accent), violet, "{accent:?}");
@@ -171,7 +176,8 @@ fn state_and_accent_become_updates_in_order_and_eof_ends_the_loop() {
             IslandUpdate::Accent("#A78BFA".to_owned()),
             // Un estado desconocido llega pintado como el reposo.
             IslandUpdate::State(view("Dayana")),
-            IslandUpdate::State(view("Dayana")),
+            // `idle` sí es conocido: misma etiqueta, pero conserva el estado.
+            IslandUpdate::State(from_state(Some("idle"), "Dayana")),
         ]
     );
     assert_eq!(ended, LinkError::Closed, "el EOF termina el bucle");
