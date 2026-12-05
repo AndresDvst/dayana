@@ -7,6 +7,7 @@ mod finish;
 mod gate;
 mod mood;
 mod steps;
+mod system;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,9 @@ use crate::providers::{Router, RouterError};
 pub use conversation::{Conversation, Input, TurnChannel};
 pub use finish::close_cut_turn;
 pub(crate) use steps::cancelled_result;
+#[cfg(windows)]
+pub use system::install_windows_note;
+pub use system::{OS_LINUX, OS_NAME, OS_WINDOWS, fill, windows_note};
 
 #[cfg(test)]
 mod ar04_probe;
@@ -41,9 +45,9 @@ mod attach_tests;
 #[path = "resume_tests.rs"]
 mod resume_tests;
 
-/// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
+/// System prompt del canal de texto; `{sistema}` y `{fecha_hora}` los rellena [`fill`].
 pub const SYSTEM_TEXT: &str = include_str!("../../../prompts/system_text.md");
-/// System prompt del canal de voz (F3-U06a); `{fecha_hora}` se sustituye igual que en `SYSTEM_TEXT`.
+/// System prompt del canal de voz (F3-U06a); se rellena igual que `SYSTEM_TEXT`.
 pub const SYSTEM_VOICE: &str = include_str!("../../../prompts/system_voice.md");
 /// System prompt de la petición de resumen.
 pub const COMPACT_PROMPT: &str = include_str!("../../../prompts/compact.md");

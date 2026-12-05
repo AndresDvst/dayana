@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::session::Session;
-use dayana::agent::turn::SYSTEM_TEXT;
+use dayana::agent::turn::{OS_NAME, SYSTEM_TEXT, fill};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnChannel, TurnError};
 use dayana::daemon::{
     EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, SHUTDOWN_GRACE, TurnSlot, TurnState,
@@ -383,7 +383,7 @@ async fn worker_uses_db_local_now_for_prompt_and_turns() {
     let prompt: String = conn
         .query_row("SELECT system_prompt FROM sessions", [], |r| r.get(0))
         .expect("sesión");
-    assert_eq!(prompt, SYSTEM_TEXT.replace("{fecha_hora}", &stamps[0]));
+    assert_eq!(prompt, fill(SYSTEM_TEXT, &stamps[0], OS_NAME, None));
 }
 
 // ---- cancelación y cierre (F2-U05b, ADR-20, RF-08.1) ----

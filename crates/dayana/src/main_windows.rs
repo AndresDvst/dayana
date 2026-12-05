@@ -132,6 +132,8 @@ pub(crate) fn main() -> ExitCode {
     if let Err(e) = daemon::init_logging(keys.clone(), Some(log.clone())) {
         return fail(&format!("no se pudo iniciar el registro: {e}"), Some(&log));
     }
+    // Con el registro ya puesto y antes de la primera sesión: las rutas reales para el prompt (#130).
+    dayana::agent::turn::install_windows_note(&paths.home);
     // El gancho por defecto escribe en stderr sin filtro; así el pánico pasa por el registro.
     std::panic::set_hook(Box::new(|info| tracing::error!(panico = %info, "pánico")));
     let runtime = match tokio::runtime::Builder::new_current_thread()
