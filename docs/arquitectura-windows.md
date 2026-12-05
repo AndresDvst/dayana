@@ -622,7 +622,9 @@
     - Ajustes la escribe en `config.toml` y llama a `reload_config`.
     - Un valor desconocido se trata como `top` y se registra un aviso.
   - **Geometría:** la isla es **siempre horizontal**, **centrada en el borde elegido** y **dentro del área de trabajo**. No tapa la barra de tareas ni la barra superior de GNOME. Decisión del mantenedor: no hay diseño vertical.
-  - **Función pura común:** `island_origin(work_area, island_size, position) -> (x, y)`, en `dayana-common`, con un margen fijo de 8 px lógicos al borde.
+  - **Función pura común:** `island_origin(work_area, island_size, position) -> (x, y)`, en `dayana-common`, con un margen al borde que depende del SO:
+    - **Windows: 0**, la isla va pegada al borde (decisión del mantenedor, 2026-12-05, al verla en el PC; #43);
+    - **GNOME: 8 px lógicos**, por la línea superior de Wayland. Los escritorios de Linux sin Wayland se ajustan cuando lleguen.
     - `top`: x centrada, y = arriba + margen.
     - `bottom`: x centrada, y = abajo − alto − margen.
     - `left` / `right`: y centrada, x pegada al borde con el margen.
