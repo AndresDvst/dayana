@@ -1,0 +1,737 @@
+//! `sudo` y `winget install|upgrade|uninstall` en Windows, por UAC (W-08a, parte 3, #38; RF-05, RF-05.5,
+//! RF-08.3, ADR-66 y D-93). Sin `cfg`: lo que toca Windows pasa por [`Elevator`], así que las pruebas
+//! corren en Linux con un doble; el real es `platform::windows::elevator::RealElevator`.
+//!
+//! - [`sudo_request`]: valida la línea antes de preguntar (forma, UAC, el `.exe` y sus argumentos).
+//! - [`run`]: solo con la aprobación de la ventana de `sudo`, vuelve a validarlo todo, compara con lo
+//!   mostrado, abre y mide el `.exe` y lo lanza con el *handle* abierto. Sin captura de salida (A5).
+//!
+//! Todo falla cerrado: ante la duda, no se lanza nada.
+
+use super::command::{APPROVED_TIMEOUT, MAX_SUDO_SHOWN_CHARS, SUDO_LEFT_RUNNING, SudoRequest};
+use crate::exec::ToolOutput;
+use crate::policy::approval::ApprovedBy;
+use crate::policy::risk::Reason;
+use crate::policy::windows::command::program_name;
+use crate::policy::windows::elevate::{
+    ElevatedExe, SUDO_NOT_ADMIN_DIR, quote_args, sudo_exe, uac_allows, winget_exe,
+};
+use crate::policy::{Authorized, Clearance};
+use crate::tools::{Action, CANCELLED, Halted, blocking, done};
+use dayana_common::db::Outcome;
+use dayana_common::is_unsafe_char;
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Lo que se espera tras un «para» a saber cómo acabó: el programa elevado puede estar ya en marcha.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// `ERROR_CANCELLED`: el usuario dijo que no en UAC.
+const UAC_CANCELLED: i32 = 1223;
+/// Los que elevan: no se aceptan como programa de otro `sudo`.
+const ELEVATORS: [&str; 5] = ["sudo", "runas", "gsudo", "psexec", "psexec64"];
+
+const NO_ELEVATOR: &str = "no hay quien eleve en este equipo; sudo no se ejecutó";
+const BAD_FORM: &str = "en Windows manda «sudo programa argumentos» (o runas o gsudo), sin opciones \
+     suyas, o «winget install|upgrade|uninstall …»";
+const BAD_WORD: &str =
+    "un sudo no puede llevar comillas, %, caracteres de control ni espacios que no se vean";
+const NO_SYSTEM_PATH: &str = "no se pudo leer el PATH del sistema";
+const NO_WINGET: &str = "no se pudo buscar el paquete de winget";
+const NOT_APPROVED: &str = "no lo aprobó la ventana de administrador; no se ejecutó";
+const SHOWN_DIFFERS: &str =
+    "el comando no es el que mostró la ventana de administrador; no se ejecutó";
+const NOT_VERIFIED: &str = "no se pudo abrir y comprobar el programa; no se ejecutó";
+
+/// El sistema que necesita una elevación. Es un trait para sustituirlo por un doble de prueba; no es
+/// una frontera de seguridad: lo es `Authorized`.
+// Oculto como `CommandRunner`: fuera de `Executor` y del turno nadie eleva.
+#[doc(hidden)]
+pub trait Elevator: Send + Sync + fmt::Debug {
+    /// `(EnableLUA, ConsentPromptBehaviorAdmin)`; `None` si falta o no se puede leer.
+    fn uac(&self) -> (Option<u32>, Option<u32>);
+    /// El PATH del SISTEMA, ya expandido.
+    fn system_path(&self) -> io::Result<Vec<String>>;
+    /// ¿Existe ese archivo?
+    fn exists(&self, path: &str) -> bool;
+    /// ¿El `.exe`, su carpeta y sus antepasados solo los pueden sustituir los administradores?
+    fn admin_only(&self, exe: &str) -> io::Result<bool>;
+    /// La carpeta del paquete de `winget`; `None` si no está instalado.
+    fn appx_dir(&self) -> io::Result<Option<String>>;
+    fn program_files(&self) -> Option<String>;
+    /// Abre el `.exe` sin dejar que se escriba ni se borre, lo comprueba sobre ese *handle* y da la
+    /// guardia que lo mantiene abierto y su SHA-256.
+    fn open_verified(&self, exe: &ElevatedExe) -> io::Result<(Box<dyn Send>, String)>;
+    /// Lanza con UAC y espera el código de salida. Bloquea.
+    fn runas(&self, exe: &ElevatedExe, params: &str, timeout: Duration) -> io::Result<u32>;
+}
+
+/// Lo que se apunta de una elevación (RF-08.3); el resultado y la aprobación son columnas de la fila.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elevation {
+    pub exe: String,
+    pub sha256: String,
+    pub params: String,
+}
+
+/// Una línea de `sudo` ya validada.
+struct Prepared {
+    request: SudoRequest,
+    exe: ElevatedExe,
+    params: String,
+}
+
+/// Qué se eleva.
+enum Target<'a> {
+    Program(&'a str),
+    Winget,
+}
+
+/// Las dos formas válidas, partidas por ` ` y tab: como no hay comillas, así no es ambiguo.
+fn parse(line: &str) -> Result<(Target<'_>, Vec<String>), &'static str> {
+    let words: Vec<&str> = line.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+    let odd = |c: char| c.is_whitespace() || c == '"' || c == '%' || is_unsafe_char(c);
+    if words.iter().any(|w| w.chars().any(odd)) {
+        return Err(BAD_WORD);
+    }
+    let is = |word: &str, any: &[&str]| any.iter().any(|a| word.eq_ignore_ascii_case(a));
+    let owned = |v: &[&str]| v.iter().map(|w| (*w).to_owned()).collect();
+    match words.as_slice() {
+        [first, program, args @ ..] if is(first, &["sudo", "runas", "gsudo"]) => {
+            if program.starts_with(['-', '/'])
+                || ELEVATORS.contains(&program_name(program).as_str())
+            {
+                return Err(BAD_FORM);
+            }
+            Ok((Target::Program(program), owned(args)))
+        }
+        [first, verb, ..]
+            if is(first, &["winget"]) && is(verb, &["install", "upgrade", "uninstall"]) =>
+        {
+            Ok((Target::Winget, owned(&words[1..])))
+        }
+        _ => Err(BAD_FORM),
+    }
+}
+
+/// Todo lo que se comprueba antes de preguntar y otra vez antes de lanzar. Lee el disco y el registro.
+fn prepare(line: &str, why: &str, el: &dyn Elevator) -> Result<Prepared, &'static str> {
+    let (target, args) = parse(line)?;
+    let (enable_lua, consent) = el.uac();
+    uac_allows(enable_lua, consent)?;
+    // `sudo_exe` y `winget_exe` preguntan por la carpeta; aquí se mira justo después el exe entero (él,
+    // su carpeta y sus antepasados), que la incluye.
+    let later = |_: &str| true;
+    let exe = match target {
+        Target::Program(name) => {
+            let dirs = el.system_path().map_err(|e| {
+                tracing::warn!(error = %e, "sudo: no se pudo leer el PATH del sistema");
+                NO_SYSTEM_PATH
+            })?;
+            sudo_exe(name, &dirs, &|p| el.exists(p), &later)?
+        }
+        Target::Winget => {
+            let dir = el.appx_dir().map_err(|e| {
+                tracing::warn!(error = %e, "sudo: no se pudo buscar el paquete de winget");
+                NO_WINGET
+            })?;
+            winget_exe(dir.as_deref(), el.program_files().as_deref(), &later)?
+        }
+    };
+    match el.admin_only(exe.path()) {
+        Ok(true) => {}
+        Ok(false) => return Err(SUDO_NOT_ADMIN_DIR),
+        Err(e) => {
+            tracing::warn!(exe = ?exe.path(), error = %e, "sudo: no se pudo comprobar quién escribe el exe");
+            return Err(SUDO_NOT_ADMIN_DIR);
+        }
+    }
+    let params = quote_args(&args)?;
+    let request = SudoRequest::elevated(&exe, &args, why);
+    // El mismo tope que en Linux: la ventana lo enseña entero.
+    if request.argv().join(" ").chars().count() > MAX_SUDO_SHOWN_CHARS {
+        return Err(
+            "el comando de administrador es demasiado largo para mostrarlo entero; divídelo",
+        );
+    }
+    Ok(Prepared {
+        request,
+        exe,
+        params,
+    })
+}
+
+/// Valida un `sudo` antes de pedir la aprobación. `Err` es el texto para el modelo. Sin quien eleve, no.
+pub fn sudo_request(
+    line: &str,
+    why: &str,
+    elevator: Option<&dyn Elevator>,
+) -> Result<SudoRequest, String> {
+    let Some(el) = elevator else {
+        return Err(NO_ELEVATOR.to_owned());
+    };
+    prepare(line, why, el).map(|p| p.request).map_err(|why| {
+        tracing::warn!("sudo rechazado: {why}");
+        format!("{why}; no se ejecutó")
+    })
+}
+
+/// Ejecuta un `Confirm(Sudo)` aprobado por su ventana, con `shown`, la copia de lo que mostró. Da el
+/// resultado y, si se llegó a abrir el `.exe`, lo que va al registro.
+pub async fn run(
+    elevator: Option<Arc<dyn Elevator>>,
+    a: &Authorized,
+    cancel: &CancellationToken,
+    shown: &SudoRequest,
+) -> (ToolOutput, Option<Elevation>) {
+    let refused = |text: &str| (done(Outcome::NotExecuted, text), None);
+    let Action::Command(asked) = a.action() else {
+        tracing::error!(
+            action = a.action().kind(),
+            "sudo: la acción autorizada no es un comando"
+        );
+        return refused("no es un comando; no se ejecutó");
+    };
+    // El tipo asegura que hubo aprobación, no quién la dio: eso se mira aquí (RF-05).
+    if !matches!(a.clearance(), Clearance::Approved(Reason::Sudo, g) if g.by() == ApprovedBy::SudoWindow)
+    {
+        let (risk, approval) = (a.risk(), a.approval());
+        tracing::error!(?risk, ?approval, "sudo: sin la aprobación de su ventana");
+        return refused(NOT_APPROVED);
+    }
+    let Some(el) = elevator else {
+        return refused(NO_ELEVATOR);
+    };
+    let (line, why, shown) = (asked.command.clone(), asked.why.clone(), shown.clone());
+    let checker = Arc::clone(&el);
+    let check = move || {
+        let ready =
+            prepare(&line, &why, &*checker).map_err(|why| format!("{why}; no se ejecutó"))?;
+        if ready.request.argv() != shown.argv() {
+            return Err(SHOWN_DIFFERS.to_owned());
+        }
+        let (held, sha256) = checker.open_verified(&ready.exe).map_err(|e| {
+            tracing::warn!(exe = ?ready.exe.path(), error = %e, "sudo: no se pudo verificar el exe");
+            NOT_VERIFIED.to_owned()
+        })?;
+        Ok((ready, held, sha256))
+    };
+    let (ready, held, sha256) = match blocking(check, cancel, Duration::ZERO).await {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(why)) => {
+            tracing::warn!("sudo: {why}");
+            return refused(&why);
+        }
+        Err(Halted::Cancelled) => return (done(Outcome::Cancelled, CANCELLED), None),
+        Err(Halted::Failed(e)) => {
+            tracing::warn!("sudo: falló la comprobación del comando: {e}");
+            return (
+                done(
+                    Outcome::Error,
+                    "no se pudo comprobar el comando; no se ejecutó",
+                ),
+                None,
+            );
+        }
+    };
+    let record = Elevation {
+        exe: ready.exe.path().to_owned(),
+        sha256,
+        params: ready.params.clone(),
+    };
+    if cancel.is_cancelled() {
+        return (done(Outcome::Cancelled, CANCELLED), Some(record));
+    }
+    let stop = cancel.clone();
+    let launch = move || {
+        // El *handle* sigue abierto hasta que `runas` vuelve: nadie cambia el exe entre medias.
+        let _held = held;
+        // Un «para» que llega antes de lanzar todavía lo evita.
+        (!stop.is_cancelled()).then(|| el.runas(&ready.exe, &ready.params, APPROVED_TIMEOUT))
+    };
+    let out = match blocking(launch, cancel, CANCEL_GRACE).await {
+        Ok(Some(ended)) => report(ended),
+        Ok(None) => done(Outcome::Cancelled, CANCELLED),
+        // Fuera del *job* y elevado: Dayana no lo puede parar.
+        Err(Halted::Cancelled) => done(
+            Outcome::Error,
+            format!("[cancelado; no se sabe si el programa llegó a lanzarse]\n{SUDO_LEFT_RUNNING}"),
+        ),
+        Err(Halted::Failed(e)) => {
+            tracing::error!(error = %e, "sudo: se rompió la tarea que elevaba");
+            done(
+                Outcome::Error,
+                "falló la elevación; no se sabe si el programa llegó a hacer algo",
+            )
+        }
+    };
+    (out, Some(record))
+}
+
+/// El resultado para el modelo: solo el código de salida (A5).
+fn report(ended: io::Result<u32>) -> ToolOutput {
+    match ended {
+        Ok(code) => {
+            let outcome = if code == 0 {
+                Outcome::Ok
+            } else {
+                Outcome::Error
+            };
+            let code = code.cast_signed();
+            ToolOutput {
+                content: format!(
+                    "[el programa de administrador acabó con código {code}; su salida no se captura]"
+                ),
+                outcome,
+                exit_code: Some(code),
+            }
+        }
+        Err(e) if e.raw_os_error() == Some(UAC_CANCELLED) => done(
+            Outcome::AuthCancelled,
+            "[se canceló la ventana de Windows (UAC); no se ejecutó]",
+        ),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            tracing::warn!(error = %e, "sudo: venció el plazo");
+            done(
+                Outcome::Error,
+                "el programa de administrador no acabó a tiempo y se cerró; puede haber hecho una parte",
+            )
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sudo: falló la elevación");
+            done(
+                Outcome::Error,
+                format!(
+                    "falló la elevación ({e}); no se sabe si el programa llegó a hacer algo o sigue en marcha"
+                ),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::approval::{ApprovalId, Granted};
+    use crate::policy::risk::PolicyEnv;
+    use crate::policy::windows::elevate::{
+        SUDO_NOT_EXE, SUDO_NOT_FOUND, UAC_CONSENT_OFF, UAC_DISABLED, UAC_UNREADABLE, WINGET_BAD_DIR,
+    };
+    use crate::tools::CommandLine;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SYS32: &str = r"C:\Windows\System32";
+    const REG: &str = r"C:\Windows\System32\reg.exe";
+    const USER_BIN: &str = r"C:\Users\x\bin";
+    const PF: &str = r"C:\Program Files";
+    const PKG: &str =
+        r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe";
+    const SHA: &str = "0f343b0931126a20f133d67c2b018a3b0f343b0931126a20f133d67c2b018a3b";
+
+    /// Cómo acaba el `runas` de mentira.
+    #[derive(Debug, Clone, Copy)]
+    enum Ends {
+        Code(u32),
+        Os(i32),
+        Kind(io::ErrorKind),
+    }
+
+    #[derive(Debug)]
+    struct State {
+        uac: (Option<u32>, Option<u32>),
+        appx: Option<String>,
+        admin: bool,
+        opens: bool,
+        ends: Ends,
+    }
+
+    /// Un sistema de mentira: apunta cada lanzamiento; no toca nada.
+    #[derive(Debug)]
+    struct Fake {
+        state: Mutex<State>,
+        runs: Mutex<Vec<(String, String)>>,
+        released: Arc<AtomicBool>,
+        released_while_running: AtomicBool,
+    }
+
+    /// La guardia del *handle*: avisa al soltarse.
+    struct Held(Arc<AtomicBool>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Fake {
+        fn new() -> Arc<Fake> {
+            Arc::new(Fake {
+                state: Mutex::new(State {
+                    uac: (Some(1), Some(5)),
+                    appx: Some(PKG.to_owned()),
+                    admin: true,
+                    opens: true,
+                    ends: Ends::Code(0),
+                }),
+                runs: Mutex::default(),
+                released: Arc::default(),
+                released_while_running: AtomicBool::new(false),
+            })
+        }
+
+        fn set(&self, change: impl FnOnce(&mut State)) {
+            change(&mut self.state.lock().expect("cerrojo"));
+        }
+
+        fn runs(&self) -> Vec<(String, String)> {
+            self.runs.lock().expect("cerrojo").clone()
+        }
+    }
+
+    impl Elevator for Fake {
+        fn uac(&self) -> (Option<u32>, Option<u32>) {
+            self.state.lock().expect("cerrojo").uac
+        }
+
+        fn system_path(&self) -> io::Result<Vec<String>> {
+            // La carpeta del usuario va detrás: solo cuenta para lo que no está en `System32`.
+            Ok(vec![SYS32.to_owned(), USER_BIN.to_owned()])
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            [
+                REG,
+                r"C:\Windows\System32\sc.exe",
+                r"C:\Users\x\bin\tool.exe",
+            ]
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(path))
+        }
+
+        fn admin_only(&self, exe: &str) -> io::Result<bool> {
+            Ok(self.state.lock().expect("cerrojo").admin && !exe.starts_with(r"C:\Users"))
+        }
+
+        fn appx_dir(&self) -> io::Result<Option<String>> {
+            Ok(self.state.lock().expect("cerrojo").appx.clone())
+        }
+
+        fn program_files(&self) -> Option<String> {
+            Some(PF.to_owned())
+        }
+
+        fn open_verified(&self, _exe: &ElevatedExe) -> io::Result<(Box<dyn Send>, String)> {
+            if !self.state.lock().expect("cerrojo").opens {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok((Box::new(Held(Arc::clone(&self.released))), SHA.to_owned()))
+        }
+
+        fn runas(&self, exe: &ElevatedExe, params: &str, timeout: Duration) -> io::Result<u32> {
+            assert_eq!(timeout, APPROVED_TIMEOUT);
+            self.released_while_running
+                .store(self.released.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.runs
+                .lock()
+                .expect("cerrojo")
+                .push((exe.path().to_owned(), params.to_owned()));
+            match self.state.lock().expect("cerrojo").ends {
+                Ends::Code(code) => Ok(code),
+                Ends::Os(code) => Err(io::Error::from_raw_os_error(code)),
+                Ends::Kind(kind) => Err(io::Error::from(kind)),
+            }
+        }
+    }
+
+    fn request(el: &Arc<Fake>, line: &str) -> Result<SudoRequest, String> {
+        sudo_request(line, "prueba", Some(&**el))
+    }
+
+    fn rejected(el: &Arc<Fake>, line: &str) -> String {
+        match request(el, line) {
+            Ok(r) => panic!("{line:?} debía rechazarse y dio {:?}", r.argv()),
+            Err(why) => why,
+        }
+    }
+
+    fn authorized(line: &str, clearance: Clearance) -> Authorized {
+        let action = Action::Command(CommandLine {
+            command: line.to_owned(),
+            why: "prueba".to_owned(),
+        });
+        Authorized::for_tests(
+            action,
+            clearance,
+            PolicyEnv::for_tests("/home/prueba", 4242),
+        )
+    }
+
+    fn granted(reason: Reason, by: ApprovedBy) -> Clearance {
+        let id = ApprovalId::new(1).expect("id");
+        Clearance::Approved(reason, Granted::for_tests(id, by))
+    }
+
+    fn by_window(line: &str) -> Authorized {
+        authorized(line, granted(Reason::Sudo, ApprovedBy::SudoWindow))
+    }
+
+    async fn launch(
+        el: &Arc<Fake>,
+        a: &Authorized,
+        shown: &SudoRequest,
+    ) -> (ToolOutput, Option<Elevation>) {
+        run(
+            Some(Arc::clone(el) as Arc<dyn Elevator>),
+            a,
+            &CancellationToken::new(),
+            shown,
+        )
+        .await
+    }
+
+    const LINE: &str = r"sudo reg query HKLM\SOFTWARE";
+
+    #[test]
+    fn las_dos_formas_validas_dan_el_exe_resuelto_y_los_argumentos() {
+        let el = Fake::new();
+        for first in ["sudo", "runas", "gsudo", "SUDO"] {
+            let r = request(&el, &format!("{first} reg query  HKLM")).expect("válida");
+            assert_eq!(r.argv(), [REG, "query", "HKLM"], "{first}");
+            assert_eq!(r.why(), "prueba");
+        }
+        let winget = format!(r"{PKG}\winget.exe");
+        for verb in ["install", "upgrade", "uninstall", "INSTALL"] {
+            let r = request(&el, &format!("winget {verb} Git.Git")).expect("válida");
+            assert_eq!(r.argv(), [winget.as_str(), verb, "Git.Git"]);
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    #[test]
+    fn cualquier_otra_forma_se_rechaza() {
+        let el = Fake::new();
+        for line in [
+            "",
+            "sudo",
+            "reg query HKLM",
+            "psexec -s reg",
+            "psexec64 -s reg",
+            "sudo -n reg",
+            "sudo --inline reg",
+            "gsudo -d reg",
+            "runas /user:Administrator reg",
+            "sudo sudo reg",
+            "sudo runas reg",
+            "sudo psexec -s reg",
+            "sudo PSEXEC64.EXE -s reg",
+            "sudo.exe reg",
+            r"C:\Windows\System32\sudo.exe reg",
+            "winget",
+            "winget list",
+            "winget source reset",
+            "winget --id x install",
+            "WINGET.EXE install x",
+        ] {
+            assert!(
+                rejected(&el, line).contains("«sudo programa argumentos»"),
+                "{line:?}"
+            );
+        }
+        for line in [
+            "sudo reg \"a b\"",
+            "sudo reg %TEMP%",
+            "sudo reg a\u{a0}b",
+            "sudo reg a\nquery",
+            "sudo reg a\u{202e}b",
+            "sudo reg a\0b",
+            "winget install x\u{200b}",
+        ] {
+            assert!(rejected(&el, line).contains(BAD_WORD), "{line:?}");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    #[test]
+    fn lo_que_no_es_un_exe_de_administradores_se_rechaza() {
+        let el = Fake::new();
+        for name in ["x.bat", "x.cmd", "x.ps1", "x.lnk", "x.msi"] {
+            assert!(
+                rejected(&el, &format!("sudo {name}")).contains(SUDO_NOT_EXE),
+                "{name}"
+            );
+        }
+        assert!(rejected(&el, "sudo nada").contains(SUDO_NOT_FOUND));
+        // Un exe del usuario (`%USERPROFILE%`), por nombre y por ruta.
+        assert!(rejected(&el, "sudo tool").contains(SUDO_NOT_ADMIN_DIR));
+        assert!(request(&el, r"sudo C:\Users\x\bin\tool.exe").is_err());
+        // El alias de `winget` del usuario, una carpeta cualquiera y sin paquete.
+        for dir in [
+            Some(r"C:\Users\x\AppData\Local\Microsoft\WindowsApps"),
+            Some(r"C:\Users\x\WindowsApps\Microsoft.DesktopAppInstaller_1_x64__8wekyb3d8bbwe"),
+            None,
+        ] {
+            el.set(|s| s.appx = dir.map(str::to_owned));
+            assert!(
+                rejected(&el, "winget install x").contains(WINGET_BAD_DIR),
+                "{dir:?}"
+            );
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    #[test]
+    fn con_uac_desactivado_o_ilegible_no_hay_sudo() {
+        let el = Fake::new();
+        for (uac, why) in [
+            ((Some(0), Some(5)), UAC_DISABLED),
+            ((Some(1), Some(0)), UAC_CONSENT_OFF),
+            ((None, Some(5)), UAC_UNREADABLE),
+            ((Some(1), None), UAC_UNREADABLE),
+        ] {
+            el.set(|s| s.uac = uac);
+            for line in [LINE, "winget install x"] {
+                assert!(rejected(&el, line).contains(why), "{uac:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_tope_de_lo_que_ensena_la_ventana_es_el_de_linux() {
+        let el = Fake::new();
+        let line = |total: usize| format!("sudo reg {}", "a".repeat(total - REG.len() - 1));
+        let r = request(&el, &line(MAX_SUDO_SHOWN_CHARS)).expect("cabe justo");
+        assert_eq!(r.argv().join(" ").len(), MAX_SUDO_SHOWN_CHARS);
+        assert!(rejected(&el, &line(MAX_SUDO_SHOWN_CHARS + 1)).contains("demasiado largo"));
+    }
+
+    #[test]
+    fn sin_quien_eleve_no_se_valida_nada() {
+        assert_eq!(sudo_request(LINE, "", None), Err(NO_ELEVATOR.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn aprobado_por_su_ventana_lanza_lo_mostrado_una_vez_con_el_handle_abierto() {
+        let el = Fake::new();
+        let shown = request(&el, LINE).expect("válida");
+        let (out, record) = launch(&el, &by_window(LINE), &shown).await;
+        assert_eq!(
+            (out.outcome, out.exit_code),
+            (Outcome::Ok, Some(0)),
+            "{out:?}"
+        );
+        let params = r"query HKLM\SOFTWARE";
+        assert_eq!(el.runs(), [(REG.to_owned(), params.to_owned())]);
+        assert_eq!(
+            record,
+            Some(Elevation {
+                exe: REG.to_owned(),
+                sha256: SHA.to_owned(),
+                params: params.to_owned(),
+            })
+        );
+        assert!(!el.released_while_running.load(Ordering::SeqCst));
+        assert!(el.released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn el_final_del_programa_se_cuenta_sin_su_salida() {
+        for (ends, outcome, code) in [
+            (Ends::Code(5), Outcome::Error, Some(5)),
+            (Ends::Os(UAC_CANCELLED), Outcome::AuthCancelled, None),
+            (Ends::Os(5), Outcome::Error, None),
+            (Ends::Kind(io::ErrorKind::TimedOut), Outcome::Error, None),
+        ] {
+            let el = Fake::new();
+            let shown = request(&el, LINE).expect("válida");
+            el.set(|s| s.ends = ends);
+            let (out, record) = launch(&el, &by_window(LINE), &shown).await;
+            assert_eq!(
+                (out.outcome, out.exit_code),
+                (outcome, code),
+                "{ends:?}: {out:?}"
+            );
+            assert!(record.is_some(), "{ends:?}: se apunta igual");
+        }
+    }
+
+    #[tokio::test]
+    async fn sin_la_aprobacion_de_la_ventana_de_sudo_no_se_lanza() {
+        let el = Fake::new();
+        let shown = request(&el, LINE).expect("válida");
+        for clearance in [
+            Clearance::Free,
+            granted(Reason::Sudo, ApprovedBy::Window),
+            granted(Reason::Sudo, ApprovedBy::Island),
+            granted(Reason::Sudo, ApprovedBy::Voice),
+            granted(Reason::Install, ApprovedBy::SudoWindow),
+        ] {
+            let (out, record) = launch(&el, &authorized(LINE, clearance), &shown).await;
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
+            assert_eq!(record, None);
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn si_algo_cambia_entre_aprobar_y_lanzar_no_se_lanza() {
+        type Change = fn(&mut State);
+        let changes: [(&str, Change); 4] = [
+            ("UAC", |s| s.uac = (Some(0), Some(5))),
+            ("admin_only", |s| s.admin = false),
+            ("open_verified", |s| s.opens = false),
+            ("paquete", |s| s.appx = None),
+        ];
+        for (what, change) in changes {
+            let line = if what == "paquete" {
+                "winget install x"
+            } else {
+                LINE
+            };
+            let el = Fake::new();
+            let shown = request(&el, line).expect("válida");
+            el.set(change);
+            let (out, record) = launch(&el, &by_window(line), &shown).await;
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{what}: {out:?}");
+            assert_eq!(record, None, "{what}");
+            assert!(el.runs().is_empty(), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn si_lo_mostrado_es_otro_no_se_lanza() {
+        let el = Fake::new();
+        let shown = request(&el, "sudo reg query HKCU").expect("válida");
+        let (out, _) = launch(&el, &by_window(LINE), &shown).await;
+        assert_eq!(out.outcome, Outcome::NotExecuted);
+        assert_eq!(out.content, SHOWN_DIFFERS);
+        // El paquete de winget se actualizó mientras la ventana estaba abierta.
+        let shown = request(&el, "winget install x").expect("válida");
+        el.set(|s| s.appx = Some(PKG.replace("1.0", "2.0")));
+        let (out, _) = launch(&el, &by_window("winget install x"), &shown).await;
+        assert_eq!(out.content, SHOWN_DIFFERS);
+        assert!(el.runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sin_quien_eleve_o_con_para_no_se_lanza() {
+        let el = Fake::new();
+        let shown = request(&el, LINE).expect("válida");
+        let a = by_window(LINE);
+        let (out, _) = run(None, &a, &CancellationToken::new(), &shown).await;
+        assert_eq!(out.outcome, Outcome::NotExecuted);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (out, _) = run(
+            Some(Arc::clone(&el) as Arc<dyn Elevator>),
+            &a,
+            &cancel,
+            &shown,
+        )
+        .await;
+        assert_eq!(out.outcome, Outcome::Cancelled);
+        assert!(el.runs().is_empty());
+    }
+}

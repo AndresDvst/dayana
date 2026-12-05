@@ -12,7 +12,11 @@ use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
 use crate::policy::recipients;
 use crate::policy::risk::{Reason, Risk};
+use crate::policy::windows::command::program_name;
+use crate::policy::windows::elevate::elevation_detail;
 use crate::providers::AssistantTurn;
+use crate::redact::hide_secrets;
+use crate::tools::sudo_windows::Elevation;
 use crate::tools::{
     self, Action, DesktopAction, DriveAction, GmailAction, SystemAction, UNKNOWN_TOOL, command,
 };
@@ -191,6 +195,8 @@ pub(super) struct Entry {
     /// Va a `detail_json` como `{"motivo": …}`.
     pub(super) motive: Option<&'static str>,
     pub(super) duration_ms: Option<i64>,
+    /// Solo un `sudo` de Windows: el `.exe`, su SHA-256 y sus parámetros, para `detail_json`.
+    pub(super) elevation: Option<Elevation>,
 }
 
 /// Qué pasa con una acción antes de ejecutarla.
@@ -296,8 +302,15 @@ pub(super) async fn call<R: CommandRunner>(
                 Ok(Some(stopped)) => stopped,
                 Ok(None) => {
                     let entry = starting(name, &summary, &a);
-                    let run = ctx.tools.executor.run_sudo(a, &shown, ctx.cancel);
-                    timed(entry, run).await
+                    let mut elevation = None;
+                    let run = async {
+                        let (out, record) =
+                            ctx.tools.executor.run_sudo(a, &shown, ctx.cancel).await;
+                        elevation = record;
+                        out
+                    };
+                    let (out, entry) = timed(entry, run).await;
+                    (out, Entry { elevation, ..entry })
                 }
             };
             (out, entry, summary)
@@ -353,6 +366,7 @@ fn power_first<R: CommandRunner>(
         approval: approval_of(a),
         motive: Some("cancelada_antes_de_ejecutar"),
         duration_ms: None,
+        elevation: None,
     };
     Ok(Some((
         tools::done(Outcome::Cancelled, CANCELLED_RESULT),
@@ -373,6 +387,20 @@ fn is_power(a: &Authorized, sudo: Option<&SudoRequest>) -> bool {
             Action::System(SystemAction::Poweroff | SystemAction::Reboot | SystemAction::Logout),
             _,
         ) => return true,
+        // En Windows no sirve el `shlex` de Linux (las rutas llevan `\`): decide el nombre del programa.
+        (_, Some(request)) if cfg!(windows) => {
+            return request.argv().first().is_some_and(|p| windows_power(p));
+        }
+        (Action::Command(line), None)
+            if cfg!(windows)
+                && line
+                    .command
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(windows_power) =>
+        {
+            return true;
+        }
         // El riesgo de un `sudo` es `Sudo`, que tapa el `Power` de dentro: se mira lo que lanza.
         (_, Some(request)) => match shlex::try_join(request.argv().iter().map(String::as_str)) {
             Ok(command) => command,
@@ -383,6 +411,14 @@ fn is_power(a: &Authorized, sudo: Option<&SudoRequest>) -> bool {
         _ => return false,
     };
     segment_risks(&command, a.env()).contains(&Risk::Confirm(Reason::Power))
+}
+
+/// ¿`program` (un nombre o una ruta de Windows) apaga, reinicia o cierra la sesión?
+pub(super) fn windows_power(program: &str) -> bool {
+    matches!(
+        program_name(program).as_str(),
+        "shutdown" | "logoff" | "slidetoshutdown"
+    )
 }
 
 fn is_screenshot(a: &Authorized) -> bool {
@@ -396,6 +432,7 @@ fn not_run(a: &Authorized, text: &str, motive: &'static str) -> (ToolOutput, Ent
         approval: approval_of(a),
         motive: Some(motive),
         duration_ms: None,
+        elevation: None,
     };
     (
         tools::done(Outcome::NotExecuted, text),
@@ -416,6 +453,7 @@ fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
         approval: approval_of(a),
         motive: None,
         duration_ms: None,
+        elevation: None,
     }
 }
 
@@ -441,7 +479,7 @@ async fn timed(entry: Entry, run: impl Future<Output = ToolOutput>) -> (ToolOutp
 }
 
 /// Guarda la fila de la acción. Sin ella el turno no sigue: lo ejecutado debe quedar registrado.
-fn log<R: CommandRunner>(
+pub(super) fn log<R: CommandRunner>(
     ctx: &TurnCtx<'_, R>,
     s: &Session,
     tool: &str,
@@ -449,7 +487,17 @@ fn log<R: CommandRunner>(
     out: &ToolOutput,
     entry: Entry,
 ) -> Result<(), TurnError> {
-    let detail = entry.motive.map(|m| json!({ "motivo": m }).to_string());
+    let detail = match &entry.elevation {
+        Some(e) => Some(elevation_detail(
+            &e.exe,
+            &e.sha256,
+            &hide_secrets(&e.params),
+            out.outcome.as_sql(),
+            entry.approval.as_sql(),
+            entry.motive,
+        )),
+        None => entry.motive.map(|m| json!({ "motivo": m }).to_string()),
+    };
     let (risk, needs_approval) = risk_columns(entry.risk);
     let row = NewAction {
         // shortcut: la hora del turno (la de sus turnos), no la de la acción; usar `Db::local_now()` si el registro necesita la hora exacta.

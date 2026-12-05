@@ -588,7 +588,8 @@ async fn executor_run_sudo_runs_what_the_window_showed_with_pkexec_from_its_dirs
     let out = Executor::new(runner.clone())
         .with_sudo_dirs(fx.dirs())
         .run_sudo(auth, &fx.shown, &CancellationToken::new())
-        .await;
+        .await
+        .0;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(
         runner.argvs(),

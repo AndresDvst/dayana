@@ -34,6 +34,7 @@ use crate::policy::Authorized;
 use crate::policy::risk::{KILL_WINDOW, POWER_REPEAT, Recent};
 use crate::tools::command::SudoRequest;
 use crate::tools::fs::PrepareError;
+use crate::tools::sudo_windows::{self, Elevation, Elevator};
 use crate::tools::{Action, CalendarAction, GmailAction, SystemAction, command};
 use dayana_common::db::Outcome;
 use dayana_common::localtime;
@@ -232,6 +233,8 @@ pub struct Executor<R: CommandRunner> {
     /// El hijo que manda a la papelera y abre (W-08a). Sin él, esas acciones dan `NotExecuted`.
     #[cfg(windows)]
     shell_op: Option<Arc<dyn ShellOpRunner>>,
+    /// Quien eleva un `sudo` en Windows (W-08a, UAC). Sin él, `sudo` no se pide ni se ejecuta.
+    elevator: Option<Arc<dyn Elevator>>,
     /// Cierres y `lock`/`suspend` que salieron con `Ok` (CC-12.4). Uno solo para voz y texto: el
     /// demonio tiene un único `Executor`. Solo en memoria: un reinicio lo vacía.
     // shortcut: dos turnos a la vez (voz y texto) leen `recent` antes de que se anote el otro y
@@ -298,6 +301,7 @@ impl<R: CommandRunner> Executor<R> {
             os: None,
             #[cfg(windows)]
             shell_op: None,
+            elevator: None,
             #[cfg(target_os = "linux")]
             screenshot: None,
             #[cfg(target_os = "linux")]
@@ -429,6 +433,19 @@ impl<R: CommandRunner> Executor<R> {
             shell_op: Some(runner),
             ..self
         }
+    }
+
+    /// Conecta quien eleva un `sudo` en Windows (W-08a, ADR-66). En Linux no se usa: es `pkexec`.
+    #[must_use]
+    pub fn with_elevator(self, elevator: Arc<dyn Elevator>) -> Executor<R> {
+        Executor {
+            elevator: Some(elevator),
+            ..self
+        }
+    }
+
+    pub(crate) fn elevator(&self) -> Option<Arc<dyn Elevator>> {
+        self.elevator.clone()
     }
 
     /// La música del bus de sesión, para que la voz la pause al oír «Dayana» (MA-06): la misma
@@ -712,14 +729,19 @@ impl<R: CommandRunner> Executor<R> {
     }
 
     /// Un `Confirm(Sudo)` aprobado por su ventana, con `shown`, la copia de lo que mostró que tomó
-    /// el turno al abrirla (F2-U11): solo se ejecuta si coincide con ella.
+    /// el turno al abrirla (F2-U11): solo se ejecuta si coincide con ella. En Windows va por UAC y,
+    /// además, da lo que se apunta de la elevación (RF-08.3).
     pub async fn run_sudo(
         &self,
         a: Authorized,
         shown: &SudoRequest,
         cancel: &CancellationToken,
-    ) -> ToolOutput {
-        command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await
+    ) -> (ToolOutput, Option<Elevation>) {
+        if cfg!(windows) {
+            return sudo_windows::run(self.elevator(), &a, cancel, shown).await;
+        }
+        let out = command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await;
+        (out, None)
     }
 
     /// `screenshot` (F5-U06): el PNG para el turno siguiente, o lo que recibe el modelo si no se

@@ -1653,3 +1653,97 @@ async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
     assert!(out.content.contains("no se ejecutó"), "{}", out.content);
     assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
 }
+
+// RF-08.3 (W-08a): la fila de un `sudo` de Windows lleva el exe, su SHA-256, los parámetros, el
+// resultado y la aprobación; los secretos con forma conocida van tapados.
+#[tokio::test]
+async fn the_row_of_a_windows_elevation_records_exe_hash_params_result_and_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dayana.db");
+    let db = Db::open(&path).expect("BD");
+    let s = Session::new(
+        &db,
+        Channel::Text,
+        "p".into(),
+        tools::specs().into(),
+        "x",
+        None,
+    )
+    .expect("sesión");
+    let (executor, approvals) = (Executor::new(NoRunner), Approvals::new());
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        uid: 1000,
+        daemon_pid: 1,
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
+    let ctx = TurnCtx {
+        db: &db,
+        router: &router,
+        tools: &tools,
+        now: "2026-11-10 10:00",
+        cancel: &cancel,
+        tainted: Cell::new(false),
+        expired: Cell::new(false),
+        logged: Default::default(),
+    };
+    let entry = Entry {
+        risk: Some(Risk::Confirm(Reason::Sudo)),
+        approval: Approval::Approved(ApprovedBy::SudoWindow),
+        motive: Some("sigue_en_segundo_plano"),
+        duration_ms: Some(1),
+        elevation: Some(crate::tools::sudo_windows::Elevation {
+            exe: r"C:\Windows\System32\reg.exe".to_owned(),
+            sha256: "ab".repeat(32),
+            params: "add x password=hunter2".to_owned(),
+        }),
+    };
+    let out = tools::done(Outcome::Error, "x");
+    log(&ctx, &s, "run_command", "sudo reg", &out, entry).expect("se registra");
+    let conn = rusqlite::Connection::open(&path).expect("leer");
+    let detail: String = conn
+        .query_row("SELECT detail_json FROM actions", [], |r| r.get(0))
+        .expect("fila");
+    let detail: serde_json::Value = serde_json::from_str(&detail).expect("JSON");
+    assert_eq!(
+        detail,
+        json!({
+            "exe": r"C:\Windows\System32\reg.exe",
+            "sha256": "ab".repeat(32),
+            "params": "add x password=***",
+            "result": Outcome::Error.as_sql(),
+            "approval": Approval::Approved(ApprovedBy::SudoWindow).as_sql(),
+            "motivo": "sigue_en_segundo_plano",
+        })
+    );
+}
+
+#[test]
+fn on_windows_power_is_decided_by_the_program_name() {
+    for program in [
+        r"C:\Windows\System32\shutdown.exe",
+        "SHUTDOWN",
+        r"C:\Windows\System32\logoff.exe",
+        "slidetoshutdown",
+    ] {
+        assert!(windows_power(program), "{program}");
+    }
+    for program in [
+        r"C:\Windows\System32\reg.exe",
+        "shutdowner",
+        r"C:\shutdown\x.exe",
+        "",
+    ] {
+        assert!(!windows_power(program), "{program}");
+    }
+}

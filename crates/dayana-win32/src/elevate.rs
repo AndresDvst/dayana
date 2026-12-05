@@ -16,6 +16,7 @@
 //!   pub fn has_reparse_in_path(path: &Path) -> io::Result<bool>
 //!   pub fn ancestor_replaceable_check(owner, aces) -> Result<(), String>   // pura: antepasados
 //!   pub fn admin_only_exe(path: &Path) -> io::Result<bool>
+//!   pub fn open_admin_exe(path: &Path) -> io::Result<File>           // sin compartir escritura ni borrado
 //!   pub(crate) fn drive_type_has_recycle_bin(drive_type: u32) -> bool        // pura: solo `DRIVE_FIXED`
 //!   pub fn volume_has_recycle_bin(path: &Path) -> io::Result<bool>
 //!   pub(crate) fn is_valid_family_name(family: &str) -> bool       // pura
@@ -30,9 +31,10 @@
 //!   pub fn recycle(path: &Path) -> io::Result<()>
 
 use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +44,10 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, GetDriveTypeW,
+};
 use windows_sys::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
@@ -241,6 +246,39 @@ pub fn admin_only_exe(path: &Path) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Abre el `.exe` que se va a elevar sin dejar que se escriba ni se borre mientras viva el `File`, y
+/// comprueba SOBRE ESE *handle* que el dueño y la ACL solo dejan escribir a los administradores. La
+/// carpeta y los antepasados los mira [`admin_only_exe`]. Quien llama lee el `File` (para su SHA-256) y
+/// lo mantiene vivo hasta que [`shell_execute_runas`] vuelve.
+pub fn open_admin_exe(path: &Path) -> io::Result<File> {
+    let file = open_deny_write(path)?;
+    let (owner, aces) = owner_and_aces(file.as_raw_handle())?;
+    grants_write_to_non_admins(&owner, aces.as_deref())
+        .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))?;
+    Ok(file)
+}
+
+/// Abre un archivo normal para leer compartiendo SOLO la lectura: nadie lo escribe, lo borra ni lo
+/// renombra mientras tanto. Rechaza UNC (abrirla filtra NTLM), carpetas y puntos de reanálisis.
+pub(crate) fn open_deny_write(path: &Path) -> io::Result<File> {
+    check_input_path(path)?;
+    let rejected = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
+    if path.to_string_lossy().replace('/', "\\").starts_with(r"\\") {
+        return Err(rejected("una ruta de red no se abre"));
+    }
+    // `READ_CONTROL` viene con `read` (`FILE_GENERIC_READ`). Sin seguir enlaces: se mira lo que hay.
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(rejected("es una carpeta o un punto de reanálisis"));
+    }
+    Ok(file)
 }
 
 /// ¿El destino o algún antepasado es un punto de reanálisis (enlace simbólico o unión)?
@@ -876,6 +914,63 @@ mod tests {
                     .any(|e| e.eq_ignore_ascii_case(&sys.to_string_lossy())),
                 "System32 tiene que estar: {entries:?}"
             );
+        }
+    }
+
+    // ---------- open_admin_exe ----------
+
+    #[test]
+    fn open_deny_write_blocks_writing_and_deleting_while_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("x.exe");
+        std::fs::write(&exe, b"abc").expect("crea el exe falso");
+        let held = open_deny_write(&exe).expect("se abre");
+        // 32 = `ERROR_SHARING_VIOLATION`.
+        let write = std::fs::OpenOptions::new().write(true).open(&exe);
+        assert_eq!(write.expect_err("no se escribe").raw_os_error(), Some(32));
+        let delete = std::fs::remove_file(&exe).expect_err("no se borra");
+        assert_eq!(delete.raw_os_error(), Some(32));
+        // Leerlo otra vez sí: así lo lee `consent.exe` y se mapea al lanzarlo.
+        assert_eq!(std::fs::read(&exe).expect("se lee"), b"abc");
+        drop(held);
+        std::fs::remove_file(&exe).expect("suelto, se borra");
+    }
+
+    #[test]
+    fn open_deny_write_rejects_unc_relative_and_folders() {
+        for path in [r"\\srv\c$\x.exe", "//srv/c$/x.exe", "x.exe"] {
+            let err = open_deny_write(Path::new(path)).expect_err(path);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{path}");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        open_deny_write(dir.path()).expect_err("una carpeta no");
+    }
+
+    #[test]
+    fn open_admin_exe_rejects_a_file_of_the_current_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("x.exe");
+        std::fs::write(&exe, b"abc").expect("crea el exe falso");
+        let err = open_admin_exe(&exe).expect_err("lo escribe el usuario");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    #[ignore = "PC real: la ACL de System32 y la del paquete de winget en WindowsApps"]
+    fn open_admin_exe_accepts_system32_and_the_real_winget() {
+        let reg = system_dir().expect("system_dir").join("reg.exe");
+        let package = appx_package_dir("Microsoft.DesktopAppInstaller_8wekyb3d8bbwe")
+            .expect("se busca")
+            .expect("winget instalado");
+        // Varias veces: ningún estado entre llamadas.
+        for _ in 0..3 {
+            for exe in [reg.clone(), package.join("winget.exe")] {
+                assert!(admin_only_exe(&exe).expect("se comprueba"), "{exe:?}");
+                let mut file = open_admin_exe(&exe).expect("se abre");
+                let mut head = [0u8; 2];
+                std::io::Read::read_exact(&mut file, &mut head).expect("se lee");
+                assert_eq!(&head, b"MZ", "{exe:?}");
+            }
         }
     }
 
