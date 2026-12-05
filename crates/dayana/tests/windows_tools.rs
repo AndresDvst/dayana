@@ -95,6 +95,8 @@ struct FakeOs {
     bt_order: Result<(), ErrorKind>,
     /// Si lo hay, `lock`, `suspend`, `media_send`, `wifi_list`, `wifi_connect` y `radio_set` esperan a que se suelte el otro extremo (o a 30 s).
     gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// La lectura `n` de `wifi_list` (1 = primera) espera en esta puerta, sin gastar `gate`.
+    wifi_list_nth_gate: Option<(usize, Mutex<Option<mpsc::Receiver<()>>>)>,
     /// Si va, esa llamada hace pánico en el hilo bloqueante (`Halted::Failed`).
     panic_on: Option<&'static str>,
 }
@@ -117,8 +119,19 @@ impl FakeOs {
             bt: Ok(Vec::new()),
             bt_order: Err(ErrorKind::Unsupported),
             gate: Mutex::new(None),
+            wifi_list_nth_gate: None,
             panic_on: None,
         }
+    }
+
+    /// Bloquea solo la lectura `n` de `wifi_list` (la primera confirmación de `wifi_connect` es la 1).
+    fn wifi_list_gated_on_read(n: usize) -> (FakeOs, mpsc::Sender<()>) {
+        let (tx, rx) = mpsc::channel();
+        let os = FakeOs {
+            wifi_list_nth_gate: Some((n, Mutex::new(Some(rx)))),
+            ..FakeOs::new()
+        };
+        (os, tx)
     }
 
     /// Un `FakeOs` cuyo `lock`, `suspend` y `media_send` se quedan esperando hasta soltar el `Sender`.
@@ -146,6 +159,21 @@ impl FakeOs {
             if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(30)) {
                 panic!("el FakeOs esperó 30 s a que lo soltaran");
             }
+        }
+    }
+
+    fn hold_wifi_list_read(&self, read_number: usize) {
+        let Some((from, rx_slot)) = &self.wifi_list_nth_gate else {
+            return;
+        };
+        if read_number != *from {
+            return;
+        }
+        let rx = rx_slot.lock().expect("puerta wifi_list").take();
+        if let Some(rx) = rx
+            && let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(30))
+        {
+            panic!("el FakeOs esperó 30 s a que soltaran la lectura {read_number} de wifi_list");
         }
     }
 }
@@ -228,8 +256,12 @@ impl Os for FakeOs {
     }
     fn wifi_list(&self) -> io::Result<Vec<WifiNetwork>> {
         self.note("wifi_list");
-        self.hold();
         let reads = self.calls().iter().filter(|c| *c == "wifi_list").count();
+        if self.wifi_list_nth_gate.is_some() {
+            self.hold_wifi_list_read(reads);
+        } else {
+            self.hold();
+        }
         let mut nets = lift(&self.wifi)?;
         if let Some((_, ssid)) = self.connected_from.filter(|&(from, _)| reads >= from) {
             for n in nets.iter_mut().filter(|n| n.ssid == ssid) {
@@ -1378,6 +1410,19 @@ fn connect(name: &str) -> SystemAction {
 }
 
 #[tokio::test]
+async fn wifi_connect_without_a_wifi_adapter_says_so_and_does_not_connect() {
+    let os = Arc::new(FakeOs {
+        unit: Err(ErrorKind::NotConnected),
+        ..FakeOs::new()
+    });
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(connect("Casa"))).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "no hay adaptador Wi-Fi; no se conectó");
+    assert_eq!(os.calls(), vec!["wifi_connect(Casa)"]);
+}
+
+#[tokio::test]
 async fn wifi_connect_to_an_unsaved_network_says_so_and_creates_nothing() {
     let os = Arc::new(FakeOs {
         unit: Err(ErrorKind::NotFound),
@@ -1463,13 +1508,13 @@ async fn wifi_connect_never_claims_a_connection_that_did_not_show_up() {
         out.content,
         "Windows aceptó la petición, pero todavía no está conectado a Casa"
     );
-    let waited = started.elapsed();
-    assert!(
-        (Duration::from_secs(5)..=Duration::from_secs(15)).contains(&waited),
-        "esperó {waited:?}"
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(10),
+        "plazo de confirmación"
     );
     let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
-    assert!((5..=12).contains(&reads), "{reads} lecturas");
+    assert_eq!(reads, 10, "{:?}", os.calls());
 }
 
 /// Si no se puede leer la lista para confirmar, no se dice «conectado» ni se sigue intentando.
@@ -1511,6 +1556,44 @@ async fn wifi_connect_cancelled_while_confirming_says_it_may_have_landed() {
     assert_eq!(reads, 2, "{:?}", os.calls());
 }
 
+/// Cancelar durante la lectura de confirmación (no solo entre `sleep` y `sleep`) exige `MAY_LAND`.
+#[tokio::test(start_paused = true)]
+async fn wifi_connect_cancelled_during_confirmation_read_says_it_may_have_landed() {
+    let (fake, release) = FakeOs::wifi_list_gated_on_read(2);
+    let os = Arc::new(FakeOs {
+        wifi: Ok(vec![net("Casa", 60, true, false)]),
+        ..fake
+    });
+    let ex = executor(&os);
+    let cancel = CancellationToken::new();
+    let auth = authorize(sys(connect("Casa")), &env_for(&ex), None).expect("Allow");
+    let (out, ()) = tokio::join!(ex.run(auth, &cancel), async {
+        // La 2.ª confirmación corre en `spawn_blocking`: hace falta espera real (como `cancelled_in_flight`)
+        // y avanzar el reloj pausado entre lecturas de `CONFIRM_EVERY`.
+        for _ in 0..5000 {
+            let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
+            if reads >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            os.calls().iter().filter(|c| *c == "wifi_list").count(),
+            2,
+            "no llegó a la lectura de confirmación retenida: {:?}",
+            os.calls()
+        );
+        cancel.cancel();
+    });
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, "cancelado; la orden pudo llegar a ejecutarse");
+    let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
+    assert_eq!(reads, 2, "{:?}", os.calls());
+    drop(release);
+}
+
 #[tokio::test]
 async fn wifi_on_and_off_set_the_wifi_radio_with_the_linux_texts() {
     for (action, set, said) in [
@@ -1531,6 +1614,35 @@ async fn wifi_on_and_off_set_the_wifi_radio_with_the_linux_texts() {
         assert_eq!(out.outcome, Outcome::Ok, "{action:?}: {}", out.content);
         assert_eq!(out.content, said, "{action:?}");
         assert_eq!(os.calls(), vec![set], "{action:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_wifi_radio_order_without_any_radio_says_nothing_changed() {
+    for (action, what) in [
+        (SystemAction::WifiOn, "no se pudo encender el Wi-Fi"),
+        (SystemAction::WifiOff, "no se pudo apagar el Wi-Fi"),
+    ] {
+        let os = Arc::new(FakeOs {
+            unit: Err(ErrorKind::NotFound),
+            ..FakeOs::new()
+        });
+        let ex = executor(&os);
+        let out = run_free(&ex, sys(action.clone())).await;
+        assert_eq!(out.outcome, Outcome::Error, "{action:?}: {}", out.content);
+        assert!(out.content.starts_with(what), "{action:?}: {}", out.content);
+        assert!(
+            out.content
+                .contains("no hay radio Wi-Fi; no se cambió nada"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("puede que se aplicara a una parte"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(os.calls().len(), 1, "{action:?}: no se reintenta");
     }
 }
 
