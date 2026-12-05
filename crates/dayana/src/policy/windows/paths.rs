@@ -308,7 +308,7 @@ pub(super) fn takes_never(
 /// Una raíz o una ruta: sus componentes en minúsculas, con `.` y `..` quitados como texto.
 // shortcut: minúsculas de Unicode; NTFS usa su propia tabla ($UpCase), no la de Unicode. Usar
 // CompareStringOrdinal en el adaptador real si aparece un caso.
-pub(super) fn norm(path: &str) -> Vec<String> {
+pub(crate) fn norm(path: &str) -> Vec<String> {
     lexical_parts(path)
         .into_iter()
         .map(str::to_lowercase)

@@ -125,7 +125,7 @@ pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
 
 /// El texto de la ruta de una acción, solo si se puede llegar a abrir: Unicode, sin caracteres de control
 /// y sin nada que [`text_check`] rechace o desvíe (UNC, dispositivo, relativa).
-fn openable(path: &Path) -> Option<&str> {
+pub(crate) fn openable(path: &Path) -> Option<&str> {
     path.to_str()
         .filter(|t| !t.chars().any(char::is_control) && text_check(t).is_none())
 }
