@@ -547,7 +547,7 @@ fn tick(window: &MainWindow, shared: &Shared) {
                 }
                 Err(error) => {
                     card.guard_failed = true;
-                    eprintln!(
+                    crate::diag!(
                         "dayana-win-ui: sin guardián de entrada, «Aprobar» desactivado ({error})"
                     );
                 }
@@ -562,7 +562,7 @@ fn tick(window: &MainWindow, shared: &Shared) {
         .is_some_and(|since| now.saturating_duration_since(since) > NO_HWND_GRACE);
     if no_hwnd && !card.no_hwnd_logged {
         card.no_hwnd_logged = true;
-        eprintln!("dayana-win-ui: la ventana no tiene HWND, «Aprobar» desactivado");
+        crate::diag!("dayana-win-ui: la ventana no tiene HWND, «Aprobar» desactivado");
     }
 
     // Ventana quieta: el mismo rectángulo que en el tick anterior (A3). Un salto reinicia los dos
@@ -655,7 +655,7 @@ fn try_approve(
     let (x, y, w, h) = geometry;
     let measured = window_style::client_to_screen(hwnd, 0, 0)
         .and_then(|origin| window_style::window_rect(hwnd).map(|rect| (origin, rect)))
-        .inspect_err(|error| eprintln!("dayana-win-ui: no se pudo medir la ventana ({error})"))
+        .inspect_err(|error| crate::diag!("dayana-win-ui: no se pudo medir la ventana ({error})"))
         .ok()
         .and_then(|(origin, rect)| {
             ScreenRect::from_logical(origin, (x, y), (w, h), window.window().scale_factor())
@@ -692,14 +692,14 @@ fn apply_backdrop_when_ready(window: Weak<MainWindow>, tries_left: u32) {
     match hwnd_of(strong.window()) {
         Some(hwnd) => match window_style::set_backdrop(hwnd, strong.get_dark()) {
             Ok(()) => strong.set_backdrop_active(true),
-            Err(error) => eprintln!("dayana-win-ui: sin Mica, queda el color sólido ({error})"),
+            Err(error) => crate::diag!("dayana-win-ui: sin Mica, queda el color sólido ({error})"),
         },
         None if tries_left > 0 => {
             Timer::single_shot(Duration::from_millis(25), move || {
                 apply_backdrop_when_ready(window, tries_left - 1);
             });
         }
-        None => eprintln!("dayana-win-ui: sin HWND, queda el color sólido"),
+        None => crate::diag!("dayana-win-ui: sin HWND, queda el color sólido"),
     }
 }
 
@@ -857,6 +857,6 @@ fn spawn_reader(mut reader: Box<dyn Link + Send>) {
             }
         });
     if let Err(e) = spawned {
-        eprintln!("dayana-win-ui: no se pudo lanzar el hilo de eventos ({e})");
+        crate::diag!("dayana-win-ui: no se pudo lanzar el hilo de eventos ({e})");
     }
 }

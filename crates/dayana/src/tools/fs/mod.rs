@@ -21,6 +21,9 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod pdf;
+#[cfg(windows)]
+mod pdf_windows;
 #[cfg(windows)]
 mod unsupported;
 
@@ -34,10 +37,14 @@ pub(crate) use linux::{PDF_TEST_DIRS, create_download};
 #[cfg(target_os = "linux")]
 pub use linux::{prepare, run};
 #[cfg(windows)]
+pub(crate) use pdf::PdfError;
+#[cfg(windows)]
+pub(crate) use pdf_windows::{extract, read_attachment};
+#[cfg(windows)]
 pub use unsupported::prepare;
 #[cfg(windows)]
 pub(crate) use unsupported::{
-    Attached, NewDownload, check_download_off, create_download_off, read_attachment, read_upload,
+    Attached, NewDownload, check_download_off, create_download_off, read_upload,
 };
 
 /// Por qué no se pudo preparar una acción; `gate` lo lleva a la fila de `actions`.
