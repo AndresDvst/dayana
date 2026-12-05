@@ -303,7 +303,6 @@ impl<R: CommandRunner> Executor<R> {
 
     /// El *runner* de comandos, para el adjunto de PDF (PN4p/PN4a): `pdf::extract` lo necesita
     /// fuera de `run`. Una línea, como preveía C7.
-    #[cfg(target_os = "linux")]
     pub(crate) fn runner(&self) -> &R {
         &self.runner
     }

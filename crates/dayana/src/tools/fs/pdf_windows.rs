@@ -1,0 +1,640 @@
+//! El PDF adjunto en Windows (W-12c; PN-3, ADR-69 y ADR-70). El demonio abre el archivo una vez con
+//! las reglas de ADR-68, lo copia a `<Dayana-tmp>\<aleatorio>\in.pdf` (`CREATE_NEW`, DACL N1) y lanza
+//! `pdftotext.exe`, el de su propia carpeta, por el [`CommandRunner`] (que aplica la barrera). La
+//! copia se borra siempre. Sin la barrera no hay otra vía.
+
+use super::PdfError;
+use super::unsupported::{Attached, Refusal};
+use crate::exec::CommandRunner;
+use crate::policy::risk::PolicyEnv;
+use crate::policy::windows::wiring::{self, WinPolicy};
+use std::fs::File;
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
+
+/// Lee el adjunto de `path` con la política instalada (bloqueante: va en `spawn_blocking`).
+pub(crate) fn read_attachment(
+    path: &Path,
+    _env: &PolicyEnv,
+    cancel: &CancellationToken,
+) -> Result<Attached, Refusal> {
+    read_attachment_with(path, wiring::get(), cancel)
+}
+
+/// [`read_attachment`] con la política como parámetro; sin ella, falla cerrado.
+// RED (W-12c): sin implementar.
+fn read_attachment_with(
+    _path: &Path,
+    _wp: Option<&WinPolicy>,
+    _cancel: &CancellationToken,
+) -> Result<Attached, Refusal> {
+    Err(Refusal::Unsupported)
+}
+
+/// El texto de `fd`, un PDF ya abierto con ADR-68. La carpeta de `pdftotext.exe` es la del demonio
+/// (`current_exe()`) y la de la copia, `Paths::tmp_dir` de la política instalada; sin una de las dos,
+/// `Refused`. `real` no se pasa al hijo: lo que lee es la copia. Misma firma que en Linux.
+// RED (W-12c): sin implementar.
+pub(crate) async fn extract<R: CommandRunner>(
+    runner: &R,
+    fd: File,
+    _real: &Path,
+    cancel: &CancellationToken,
+) -> Result<String, PdfError> {
+    extract_in(runner, fd, Path::new(""), Path::new(""), cancel).await
+}
+
+/// [`extract`] con las dos carpetas como parámetro: `bin_dir` (donde está `pdftotext.exe`, también la
+/// carpeta de trabajo del hijo) y `tmp_dir` (`Dayana-tmp`, que ya existe).
+// RED (W-12c): sin implementar.
+async fn extract_in<R: CommandRunner>(
+    _runner: &R,
+    _fd: File,
+    _bin_dir: &Path,
+    _tmp_dir: &Path,
+    _cancel: &CancellationToken,
+) -> Result<String, PdfError> {
+    Err(PdfError::Refused("sin implementar (W-12c)"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+
+    use super::*;
+    use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec};
+    use crate::platform::windows::path_resolver::RealResolver;
+    use crate::policy::windows::paths::{KnownFolders, PathResolver, Resolved};
+    use dayana_common::paths::Paths;
+    use std::io::{self, Read, Seek};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+
+    const PDF: &[u8] = b"%PDF-1.7\ncontenido de prueba\n";
+    const CAP: usize = 32 * 1024;
+    const MAX_BYTES: u64 = 20 * 1024 * 1024;
+    const NO_PDFTOTEXT: &str = "Para adjuntar PDF hace falta `pdftotext.exe` junto a Dayana; vuelve a ejecutar el instalador";
+
+    /// Lo que vio el doble en el momento de la llamada: con la copia todavía en el disco.
+    #[derive(Clone)]
+    struct Call {
+        spec: CmdSpec,
+        copy: PathBuf,
+        content: Option<Vec<u8>>,
+        dacl: Option<String>,
+    }
+
+    /// Doble de `CommandRunner`: apunta cada llamada y devuelve `out`. Con `hang`, no termina nunca.
+    struct Fake {
+        out: CmdOutput,
+        hang: bool,
+        called: Notify,
+        calls: Mutex<Vec<Call>>,
+    }
+
+    impl Fake {
+        fn new(out: CmdOutput) -> Fake {
+            Fake {
+                out,
+                hang: false,
+                called: Notify::new(),
+                calls: Mutex::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().expect("registro").clone()
+        }
+    }
+
+    impl CommandRunner for Fake {
+        async fn run(&self, spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+            // La copia es el penúltimo argumento (`… -- <copia> -`).
+            let copy = PathBuf::from(&spec.argv[spec.argv.len() - 2]);
+            let call = Call {
+                content: std::fs::read(&copy).ok(),
+                dacl: dayana_win32::file_dacl_sddl(&copy).ok(),
+                copy,
+                spec,
+            };
+            self.calls.lock().expect("registro").push(call);
+            self.called.notify_one();
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
+            self.out.clone()
+        }
+    }
+
+    fn output(stdout: &[u8]) -> CmdOutput {
+        CmdOutput {
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            discarded_bytes: 0,
+            launch_error: None,
+            signal: None,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            left_running: false,
+        }
+    }
+
+    fn exit(code: i32) -> CmdOutput {
+        CmdOutput {
+            exit_code: Some(code),
+            ..output(b"")
+        }
+    }
+
+    /// `bin\pdftotext.exe` (de mentira: nunca se ejecuta), `Dayana-tmp` vacía y un PDF.
+    struct Fx {
+        root: TempDir,
+        bin: PathBuf,
+        tmp: PathBuf,
+        pdf: PathBuf,
+    }
+
+    fn fx() -> Fx {
+        let root = TempDir::new().expect("TempDir");
+        let bin = root.path().join("bin");
+        let tmp = root.path().join("Dayana-tmp");
+        let pdf = root.path().join("doc.pdf");
+        std::fs::create_dir(&bin).expect("bin");
+        std::fs::create_dir(&tmp).expect("tmp");
+        std::fs::write(bin.join("pdftotext.exe"), b"falso").expect("exe");
+        std::fs::write(&pdf, PDF).expect("pdf");
+        Fx {
+            root,
+            bin,
+            tmp,
+            pdf,
+        }
+    }
+
+    impl Fx {
+        /// El PDF abierto y con el cursor movido, como tras mirar los bytes mágicos.
+        fn open(&self) -> File {
+            let mut f = File::open(&self.pdf).expect("abrir");
+            f.read_exact(&mut [0u8; 12]).expect("magia");
+            f
+        }
+
+        async fn go(&self, fake: &Fake, fd: File) -> Result<String, PdfError> {
+            extract_in(fake, fd, &self.bin, &self.tmp, &CancellationToken::new()).await
+        }
+
+        /// Lo que queda dentro de `Dayana-tmp`.
+        fn leftovers(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.tmp)
+                .expect("Dayana-tmp sigue ahí")
+                .map(|e| e.expect("entrada").path())
+                .collect()
+        }
+
+        fn assert_clean(&self) {
+            assert_eq!(self.leftovers(), Vec::<PathBuf>::new(), "queda la copia");
+        }
+    }
+
+    // ---- éxito: el `CmdSpec` exacto y la copia ----
+
+    #[tokio::test]
+    async fn pdf_success_runs_the_exact_spec_on_a_copy_and_leaves_tmp_empty() {
+        let f = fx();
+        let fake = Fake::new(output(b"hola"));
+        assert_eq!(f.go(&fake, f.open()).await, Ok("hola".to_owned()));
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        let c = &calls[0];
+        let exe = f.bin.join("pdftotext.exe");
+        assert!(exe.is_absolute());
+        let expected = [
+            exe.to_str().expect("utf8"),
+            "-q",
+            "-enc",
+            "UTF-8",
+            "-nopgbrk",
+            "-l",
+            "20",
+            "--",
+            c.copy.to_str().expect("utf8"),
+            "-",
+        ];
+        assert_eq!(c.spec.argv, expected);
+        assert_eq!(c.spec.arg0, None);
+        assert!(c.spec.pipe.is_empty());
+        assert_eq!(
+            c.spec.env,
+            CmdEnv::Clean(Vec::new()),
+            "el entorno mínimo lo pone la barrera"
+        );
+        assert_eq!(c.spec.workdir, f.bin);
+        assert_eq!(c.spec.timeout, Duration::from_secs(15));
+        assert_eq!(c.spec.mode, CmdMode::CaptureUpTo(CAP));
+        assert!(c.spec.read_only.is_empty());
+
+        // `<Dayana-tmp>\<aleatorio>\in.pdf`, con el contenido entero aunque el cursor no estuviera al principio.
+        assert_eq!(c.copy.file_name().and_then(|n| n.to_str()), Some("in.pdf"));
+        assert_eq!(
+            c.copy.parent().and_then(Path::parent),
+            Some(f.tmp.as_path())
+        );
+        assert_eq!(c.content.as_deref(), Some(PDF));
+        f.assert_clean();
+        assert_eq!(std::fs::read(&f.pdf).expect("el original sigue"), PDF);
+    }
+
+    #[tokio::test]
+    async fn pdf_each_extraction_uses_a_fresh_subfolder() {
+        let f = fx();
+        let fake = Fake::new(output(b"x"));
+        f.go(&fake, f.open()).await.expect("primera");
+        f.go(&fake, f.open()).await.expect("segunda");
+        let calls = fake.calls();
+        assert_ne!(calls[0].copy.parent(), calls[1].copy.parent());
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn pdf_output_over_32_kib_is_cut_on_a_char_boundary_and_says_so() {
+        let f = fx();
+        // El tope parte una "é": queda solo su primer byte.
+        let mut raw = "a".repeat(CAP - 1).into_bytes();
+        raw.push(0xC3);
+        let fake = Fake::new(CmdOutput {
+            discarded_bytes: 5 * 1024,
+            ..output(&raw)
+        });
+        let text = f.go(&fake, f.open()).await.expect("debía leer");
+        assert_eq!(
+            text,
+            format!(
+                "{}\n(recortado: 32 KiB de unos 37 KiB)",
+                "a".repeat(CAP - 1)
+            )
+        );
+        f.assert_clean();
+    }
+
+    // ---- rechazos antes de lanzar ----
+
+    #[tokio::test]
+    async fn pdf_without_pdftotext_exe_refuses_in_spanish_and_never_runs() {
+        let f = fx();
+        std::fs::remove_file(f.bin.join("pdftotext.exe")).expect("quitar");
+        // Uno sin `.exe` no vale: no se busca por nombre ni en el PATH.
+        std::fs::write(f.bin.join("pdftotext"), b"falso").expect("sin extensión");
+        let fake = Fake::new(output(b"no debe llegar"));
+        assert_eq!(
+            f.go(&fake, f.open()).await,
+            Err(PdfError::Refused(NO_PDFTOTEXT))
+        );
+        assert!(fake.calls().is_empty());
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn pdf_size_boundary_is_20_mib() {
+        let f = fx();
+        let sized = |len: u64| {
+            File::options()
+                .write(true)
+                .open(&f.pdf)
+                .expect("abrir")
+                .set_len(len)
+                .expect("set_len");
+            File::open(&f.pdf).expect("abrir")
+        };
+        let fake = Fake::new(output(b"hola"));
+        f.go(&fake, sized(MAX_BYTES))
+            .await
+            .expect("justo 20 MiB pasa");
+        assert_eq!(
+            f.go(&fake, sized(MAX_BYTES + 1)).await,
+            Err(PdfError::Refused("El PDF pasa de 20 MiB"))
+        );
+        assert_eq!(fake.calls().len(), 1, "el grande no se lanza");
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn pdf_a_directory_handle_is_refused_before_launching() {
+        let f = fx();
+        let dir = RealResolver
+            .resolve(&f.root.path().to_string_lossy())
+            .expect("resolver")
+            .handle
+            .expect("handle");
+        let fake = Fake::new(output(b"x"));
+        assert_eq!(
+            f.go(&fake, dir).await,
+            Err(PdfError::Refused("Eso no es un archivo normal"))
+        );
+        assert!(fake.calls().is_empty());
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn pdf_if_the_copy_cannot_be_made_nothing_runs() {
+        let f = fx();
+        let not_a_dir = f.root.path().join("archivo");
+        std::fs::write(&not_a_dir, b"").expect("archivo");
+        let fake = Fake::new(output(b"x"));
+        let got = extract_in(
+            &fake,
+            f.open(),
+            &f.bin,
+            &not_a_dir,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(got, Err(PdfError::Refused(_))), "{got:?}");
+        assert!(
+            fake.calls().is_empty(),
+            "sin copia no se lanza, y el original no se pasa"
+        );
+    }
+
+    // ---- la copia se borra siempre ----
+
+    #[tokio::test]
+    async fn pdf_runner_failure_from_the_barrier_is_an_error_and_tmp_is_empty() {
+        let f = fx();
+        let fake = Fake::new(CmdOutput {
+            launch_error: Some("no se pudo aplicar la barrera".to_owned()),
+            exit_code: None,
+            ..output(b"")
+        });
+        assert_eq!(
+            f.go(&fake, f.open()).await,
+            Err(PdfError::Failed {
+                msg: "no se pudo lanzar `pdftotext`: no se pudo aplicar la barrera".to_owned(),
+                exit_code: None,
+            })
+        );
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "fallo cerrado: no hay segundo intento");
+        assert_eq!(calls[0].content.as_deref(), Some(PDF), "la copia existió");
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn pdf_timeout_is_an_error_and_tmp_is_empty() {
+        let f = fx();
+        let fake = Fake::new(CmdOutput {
+            timed_out: true,
+            exit_code: None,
+            ..output(b"")
+        });
+        assert_eq!(
+            f.go(&fake, f.open()).await,
+            Err(PdfError::Failed {
+                msg: "`pdftotext` tardó más de 15 s; no se leyó el PDF".to_owned(),
+                exit_code: None,
+            })
+        );
+        assert_eq!(fake.calls().len(), 1);
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn pdf_every_other_bad_run_leaves_tmp_empty() {
+        let cases = [
+            (
+                CmdOutput {
+                    cancelled: true,
+                    exit_code: None,
+                    ..output(b"")
+                },
+                PdfError::Cancelled,
+            ),
+            (
+                exit(1),
+                PdfError::Unusable {
+                    msg: "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido",
+                    exit_code: Some(1),
+                },
+            ),
+            (
+                exit(3),
+                PdfError::Unusable {
+                    msg: "El PDF no permite copiar su texto",
+                    exit_code: Some(3),
+                },
+            ),
+            (
+                exit(99),
+                PdfError::Failed {
+                    msg: "`pdftotext` falló (código 99); no se leyó el PDF".to_owned(),
+                    exit_code: Some(99),
+                },
+            ),
+            (
+                CmdOutput {
+                    left_running: true,
+                    exit_code: None,
+                    ..output(b"")
+                },
+                PdfError::Failed {
+                    msg: "`pdftotext` no terminó y no se pudo parar; no se leyó el PDF".to_owned(),
+                    exit_code: None,
+                },
+            ),
+            (
+                output(&[0xff, 0xfe]),
+                PdfError::Unusable {
+                    msg: "El texto del PDF no es UTF-8 válido; no se leyó",
+                    exit_code: Some(0),
+                },
+            ),
+        ];
+        for (out, expected) in cases {
+            let f = fx();
+            let fake = Fake::new(out);
+            assert_eq!(f.go(&fake, f.open()).await, Err(expected));
+            f.assert_clean();
+        }
+    }
+
+    /// Si el turno suelta el futuro a media ejecución, la copia tampoco queda.
+    #[tokio::test]
+    async fn pdf_dropping_the_extraction_mid_run_leaves_tmp_empty() {
+        let f = fx();
+        let fake = Fake {
+            hang: true,
+            ..Fake::new(output(b""))
+        };
+        tokio::select! {
+            got = f.go(&fake, f.open()) => panic!("no debía terminar: {got:?}"),
+            () = fake.called.notified() => {}
+        }
+        f.assert_clean();
+    }
+
+    #[tokio::test]
+    #[ignore = "Wine 10 no guarda la DACL de un archivo: se comprueba en el PC"]
+    async fn pdf_copy_has_the_n1_dacl() {
+        let f = fx();
+        let fake = Fake::new(output(b"x"));
+        f.go(&fake, f.open()).await.expect("debía leer");
+        let sddl = fake.calls()[0].dacl.clone().expect("DACL de la copia");
+        let marker = dayana_win32::MARKER_SID;
+        let user = dayana_win32::current_user_sid().expect("sid");
+        assert!(sddl.starts_with("D:P("), "no protegida: {sddl}");
+        let aces: Vec<&str> = sddl[4..].trim_end_matches(')').split(")(").collect();
+        assert_eq!(aces.len(), 4, "{sddl}");
+        // La primera, la denegación; Windows puede escribir la máscara en hexadecimal o en letras.
+        let deny: Vec<&str> = aces[0].split(';').collect();
+        assert_eq!((deny[0], deny[5]), ("D", marker), "{sddl}");
+        assert_eq!(mask(deny[2]), 0x000D_0156, "{sddl}");
+        for ace in [
+            format!("A;;FR;;;{marker}"),
+            format!("A;;FA;;;{user}"),
+            "A;;;;;OW".to_owned(),
+        ] {
+            assert!(aces.contains(&ace.as_str()), "falta {ace}: {sddl}");
+        }
+    }
+
+    /// La máscara de una ACE en SDDL: `0x…` o las parejas de letras de los bits que usa N1.
+    fn mask(rights: &str) -> u32 {
+        if let Some(hex) = rights.strip_prefix("0x") {
+            return u32::from_str_radix(hex, 16).expect("hex");
+        }
+        rights.as_bytes().chunks(2).fold(0, |acc, pair| {
+            acc | match pair {
+                b"DC" => 0x2,
+                b"LC" => 0x4,
+                b"RP" => 0x10,
+                b"DT" => 0x40,
+                b"CR" => 0x100,
+                b"SD" => 0x1_0000,
+                b"WD" => 0x4_0000,
+                b"WO" => 0x8_0000,
+                other => panic!("derecho inesperado: {other:?} en {rights}"),
+            }
+        })
+    }
+
+    // ---- abrir el adjunto con ADR-68 ----
+
+    /// Una política con las carpetas conocidas dentro de la carpeta temporal de la prueba.
+    fn policy(root: &Path, resolver: Box<dyn PathResolver + Send + Sync>) -> WinPolicy {
+        let home = root.join("home");
+        let roaming = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let kf = KnownFolders::new(
+            &s(&home),
+            &s(&roaming),
+            &s(&local),
+            &s(&root.join("pd")),
+            &s(&root.join("pf")),
+            &s(&root.join("sys")),
+        )
+        .expect("carpetas");
+        WinPolicy::new(
+            kf,
+            Paths::resolve_windows(&home, &roaming, &local),
+            resolver,
+        )
+    }
+
+    /// Crea `root\home\<parts>` con `content`.
+    fn put(root: &Path, parts: &[&str], content: &[u8]) -> PathBuf {
+        let path = parts.iter().fold(root.join("home"), |p, part| p.join(part));
+        std::fs::create_dir_all(path.parent().expect("padre")).expect("carpetas");
+        std::fs::write(&path, content).expect("archivo");
+        path
+    }
+
+    fn attach(path: &Path, wp: Option<&WinPolicy>) -> Result<Attached, Refusal> {
+        read_attachment_with(path, wp, &CancellationToken::new())
+    }
+
+    fn refusal(r: Result<Attached, Refusal>) -> Refusal {
+        match r {
+            Ok(_) => panic!("debía rechazarse"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn a_pdf_in_a_free_folder_comes_back_with_its_open_handle() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        // Se reconoce por los bytes, no por la extensión.
+        let path = put(root.path(), &["Documentos", "informe.dat"], PDF);
+        match attach(&path, Some(&wp)) {
+            Ok(Attached::Pdf { mut fd, real }) => {
+                assert!(real.ends_with("informe.dat"), "{}", real.display());
+                fd.rewind().expect("rewind");
+                let mut got = Vec::new();
+                fd.read_to_end(&mut got).expect("leer");
+                assert_eq!(got, PDF);
+            }
+            Ok(_) => panic!("no es un PDF"),
+            Err(e) => panic!("rechazado: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pdf_in_a_protected_folder_is_refused() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(root.path(), &[".ssh", "a.pdf"], PDF);
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::PdfProtected);
+    }
+
+    #[test]
+    fn secrets_bin_is_never_attached() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(
+            root.path(),
+            &["AppData", "Local", "Dayana", "secrets.bin"],
+            PDF,
+        );
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::Unreadable);
+    }
+
+    #[test]
+    fn other_files_are_still_unsupported_in_windows() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(root.path(), &["nota.pdf"], b"solo texto");
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::Unsupported);
+    }
+
+    #[test]
+    fn without_a_policy_or_without_a_handle_nothing_is_attached() {
+        let root = TempDir::new().expect("TempDir");
+        let path = put(root.path(), &["a.pdf"], PDF);
+        refusal(attach(&path, None));
+        // Un resolutor sin *handle*: no se reabre por la ruta (TOCTOU).
+        let wp = policy(
+            root.path(),
+            Box::new(crate::policy::windows::fakes::FakeResolver::identity()),
+        );
+        refusal(attach(&path, Some(&wp)));
+    }
+
+    /// Abrir una UNC conecta por SMB y filtra NTLM: no llega al resolutor.
+    #[test]
+    fn a_unc_attachment_is_refused_without_resolving_it() {
+        struct Forbidden;
+        impl PathResolver for Forbidden {
+            fn resolve(&self, input: &str) -> io::Result<Resolved> {
+                panic!("no se puede resolver {input}");
+            }
+        }
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(Forbidden));
+        refusal(attach(Path::new(r"\\srv\share\a.pdf"), Some(&wp)));
+    }
+}
