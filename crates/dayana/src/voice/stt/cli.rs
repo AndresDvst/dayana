@@ -10,17 +10,19 @@
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dayana_common::ram::RamInfo;
+use dayana_voice::stt_wire::MAX_SAMPLES;
+use dayana_voice::wav::wav_bytes;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use super::{Heard, SttError, Transcriber};
-use crate::voice::verified::{Pinned, VerifyError};
+use super::{Heard, SttError, Transcriber, acquire_slot, check_ram, request_timeout, understood};
+use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, verify};
 
 /// El ejecutable de whisper.cpp.
 pub const WHISPER_EXE: &str = "whisper-cli.exe";
@@ -69,32 +71,39 @@ pub struct BarrierLauncher;
 impl Launcher for BarrierLauncher {
     type Child = dayana_win32::BarrierChild;
 
-    fn launch(&self, _request: &Request) -> io::Result<Self::Child> {
-        // RED (W-09b T3): sin implementar.
-        Err(io::ErrorKind::Unsupported.into())
+    fn launch(&self, request: &Request) -> io::Result<Self::Child> {
+        // La política ya aprobó el lanzamiento; aquí solo se aplica la barrera entera.
+        let spec = dayana_win32::BarrierSpec {
+            exe: request.exe.clone(),
+            args: request.args.clone(),
+            // Sin variables extra: el entorno mínimo lo pone la barrera.
+            env: Vec::new(),
+            cwd: request.cwd.clone(),
+        };
+        dayana_win32::barrier_spawn_piped(&spec, request.memory_limit)
     }
 }
 
 #[cfg(windows)]
 impl HelperChild for dayana_win32::BarrierChild {
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
-        None
+        dayana_win32::BarrierChild::take_stdin(self).map(|f| Box::new(f) as Box<dyn Write + Send>)
     }
 
     fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
-        None
+        dayana_win32::BarrierChild::take_stdout(self).map(|f| Box::new(f) as Box<dyn Read + Send>)
     }
 
     fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
-        None
+        dayana_win32::BarrierChild::take_stderr(self).map(|f| Box::new(f) as Box<dyn Read + Send>)
     }
 
-    fn wait(&self, _timeout: Duration) -> io::Result<u32> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn wait(&self, timeout: Duration) -> io::Result<u32> {
+        dayana_win32::BarrierChild::wait(self, timeout)
     }
 
     fn kill(&self) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+        dayana_win32::BarrierChild::kill(self)
     }
 }
 
@@ -108,18 +117,51 @@ pub struct WhisperFiles {
     pub model: Pinned,
 }
 
+/// Los archivos del `whisper-cli.exe`: el ejecutable, sus DLL de whisper.cpp y el modelo.
+const WHISPER_BINARIES: &[&str] = &[
+    "ggml-base.dll",
+    "ggml-cpu-alderlake.dll",
+    "ggml-cpu-cannonlake.dll",
+    "ggml-cpu-cascadelake.dll",
+    "ggml-cpu-haswell.dll",
+    "ggml-cpu-icelake.dll",
+    "ggml-cpu-sandybridge.dll",
+    "ggml-cpu-skylakex.dll",
+    "ggml-cpu-sse42.dll",
+    "ggml-cpu-x64.dll",
+    "ggml.dll",
+    "whisper-cli.exe",
+    "whisper.dll",
+];
+
 impl WhisperFiles {
     /// El ejecutable, todas sus DLL y el modelo `model`, con sus filas de `verified::PINNED`.
     ///
     /// # Errors
     /// [`VerifyError::Unknown`] si falta alguno en la tabla.
     pub fn pinned(
-        _bin_dir: PathBuf,
-        _model_dir: PathBuf,
-        _model: &str,
+        bin_dir: PathBuf,
+        model_dir: PathBuf,
+        model: &str,
     ) -> Result<WhisperFiles, VerifyError> {
-        // RED (W-09b T3): sin implementar.
-        Err(VerifyError::Unknown("sin implementar".into()))
+        let row = |name: &str| {
+            PINNED
+                .iter()
+                .find(|p| p.name == name)
+                .copied()
+                .ok_or_else(|| VerifyError::Unknown(name.to_owned()))
+        };
+        let mut binaries = Vec::with_capacity(WHISPER_BINARIES.len());
+        for name in WHISPER_BINARIES {
+            binaries.push(row(name)?);
+        }
+        let model = row(model)?;
+        Ok(WhisperFiles {
+            bin_dir,
+            model_dir,
+            binaries,
+            model,
+        })
     }
 }
 
@@ -156,11 +198,231 @@ impl<L: Launcher> CliTranscriber<L> {
 impl<L: Launcher> Transcriber for CliTranscriber<L> {
     fn transcribe<'a>(
         &'a mut self,
-        _audio: &'a [f32],
-        _cancel: &'a CancellationToken,
+        audio: &'a [f32],
+        cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Heard, SttError>> + Send + 'a>> {
-        // RED (W-09b T3): sin implementar.
-        Box::pin(async { Err(SttError::Helper("sin implementar".into())) })
+        Box::pin(async move {
+            if audio.len() > MAX_SAMPLES {
+                return Err(SttError::TooLong);
+            }
+            if cancel.is_cancelled() {
+                return Err(SttError::Cancelled);
+            }
+            // Antes de la ranura: sin memoria no se espera a nadie (ADR-37, W-13a).
+            check_ram(self.ram)?;
+            let permit = acquire_slot(&self.slot, cancel).await?;
+            let wav = wav_bytes(audio, 16_000)
+                .ok_or_else(|| SttError::Helper("no se pudo preparar el audio".into()))?;
+            let request = Request {
+                exe: self.files.bin_dir.join(WHISPER_EXE),
+                args: whisper_args(
+                    &self.files.model_dir.join(self.files.model.name),
+                    self.threads,
+                ),
+                cwd: self.files.bin_dir.clone(),
+                memory_limit: MEMORY_LIMIT,
+            };
+            let files = self.files.clone();
+            let launcher = Arc::clone(&self.launcher);
+            // Verificar y lanzar en un hilo bloqueante: el permiso entra y vuelve con el hijo, así
+            // nunca hay dos Whisper (la verificación y el `CreateProcess` bloquean).
+            let (mut child, _held, permit) = tokio::task::spawn_blocking(move || {
+                let held = verify_files(&files)?;
+                let child = launcher.launch(&request).map_err(helper_from_io)?;
+                Ok::<_, SttError>((child, held, permit))
+            })
+            .await
+            .map_err(|e| SttError::Helper(format!("el lanzador no terminó: {e}")))??;
+            let (stdin, stdout, stderr) =
+                (child.take_stdin(), child.take_stdout(), child.take_stderr());
+            let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+                return Err(SttError::Helper(
+                    "el hijo de Whisper se lanzó sin tuberías".into(),
+                ));
+            };
+            let child = Arc::new(child);
+            // El guardia mata el árbol si el futuro se suelta a medias (cancelación, plazo o caída).
+            let _guard = KillGuard(Arc::clone(&child));
+            // Tuberías a la vez: escribir stdin, vaciar stderr y leer stdout. Con una sola, el hijo
+            // se bloquearía escribiendo en la otra.
+            let stdin_thread = std::thread::spawn(move || write_wav(stdin, wav));
+            let stderr_thread = std::thread::spawn(move || {
+                if let Some(stderr) = stderr {
+                    drain(stderr);
+                }
+            });
+            let stdout_thread = std::thread::spawn(move || read_capped(stdout));
+
+            let deadline = request_timeout(audio.len());
+            let mut wait = {
+                let child = Arc::clone(&child);
+                tokio::task::spawn_blocking(move || child.wait(deadline))
+            };
+            let outcome = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Outcome::Cancelled,
+                () = tokio::time::sleep(deadline) => Outcome::Timeout,
+                r = &mut wait => Outcome::Exited(r),
+            };
+            // Tras `wait`: matar el árbol ANTES de unir a los lectores (un nieto puede retener las
+            // tuberías). El error de `kill` se registra, no se traga.
+            if let Err(e) = child.kill() {
+                tracing::warn!("voz: no se pudo matar el hijo de Whisper: {e}");
+            }
+            let (exit, timed_out, cancelled) = match outcome {
+                Outcome::Exited(r) => (r, false, false),
+                Outcome::Timeout => (wait.await, true, false),
+                Outcome::Cancelled => (wait.await, false, true),
+            };
+            // El permiso se retiene hasta aquí, con el hijo ya muerto: nunca dos Whisper.
+            let _ = &permit;
+            join_thread(stdin_thread, "escribir el audio");
+            join_thread(stderr_thread, "vaciar el stderr");
+            let (out_buf, overflow) = join_thread(stdout_thread, "leer el stdout");
+            if cancelled {
+                return Err(SttError::Cancelled);
+            }
+            if timed_out {
+                return Err(SttError::Timeout);
+            }
+            let code = match exit {
+                Ok(Ok(code)) => code,
+                Ok(Err(e)) => return Err(helper_from_io(e)),
+                Err(e) => {
+                    return Err(SttError::Helper(format!(
+                        "el hijo de Whisper no terminó: {e}"
+                    )));
+                }
+            };
+            if overflow {
+                return Err(SttError::Helper(
+                    "el hijo de Whisper escribió más de lo permitido en stdout".into(),
+                ));
+            }
+            if code != 0 {
+                return Err(SttError::Helper(format!(
+                    "el hijo de Whisper terminó con código {code}"
+                )));
+            }
+            // El texto sale por stdout: nunca por los argumentos ni por un archivo. Se recorta el
+            // espacio de los bordes; `understood` sanea el resto y descarta el texto vacío.
+            let text = String::from_utf8_lossy(&out_buf).trim().to_owned();
+            understood(Ok(Heard {
+                text,
+                no_speech: None,
+            }))
+        })
+    }
+}
+
+/// Cómo acabó la espera del hijo.
+enum Outcome {
+    /// El hijo terminó (o no se pudo recoger).
+    Exited(Result<io::Result<u32>, tokio::task::JoinError>),
+    Timeout,
+    Cancelled,
+}
+
+/// El Whisper local vive mientras el hijo vive: si el futuro se suelta a medias, el guardia mata el
+/// árbol antes de que se suelten las tuberías.
+struct KillGuard<C: HelperChild>(Arc<C>);
+
+impl<C: HelperChild> Drop for KillGuard<C> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.kill() {
+            tracing::warn!("voz: no se pudo matar el hijo de Whisper al soltarlo: {e}");
+        }
+    }
+}
+
+/// Los argumentos fijos de `whisper-cli.exe`: modelo, español, hilos y sin adornos. El audio entra
+/// por stdin (`-f -`) y el texto sale por stdout: ninguno va aquí. `threads` se acota a 1..=4.
+fn whisper_args(model: &Path, threads: usize) -> Vec<OsString> {
+    let threads = threads.clamp(1, 4).to_string();
+    let mut args: Vec<OsString> = vec!["-m".into(), model.into()];
+    args.extend(
+        [
+            "-l",
+            "es",
+            "-t",
+            threads.as_str(),
+            "-nt",
+            "-np",
+            "-nf",
+            "-sns",
+            "-f",
+            "-",
+        ]
+        .map(Into::into),
+    );
+    args
+}
+
+/// Verifica el ejecutable, todas sus DLL y el modelo. Si algo falla, `Helper` con el nombre del
+/// archivo (nunca la ruta) y no se lanza nada. Los descriptores se devuelven para retenerlos.
+fn verify_files(files: &WhisperFiles) -> Result<Vec<Verified>, SttError> {
+    let mut held = Vec::with_capacity(files.binaries.len() + 1);
+    for pinned in &files.binaries {
+        held.push(verify(&files.bin_dir, pinned).map_err(|e| SttError::Helper(e.to_string()))?);
+    }
+    held.push(verify(&files.model_dir, &files.model).map_err(|e| SttError::Helper(e.to_string()))?);
+    Ok(held)
+}
+
+/// Un fallo de E/S del hijo como [`SttError::Helper`]; el texto no lleva rutas.
+fn helper_from_io(e: io::Error) -> SttError {
+    SttError::Helper(format!("el hijo de Whisper: {e}"))
+}
+
+/// Escribe el WAV en stdin y cierra la tubería (el hijo ve el fin). Un fallo de E/S no se propaga
+/// como texto: la lectura de stdout o el código de salida dirán qué pasó.
+fn write_wav(mut stdin: Box<dyn Write + Send>, wav: Vec<u8>) {
+    if let Err(e) = stdin.write_all(&wav) {
+        tracing::debug!("voz: escribir el audio en stdin de Whisper: {e}");
+    }
+    if let Err(e) = stdin.flush() {
+        tracing::debug!("voz: vaciar stdin de Whisper: {e}");
+    }
+}
+
+/// Vacía stderr hasta su fin para que el hijo nunca se bloquee escribiendo. Es solo diagnóstico.
+fn drain(mut stderr: Box<dyn Read + Send>) {
+    let mut chunk = [0u8; 8192];
+    // Un error de lectura acaba igual que el EOF.
+    while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// Lee stdout con tope: por encima de [`STDOUT_CAP`] deja de leer y marca el desborde; el hijo
+/// desbocado lo mata quien llama. Una E/S rota (el hijo murió) es fin de lectura.
+fn read_capped(mut stdout: Box<dyn Read + Send>) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > STDOUT_CAP {
+                    return (buf, true);
+                }
+            }
+        }
+    }
+    (buf, false)
+}
+
+/// Une un hilo de E/S del hijo; un pánico se registra y no tumba la petición.
+fn join_thread<T: Default>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(_) => {
+            tracing::warn!("voz: un hilo del hijo de Whisper falló al {what}");
+            T::default()
+        }
     }
 }
 
@@ -602,11 +864,13 @@ mod tests {
             })
         );
         let child = rig.log.child(0);
-        let state = child.state.lock().unwrap();
-        assert_eq!(state.stdin, wav_bytes(&AUDIO, 16_000).expect("wav"));
-        assert!(state.stdin_closed);
-        assert!(state.killed, "no queda nada vivo tras la petición");
-        drop(state);
+        {
+            // El guardia se acota para no cruzar el await de más abajo.
+            let state = child.state.lock().unwrap();
+            assert_eq!(state.stdin, wav_bytes(&AUDIO, 16_000).expect("wav"));
+            assert!(state.stdin_closed);
+            assert!(state.killed, "no queda nada vivo tras la petición");
+        }
         rig.slot_is_free().await;
     }
 

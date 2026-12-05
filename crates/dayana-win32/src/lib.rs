@@ -3300,8 +3300,6 @@ pub fn barrier_spawn(spec: &BarrierSpec) -> io::Result<BarrierChild> {
 /// Como `barrier_spawn`, pero con dos diferencias (W-09b, ADR-69): deja al padre el extremo de escritura
 /// de una tubería conectada a stdin del hijo (el NUL de `barrier_spawn` no permite alimentarlo) y pone en
 /// el *job* la memoria pedida (`memory_limit`) en vez de `JOB_MEMORY_LIMIT`.
-///
-/// RED: sin implementar todavía. Devuelve `Unsupported` para que las pruebas fallen por la razón correcta.
 pub fn barrier_spawn_piped(spec: &BarrierSpec, memory_limit: usize) -> io::Result<BarrierChild> {
     spawn_barrier_child_piped(&RealSys::PRODUCTION, spec, memory_limit)
 }
