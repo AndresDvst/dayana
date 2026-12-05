@@ -11,7 +11,7 @@
 | #105 G3-E1 | G3 de la entrega 1 de Windows en el PC | alta | Por la mañana: instalar con `install.ps1` (UAC) y los puntos a mano de la guía | 🔄 Esta noche: S1 ✅ (sin registro, #106), S2 ✅, S3 ✅, S13 ✅ (misma sesión) y RAM ✅ 38 MB (`docs/guias/resultados-PC-2026-12-05.md`). S8, S10, S12 y S14, tras W-08a y #104 |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | 🔄 Decidido: lista blanca de datos para `open` (ADR-70). Ronda 1 de arreglos esta noche (E7) |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 Esta noche (E8): el paso 1 (voz en Windows) y el resto (Whisper y Piper con barrera). Pasos 0-0c hechos, 24/24 en el PC |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A+B1 ✅ en main (fc0f57f; PC 14/14, 2/2 y 1/1; revisión a mano bien). Esta noche (E6): ventana al frente, pegada al borde en Windows, B2 (personaje y acento) y C (aprobaciones) |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A, B1 y **A2** ✅ en main (A2: la ventana vuelve al frente al pulsar la isla, abierta, tapada o minimizada, y la isla pegada al borde; PC 17/17, 11/11, 2/2, 1/1 y clics simulados 3/3). Esta noche (E6): B2 (personaje y acento) y C (aprobaciones) |
 | #104 | Windows: Dayana abre ventanas de consola (`dayana.exe` y `dayana-win-ui.exe` son de consola) | alta | — | 🔄 Decidido: un solo exe sin consola (ADR-77). Esta noche (E7): primero la sonda en el PC |
 | #106 | Windows: la tubería no registra los clientes rechazados (G3-E1, S1) | media | — | ⬜ va con el #104 (E7) |
 | #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ Esta noche (E6), tras W-10a |
