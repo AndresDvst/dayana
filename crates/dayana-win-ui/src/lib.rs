@@ -502,6 +502,10 @@ pub mod named_pipe;
 #[cfg(windows)]
 pub mod ui;
 
+/// La tarjeta de aprobación como lógica propia (W-10a C2, #43): solo existe en Windows.
+#[cfg(windows)]
+pub mod card_host;
+
 /// La ventana Slint de la isla (W-10a, ADR-64): solo existe en Windows.
 #[cfg(windows)]
 pub mod ui_island;

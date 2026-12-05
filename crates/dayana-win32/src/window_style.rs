@@ -390,7 +390,7 @@ mod tests {
     /// cambia entre ambos (W-10a C3, RF-05).
     #[test]
     fn island_ex_style_toggles_only_noactivate() {
-        let other = 0x0010_0000; // WS_EX_CONTEXTHELP: ajeno a la isla y no lo quita</｜DSML｜ parameter>
+        let other = 0x0010_0000; // WS_EX_CONTEXTHELP: ajeno a la isla y no lo quita
         for current in [0, other, WS_EX_APPWINDOW, WS_EX_NOACTIVATE | other] {
             let off = island_ex_style(current, true);
             let on = island_ex_style(current, false);

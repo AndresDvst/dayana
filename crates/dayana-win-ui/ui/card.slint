@@ -1,0 +1,132 @@
+//! Tarjeta de aprobación de la ventana de Windows (W-10a C2, #43, RF-05).
+//!
+//! Extraída de MainWindow tal cual: mismos textos, propiedades, callbacks, foco inicial en «Cancelar»
+//! y accesibilidad. No decide nada; solo pinta y avisa (la decisión es de Rust).
+
+import { Button, ScrollView, Palette } from "std-widgets.slint";
+
+// Una tarjeta de aprobación: tapa la ventana y no deja pulsar nada de debajo.
+export component ApprovalPanel inherits Rectangle {
+    background: #00000099;
+    accessible-role: none;
+
+    in property <string> card-title;
+    in property <string> card-text;
+    // Una tarjeta nueva sube el número: el foco vuelve a «Cancelar» y el texto, al principio.
+    in property <int> card-serial;
+    // Aviso bajo el texto (sin entrada comprobable, falta bajar, pulsar de verdad).
+    in property <string> card-note;
+    // Solo visual: «Aprobar» se ve habilitado cuando Rust lo permite; la decisión es de Rust.
+    in property <bool> approve-enabled;
+    // Desplazamiento del texto de la tarjeta, para `ui_text::seen_all` (la regla vive en Rust).
+    in-out property <length> scroll-value;
+    in-out property <length> scroll-page;
+    in-out property <length> scroll-upper;
+
+    callback approve-clicked(float, float, float, float, bool);
+    callback reject-clicked();
+    // «Aprobar» ganó (true) o perdió (false) el foco del teclado.
+    callback approve-focus-changed(bool);
+
+    function update-scroll(y: length, page: length, upper: length) {
+        root.scroll-value = -y;
+        root.scroll-page = page;
+        root.scroll-upper = upper;
+    }
+
+    in property <int> serial: root.card-serial;
+    changed serial => {
+        cancel.focus();
+        body.content-y = 0px;
+        // Una tarjeta nueva de la misma altura no cambia `content-height`: se recalcula aquí.
+        root.update-scroll(body.content-y, body.visible-height, body.content-height);
+    }
+    TouchArea { }
+
+    Rectangle {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: parent.height - 32px;
+        background: Palette.alternate-background;
+        border-color: Palette.border;
+        border-width: 1px;
+        border-radius: 8px;
+        accessible-role: groupbox;
+        accessible-label: "Solicitud de aprobación";
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            Text {
+                text: root.card-title;
+                font-size: 18px;
+                font-weight: 700;
+                wrap: word-wrap;
+                color: Palette.foreground;
+                accessible-role: text;
+                accessible-label: root.card-title;
+            }
+
+            // El texto va entero, con desplazamiento: nunca se recorta.
+            body := ScrollView {
+                accessible-role: text;
+                accessible-label: root.card-text;
+                init => { root.update-scroll(self.content-y, self.visible-height, self.content-height); }
+                changed content-y => { root.update-scroll(self.content-y, self.visible-height, self.content-height); }
+                changed visible-height => { root.update-scroll(self.content-y, self.visible-height, self.content-height); }
+                changed content-height => { root.update-scroll(self.content-y, self.visible-height, self.content-height); }
+
+                VerticalLayout {
+                    Text {
+                        text: root.card-text;
+                        wrap: word-wrap;
+                        width: body.visible-width;
+                        color: Palette.foreground;
+                        accessible-role: none;
+                    }
+                }
+            }
+
+            if root.card-note != "" : Text {
+                text: root.card-note;
+                wrap: word-wrap;
+                color: Palette.foreground;
+                accessible-role: text;
+                accessible-label: root.card-note;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                cancel := Button {
+                    text: "Cancelar";
+                    primary: true;
+                    accessible-role: button;
+                    accessible-label: "Cancelar: rechazar la acción";
+                    clicked => { root.reject-clicked(); }
+                    // El foco empieza en «Cancelar», nunca en «Aprobar» (M10).
+                    init => { self.focus(); }
+                }
+
+                Button {
+                    text: "Aprobar";
+                    enabled: root.approve-enabled;
+                    changed has-focus => { root.approve-focus-changed(self.has-focus); }
+                    accessible-role: button;
+                    accessible-label: "Aprobar: permitir la acción";
+                    clicked => {
+                        root.approve-clicked(
+                            self.absolute-position.x / 1px,
+                            self.absolute-position.y / 1px,
+                            self.width / 1px,
+                            self.height / 1px,
+                            self.has-focus);
+                    }
+                }
+            }
+        }
+    }
+}
