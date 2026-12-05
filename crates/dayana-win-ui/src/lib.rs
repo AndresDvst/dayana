@@ -444,6 +444,8 @@ pub enum Event {
     /// La posición de la isla (`Prop::IslandPosition`), tal como llegó y sin validar. Es de la isla; la
     /// ventana la ignora.
     IslandPosition(String),
+    /// En qué está Meet (`Prop::Meet`), tal como llegó. Solo lo recibe la isla.
+    Meet(dayana_common::pipe::MeetProp),
 }
 
 /// La conexión con rol ya establecida con el demonio: existe solo si el servidor se comprobó.

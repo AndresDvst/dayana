@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
 use dayana_common::pipe::{
-    Call, CallKind, MAX_LINE, Opening, Prop, ServerMsg, encode_line, parse_call, parse_opening,
+    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, ServerMsg, encode_line, parse_call,
+    parse_opening,
 };
 use dayana_common::ui_text::shown_digest;
 use dayana_win_ui::{
@@ -640,6 +641,22 @@ fn the_island_position_prop_is_an_event_as_it_arrives() {
             Event::IslandPosition(text.to_owned())
         );
     }
+    link.send_text("hola").expect("el enlace no se cerró");
+}
+
+/// W-12a (RF-06.5): `Prop::Meet` llega como evento, tal cual, y el enlace sigue vivo.
+#[test]
+fn the_meet_prop_is_an_event_as_it_arrives() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    let meet = MeetProp {
+        state: "recording".to_owned(),
+        started_at: 9,
+        pending: 1,
+        notice: Some("aviso".to_owned()),
+    };
+    rig.say(&ServerMsg::Prop(Prop::Meet(meet.clone())));
+    assert_eq!(link.next_event().expect("Meet"), Event::Meet(meet));
     link.send_text("hola").expect("el enlace no se cerró");
 }
 

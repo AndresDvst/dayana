@@ -108,7 +108,7 @@ impl AlertStore {
     }
 
     /// Un almacén que llama a `hook` en el instante de guardar cada aviso.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn with_push_hook(hook: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             rows: watch::Sender::new(Vec::new()),

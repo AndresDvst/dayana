@@ -525,8 +525,8 @@ impl Session {
                 *self.accent.borrow_mut() = Some(accent);
                 self.repaint();
             }
-            // El estado y la posición son de la isla: la ventana no los pinta y sigue abierta.
-            Event::State(_) | Event::IslandPosition(_) => {}
+            // El estado, la posición y Meet son de la isla: la ventana no los pinta y sigue abierta.
+            Event::State(_) | Event::IslandPosition(_) | Event::Meet(_) => {}
         }
     }
 

@@ -121,7 +121,7 @@ pub fn place(
 
 /// Atiende los eventos del demonio hasta que la tubería se cierra o falla, y devuelve ese error: con él
 /// la isla termina y el proceso sale. `State`, `Accent`, `IslandPosition`, `Approval` y `Reply` llegan a
-/// `on_update`; lo demás (los mensajes) no es de la isla.
+/// `on_update`; los mensajes no son de la isla.
 pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) -> LinkError {
     loop {
         match link.next_event() {
@@ -139,6 +139,9 @@ pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) 
             Ok(Event::Reply { id, ok, error }) => on_update(IslandUpdate::Reply { id, ok, error }),
             // Los mensajes no son de la isla: se ignoran sin terminar el bucle.
             Ok(Event::Message { .. }) => {}
+            // shortcut: la isla aún no pinta Meet; el botón, la lista de apps y el aviso de «todo el
+            // sistema» son de W-12a tanda B2.
+            Ok(Event::Meet(_)) => {}
             Err(error) => return error,
         }
     }

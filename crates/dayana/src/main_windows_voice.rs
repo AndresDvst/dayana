@@ -35,6 +35,10 @@ pub(crate) struct VoiceSetup<'a> {
     pub(crate) announce: mpsc::Receiver<String>,
     pub(crate) media: Option<Arc<dyn MediaPauser>>,
     pub(crate) mood: mpsc::Sender<WireMood>,
+    /// `true` con una reunión en curso: se callan los avisos (P-28).
+    pub(crate) meet: watch::Receiver<bool>,
+    /// La ranura del Whisper local, la misma que usa Meet (ADR-37).
+    pub(crate) local_whisper: Arc<Semaphore>,
 }
 
 /// La rama de la voz: como [`voice::run_branch`], no termina nunca; sin voz publica `Off`, lo registra
@@ -117,10 +121,7 @@ async fn build<W: Send + 'static>(
     start::check_pieces(s.paths, &s.config, s.exe, &ort)?;
     let detector = start::detector(s.paths, &s.config)?;
     let (speaker, speak_events) = start::speaker(s.paths, &s.config, s.exe)?;
-    // shortcut: sin Meet en Windows, la ranura del Whisper local (ADR-37) es solo de la voz; W-12a
-    // tanda B debe compartirla.
-    let local_whisper = Arc::new(Semaphore::new(1));
-    let stt = start::stt(s.paths, &s.config, s.secrets, s.exe, local_whisper)?;
+    let stt = start::stt(s.paths, &s.config, s.secrets, s.exe, s.local_whisper)?;
     // Lo último: sin las demás piezas no hay nada que vigilar. `lock_watch` espera hasta 5 s, así
     // que va fuera del hilo del runtime.
     let (watcher, lock) = tokio::task::spawn_blocking(lock_watch).await.map_err(|e| {
@@ -143,8 +144,7 @@ async fn build<W: Send + 'static>(
         shutdown: s.shutdown,
         lock,
         announce: s.announce,
-        // shortcut: sin Meet en Windows hasta W-12a tanda B; esa tanda conecta aquí su estado (P-28).
-        meet: watch::channel(false).1,
+        meet: s.meet,
         media: s.media,
         mood: s.mood,
     };
@@ -276,6 +276,8 @@ mod tests {
             announce,
             media: None,
             mood: mpsc::channel(1).0,
+            meet: watch::channel(false).1,
+            local_whisper: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -368,10 +370,18 @@ mod tests {
         let link = Arc::clone(&setup.link);
         let approvals = Arc::clone(&setup.approvals);
         let (lock, rx) = watch::channel(LockState::Unlocked);
+        let (meet_busy, meet_on) = watch::channel(false);
+        setup.meet = meet_on;
+        let slot = Arc::clone(&setup.local_whisper);
 
         let (c, _watcher) = build(setup, Ok(i.ort.clone()), move || (Some(()), rx))
             .await
             .expect("monta el controlador");
+
+        // W-12a: la voz ve la reunión y su Whisper local usa la ranura que comparte con Meet.
+        meet_busy.send(true).expect("el controlador escucha a Meet");
+        assert!(*c.meet.borrow());
+        assert!(Arc::strong_count(&slot) > 1);
 
         for state in [LockState::Unlocked, LockState::Locked, LockState::Unlocked] {
             lock.send(state)

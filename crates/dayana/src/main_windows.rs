@@ -1,6 +1,6 @@
 //! Demonio de Windows (W-04c y W-05). `dayana --text` lee líneas de la consola y contesta por ella; lo
 //! crítico se deniega siempre, porque no hay canal de aprobación. `dayana --pipe` atiende la tubería con
-//! nombre (ADR-65), con aprobaciones de verdad, la bandeja (W-08b) y la voz (W-09c). Sin D-Bus ni Meet.
+//! nombre (ADR-65), con aprobaciones de verdad, la bandeja (W-08b), la voz (W-09c) y Meet (W-12a).
 //! `dayana --record-wake` (#119) solo graba las referencias de «Dayana» y sale.
 //! Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede comprobar, no
 //! arranca y sale con `START_FAILED`.
@@ -22,10 +22,12 @@ use dayana::daemon::{
 use dayana::exec::{Executor, RealRunner};
 use dayana::island::{self, IslandCommand};
 use dayana::logging::{self, RedactedStderr};
+use dayana::meet::{self, MeetBranch};
+use dayana::meet_win::WinMeet;
 use dayana::pipe_server::os::{
     IslandSpawner, Shared, ShellOpSpawner, WindowLauncher, serve_pipe as serve_connections,
 };
-use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable, UiPrefs, UiSource};
+use dayana::pipe_server::{MAX_CONNECTIONS, MeetControl, NonceTable, UiPrefs, UiSource};
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
@@ -34,13 +36,16 @@ use dayana::policy::caller::SudoSlot;
 use dayana::policy::windows::paths::KnownFolders;
 use dayana::policy::windows::wiring::{self, WinPolicy};
 use dayana::voice::{self, record_wake};
+use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::paths::Paths;
 use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+#[path = "main_windows_meet.rs"]
+mod meet_ui;
 #[path = "main_windows_tray.rs"]
 mod tray_ui;
 #[path = "main_windows_voice.rs"]
@@ -311,6 +316,31 @@ async fn serve(
     };
     // Sin nadie que lea las emociones: `send_mood` las descarta con un aviso de DEBUG.
     let (mood, _) = mpsc::channel(daemon::MOOD_CAP);
+    // Meet (W-12a): `StartMeet` / `StopMeet` llegan por la tubería. La ranura del Whisper local es
+    // una para la voz y para Meet (ADR-37); `meet_busy` calla los avisos hablados (P-28).
+    let local_whisper = Arc::new(Semaphore::new(1));
+    let (meet_busy, meet_on) = watch::channel(false);
+    let (meet_link, meet_cmds) = meet::link();
+    let whole_system = watch::Sender::new(false);
+    let meet_control = MeetControl {
+        link: meet_link,
+        whole_system: whole_system.subscribe(),
+        off: loaded.apps_off().is_off(App::Meet),
+    };
+    let meet_factory = meet_ui::factory(
+        meet_ui::MeetSetup {
+            paths,
+            config: loaded.voice(),
+            secrets: loaded.secrets(),
+            exe,
+            db: &db,
+            alerts: Arc::clone(&alerts),
+            local_slot: Arc::clone(&local_whisper),
+            turn: state.subscribe(),
+            voice: voice_link.state(),
+        },
+        whole_system,
+    );
     let voice_setup = voice_queue.map(|queue| voice_ui::VoiceSetup {
         paths,
         config: loaded.voice(),
@@ -325,10 +355,21 @@ async fn serve(
         // El mismo `Pauser` que usan las órdenes `media_*`: una orden del usuario olvida la pausa.
         media: executor.media_pauser(),
         mood: mood.clone(),
+        meet: meet_on,
+        local_whisper,
     });
     // Fuera del `select!`, como `worker`: el cierre la sigue moviendo hasta que la voz para.
     let voice_stopped = CancellationToken::new();
     let mut voice_branch = pin!(run_voice(voice_setup, &alerts, voice_stopped.clone()));
+    let meet_stopped = CancellationToken::new();
+    // Solo `--pipe` tiene quien pida una reunión.
+    let mut meet_branch = pin!(run_meet(
+        pipe_mode.then_some((meet_cmds, meet_factory)),
+        &alerts,
+        meet_busy,
+        shutdown.clone(),
+        meet_stopped.clone(),
+    ));
     let mut worker = pin!(daemon::run_worker(
         rx,
         &db,
@@ -347,6 +388,7 @@ async fn serve(
                 shutdown: &shutdown,
                 voice: &voice_link,
                 alerts: &alerts,
+                meet: meet_control,
                 turn: state.subscribe(),
                 ui: UiSource::new(
                     paths.config_file.clone(),
@@ -371,18 +413,27 @@ async fn serve(
             served = work => (served, true),
             // Si la voz no arranca o se cae, esta rama queda inerte y el resto sigue (F3.6).
             never = voice_branch.as_mut() => match never {},
+            never = meet_branch.as_mut() => match never {},
             signal = tokio::signal::ctrl_c() => (signal.map_err(StartError::Signals), false),
         }
     };
     // Con cualquier salida, como en Linux: el turno acaba con su marcador y la voz suelta el
     // micrófono y sus hijos.
     shutdown.cancel();
-    let (drained, voice_closed) = tokio::join!(
+    let (drained, voice_closed, meet_closed) = tokio::join!(
         async {
             worker_done || daemon::drain_worker(&shutdown, worker.as_mut(), SHUTDOWN_GRACE).await
         },
         voice::wait_stopped(voice_branch.as_mut(), &voice_stopped, SHUTDOWN_GRACE),
+        // La reunión en curso se cierra con su `closed_line` y su nota.
+        voice::wait_stopped(meet_branch.as_mut(), &meet_stopped, SHUTDOWN_GRACE),
     );
+    if !meet_closed {
+        tracing::warn!(
+            plazo_s = SHUTDOWN_GRACE.as_secs(),
+            "la reunión no se cerró a tiempo: puede quedar sin nota"
+        );
+    }
     if !voice_closed {
         // Al soltarla, el `Drop` del controlador para el hilo de audio.
         tracing::warn!(
@@ -412,6 +463,21 @@ async fn run_voice(
             pending().await
         }
     }
+}
+
+/// La rama de Meet; sin `meet` (modo `--text`) no hay reuniones. Al terminar cancela `stopped`.
+async fn run_meet(
+    meet: Option<(MeetBranch, WinMeet<'_>)>,
+    alerts: &AlertStore,
+    busy: watch::Sender<bool>,
+    shutdown: CancellationToken,
+    stopped: CancellationToken,
+) -> Infallible {
+    if let Some((cmds, factory)) = meet {
+        meet::run_branch(cmds, |wires| factory.deps(wires), alerts, busy, shutdown).await;
+    }
+    stopped.cancel();
+    pending().await
 }
 
 /// Restos de una ejecución anterior (ADR-67, R-151). Es higiene, no protección: si falla, se arranca igual.
@@ -458,6 +524,7 @@ struct PipeParts<'a> {
     shutdown: &'a CancellationToken,
     voice: &'a Arc<VoiceLink>,
     alerts: &'a Arc<AlertStore>,
+    meet: MeetControl,
     turn: watch::Receiver<TurnState>,
     /// `[ui]`; sin él, el acento de la plataforma (en Windows, `system`, ADR-74) y la isla arriba
     /// (RF-06.12). `ReloadUi` lo relee de `config.toml` (W-11b).
@@ -498,6 +565,7 @@ async fn serve_pipe(
         shutdown,
         voice,
         alerts,
+        meet,
         turn,
         ui,
     } = parts;
@@ -526,6 +594,7 @@ async fn serve_pipe(
         launcher: WindowLauncher::new(setup.ui_exe),
         state,
         ui,
+        meet,
     });
     // Se para al soltarla, también si el demonio sale por Ctrl+C.
     let _tray = tray_ui::start(Arc::clone(&shared), island_tx);

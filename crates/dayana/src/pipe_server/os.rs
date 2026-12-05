@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Ctx, NonceTable, Transport, UiSource, handle_connection, log_closed, next_backoff,
-    should_log_failure,
+    ClientInfo, Ctx, MeetControl, NonceTable, Transport, UiSource, handle_connection, log_closed,
+    next_backoff, should_log_failure,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -340,6 +340,8 @@ pub struct Shared {
     pub state: watch::Receiver<State>,
     /// `[ui]` (acento y posición de la isla), para la ventana y la isla (W-10a, RF-06.12, W-11b).
     pub ui: UiSource,
+    /// Meet, para la isla (W-12a).
+    pub meet: MeetControl,
 }
 
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
@@ -410,6 +412,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             voice: &shared.voice,
             state: &shared.state,
             ui: &shared.ui,
+            meet: &shared.meet,
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
@@ -570,6 +573,11 @@ mod tests {
                     island_position: IslandPosition::default(),
                 },
             ),
+            meet: MeetControl {
+                link: crate::meet::link().0,
+                whole_system: watch::channel(false).1,
+                off: false,
+            },
         })
     }
 

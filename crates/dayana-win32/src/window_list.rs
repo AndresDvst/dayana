@@ -3,7 +3,7 @@
 
 use std::io;
 use std::num::NonZeroIsize;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT,
@@ -80,32 +80,47 @@ pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
 /// Si el proceso sigue vivo (`OpenProcess` + `WaitForSingleObject(0)`). Un PID que no existe da
 /// `Ok(false)`; acceso denegado da `Ok(true)` (existe).
 pub fn process_alive(pid: u32) -> io::Result<bool> {
-    // `SYNCHRONIZE`: sin él, `WaitForSingleObject` falla con acceso denegado.
-    // SAFETY: sin precondiciones de memoria; el handle devuelto se comprueba en `owned_handle`.
-    let raw = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    let process = match owned_handle(raw) {
-        Ok(p) => p,
+    match ProcessWatch::open(pid) {
+        Ok(watch) => watch.alive(),
         Err(e) => {
             // Se decide con el código ANTES de envolver el error: `with_api` lo pierde.
             let code = e.raw_os_error().map(i32::cast_unsigned);
-            return code
-                .and_then(alive_from_open_error)
-                .ok_or_else(|| with_api("OpenProcess", e));
+            code.and_then(alive_from_open_error)
+                .ok_or_else(|| with_api("OpenProcess", e))
         }
-    };
-    // SAFETY: `process` es un handle abierto con `SYNCHRONIZE`; el tiempo de espera es 0.
-    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
-    match waited {
-        WAIT_TIMEOUT => Ok(true),
-        WAIT_FAILED => Err(last_error("WaitForSingleObject")),
-        // Señalado: el proceso terminó.
-        _ => Ok(false),
+    }
+}
+
+/// Un proceso vigilado con su handle abierto: mientras viva, Windows no reutiliza su PID.
+#[derive(Debug)]
+pub struct ProcessWatch(OwnedHandle);
+
+impl ProcessWatch {
+    /// Abre `pid`. Un PID que no existe, o uno que no deja abrirse, es un error (falla cerrado), con
+    /// el código del sistema sin envolver.
+    pub fn open(pid: u32) -> io::Result<ProcessWatch> {
+        // `SYNCHRONIZE`: sin él, `WaitForSingleObject` falla con acceso denegado.
+        // SAFETY: sin precondiciones de memoria; el handle devuelto se comprueba en `owned_handle`.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        owned_handle(raw).map(ProcessWatch)
+    }
+
+    /// Si el proceso aún no ha terminado.
+    pub fn alive(&self) -> io::Result<bool> {
+        // SAFETY: el handle es nuestro, está abierto con `SYNCHRONIZE`; el tiempo de espera es 0.
+        let waited = unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) };
+        match waited {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_FAILED => Err(last_error("WaitForSingleObject")),
+            // Señalado: el proceso terminó.
+            _ => Ok(false),
+        }
     }
 }
 
@@ -153,6 +168,30 @@ mod tests {
     #[test]
     fn a_pid_that_does_not_exist_is_not_alive() {
         assert!(!process_alive(MISSING_PID).unwrap());
+    }
+
+    #[allow(clippy::disallowed_methods)] // como arriba: se espera al hijo aquí
+    #[test]
+    fn a_watched_process_is_alive_until_it_exits() {
+        assert!(
+            ProcessWatch::open(std::process::id())
+                .unwrap()
+                .alive()
+                .unwrap()
+        );
+        let mut child = Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .unwrap();
+        // El `Child` guarda su handle: el PID sigue siendo suyo aunque ya haya salido.
+        let watch = ProcessWatch::open(child.id()).unwrap();
+        child.wait().unwrap();
+        assert!(!watch.alive().unwrap());
+    }
+
+    #[test]
+    fn a_pid_that_does_not_exist_cannot_be_watched() {
+        assert!(ProcessWatch::open(MISSING_PID).is_err());
     }
 
     #[test]

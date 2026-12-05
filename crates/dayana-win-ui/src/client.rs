@@ -310,6 +310,7 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
             ServerMsg::Prop(Prop::IslandPosition(position)) => {
                 Ok(Some(Event::IslandPosition(position)))
             }
+            ServerMsg::Prop(Prop::Meet(meet)) => Ok(Some(Event::Meet(meet))),
             ServerMsg::Message { role, text } => match role.as_str() {
                 "assistant" => Ok(MessageRole::Assistant),
                 "error" => Ok(MessageRole::Error),

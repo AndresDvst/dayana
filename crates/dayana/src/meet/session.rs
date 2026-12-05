@@ -1,12 +1,15 @@
-//! Sesión de Meet sin D-Bus (F5-U08a; RF-07.13, RF-02.1b, RF-02.1c, D-10, D-21, D-22, CC-01.3,
-//! ADR-37, R-48): el `.md`, la prioridad de la conversación, la vigilancia de Edge, el fin y la nota.
-//! El audio solo vive en memoria; al disco van líneas de texto.
+//! Sesión de Meet sin D-Bus (F5-U08a, W-12a; RF-07.13, RF-02.1b, RF-02.1c, D-10, D-21, D-22,
+//! CC-01.3, ADR-37, R-48): el `.md`, la prioridad de la conversación, la vigilancia de la fuente de
+//! «Otros» (Edge o la app elegida), el fin y la nota. El audio solo vive en memoria; al disco van
+//! líneas de texto.
 //!
 //! `run` no es `Send` (`&Db` no es `Sync`): U08b la ejecuta como una rama del `select!` de `main`,
 //! como `pipeline_branch`, no con `tokio::spawn`.
 
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -14,29 +17,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dayana_common::db::{Db, DbError, NewNote, NoteSource};
 use dayana_voice::vad::SpeechDetector;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::capture::{ChannelThread, edge_serial, run_dump};
+use super::capture::ChannelThread;
 use super::queue::MeetQueue;
 use super::{
     Channel, EndReason, MeetEnd, MeetState, MeetView, Segment, channel_back_line,
     channel_lost_line, closed_line, dropped_line, failed_line, line,
 };
-use crate::daemon::{StartError, State, TurnState, VoiceState, combined, ensure_private_dir};
-use crate::exec::{CmdSpec, CommandRunner};
+#[cfg(unix)]
+use crate::daemon::ensure_private_dir;
+use crate::daemon::{StartError, State, TurnState, VoiceState, combined};
 use crate::voice::capture::{Launcher, Source};
 use crate::voice::stt::fallback::Fallback;
 use crate::voice::stt::{Heard, SttError};
 use crate::voice::text;
 use crate::voice::voice_loop::NO_SPEECH_MAX;
 
-/// Cada cuánto se mira `pw-dump` (el primer tic, a los 15 s de `start`).
+/// Cada cuánto se mira si la fuente de «Otros» sigue ahí (el primer tic, a los 15 s de `start`).
 pub const WATCH_EVERY: Duration = Duration::from_secs(15);
-/// Tanto tiempo sin el nodo de Edge termina la reunión (D-10).
+/// Tanto tiempo sin la fuente de «Otros» (el nodo de Edge o la app) termina la reunión (D-10).
 pub const NO_EDGE_AFTER: Duration = Duration::from_secs(60);
 /// Segmentos entre los hilos y la sesión; el resto espera en `MeetQueue`.
 const CHANNEL_CAP: usize = 8;
@@ -60,7 +66,7 @@ impl Sink for File {
 
 /// Envuelve el `File` del `.md` (la costura para probar «falla al escribir»).
 pub type WrapFile = Box<dyn FnOnce(File) -> Box<dyn Sink> + Send>;
-/// Lanza la captura de «Otros» sobre el nodo de Edge con ese `object.serial`.
+/// Lanza la captura de «Otros» sobre lo que dio [`Presence::find`].
 pub type OthersLauncher = Box<dyn FnMut(u64) -> io::Result<Box<dyn Source>> + Send>;
 /// Un VAD nuevo; se llama una vez por canal.
 pub type VadFactory = Box<dyn FnMut() -> io::Result<Box<dyn SpeechDetector>> + Send>;
@@ -68,8 +74,11 @@ pub type VadFactory = Box<dyn FnMut() -> io::Result<Box<dyn SpeechDetector>> + S
 /// Por qué no arrancó una reunión. Ningún mensaje cita audio, texto ni el volcado de `pw-dump`.
 #[derive(Debug, thiserror::Error)]
 pub enum MeetError {
-    #[error("no encuentro el audio de Microsoft Edge")]
+    #[error("no encuentro el audio de la app de la reunión")]
     NoEdge,
+    /// El PID pedido por la tubería no es una app con ventana (W-12a).
+    #[error("el proceso pedido no es una app con ventana")]
+    BadApp,
     #[error("no se pudo consultar el audio del sistema: {0}")]
     Dump(String),
     #[error("ya hay {MAX_NAMES} reuniones con el nombre de este minuto")]
@@ -90,11 +99,20 @@ pub enum MeetError {
     Late,
 }
 
+/// Dónde está el audio de «Otros»: el nodo de Edge (Linux, `capture::EdgeDump`) o la app elegida
+/// (Windows, `meet_win::AppPresence`). Se mira al arrancar y en cada tic.
+pub trait Presence {
+    /// El identificador que recibe `launch_others`; `Ok(None)` si no está. El error nunca cita datos
+    /// del sistema.
+    fn find(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<Option<u64>, String>>;
+}
+
 /// Todo lo que usa una sesión, inyectado para probarla con dobles.
-pub struct SessionDeps<'a, R: CommandRunner> {
-    pub runner: &'a R,
-    /// La orden de `pw-dump` (`capture::pw_dump_spec()` en producción).
-    pub dump: CmdSpec,
+pub struct SessionDeps<'a, P: Presence> {
+    pub presence: P,
     pub launch_me: Launcher,
     pub launch_others: OthersLauncher,
     pub make_vad: VadFactory,
@@ -104,7 +122,8 @@ pub struct SessionDeps<'a, R: CommandRunner> {
     pub turn: watch::Receiver<TurnState>,
     pub voice: watch::Receiver<VoiceState>,
     pub db: &'a Db,
-    pub home: PathBuf,
+    /// La carpeta `Reuniones` de los documentos del usuario (su padre existe).
+    pub dir: PathBuf,
     pub view: watch::Sender<MeetView>,
     /// Parada pedida: se vacía la cola y se cierra.
     pub stop: CancellationToken,
@@ -116,9 +135,8 @@ pub struct SessionDeps<'a, R: CommandRunner> {
 
 /// Una reunión en marcha. Soltarla sin `run` deja la vista en `Off`.
 #[must_use]
-pub struct Session<'a, R: CommandRunner> {
-    runner: &'a R,
-    dump: CmdSpec,
+pub struct Session<'a, P: Presence> {
+    presence: P,
     launch_me: Launcher,
     launch_others: OthersLauncher,
     make_vad: VadFactory,
@@ -128,7 +146,7 @@ pub struct Session<'a, R: CommandRunner> {
     stop: CancellationToken,
     shutdown: CancellationToken,
     book: Book,
-    /// El `.md`, por descriptor de su carpeta: `discard` lo borra sin pasar por la ruta.
+    /// El `.md`: `discard` lo borra.
     file: NewFile,
     path: PathBuf,
     /// `AAAA-MM-DD HH:MM` local del inicio.
@@ -137,7 +155,7 @@ pub struct Session<'a, R: CommandRunner> {
     me: Chan,
     others: Chan,
     serial: u64,
-    /// La última vez que `pw-dump` dio un nodo de Edge.
+    /// La última vez que se vio la fuente de «Otros».
     last_seen: Instant,
     tx: mpsc::Sender<Segment>,
     rx: mpsc::Receiver<Segment>,
@@ -153,11 +171,16 @@ pub struct Session<'a, R: CommandRunner> {
     busy_at_end: u32,
 }
 
-/// El `.md` recién creado, con el descriptor de su carpeta. Hasta que la sesión lo da por bueno
-/// (`keep`), soltarlo lo borra: un `start` que falla o al que cancelan a medias no deja huérfanos.
+/// El `.md` recién creado (en Linux, con el descriptor de su carpeta). Hasta que la sesión lo da por
+/// bueno (`keep`), soltarlo lo borra: un `start` que falla o al que cancelan a medias no deja
+/// huérfanos.
 struct NewFile {
+    #[cfg(unix)]
     dir_fd: OwnedFd,
+    #[cfg(unix)]
     name: String,
+    #[cfg(windows)]
+    path: PathBuf,
     keep: bool,
 }
 
@@ -166,7 +189,11 @@ impl Drop for NewFile {
         if self.keep {
             return;
         }
-        if let Err(e) = rustix::fs::unlinkat(&self.dir_fd, self.name.as_str(), AtFlags::empty()) {
+        #[cfg(unix)]
+        let removed = rustix::fs::unlinkat(&self.dir_fd, self.name.as_str(), AtFlags::empty());
+        #[cfg(windows)]
+        let removed = std::fs::remove_file(&self.path);
+        if let Err(e) = removed {
             tracing::warn!("meet: no se pudo borrar el .md de una reunión que no arrancó: {e}");
         }
     }
@@ -311,15 +338,14 @@ impl Drop for Book {
     }
 }
 
-impl<'a, R: CommandRunner> Session<'a, R> {
-    /// `pw-dump` (sin Edge, `NoEdge` antes de crear nada), la carpeta 0700, el `.md` 0600 con su
-    /// cabecera, los dos VAD y los dos hilos; publica `Recording(t, 0)`. Si falla después de crear
-    /// el `.md`, lo borra y para lo que hubiera lanzado.
+impl<'a, P: Presence> Session<'a, P> {
+    /// La fuente de «Otros» (sin ella, `NoEdge` antes de crear nada), la carpeta privada, el `.md`
+    /// privado con su cabecera, los dos VAD y los dos hilos; publica `Recording(t, 0)`. Si falla
+    /// después de crear el `.md`, lo borra y para lo que hubiera lanzado.
     // shortcut: Vad::load y el fsync bloquean el runtime unos ms al arrancar; spawn_blocking si StartMeet tarda > 100 ms en el PC
-    pub async fn start(deps: SessionDeps<'a, R>) -> Result<Session<'a, R>, MeetError> {
+    pub async fn start(deps: SessionDeps<'a, P>) -> Result<Session<'a, P>, MeetError> {
         let SessionDeps {
-            runner,
-            dump,
+            mut presence,
             mut launch_me,
             mut launch_others,
             mut make_vad,
@@ -328,27 +354,21 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             turn,
             voice,
             db,
-            home,
+            dir,
             view,
             stop,
             shutdown,
             wrap_file,
         } = deps;
-        let serial = probe(runner, &dump, &shutdown)
+        let serial = presence
+            .find(&shutdown)
             .await
             .map_err(MeetError::Dump)?
             .ok_or(MeetError::NoEdge)?;
-        let dir = home.join("Documentos").join("Reuniones");
-        ensure_private_dir(&dir).map_err(MeetError::Dir)?;
+        make_dir(&dir)?;
         let stamp = db.local_now().map_err(MeetError::Clock)?;
-        let (dir_fd, name, file) = create_file(&dir, &stamp)?;
-        let path = dir.join(&name);
         // Desde aquí, cualquier salida (error o cancelación del futuro) borra el `.md`.
-        let mut new_file = NewFile {
-            dir_fd,
-            name,
-            keep: false,
-        };
+        let (mut new_file, path, file) = create_file(&dir, &stamp)?;
         let mut sink: Box<dyn Sink> = match wrap_file {
             Some(wrap) => wrap(file),
             None => Box::new(file),
@@ -400,8 +420,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
         book.publish(MeetState::Recording, false);
         new_file.keep = true;
         Ok(Session {
-            runner,
-            dump,
+            presence,
             launch_me,
             launch_others,
             make_vad,
@@ -462,7 +481,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
                 self.finishing(EndReason::Stopped).await;
                 continue;
             }
-            // También entre segmento y segmento: con la cola cargada, Edge se sigue vigilando.
+            // También entre segmento y segmento: con la cola cargada, la fuente se sigue vigilando.
             if self.ending.is_none() && due(&mut tick).await {
                 self.on_tick().await;
                 continue;
@@ -642,17 +661,17 @@ impl<'a, R: CommandRunner> Session<'a, R> {
         }
     }
 
-    /// El tic de vigilancia. `true` si lleva `NO_EDGE_AFTER` sin nodo de Edge. Una parada o un
-    /// cierre cortan `pw-dump` y no cuentan como «sin nodo».
+    /// El tic de vigilancia. `true` si lleva `NO_EDGE_AFTER` sin la fuente de «Otros». Una parada o
+    /// un cierre cortan la consulta y no cuentan como «sin fuente».
     async fn watch(&mut self) -> bool {
         let cancel = CancellationToken::new();
         let found = {
-            let dump = probe(self.runner, &self.dump, &cancel);
-            tokio::pin!(dump);
+            let find = self.presence.find(&cancel);
+            tokio::pin!(find);
             loop {
                 tokio::select! {
                     biased;
-                    r = &mut dump => break r,
+                    r = &mut find => break r,
                     () = self.stop.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
                     () = self.shutdown.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
                 }
@@ -670,20 +689,20 @@ impl<'a, R: CommandRunner> Session<'a, R> {
                     .as_ref()
                     .is_none_or(ChannelThread::is_finished);
                 if serial != self.serial {
-                    tracing::info!("meet: Edge cambió de nodo de salida; se relanza «Otros»");
+                    tracing::info!("meet: cambió la fuente de «Otros»; se relanza");
                 }
                 if serial != self.serial || dead {
                     self.serial = serial;
                     self.restart(Channel::Others).await;
                 }
             }
-            // Un `pw-dump` que falla cuenta como «sin nodo».
+            // Una consulta que falla cuenta como «sin fuente».
             found => {
                 if let Err(e) = found {
                     tracing::warn!("meet: {e}");
                 }
                 if self.last_seen.elapsed() >= NO_EDGE_AFTER {
-                    tracing::warn!("meet: un minuto sin el audio de Edge; la reunión termina");
+                    tracing::warn!("meet: un minuto sin el audio de «Otros»; la reunión termina");
                     return true;
                 }
             }
@@ -857,22 +876,17 @@ async fn stop_thread(
     }
 }
 
-/// `pw-dump` → el serial del nodo de Edge. El error nunca cita el volcado.
-async fn probe<R: CommandRunner>(
-    runner: &R,
-    spec: &CmdSpec,
-    cancel: &CancellationToken,
-) -> Result<Option<u64>, String> {
-    edge_serial(&run_dump(runner, spec, cancel).await?).map_err(|e| e.to_string())
+/// La carpeta de las reuniones, privada (su padre tiene que existir en Windows).
+fn make_dir(dir: &Path) -> Result<(), MeetError> {
+    #[cfg(unix)]
+    return ensure_private_dir(dir).map_err(MeetError::Dir);
+    // La DACL privada al crear; una que ya existe tiene que ser real y no escribible por otros (D-95).
+    #[cfg(windows)]
+    return dayana_win32::create_private_dir(dir).map_err(MeetError::Create);
 }
 
-/// `AAAA-MM-DD_HHMM.md` nuevo y 0600 dentro de `dir`; si existe, `_2` … `_99`. Se abre relativo a
-/// un descriptor de `dir` sin seguir enlaces y comprobado (privado y propio), así que nadie puede
-/// cambiar la carpeta entre `ensure_private_dir` y la apertura; nunca abre un archivo que ya exista
-/// ni un enlace con ese nombre. Devuelve el descriptor de la carpeta y el nombre, para borrarlo si
-/// la reunión no llega a arrancar.
-fn create_file(dir: &Path, stamp: &str) -> Result<(OwnedFd, String, File), MeetError> {
-    let create = |e: Errno| MeetError::Create(e.into());
+/// La parte `AAAA-MM-DD_HHMM` de los nombres.
+fn file_stem(stamp: &str) -> Result<String, MeetError> {
     let stem = stamp.replacen(' ', "_", 1).replace(':', "");
     // La hora sale de SQLite: aun así, ni `/` ni `..` en un nombre de archivo.
     if stem.is_empty()
@@ -884,6 +898,58 @@ fn create_file(dir: &Path, stamp: &str) -> Result<(OwnedFd, String, File), MeetE
             "la hora local no tiene la forma AAAA-MM-DD HH:MM",
         )));
     }
+    Ok(stem)
+}
+
+/// `stem.md` y de `stem_2.md` a `stem_99.md`.
+fn file_names(stem: &str) -> impl Iterator<Item = String> {
+    (1..=MAX_NAMES).map(move |n| {
+        if n == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}_{n}.md")
+        }
+    })
+}
+
+/// `AAAA-MM-DD_HHMM.md` nuevo dentro de `dir`; si existe, `_2` … `_99`. Nunca abre un archivo que
+/// ya exista ni escribe a través de un enlace (`CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT`). Hereda
+/// la DACL de la carpeta.
+#[cfg(windows)]
+fn create_file(dir: &Path, stamp: &str) -> Result<(NewFile, PathBuf, File), MeetError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    for name in file_names(&file_stem(stamp)?) {
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(&path)
+        {
+            Ok(file) => {
+                let new = NewFile {
+                    path: path.clone(),
+                    keep: false,
+                };
+                return Ok((new, path, file));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(MeetError::Create(e)),
+        }
+    }
+    Err(MeetError::TooManyFiles)
+}
+
+/// `AAAA-MM-DD_HHMM.md` nuevo y 0600 dentro de `dir`; si existe, `_2` … `_99`. Se abre relativo a
+/// un descriptor de `dir` sin seguir enlaces y comprobado (privado y propio), así que nadie puede
+/// cambiar la carpeta entre `ensure_private_dir` y la apertura; nunca abre un archivo que ya exista
+/// ni un enlace con ese nombre. El `NewFile` lo borra si la reunión no llega a arrancar.
+#[cfg(unix)]
+fn create_file(dir: &Path, stamp: &str) -> Result<(NewFile, PathBuf, File), MeetError> {
+    let create = |e: Errno| MeetError::Create(e.into());
+    let stem = file_stem(stamp)?;
     let dir_fd = rustix::fs::open(
         dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -896,12 +962,7 @@ fn create_file(dir: &Path, stamp: &str) -> Result<(OwnedFd, String, File), MeetE
             "la carpeta de reuniones dejó de ser privada",
         )));
     }
-    for n in 1..=MAX_NAMES {
-        let name = if n == 1 {
-            format!("{stem}.md")
-        } else {
-            format!("{stem}_{n}.md")
-        };
+    for name in file_names(&stem) {
         match rustix::fs::openat(
             &dir_fd,
             name.as_str(),
@@ -913,7 +974,15 @@ fn create_file(dir: &Path, stamp: &str) -> Result<(OwnedFd, String, File), MeetE
                 | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         ) {
-            Ok(fd) => return Ok((dir_fd, name, File::from(fd))),
+            Ok(fd) => {
+                let path = dir.join(&name);
+                let new = NewFile {
+                    dir_fd,
+                    name,
+                    keep: false,
+                };
+                return Ok((new, path, File::from(fd)));
+            }
             Err(Errno::EXIST) => {}
             Err(e) => return Err(create(e)),
         }

@@ -79,7 +79,7 @@ use dayana_common::callers::{ApprovalId, CallerClass};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
-    Call, CallKind, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
+    Call, CallKind, MeetProp, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
 };
 use dayana_common::ui_text::{approval_card, shown_digest};
 use tokio::sync::{mpsc, watch};
@@ -87,12 +87,14 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable,
-    Transport, UiPrefs, UiSource, WRITE_LIMIT, digest_matches, handle_connection, log_closed,
-    next_backoff, should_log_failure,
+    BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, MeetControl,
+    NonceTable, Transport, UiPrefs, UiSource, WRITE_LIMIT, digest_matches, handle_connection,
+    log_closed, next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
+use crate::meet::{self, MeetBranch, MeetState, MeetView, Seen};
+use crate::meet_win::WHOLE_SYSTEM_TEXT;
 use crate::policy::approval::{
     ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
 };
@@ -302,7 +304,9 @@ impl Peer {
     async fn recv(&mut self) -> ServerMsg {
         loop {
             match self.recv_raw().await {
-                ServerMsg::Prop(Prop::State(_) | Prop::Accent(_) | Prop::IslandPosition(_)) => {}
+                ServerMsg::Prop(
+                    Prop::State(_) | Prop::Accent(_) | Prop::IslandPosition(_) | Prop::Meet(_),
+                ) => {}
                 other => return other,
             }
         }
@@ -345,6 +349,10 @@ struct Env {
     /// La carpeta del `config.toml` que relee `ReloadUi`.
     dir: tempfile::TempDir,
     opened: AtomicUsize,
+    meet: MeetControl,
+    /// El lado de la rama de Meet: las pruebas de Meet lo toman y lo atienden.
+    meet_branch: Mutex<Option<MeetBranch>>,
+    whole_system: watch::Sender<bool>,
 }
 
 impl Env {
@@ -353,7 +361,16 @@ impl Env {
         let (state_tx, state_rx) = watch::channel(State::Idle);
         let dir = tempfile::tempdir().expect("carpeta temporal");
         let ui = UiSource::new(dir.path().join("config.toml"), PREFS);
+        let (link, meet_branch) = meet::link();
+        let whole_system = watch::Sender::new(false);
         Self {
+            meet: MeetControl {
+                link,
+                whole_system: whole_system.subscribe(),
+                off: false,
+            },
+            meet_branch: Mutex::new(Some(meet_branch)),
+            whole_system,
             nonces: Mutex::new(counter_rng()),
             approvals: Approvals::new(),
             tx,
@@ -463,6 +480,7 @@ impl Env {
             voice: &self.voice,
             state: &self.state_rx,
             ui: &self.ui,
+            meet: &self.meet,
             open_window: &open,
         };
         // Con el reloj pausado, una conexión que no cierra cuando debía se quedaría esperando para
@@ -513,6 +531,16 @@ fn state_prop(text: &str) -> ServerMsg {
 
 fn accent_prop() -> ServerMsg {
     ServerMsg::Prop(Prop::Accent(ACCENT_TEXT.to_owned()))
+}
+
+/// Lo que recibe la isla, y solo ella, tras la posición: sin reunión (W-12a).
+fn meet_off_prop() -> ServerMsg {
+    ServerMsg::Prop(Prop::Meet(MeetProp {
+        state: "off".to_owned(),
+        started_at: 0,
+        pending: 0,
+        notice: None,
+    }))
 }
 
 fn position_prop() -> ServerMsg {
@@ -725,6 +753,7 @@ async fn an_oversize_line_from_the_transport_closes_with_protocol() {
         voice: &env.voice,
         state: &env.state_rx,
         ui: &env.ui,
+        meet: &env.meet,
         open_window: &open,
     };
     let closed = handle_connection(&mut TooLong, client(), &ctx).await;
@@ -1139,6 +1168,9 @@ async fn window_and_island_get_state_and_accent_first_and_then_only_the_changes(
                 assert_eq!(peer.recv_raw().await, state_prop("idle"), "{role:?}");
                 assert_eq!(peer.recv_raw().await, accent_prop(), "{role:?}");
                 assert_eq!(peer.recv_raw().await, position_prop(), "{role:?}");
+                if role == NonceRole::Island {
+                    assert_eq!(peer.recv_raw().await, meet_off_prop());
+                }
                 env.set_state(TurnState::Thinking, VoiceState::Idle);
                 assert_eq!(peer.recv_raw().await, state_prop("thinking"), "{role:?}");
                 // El mismo estado otra vez no se manda; el siguiente distinto, sí, y es el que sigue.
@@ -1195,6 +1227,7 @@ async fn the_state_sent_is_the_combined_one_as_wire_text() {
         assert_eq!(peer.recv_raw().await, state_prop("idle"));
         assert_eq!(peer.recv_raw().await, accent_prop());
         assert_eq!(peer.recv_raw().await, position_prop());
+        assert_eq!(peer.recv_raw().await, meet_off_prop());
         for (turn, voice, want) in table {
             env.set_state(turn, voice);
             assert_eq!(
@@ -1269,6 +1302,7 @@ async fn reload_ui_from_the_window_reaches_the_live_window_and_island() {
     let ready = tokio::sync::Notify::new();
     let islands = env.run(async |peer| {
         greeted(peer, island).await;
+        assert_eq!(peer.recv_raw().await, meet_off_prop());
         ready.notify_one();
         assert_eq!(peer.recv_raw().await, new_accent_prop());
         assert_eq!(peer.recv_raw().await, new_position_prop());
@@ -1564,6 +1598,7 @@ async fn serve_window(
         voice: &env.voice,
         state: &env.state_rx,
         ui: &env.ui,
+        meet: &env.meet,
         open_window: &open,
     };
     tokio::time::timeout(limit, handle_connection(conn, client(), &ctx)).await
@@ -1677,4 +1712,216 @@ fn only_the_first_failure_and_one_in_ten_are_logged() {
     assert!(should_log_failure(1), "el primer fallo siempre se registra");
     let logged: Vec<u32> = (1..=40).filter(|n| should_log_failure(*n)).collect();
     assert_eq!(logged, [1, 10, 20, 30, 40]);
+}
+
+// -- Meet por la tubería (W-12a, RF-06.5, RF-07.13) --
+
+fn start_meet(id: u64, pid: u32) -> Call {
+    call(id, CallKind::StartMeet { pid })
+}
+
+/// Meet solo desde la isla: ni la ventana ni la de `sudo`, y la rama no recibe ninguna orden.
+#[tokio::test(start_paused = true)]
+async fn only_the_island_may_start_or_stop_a_meeting() {
+    for role in [NonceRole::Window, NonceRole::SudoWindow(id(5))] {
+        let env = Env::new();
+        let mut branch = env
+            .meet_branch
+            .lock()
+            .expect("candado")
+            .take()
+            .expect("rama");
+        let nonce = env.issue(role);
+        env.run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            peer.send(&start_meet(1, 7));
+            assert_refused(&peer.recv().await, 1);
+            peer.send(&call(2, CallKind::StopMeet));
+            assert_refused(&peer.recv().await, 2);
+            peer.close();
+        })
+        .await;
+        assert_eq!(branch.try_next_for_test(), None, "{role:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_island_starts_and_stops_with_the_chosen_pid_and_gets_the_branch_answer() {
+    let env = Env::new();
+    let mut branch = env
+        .meet_branch
+        .lock()
+        .expect("candado")
+        .take()
+        .expect("rama");
+    let nonce = env.issue(NonceRole::Island);
+    let served = tokio::spawn(async move {
+        let first = branch.answer_next_for_test(Err(meet::BAD_APP)).await;
+        let second = branch.answer_next_for_test(Ok(())).await;
+        let third = branch.answer_next_for_test(Ok(())).await;
+        [first, second, third]
+    });
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&start_meet(1, 7));
+        assert_eq!(
+            peer.recv().await,
+            ServerMsg::Reply {
+                id: 1,
+                ok: false,
+                error: Some(meet::BAD_APP.to_owned()),
+            }
+        );
+        peer.send(&start_meet(2, 4242));
+        assert_eq!(peer.recv().await, ok_reply(2));
+        peer.send(&call(3, CallKind::StopMeet));
+        assert_eq!(peer.recv().await, ok_reply(3));
+        peer.close();
+    })
+    .await;
+    assert_eq!(
+        served.await.expect("rama"),
+        [Seen::Start(Some(7)), Seen::Start(Some(4242)), Seen::Stop]
+    );
+}
+
+/// La parada no se pierde si la isla se va justo después de pedirla.
+#[tokio::test(start_paused = true)]
+async fn a_stop_still_reaches_the_branch_if_the_island_disconnects_at_once() {
+    let env = Env::new();
+    let mut branch = env
+        .meet_branch
+        .lock()
+        .expect("candado")
+        .take()
+        .expect("rama");
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(1, CallKind::StopMeet));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        peer.close();
+    })
+    .await;
+    assert_eq!(branch.try_next_for_test(), Some((Seen::Stop, true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_the_meet_app_off_nothing_starts() {
+    let mut env = Env::new();
+    env.meet.off = true;
+    let mut branch = env
+        .meet_branch
+        .lock()
+        .expect("candado")
+        .take()
+        .expect("rama");
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        assert_eq!(recv_meet(peer).await.state, "disabled");
+        peer.send(&start_meet(1, 7));
+        assert_eq!(
+            peer.recv().await,
+            ServerMsg::Reply {
+                id: 1,
+                ok: false,
+                error: Some(meet::DISABLED.to_owned()),
+            }
+        );
+        peer.close();
+    })
+    .await;
+    assert_eq!(branch.try_next_for_test(), None);
+}
+
+/// El siguiente `Prop::Meet`, saltando lo demás.
+async fn recv_meet(peer: &mut Peer) -> MeetProp {
+    loop {
+        if let ServerMsg::Prop(Prop::Meet(meet)) = peer.recv_raw().await {
+            return meet;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_island_gets_the_meeting_and_the_whole_system_notice_while_it_runs() {
+    let env = Env::new();
+    let branch = env
+        .meet_branch
+        .lock()
+        .expect("candado")
+        .take()
+        .expect("rama");
+    let nonce = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        let off = MeetProp {
+            state: "off".to_owned(),
+            started_at: 0,
+            pending: 0,
+            notice: None,
+        };
+        assert_eq!(recv_meet(peer).await, off);
+        // El aviso se emite antes de que la vista diga `recording`.
+        env.whole_system.send_replace(true);
+        branch.view_for_test().send_replace(MeetView {
+            state: MeetState::Recording,
+            started_at: 9,
+            pending: 2,
+        });
+        assert_eq!(
+            recv_meet(peer).await,
+            MeetProp {
+                state: "recording".to_owned(),
+                started_at: 9,
+                pending: 2,
+                notice: Some(WHOLE_SYSTEM_TEXT.to_owned()),
+            }
+        );
+        // Al terminar, sin aviso colgando.
+        branch.view_for_test().send_replace(MeetView::default());
+        assert_eq!(recv_meet(peer).await, off);
+        peer.close();
+    })
+    .await;
+}
+
+/// `Prop::Meet` es solo de la isla.
+#[tokio::test(start_paused = true)]
+async fn the_window_and_the_sudo_window_never_get_the_meeting() {
+    for role in [NonceRole::Window, NonceRole::SudoWindow(id(5))] {
+        let env = Env::new();
+        let branch = env
+            .meet_branch
+            .lock()
+            .expect("candado")
+            .take()
+            .expect("rama");
+        let nonce = env.issue(role);
+        env.run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv_raw().await, no_approval());
+            branch.view_for_test().send_replace(MeetView {
+                state: MeetState::Recording,
+                started_at: 9,
+                pending: 0,
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            peer.send(&call(1, CallKind::StopMeet));
+            loop {
+                match peer.recv_raw().await {
+                    ServerMsg::Prop(Prop::Meet(_)) => panic!("{role:?} recibió Meet"),
+                    ServerMsg::Reply { id: 1, .. } => break,
+                    _ => {}
+                }
+            }
+            peer.close();
+        })
+        .await;
+    }
 }

@@ -1,7 +1,8 @@
-//! Meet (F5-U07, F5-U08a, F5-U08b; RF-07.13, RF-06.5, RF-02.1c, CC-01, R-4, R-47). El audio vive
-//! solo en memoria; lo único que sale de aquí hacia el `.md` son líneas de texto. `StartMeet` y
-//! `StopMeet` llegan de D-Bus por un [`MeetLink`] y los atiende [`run_branch`], una rama del
-//! `select!` de `main`. Ninguna herramienta del modelo tiene un `MeetLink` (RF-05).
+//! Meet (F5-U07, F5-U08a, F5-U08b, W-12a; RF-07.13, RF-06.5, RF-02.1c, CC-01, R-4, R-47). El audio
+//! vive solo en memoria; lo único que sale de aquí hacia el `.md` son líneas de texto. `StartMeet` y
+//! `StopMeet` llegan de D-Bus (Linux) o de la tubería (Windows) por un [`MeetLink`] y los atiende
+//! [`run_branch`], una rama del `select!` de `main`. Ninguna herramienta del modelo tiene un
+//! `MeetLink` (RF-05).
 
 use std::fmt;
 use std::future::Future;
@@ -10,15 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use dayana_common::dbus_api::MeetWire;
 use dayana_common::sanitize_line;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::{AlertStore, Level};
-use crate::exec::CommandRunner;
-use session::{MeetError, Session, SessionDeps};
+use session::{MeetError, Presence, Session, SessionDeps};
 
 pub mod capture;
+#[cfg(target_os = "linux")]
 pub mod factory;
 pub mod queue;
 pub mod session;
@@ -31,6 +33,18 @@ pub enum MeetState {
     Recording,
     /// Parada pedida: se vacía la cola antes de cerrar.
     Finishing,
+}
+
+impl MeetState {
+    /// El texto del cable (D-Bus y tubería).
+    #[must_use]
+    pub fn wire(self) -> MeetWire {
+        match self {
+            MeetState::Off => MeetWire::Off,
+            MeetState::Recording => MeetWire::Recording,
+            MeetState::Finishing => MeetWire::Finishing,
+        }
+    }
 }
 
 /// Lo que se publica de Meet. `pending` = segmentos en la cola más el que está en curso.
@@ -166,7 +180,19 @@ const CUT_GRACE: Duration = Duration::from_secs(1);
 const ORDERS_CAP: usize = 4;
 
 pub const ALREADY: &str = "Ya estoy transcribiendo";
-pub const NO_EDGE: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
+pub const NO_EDGE: &str = if cfg!(windows) {
+    "La app de la reunión se ha cerrado: elígela otra vez"
+} else {
+    "No encuentro el audio de Microsoft Edge: entra en la llamada primero"
+};
+/// El PID pedido no vale (Windows): no es una app con ventana ahora mismo.
+pub const BAD_APP: &str = "No puedo grabar esa app: elige una que tenga una ventana abierta";
+/// De qué es el audio que se pierde con `EndReason::NoEdge`.
+const AUDIO_OF: &str = if cfg!(windows) {
+    "de la app de la reunión"
+} else {
+    "de Edge"
+};
 /// Sin rama de Meet (o ya cerrada).
 pub const UNAVAILABLE: &str = "Meet no está disponible en este momento";
 /// `StartMeet` con la app `meet` apagada en Ajustes → Apps (ADR-43).
@@ -176,9 +202,10 @@ const LATE: &str = "Meet no respondió a tiempo: inténtalo otra vez";
 pub const STOP_LATE: &str = "Dayana no respondió a tiempo; la parada sigue en curso";
 pub const START_LATE: &str = "La reunión tardó demasiado en arrancar";
 
-/// Una orden de D-Bus con su respuesta.
+/// Una orden de la isla con su respuesta.
 enum Order {
-    Start(oneshot::Sender<Result<(), &'static str>>),
+    /// Con el PID de la app elegida (Windows); `None` en Linux.
+    Start(Option<u32>, oneshot::Sender<Result<(), &'static str>>),
     Stop(oneshot::Sender<bool>),
 }
 
@@ -200,6 +227,8 @@ pub struct MeetBranch {
 
 /// Lo que la rama entrega a la fábrica de CADA reunión, para su `SessionDeps`.
 pub struct Wires {
+    /// El PID pedido (Windows). Llega de fuera: la fábrica lo comprueba.
+    pub app: Option<u32>,
     /// La vista persistente de Meet: la sesión publica aquí.
     pub view: watch::Sender<MeetView>,
     /// Lo cancela `StopMeet`.
@@ -208,11 +237,41 @@ pub struct Wires {
     pub shutdown: CancellationToken,
 }
 
+/// Una orden recibida, para las pruebas que hacen de rama.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    Start(Option<u32>),
+    Stop,
+}
+
 #[cfg(test)]
 impl MeetBranch {
     /// Para escribir la vista sin rama (p. ej. `Finishing` fijo).
     pub(crate) fn view_for_test(&self) -> &watch::Sender<MeetView> {
         &self.view
+    }
+
+    /// La orden en cola, si la hay, y si quien la mandó sigue esperando la respuesta.
+    pub(crate) fn try_next_for_test(&mut self) -> Option<(Seen, bool)> {
+        Some(match self.orders.try_recv().ok()? {
+            Order::Start(app, reply) => (Seen::Start(app), !reply.is_closed()),
+            Order::Stop(reply) => (Seen::Stop, !reply.is_closed()),
+        })
+    }
+
+    /// Espera la siguiente orden y la contesta (`Stop`: `answer.is_ok()`).
+    pub(crate) async fn answer_next_for_test(&mut self, answer: Result<(), &'static str>) -> Seen {
+        match self.orders.recv().await.expect("hay una orden") {
+            Order::Start(app, reply) => {
+                reply.send(answer).expect("alguien espera");
+                Seen::Start(app)
+            }
+            Order::Stop(reply) => {
+                reply.send(answer.is_ok()).expect("alguien espera");
+                Seen::Stop
+            }
+        }
     }
 }
 
@@ -250,12 +309,22 @@ impl MeetLink {
 
     /// Empieza una reunión. El error es un texto para el usuario, sin rutas ni datos del sistema.
     pub async fn start(&self) -> Result<(), &'static str> {
+        self.start_with(None).await
+    }
+
+    /// Como [`MeetLink::start`], con la app elegida (Windows).
+    pub async fn start_app(&self, pid: u32) -> Result<(), &'static str> {
+        self.start_with(Some(pid)).await
+    }
+
+    async fn start_with(&self, app: Option<u32>) -> Result<(), &'static str> {
         let (reply, answer) = oneshot::channel();
         // Antes de encolar: ni un instante en el que `ReloadConfig` vea Meet libre (D-28). La rama
         // lo baja al acabar con esta orden.
         self.starting.store(true, Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + ANSWER_WITHIN;
-        match tokio::time::timeout_at(deadline, self.orders.send(Order::Start(reply))).await {
+        let order = Order::Start(app, reply);
+        match tokio::time::timeout_at(deadline, self.orders.send(order)).await {
             Ok(Ok(())) => {}
             // Sin rama, o la orden no llegó a la cola: nadie bajaría la marca (R B8).
             Ok(Err(_)) => {
@@ -320,9 +389,9 @@ impl MeetLink {
 /// sin dejar de contestar órdenes. `busy` es `MeetView != Off` (lo lee el controlador de voz para
 /// callar los avisos hablados, U03b). Termina con `shutdown` (tras cerrar la reunión en curso) o
 /// si se sueltan todos los `MeetLink`.
-pub async fn run_branch<'a, R: CommandRunner + 'a>(
+pub async fn run_branch<'a, P: Presence + 'a>(
     mut cmds: MeetBranch,
-    mut make: impl FnMut(Wires) -> Result<SessionDeps<'a, R>, MeetError>,
+    mut make: impl FnMut(Wires) -> Result<SessionDeps<'a, P>, MeetError>,
     alerts: &AlertStore,
     busy: watch::Sender<bool>,
     shutdown: CancellationToken,
@@ -333,7 +402,7 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
             () = shutdown.cancelled() => return,
             order = cmds.orders.recv() => order,
         };
-        let reply = match order {
+        let (app, reply) = match order {
             None => return,
             // Sin reunión no hay nada que parar (y uno caducado ni se contesta).
             Some(Order::Stop(reply)) => {
@@ -342,7 +411,7 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
                 }
                 continue;
             }
-            Some(Order::Start(reply)) => reply,
+            Some(Order::Start(app, reply)) => (app, reply),
         };
         // La isla ya dio la orden por fallida: no se graba nada que nadie pidió.
         if reply.is_closed() {
@@ -355,6 +424,7 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
         let stop = CancellationToken::new();
         let session_end = shutdown.child_token();
         let wires = Wires {
+            app,
             view: cmds.view.clone(),
             stop: stop.clone(),
             shutdown: session_end.clone(),
@@ -388,12 +458,12 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
     }
 }
 
-/// `Session::start` en `START_LIMIT`: al vencer, corta `pw-dump` con `cut` (el cierre de la sesión)
-/// y espera como mucho `CUT_GRACE`. Pasado el plazo nunca queda nada: ni sesión ni `.md`.
-async fn start_in_time<'a, R: CommandRunner + 'a>(
-    deps: SessionDeps<'a, R>,
+/// `Session::start` en `START_LIMIT`: al vencer, corta la consulta (`pw-dump`) con `cut` (el cierre
+/// de la sesión) y espera como mucho `CUT_GRACE`. Pasado el plazo nunca queda nada: ni sesión ni `.md`.
+async fn start_in_time<'a, P: Presence + 'a>(
+    deps: SessionDeps<'a, P>,
     cut: &CancellationToken,
-) -> Result<Session<'a, R>, MeetError> {
+) -> Result<Session<'a, P>, MeetError> {
     let start = Session::start(deps);
     tokio::pin!(start);
     tokio::select! {
@@ -409,7 +479,7 @@ async fn start_in_time<'a, R: CommandRunner + 'a>(
         Ok(Err(e)) => tracing::warn!("meet: el arranque pasó del plazo: {e}"),
         Err(_) => tracing::warn!(
             plazo_s = CUT_GRACE.as_secs(),
-            "meet: el arranque no soltó pw-dump tras cortarlo; se abandona"
+            "meet: el arranque no soltó la consulta tras cortarlo; se abandona"
         ),
     }
     Err(MeetError::Late)
@@ -434,7 +504,7 @@ async fn attend(
                 return end;
             }
             order = orders.recv(), if open => match order {
-                Some(Order::Start(reply)) => {
+                Some(Order::Start(_, reply)) => {
                     // Lo subió `MeetLink::start`; con la vista en `Recording` no hace falta.
                     starting.store(false, Ordering::SeqCst);
                     answer(reply, Err(ALREADY));
@@ -496,7 +566,7 @@ fn report(end: &MeetEnd, busy: &watch::Sender<bool>, alerts: &AlertStore) {
             EndReason::NoEdge => alerts.push(
                 Level::Warn,
                 &format!(
-                    "Reunión de las {at} guardada{}: se perdió el audio de Edge durante un minuto",
+                    "Reunión de las {at} guardada{}: se perdió el audio {AUDIO_OF} durante un minuto",
                     parts(missed)
                 ),
             ),
@@ -515,9 +585,10 @@ fn report(end: &MeetEnd, busy: &watch::Sender<bool>, alerts: &AlertStore) {
     }
     if !end.note_saved {
         // Con el motivo y lo perdido: es el único aviso que queda si tampoco hubo nota (SF M5).
+        let lost_audio = format!(" (se perdió el audio {AUDIO_OF})");
         let why = match end.reason {
             EndReason::Stopped => "",
-            EndReason::NoEdge => " (se perdió el audio de Edge)",
+            EndReason::NoEdge => &lost_audio,
             EndReason::WriteFailed => " (falló la escritura)",
             EndReason::Shutdown => " (Dayana se cerró)",
         };
@@ -535,6 +606,7 @@ fn report(end: &MeetEnd, busy: &watch::Sender<bool>, alerts: &AlertStore) {
 fn start_error_text(e: &MeetError) -> &'static str {
     match e {
         MeetError::NoEdge => NO_EDGE,
+        MeetError::BadApp => BAD_APP,
         MeetError::Dump(_) => "No puedo consultar el audio del sistema: inténtalo otra vez",
         MeetError::TooManyFiles => {
             "Ya hay demasiadas reuniones de este minuto en Documentos/Reuniones"
@@ -702,8 +774,10 @@ mod tests {
                 &watch::Sender::new(true),
                 &alerts,
             );
-            let want: Vec<(Level, String)> =
-                want.into_iter().map(|(l, t)| (l, t.to_owned())).collect();
+            let want: Vec<(Level, String)> = want
+                .into_iter()
+                .map(|(l, t)| (l, t.replace("de Edge", AUDIO_OF)))
+                .collect();
             assert_eq!(
                 texts(&alerts),
                 want,
@@ -808,7 +882,10 @@ mod tests {
         link.orders.send(Order::Stop(stale)).await.expect("orden");
         // El `Start` de después se contesta: la rama ya vio el `Stop` caducado (orden FIFO).
         let (reply, start_answer) = oneshot::channel();
-        link.orders.send(Order::Start(reply)).await.expect("orden");
+        link.orders
+            .send(Order::Start(None, reply))
+            .await
+            .expect("orden");
         let attended = attend(
             run,
             &mut branch.orders,

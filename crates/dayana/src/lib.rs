@@ -13,8 +13,9 @@ pub mod google;
 #[cfg(any(windows, test))]
 pub mod island;
 pub mod logging;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod meet;
+#[cfg(any(target_os = "linux", windows))]
 pub mod meet_win;
 #[cfg(any(windows, test))]
 pub mod pipe_server;
