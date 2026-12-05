@@ -181,7 +181,13 @@ impl WindowLauncher {
                     return bring_window_to_front(child.pid);
                 }
                 Err(e) => return Err(e),
-                Ok(_) => *slot = None,
+                Ok(code) => {
+                    // La ventana anterior terminó: si salió con error, queda constancia del código.
+                    if !code.success() {
+                        tracing::warn!(code = code.code(), "ventana: la interfaz anterior terminó con error");
+                    }
+                    *slot = None;
+                }
             }
         }
         let (child, mut write) = spawn_ui(&self.ui_exe, ChildMode::Window)?;

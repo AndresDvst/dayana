@@ -86,7 +86,7 @@ pub fn run_island(link: Box<dyn Link>, connector: Rc<dyn Connector>) -> Result<(
         // shortcut: se llama en el hilo de la interfaz y con la tubería ocupada puede congelar la isla
         // unos segundos; pasarlo a otro hilo cuando la isla tenga animaciones (B2).
         if let Err(e) = open_main_window(&*connector) {
-            eprintln!("dayana-win-ui: no se pudo abrir la ventana ({e})");
+            crate::diag!("dayana-win-ui: no se pudo abrir la ventana ({e})");
         }
     });
     spawn_reader(reader, window.as_weak())?;
@@ -120,22 +120,22 @@ fn spawn_reader(
                         settle_when_ready(window.as_weak(), SETTLE_TRIES);
                     });
                     if let Err(e) = delivered {
-                        eprintln!("dayana-win-ui: no se pudo pintar el estado ({e})");
+                        crate::diag!("dayana-win-ui: no se pudo pintar el estado ({e})");
                     }
                 }
                 // El acento es de B2 (lo valida y lo pinta): hasta entonces se ignora.
                 IslandUpdate::Accent(_) => {}
             });
-            eprintln!("dayana-win-ui: {error}; la isla se cierra");
+            crate::diag!("dayana-win-ui: {error}; la isla se cierra");
             // El bucle de la interfaz aún no arranca cuando este hilo empieza, y `quit_event_loop`
             // desde fuera ignora un Exit de una generación anterior: hay que pedirlo DENTRO del bucle
             // o la isla quedaría viva y muda. Si ni eso se puede, no se deja viva.
             if let Err(e) = slint::invoke_from_event_loop(move || {
                 if let Err(e) = slint::quit_event_loop() {
-                    eprintln!("dayana-win-ui: no se pudo cerrar la isla ({e})");
+                    crate::diag!("dayana-win-ui: no se pudo cerrar la isla ({e})");
                 }
             }) {
-                eprintln!("dayana-win-ui: no se pudo cerrar la isla ({e})");
+                crate::diag!("dayana-win-ui: no se pudo cerrar la isla ({e})");
                 std::process::exit(1);
             }
         })
@@ -158,7 +158,7 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
         match hwnd_of(strong.window()) {
             Some(hwnd) => {
                 if let Err(e) = dock(hwnd) {
-                    eprintln!("dayana-win-ui: no se pudo preparar la isla ({e})");
+                    crate::diag!("dayana-win-ui: no se pudo preparar la isla ({e})");
                 }
                 // Quita el botón de la barra de tareas que Windows pudo crear al mostrarla con
                 // `APPWINDOW`: cambiar el estilo de una ventana visible no siempre lo retira.
@@ -167,7 +167,7 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
                     .with_winit_window(|native| native.set_skip_taskbar(true));
             }
             None if tries_left > 0 => settle_when_ready(window, tries_left - 1),
-            None => eprintln!("dayana-win-ui: sin HWND, la isla queda sin sus estilos"),
+            None => crate::diag!("dayana-win-ui: sin HWND, la isla queda sin sus estilos"),
         }
     });
 }
