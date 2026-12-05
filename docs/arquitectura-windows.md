@@ -475,6 +475,7 @@
 - **Hijo corto (M5):**
   - `IFileOperation` (papelera), `ShellExecuteExW` e `IDesktopWallpaper` se ejecutan en un hijo bajo demanda (`dayana-win-ui --shell-op`), no en el demonio. Así las extensiones de shell de terceros no se cargan en el demonio ni le suman RAM;
   - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza. Borrar es mandar a la papelera.
+  - **cómo recibe la orden (desvío de «con *nonce*», 2026-12-05, #38):** el demonio la escribe en una tubería anónima que solo hereda ese hijo; no hay *nonce* ni conexión de vuelta, y el resultado es el código de salida. Quien lance el exe a mano no gana nada que no pueda hacer ya como el mismo usuario.
 - **Cerrar procesos (M6):**
   - nunca se cierran `lsass`, `csrss`, `wininit`, `winlogon`, `services`, `smss`, `explorer`, `dwm`, `svchost`, `sihost`, `consent`, `MsMpEng`, `SecurityHealth*` ni `dayana*`;
   - se compara por la **ruta de la imagen**, no por el nombre;
