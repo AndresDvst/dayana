@@ -20,9 +20,10 @@ use dayana::exec::{Executor, RealRunner};
 use dayana::island::{self, IslandCommand};
 use dayana::logging::{self, RedactedStderr};
 use dayana::pipe_server::os::{
-    IslandSpawner, Shared, ShellOpSpawner, WindowLauncher, serve_pipe as serve_connections,
+    IslandSpawner, Shared, ShellOpSpawner, SudoUiSpawner, WindowLauncher,
+    serve_pipe as serve_connections,
 };
-use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
+use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable, SudoNonceSpawner};
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
@@ -243,7 +244,14 @@ async fn serve(
         DaemonMode::Pipe => Approvals::from_clock(),
         _ => Approvals::rejecting(),
     };
-    let sudo = SudoSlot::new(Arc::clone(&approvals));
+    // La tabla de nonces es de la tubería; la ventana `--sudo` (en `--text` nunca se pide) la usa también.
+    let nonces = Arc::new(Mutex::new(NonceTable::new(
+        dayana_win32::random_bytes::<32>,
+    )));
+    let sudo = SudoSlot::new(Arc::clone(&approvals)).with_spawner(Arc::new(SudoNonceSpawner::new(
+        SudoUiSpawner::new(ui_exe.clone()),
+        Arc::clone(&nonces),
+    )));
     // shortcut: solo el supervisor de la isla produce avisos en Windows; W-09 y W-10 usarán este almacén.
     let alerts = AlertStore::new();
     let muted: tray_ui::Muted = Arc::new(watch::Sender::new(false));
@@ -294,6 +302,7 @@ async fn serve(
                 shutdown: &shutdown,
                 muted: &muted,
                 alerts: &alerts,
+                nonces: &nonces,
                 turn: state.subscribe(),
                 accent: loaded.accent(),
                 island_position: loaded.island_position(),
@@ -364,6 +373,8 @@ struct PipeParts<'a> {
     shutdown: &'a CancellationToken,
     muted: &'a tray_ui::Muted,
     alerts: &'a Arc<AlertStore>,
+    /// Los *nonce* de los hijos: los comparten la tubería, la isla y la ventana `--sudo`.
+    nonces: &'a Arc<Mutex<NonceTable>>,
     turn: watch::Receiver<TurnState>,
     /// `[ui] accent`; sin él, el de la plataforma (en Windows, `system`, ADR-74).
     accent: Accent,
@@ -410,6 +421,7 @@ async fn serve_pipe(
         shutdown,
         muted,
         alerts,
+        nonces,
         turn,
         accent,
         island_position,
@@ -421,20 +433,17 @@ async fn serve_pipe(
         state_tx,
         shutdown.clone(),
     ));
-    let nonces = Arc::new(Mutex::new(NonceTable::new(
-        dayana_win32::random_bytes::<32>,
-    )));
     // La isla solo se lanza en este modo: `--text` no tiene ventana ni isla.
     let (island_tx, island_rx) = mpsc::channel::<IslandCommand>(ISLAND_COMMANDS);
     tokio::spawn(island::supervise(
         IslandSpawner::new(setup.ui_exe.clone()),
-        Arc::clone(&nonces),
+        Arc::clone(nonces),
         Arc::clone(alerts),
         island_rx,
         shutdown.clone(),
     ));
     let shared = Arc::new(Shared {
-        nonces,
+        nonces: Arc::clone(nonces),
         approvals: Arc::clone(approvals),
         requests,
         shutdown: shutdown.clone(),

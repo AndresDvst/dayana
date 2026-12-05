@@ -8,10 +8,11 @@
 //!   exige entrada real. Allí se prueban el retardo, el id y el *digest*.
 //! - `reject(&self) -> u64`: el id que se rechaza, sin esperar.
 
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
-use dayana_common::ui_text::RUN_DELAY;
+use dayana_common::ui_text::{CardKind, RUN_DELAY, shown_digest, sudo_card};
 use dayana_win_ui::{ApprovalView, Focus};
 
 fn wire(kind: &str, id: u64, title: &str, detail: &str) -> ApprovalWire {
@@ -69,5 +70,43 @@ fn only_a_normal_card_gets_a_view() {
     ];
     for wire in &wires {
         assert!(ApprovalView::new(wire, shown).is_none(), "{wire:?}");
+    }
+}
+
+#[allow(clippy::expect_used)] // en pruebas, un id inválido es un error del test
+fn own(id: u64) -> NonZeroU64 {
+    NonZeroU64::new(id).expect("id")
+}
+
+/// W-08a, RF-05, ADR-66: la ventana `--sudo <id>` solo da vista a la petición de `sudo` de SU id, con
+/// el detalle entero a la vista y el mismo *digest* que comprueba el demonio.
+#[test]
+fn the_sudo_window_only_shows_its_own_sudo_request() {
+    let shown = Instant::now();
+    let mine = wire(
+        KIND_SUDO,
+        4,
+        "Ejecutar un comando",
+        "Programa: reg.exe\nParámetros exactos: x",
+    );
+    let view = ApprovalView::sudo(&mine, own(4), shown).expect("la suya");
+    assert_eq!(view.reject(), 4);
+    assert_eq!(view.initial_focus(), Focus::Cancel);
+    let card = view.card();
+    assert_eq!(card.kind, CardKind::Sudo);
+    assert_eq!(card.text, mine.detail);
+    assert_eq!(
+        sudo_card(&mine).map(|c| shown_digest(&c)),
+        Some(shown_digest(card))
+    );
+    for other in [
+        wire(KIND_SUDO, 5, "t", "x"),
+        wire(KIND_NORMAL, 4, "t", "x"),
+        wire(KIND_SUDO, 4, "t", ""),
+    ] {
+        assert!(
+            ApprovalView::sudo(&other, own(4), shown).is_none(),
+            "{other:?}"
+        );
     }
 }

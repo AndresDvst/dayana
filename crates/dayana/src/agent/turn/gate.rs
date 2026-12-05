@@ -234,7 +234,12 @@ async fn approve<R: CommandRunner>(
         Action::Command(c) => c.why.as_str(),
         _ => "",
     };
-    let text = match describe_for(&action, &shown, why, &untyped) {
+    // En Windows el texto lleva además el `.exe` y sus parámetros exactos (ADR-66).
+    let described = describe_for(&action, &shown, why, &untyped).and_then(|text| match &sudo {
+        Some(request) => text.with_sudo(request),
+        None => Ok(text),
+    });
+    let text = match described {
         Ok(text) => text,
         // Lo que no cabe entero en la ventana no se pregunta: el usuario no lo vería todo.
         Err(DescribeError::TooLong) => {
@@ -354,28 +359,28 @@ async fn approve<R: CommandRunner>(
     }
 }
 
-/// Lanza `dayana-ui --sudo <id>` en la ranura; la ventana vive lo que viva el guard. `Err` es
+/// Lanza la ventana `--sudo <id>` en la ranura; la ventana vive lo que viva el guard. `Err` es
 /// `(texto para el modelo, motivo de la fila)`.
 fn open_sudo_window<R: CommandRunner>(
     tools: &ToolCtx<'_, R>,
     id: ApprovalId,
     request: SudoRequest,
 ) -> Result<SudoWindowGuard, (&'static str, &'static str)> {
-    // El demonio de Windows todavía no sabe lanzar su ventana `--sudo` (W-08a, tanda C): sin ella
-    // nadie puede aprobar, así que se deja de preguntar.
-    if cfg!(windows) {
-        tracing::warn!("sudo: la ventana --sudo de Windows todavía no existe");
-        return Err(SUDO_WINDOW_FAILED);
-    }
-    let Some(launch) = sudo_window_launch(tools.daemon_exe, id, |name| std::env::var_os(name))
-    else {
-        tracing::error!(exe = ?tools.daemon_exe, "el demonio no tiene carpeta: no hay ventana sudo");
-        return Err(SUDO_WINDOW_FAILED);
+    // En Windows la lanza el `SudoSpawner` de la ranura, con su *nonce* (W-08a, ADR-65).
+    let launched = if cfg!(windows) {
+        tools.sudo.launch_spawned(id, request)
+    } else {
+        let Some(launch) = sudo_window_launch(tools.daemon_exe, id, |name| std::env::var_os(name))
+        else {
+            tracing::error!(exe = ?tools.daemon_exe, "el demonio no tiene carpeta: no hay ventana sudo");
+            return Err(SUDO_WINDOW_FAILED);
+        };
+        // Se ejecuta dentro de `SudoSlot::launch`, que lo apunta con `reaper::spawn_own` (F2-U19).
+        #[allow(clippy::disallowed_methods)]
+        let spawn = || launch.command().spawn();
+        tools.sudo.launch(id, request, spawn)
     };
-    // Se ejecuta dentro de `SudoSlot::launch`, que lo apunta con `reaper::spawn_own` (F2-U19).
-    #[allow(clippy::disallowed_methods)]
-    let spawn = || launch.command().spawn();
-    match tools.sudo.launch(id, request, spawn) {
+    match launched {
         Ok(guard) => Ok(guard),
         Err(SudoLaunchError::Busy) => Err(SUDO_WINDOW_BUSY),
         Err(e) => {
