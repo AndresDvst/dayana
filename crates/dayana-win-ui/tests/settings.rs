@@ -13,8 +13,8 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_common::ui_settings::{ACCENTS, ISLAND_POSITIONS};
 use dayana_win_ui::settings::{
-    APPLIED_NOTE, APPLYING_NOTE, SAVED_NOTE, SettingsModel, Shown, WINDOWS_APPS, accent_labels,
-    accent_to_index, row_config,
+    APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, SAVED_NOTE, Screen, SettingsModel, Shown,
+    WINDOWS_APPS, accent_labels, accent_to_index, row_config,
 };
 use tempfile::TempDir;
 
@@ -578,4 +578,75 @@ fn a_refused_save_asks_for_nothing() {
     now.island_position = IslandPosition::Right;
     now.providers[0].model.clear();
     assert!(model.save(&now, &no_keys(&shown)).reload.is_none());
+}
+
+// ---- W-11b: lo que Windows todavía no aplica ----
+
+/// La voz, los avisos y los repositorios se guardan, pero el demonio de Windows no los lee: Guardar
+/// lo dice. Lo que sí se aplica no lleva ese aviso.
+#[test]
+fn a_save_of_something_windows_does_not_read_says_so() {
+    let idle: [fn(&mut Screen); 10] = [
+        |s| s.stt = SttChoice::Groq,
+        |s| s.piper_voice = "es_ES-otra-low".to_owned(),
+        |s| s.speech.0 = 1.25,
+        |s| s.speech.1 = 0.4,
+        |s| s.speech.2 = 0.5,
+        |s| s.sensitivity = 0.30,
+        |s| s.alerts.battery = true,
+        |s| s.alerts.disk = false,
+        |s| s.alerts.speak = false,
+        |s| s.watch_repos.push("gitlab:g/p".to_owned()),
+    ];
+    let read: [fn(&mut Screen); 3] = [
+        |_| {},
+        |s| s.providers[0].model = "otro".to_owned(),
+        |s| s.apps_off = s.apps_off.with(App::Terminal),
+    ];
+    let cases = idle.iter().map(|c| (c, true));
+    for (i, (change, expected)) in cases.chain(read.iter().map(|c| (c, false))).enumerate() {
+        let h = home(Some(FULL));
+        let (mut model, shown, _) = loaded(&h);
+        let mut now = shown.screen.clone();
+        change(&mut now);
+        assert_eq!(
+            now != shown.screen,
+            i != idle.len(),
+            "caso {i}: no cambia nada"
+        );
+        let report = model.save(&now, &no_keys(&shown));
+        assert!(report.shown.is_some(), "caso {i}: {}", report.message);
+        assert_eq!(
+            report.message.contains(IDLE_SAVED_NOTE),
+            expected,
+            "caso {i}: {}",
+            report.message
+        );
+    }
+    // Junto con la posición, el aviso sigue ahí cuando Dayana contesta.
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    let mut now = shown.screen.clone();
+    now.island_position = IslandPosition::Right;
+    now.alerts.disk = false;
+    let pending = model
+        .save(&now, &no_keys(&shown))
+        .reload
+        .expect("hay que recargar");
+    let done = pending.finished(Ok(()));
+    assert!(done.contains(IDLE_SAVED_NOTE), "{done}");
+}
+
+/// Las notas «todavía no tiene efecto» dejan de ser verdad en cuanto el demonio de Windows lea la voz
+/// o los avisos (W-09c, #108): entonces esta prueba falla y hay que quitar la nota que sobre.
+#[test]
+fn the_daemon_of_windows_still_ignores_what_the_notes_say() {
+    let source = include_str!("../../dayana/src/main_windows.rs");
+    let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+    for read in ["loaded.voice()", "loaded.alerts()"] {
+        assert!(
+            !production.contains(read),
+            "main_windows.rs ya lee {read}: revisa las notas *_IDLE_* de dayana-win-ui/src/settings.rs"
+        );
+    }
 }

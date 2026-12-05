@@ -22,8 +22,9 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::LinkError;
 use crate::settings::{
-    PendingUi, STT_OPTIONS, Screen, SettingsModel, Shown, WINDOWS_APPS, accent_labels,
-    accent_to_index, blank_provider, kind_from_index, kind_index, row_config,
+    ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, STT_OPTIONS, Screen, SettingsModel, Shown,
+    VOICE_IDLE_NOTE, WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index,
+    kind_index, row_config,
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
@@ -77,6 +78,9 @@ pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsVi
         ProviderKind::ALL.map(|k| provider_label(k.name()).to_owned()),
     ));
     form.set_vertex_kind(kind_index(ProviderKind::Vertex));
+    form.set_voice_idle_note(VOICE_IDLE_NOTE.into());
+    form.set_alerts_idle_note(ALERTS_IDLE_NOTE.into());
+    form.set_repos_idle_note(REPOS_IDLE_NOTE.into());
     form.set_stt_options(texts(STT_OPTIONS.map(|(_, label)| label.to_owned())));
     form.set_positions(texts(ISLAND_POSITIONS.map(|(_, label)| label.to_owned())));
     form.set_length_range(range(LENGTH_SPIN));
@@ -434,7 +438,10 @@ mod tests {
         SharedString,
     };
 
-    use crate::settings::{APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, SAVED_NOTE};
+    use crate::settings::{
+        ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, REPOS_IDLE_NOTE,
+        SAVED_NOTE, VOICE_IDLE_NOTE,
+    };
     use crate::ui::{MainWindow, SettingsForm};
 
     const SETTINGS_PAGE: i32 = 4;
@@ -759,6 +766,26 @@ accent = "#112233"
             window.set_card_serial(window.get_card_serial() + 1);
             window.set_card_visible(true);
         };
+        // Las notas de lo que Windows todavía no aplica están puestas y se pintan en su parte.
+        assert_eq!(form.get_voice_idle_note(), VOICE_IDLE_NOTE);
+        assert_eq!(form.get_alerts_idle_note(), ALERTS_IDLE_NOTE);
+        assert_eq!(form.get_repos_idle_note(), REPOS_IDLE_NOTE);
+        type Note = fn(&SettingsForm<'_>, SharedString);
+        let notes: [(i32, Note, &str); 3] = [
+            (1, |f, t| f.set_voice_idle_note(t), VOICE_IDLE_NOTE),
+            (3, |f, t| f.set_alerts_idle_note(t), ALERTS_IDLE_NOTE),
+            (3, |f, t| f.set_repos_idle_note(t), REPOS_IDLE_NOTE),
+        ];
+        for (section, set, note) in notes {
+            form.set_section(section);
+            let with = picture();
+            set(&form, "".into());
+            assert!(picture() != with, "no se ve la nota: {note}");
+            set(&form, note.into());
+        }
+        form.set_section(0);
+        picture();
+
         click(190.0, 48.0); // La parte «Voz».
         let page = picture();
         show_card();
@@ -770,7 +797,7 @@ accent = "#112233"
             1,
             "al irse la tarjeta, sigue en su parte"
         );
-        click(220.0, 104.0); // Abre el desplegable de Whisper.
+        click(220.0, 146.0); // Abre el desplegable de Whisper, bajo la nota.
         assert!(picture() != page, "el desplegable no se abrió");
         show_card();
         assert!(

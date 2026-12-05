@@ -36,6 +36,35 @@ pub const APPLYING_NOTE: &str = "Guardado; aplicando el acento y la posición de
 /// Lo que se dice cuando Dayana confirma que los aplicó.
 pub const APPLIED_NOTE: &str = "Guardado; el acento y la posición de la isla ya se aplicaron";
 
+/// Lo que la pestaña promete y el demonio de Windows todavía no lee (`main_windows.rs`): se dice en
+/// su sitio y los controles siguen guardando.
+// shortcut: quitar cada nota (y su parte de `changes_without_effect`) cuando el demonio de Windows lea eso; la voz y «en voz alta» llegan con W-09c (#108).
+pub const VOICE_IDLE_NOTE: &str =
+    "La voz todavía no tiene efecto en Windows; estos ajustes se guardan para cuando llegue.";
+pub const ALERTS_IDLE_NOTE: &str = "Los avisos de batería, de disco lleno y en voz alta todavía no \
+     tienen efecto en Windows; se guardan para cuando lleguen.";
+pub const REPOS_IDLE_NOTE: &str = "La vigilancia de repositorios todavía no tiene efecto en \
+     Windows; la lista se guarda para cuando llegue.";
+/// Lo que añade Guardar si cambió algo de eso (sin punto: lo pone `with_notes`).
+pub const IDLE_SAVED_NOTE: &str = "Los cambios de voz, avisos y repositorios todavía no tienen efecto en Windows, tampoco al \
+     reiniciar";
+
+/// `true` si `now` cambia algo de lo que las notas de arriba dicen que no tiene efecto.
+fn changes_without_effect(loaded: &SettingsSnapshot, now: &SettingsSnapshot) -> bool {
+    let effective = SettingsSnapshot {
+        stt: loaded.stt,
+        piper_voice: loaded.piper_voice.clone(),
+        length_scale: loaded.length_scale,
+        noise_scale: loaded.noise_scale,
+        noise_w: loaded.noise_w,
+        wake_threshold: loaded.wake_threshold,
+        alerts: loaded.alerts,
+        watch_repos: loaded.watch_repos.clone(),
+        ..now.clone()
+    };
+    effective != *now
+}
+
 /// Un Guardar que cambió el acento o la posición y espera que Dayana los aplique.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingUi {
@@ -510,6 +539,9 @@ impl SettingsModel {
             return SaveReport::refused(why.clone());
         }
         let mut notes = Vec::new();
+        if changes_without_effect(&self.loaded, &now) {
+            notes.push(IDLE_SAVED_NOTE.to_owned());
+        }
         let failed: Vec<String> = failed.into_iter().map(|(_, why)| why).collect();
         if !failed.is_empty() {
             notes.push(format!(

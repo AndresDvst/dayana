@@ -39,6 +39,11 @@ export global SettingsForm {
     callback remove-row(int);
     callback add-row();
 
+    // Lo que Windows todavía no aplica (los textos, en `settings.rs`); vacío si ya lo aplica.
+    in property <string> voice-idle-note;
+    in property <string> alerts-idle-note;
+    in property <string> repos-idle-note;
+
     // Voz.
     in property <[string]> stt-options;
     in-out property <int> stt;
@@ -233,6 +238,7 @@ export component SettingsPage inherits VerticalLayout {
         Tab {
             title: "Voz";
             Section {
+                if SettingsForm.voice-idle-note != "" : Wrapped { text: SettingsForm.voice-idle-note; }
                 Choice {
                     label: "Whisper (qué transcribe lo que dices)";
                     options: SettingsForm.stt-options;
@@ -301,6 +307,7 @@ export component SettingsPage inherits VerticalLayout {
                 if !SettingsForm.sections-read : Wrapped {
                     text: "No se pudieron leer los avisos de config.toml: se muestran los de serie. Si no los tocas, al guardar se conserva lo que se pueda del archivo.";
                 }
+                if SettingsForm.alerts-idle-note != "" : Wrapped { text: SettingsForm.alerts-idle-note; }
                 Switch { text: "Avisos de batería"; checked <=> SettingsForm.battery; }
                 Switch { text: "Avisos de disco lleno"; checked <=> SettingsForm.disk; }
                 Switch { text: "Decir los avisos en voz alta"; checked <=> SettingsForm.speak; }
@@ -317,8 +324,10 @@ export component SettingsPage inherits VerticalLayout {
                 }
                 Wrapped { text: "Con Contraste alto se usan los colores del sistema"; }
                 Heading { text: "Repositorios vigilados"; }
+                if SettingsForm.repos-idle-note != "" : Wrapped { text: SettingsForm.repos-idle-note; }
+                // shortcut: sin «Dayana avisa de lo nuevo en ellos»; devolverlo al quitar la nota.
                 Wrapped {
-                    text: "Dayana avisa de lo nuevo en ellos. Uno por fila, como mucho 10: github:dueño/repo o gitlab:grupo/proyecto.";
+                    text: "Uno por fila, como mucho 10: github:dueño/repo o gitlab:grupo/proyecto.";
                 }
                 for repo[index] in SettingsForm.repos : HorizontalLayout {
                     spacing: 4px;
