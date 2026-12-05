@@ -172,7 +172,7 @@ pub fn spawn(
         speech_at: 0,
         mode: Mode::DetectorOnly,
         idle: IdleRelease::new(config.vad_release),
-        cause: SILENT.to_owned(),
+        cause: silent(),
     };
     let handle = std::thread::Builder::new()
         .name("dayana-audio".into())
@@ -180,8 +180,16 @@ pub fn spawn(
     Ok(AudioThread { handle, mode })
 }
 
+/// Cómo se nombra la fuente de audio en el registro.
+#[cfg(not(windows))]
+const RECORDER: &str = "pw-record";
+#[cfg(windows)]
+const RECORDER: &str = "la captura WASAPI";
+
 /// Motivo cuando la fuente está abierta pero no manda nada.
-const SILENT: &str = "pw-record no manda tramas";
+fn silent() -> String {
+    format!("{RECORDER} no manda tramas")
+}
 const CLOSED: &str = "voz: el demonio soltó el canal de eventos; el hilo de audio termina";
 
 /// Estado del hilo de audio.
@@ -286,7 +294,7 @@ impl Worker {
                 if log {
                     tracing::error!(
                         restarts,
-                        "voz: el micrófono no da audio; se relanza pw-record (relanzamiento \
+                        "voz: el micrófono no da audio; se relanza {RECORDER} (relanzamiento \
                          {restarts}; último motivo: {})",
                         self.cause
                     );
@@ -334,12 +342,12 @@ impl Worker {
                     }
                 }
                 self.opened = true;
-                SILENT.clone_into(&mut self.cause);
+                self.cause = silent();
                 Some(FrameReader::new(source))
             }
             Err(e) => {
-                tracing::debug!("voz: no se pudo lanzar pw-record: {e}");
-                self.cause = format!("no se pudo lanzar pw-record: {e}");
+                tracing::debug!("voz: no se pudo lanzar {RECORDER}: {e}");
+                self.cause = format!("no se pudo lanzar {RECORDER}: {e}");
                 None
             }
         }
@@ -369,8 +377,8 @@ impl Worker {
                 self.feed(&frame)
             }
             Ok(Next::Pending) => Step::Going,
-            Ok(Next::Eof) => self.died(reader, "pw-record cerró su salida".to_owned()),
-            Err(e) => self.died(reader, format!("error al leer de pw-record: {e}")),
+            Ok(Next::Eof) => self.died(reader, format!("{RECORDER} cerró su salida")),
+            Err(e) => self.died(reader, format!("error al leer de {RECORDER}: {e}")),
         }
     }
 
@@ -589,6 +597,22 @@ mod tests {
         fn release(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// W-09c T2: en Windows no hay `pw-record`; ningún texto de producción lo nombra fuera de la
+    /// definición de `RECORDER` para Linux.
+    #[test]
+    fn pw_record_solo_se_nombra_en_la_definicion_de_linux() {
+        let code = include_str!("thread.rs")
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .unwrap_or_default();
+        let lines: Vec<&str> = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//") && l.contains(concat!("pw-", "record")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("const RECORDER"), "{lines:?}");
     }
 
     /// AR-18: el VAD se suelta una sola vez tras 30 s seguidos en `DetectorOnly`; `Listen` rearma.

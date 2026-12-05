@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::capture::{AudioConfig, Launcher, Pieces};
 use super::stt::fallback::Fallback;
 use super::tts::{SpeakEvent, Speaker, TtsError};
+use super::verified::VerifyError;
 use super::voice_loop::{LockState, Phase};
 use crate::alerts::{AlertStore, Level};
 use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
@@ -46,6 +47,10 @@ pub enum VoiceError {
     /// Piper no se puede preparar (p. ej. sin `XDG_RUNTIME_DIR`); el texto no lleva rutas.
     #[error("la voz no arrancó: piper: {0}")]
     Speaker(#[source] TtsError),
+    /// Windows: un binario o un modelo de voz que no está en la lista de confianza
+    /// ([`VerifyError::Unknown`]); el texto lleva el nombre del archivo, nunca la ruta.
+    #[error("la voz no arrancó: {0}")]
+    Unpinned(#[source] VerifyError),
     /// El detector de «Dayana» no carga (referencias o umbral); `WakeError` no lleva rutas.
     #[error("la voz no arrancó: detector: {0}")]
     Detector(#[source] WakeError),

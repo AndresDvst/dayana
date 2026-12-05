@@ -16,7 +16,9 @@
 
 mod common;
 
+use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,13 +36,17 @@ use dayana::tools::{Action, CommandLine};
 use dayana::voice::capture::{
     self, AudioEvent, FRAME_BYTES, FrameReader, Launcher, Next, Pieces, Source,
 };
+use dayana::voice::start::{self, DETECTOR, HELPER, MODELS, WAKE_DIR, check_pieces, detector};
 use dayana::voice::stt::fallback::Fallback;
 use dayana::voice::stt::{Heard, SttError, Transcriber};
 use dayana::voice::voice_loop::LockState;
 use dayana::voice::{Controller, VoiceError};
+use dayana_common::config::{Config, VoiceConfig};
+use dayana_common::paths::Paths;
+use dayana_common::secrets::Secrets;
 use dayana_voice::segment::{Ring, Segmenter};
 use dayana_voice::wake::{Refractory, WakeDetector};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -420,4 +426,257 @@ async fn un_si_con_no_speech_bajo_aprueba() {
         .expect("sin pánico");
     assert!(matches!(decided, Decision::Approved(_)), "{decided:?}");
     rig.stop().await;
+}
+
+// ===== W-09c T2 (#108): las piezas de Windows para arrancar la voz =====
+
+/// Una instalación y unas carpetas de modelos completas, con archivos de relleno.
+struct Install {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    voice: VoiceConfig,
+    exe: PathBuf,
+    ort: PathBuf,
+}
+
+impl Install {
+    fn complete() -> Install {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let paths = Paths::resolve_windows(&root, &root.join("roaming"), &root.join("local"));
+        let bin = root.join("bin");
+        let install = Install {
+            _dir: dir,
+            paths,
+            voice: VoiceConfig::default(),
+            exe: bin.join("dayana.exe"),
+            ort: bin.join("onnxruntime.dll"),
+        };
+        for (_, file) in install.files() {
+            fs::create_dir_all(file.parent().expect("padre")).expect("carpeta");
+            fs::write(&file, b"x").expect("pieza");
+        }
+        install
+    }
+
+    /// (nombre en el error, archivo) de cada pieza.
+    fn files(&self) -> [(&'static str, PathBuf); 8] {
+        let models = &self.paths.models_dir;
+        let bin = self.exe.parent().expect("carpeta");
+        let voice = self.voice.piper_voice();
+        [
+            (HELPER, bin.join("whisper").join("whisper-cli.exe")),
+            (
+                "el modelo de Whisper",
+                models.join(self.voice.whisper_model()),
+            ),
+            ("ONNX Runtime", self.ort.clone()),
+            ("el modelo Silero", models.join("silero_vad.onnx")),
+            (DETECTOR, models.join("wake").join("relleno.bin")),
+            ("piper", bin.join("piper").join("piper.exe")),
+            ("la voz de piper", models.join(format!("{voice}.onnx"))),
+            ("la voz de piper", models.join(format!("{voice}.onnx.json"))),
+        ]
+    }
+
+    fn check(&self) -> Result<(), VoiceError> {
+        check_pieces(&self.paths, &self.voice, &self.exe, &self.ort)
+    }
+
+    fn wake(&self) -> PathBuf {
+        self.paths.models_dir.join("wake")
+    }
+}
+
+#[test]
+fn con_todas_las_piezas_la_voz_puede_arrancar() {
+    let i = Install::complete();
+    let checked = i.check();
+    assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
+fn cada_pieza_que_falta_para_la_voz_y_se_nombra() {
+    for n in 0..8 {
+        let i = Install::complete();
+        let (name, file) = i.files()[n].clone();
+        fs::remove_file(&file).expect("quitar la pieza");
+        let err = i.check().expect_err(name);
+        if name == "la voz de piper" {
+            assert!(
+                matches!(&err, VoiceError::PiperVoice(v) if v == i.voice.piper_voice()),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, VoiceError::Missing(m) if m == name),
+                "{err:?}"
+            );
+        }
+    }
+}
+
+/// Una referencia que el detector acepta: un barrido de 0,6 s entre silencios.
+fn reference_wav() -> Vec<u8> {
+    let rate = 16_000_f64;
+    let tone: Vec<f32> = (0..(0.6 * rate) as usize)
+        .map(|n| {
+            let t = n as f64 / rate;
+            let phase = 2.0 * std::f64::consts::PI * (300.0 * t + (3000.0 - 300.0) * t * t / 1.2);
+            0.5 * phase.sin() as f32
+        })
+        .collect();
+    let silence = vec![0.0_f32; (0.2 * rate) as usize];
+    let samples = [silence.as_slice(), tone.as_slice(), silence.as_slice()].concat();
+    dayana_voice::wav::wav_bytes(&samples, 16_000).expect("cabe")
+}
+
+#[test]
+fn el_detector_carga_la_referencia_del_usuario() {
+    let i = Install::complete();
+    fs::remove_file(i.wake().join("relleno.bin")).expect("quitar el relleno");
+    fs::write(i.wake().join("dayana.wav"), reference_wav()).expect("referencia");
+    let loaded = detector(&i.paths, &i.voice);
+    assert!(loaded.is_ok(), "{:?}", loaded.err());
+}
+
+#[test]
+fn sin_carpeta_wake_falta_el_detector_y_con_una_referencia_mala_falla() {
+    let i = Install::complete();
+    fs::write(i.wake().join("mala.wav"), b"no es un wav").expect("referencia");
+    let err = detector(&i.paths, &i.voice).err().expect("mala");
+    assert!(matches!(err, VoiceError::Detector(_)), "{err:?}");
+    fs::remove_dir_all(i.wake()).expect("quitar la carpeta");
+    let err = detector(&i.paths, &i.voice).err().expect("falta");
+    assert!(matches!(err, VoiceError::Missing(DETECTOR)), "{err:?}");
+}
+
+fn voice_config(voice: &str) -> VoiceConfig {
+    Config::parse(&format!(
+        "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n\n[voice]\n{voice}\n"
+    ))
+    .expect("configuración válida")
+    .voice()
+    .clone()
+}
+
+fn stt_of(i: &Install, voice: &VoiceConfig) -> Result<Fallback, VoiceError> {
+    start::stt(
+        &i.paths,
+        voice,
+        &Secrets::default(),
+        &i.exe,
+        Arc::new(Semaphore::new(1)),
+    )
+}
+
+#[test]
+fn el_stt_sin_remoto_o_sin_clave_queda_en_el_whisper_local() {
+    let i = Install::complete();
+    for voice in ["", "stt = \"groq\""] {
+        let stt = stt_of(&i, &voice_config(voice)).expect("monta el local");
+        assert!(!stt.has_remote(), "{voice}");
+    }
+}
+
+#[test]
+fn un_modelo_de_whisper_sin_hash_fijado_no_arranca_la_voz() {
+    let i = Install::complete();
+    let err = stt_of(&i, &voice_config("whisper_model = \"otro.bin\""))
+        .err()
+        .expect("sin hash");
+    assert!(matches!(err, VoiceError::Unpinned(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "la voz no arrancó: el archivo «otro.bin» no está en la lista de confianza"
+    );
+}
+
+#[test]
+fn piper_se_monta_con_la_voz_fijada_y_no_con_otra() {
+    let i = Install::complete();
+    assert!(start::speaker(&i.paths, &i.voice, &i.exe).is_ok());
+    let err = start::speaker(&i.paths, &voice_config("piper_voice = \"nadie\""), &i.exe)
+        .err()
+        .expect("sin hash");
+    assert!(matches!(err, VoiceError::Unpinned(_)), "{err:?}");
+    assert!(err.to_string().contains("«nadie.onnx»"), "{err}");
+}
+
+/// D-95 y #112 en el arranque: una carpeta que otros pueden escribir para la voz y dice cuál.
+#[test]
+#[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre temporales propios"]
+fn una_carpeta_que_otros_pueden_escribir_no_arranca_la_voz() {
+    type DirOf = fn(&Install) -> PathBuf;
+    let cases: [(DirOf, &str); 4] = [
+        (|i| i.exe.with_file_name("whisper"), HELPER),
+        (|i| i.exe.with_file_name("piper"), "piper"),
+        (|i| i.paths.models_dir.clone(), MODELS),
+        (Install::wake, WAKE_DIR),
+    ];
+    for (dir, name) in cases {
+        let i = Install::complete();
+        i.check().expect("control: antes de abrir el permiso pasa");
+        grant_users(&dir(&i));
+        let err = if name == WAKE_DIR {
+            detector(&i.paths, &i.voice).err().expect(name)
+        } else {
+            i.check().expect_err(name)
+        };
+        assert!(
+            matches!(err, VoiceError::Missing(m) if m == name),
+            "{name}: {err:?}"
+        );
+    }
+}
+
+/// Da a Users control total de la carpeta y sus subcarpetas, no de sus archivos.
+#[allow(clippy::disallowed_methods)] // sin `reaper`; solo toca el temporal de la propia prueba
+fn grant_users(dir: &Path) {
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .args(["/grant", "*S-1-5-32-545:(CI)F"])
+        .status()
+        .expect("icacls");
+    assert!(status.success(), "icacls falló");
+}
+
+/// El micrófono real, varias veces en el mismo hilo y en hilos nuevos (lección de W-12b).
+#[test]
+#[ignore = "PC real: abre el micrófono"]
+fn el_lanzador_abre_el_microfono_una_y_otra_vez() {
+    fn open_and_wait() {
+        let mut factory = start::launcher();
+        let mut launcher = factory();
+        for _ in 0..3 {
+            let mut source = launcher().expect("abre el micrófono");
+            assert!(
+                source
+                    .wait_readable(Duration::from_secs(2))
+                    .expect("espera"),
+                "sin audio en 2 s"
+            );
+        }
+    }
+    open_and_wait();
+    for _ in 0..2 {
+        std::thread::spawn(open_and_wait)
+            .join()
+            .expect("hilo nuevo");
+    }
+}
+
+/// ONNX Runtime junto al ejecutable de la prueba (`target\...\deps\onnxruntime.dll`, 1.21.x) y
+/// `DAYANA_MODELS_DIR` con `silero_vad.onnx`. El VAD perezoso carga, se suelta y vuelve a cargar.
+#[test]
+#[ignore = "PC real: pide onnxruntime.dll 1.21 junto a la prueba y DAYANA_MODELS_DIR con Silero"]
+fn silero_real_carga_se_suelta_y_vuelve_a_cargar() {
+    let models = PathBuf::from(std::env::var_os("DAYANA_MODELS_DIR").expect("DAYANA_MODELS_DIR"));
+    let (wake, _marks) = FakeWakeDetector::at(&[]);
+    let mut pieces = start::pieces(&models, Box::new(wake));
+    for _ in 0..3 {
+        let voice = pieces.vad.is_speech(&[0.0; FRAME_SAMPLES]).expect("Silero");
+        assert!(!voice, "el silencio no es voz");
+        pieces.vad.release();
+    }
 }

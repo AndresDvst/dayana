@@ -18,7 +18,7 @@ use super::super::{
 };
 use super::*;
 use crate::voice::helper::{HelperChild, Request};
-use crate::voice::verified::{PINNED, verify};
+use crate::voice::verified::{PINNED, close_to_others, open_to_others, verify};
 
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const RATE: u32 = 22_050;
@@ -646,6 +646,7 @@ impl Rig {
         };
         for (base, list) in [(&files.bin_dir, BINARIES), (&files.model_dir, VOICES)] {
             std::fs::create_dir_all(base).expect("carpeta");
+            close_to_others(base);
             for p in list {
                 std::fs::write(base.join(p.name), "abc").expect("escribir");
                 verify(base, p).expect("la fixture pasa la barrera");
@@ -1151,6 +1152,23 @@ async fn un_binario_o_una_voz_que_no_verifican_no_se_lanzan() {
             quiet(&mut events).await;
         }
     }
+}
+
+/// #112: con todos los archivos buenos, una carpeta que otros pueden escribir no lanza nada.
+#[cfg_attr(
+    windows,
+    ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`"
+)]
+#[tokio::test]
+async fn una_carpeta_de_binarios_abierta_no_lanza_a_piper() {
+    let rig = Rig::new();
+    check_bin_dir(&rig.files.bin_dir).expect("control");
+    open_to_others(&rig.files.bin_dir);
+    let (mut voice, mut events) = rig.speaker();
+    let message = helper_message(voice.speak(words(&["Uno."])).await);
+    assert!(message.contains("carpeta «piper»"), "{message}");
+    assert_eq!(rig.log.attempts(), 0);
+    quiet(&mut events).await;
 }
 
 #[tokio::test]

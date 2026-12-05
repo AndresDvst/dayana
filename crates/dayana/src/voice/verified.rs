@@ -196,6 +196,14 @@ pub enum VerifyError {
         /// Motivo (sin la ruta).
         reason: String,
     },
+    /// La carpeta de los binarios la puede cambiar otro usuario, o no se puede comprobar.
+    #[error("la carpeta «{name}» no es segura: {reason}")]
+    UnsafeDir {
+        /// Nombre de la carpeta (nunca la ruta).
+        name: String,
+        /// Motivo (sin la ruta ni el SID).
+        reason: String,
+    },
 }
 
 /// Un archivo ya verificado. Mantiene su descriptor abierto mientras vive, para que no lo cambien
@@ -269,6 +277,48 @@ pub fn verify_named(base: &Path, name: &str) -> Result<Verified, VerifyError> {
         .find(|p| p.name == name)
         .ok_or_else(|| VerifyError::Unknown(name.to_owned()))?;
     verify(base, pinned)
+}
+
+/// La carpeta de unos binarios que se van a ejecutar: solo la pueden escribir el usuario y los
+/// administradores (D-95; en Unix, sin escritura de grupo ni de otros). Quien pueda crear archivos
+/// ahí puede plantar una DLL que no está en [`PINNED`], así que se comprueba antes de lanzar (#112).
+// shortcut: `espeak-ng-data` (la carpeta de datos de Piper) no está en `PINNED`: solo la protege la
+// ACL que hereda de la carpeta de Piper; no se comprueba la suya ni su contenido. Fijar sus hashes en
+// #88 si el instalador deja de copiarla con la ACL heredada.
+///
+/// # Errors
+/// [`VerifyError::UnsafeDir`]: no se ejecuta nada.
+pub fn check_bin_dir(dir: &Path) -> Result<(), VerifyError> {
+    dir_not_writable_by_others(dir).map_err(|reason| VerifyError::UnsafeDir {
+        name: dir
+            .file_name()
+            .map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned()),
+        reason,
+    })
+}
+
+#[cfg(unix)]
+fn dir_not_writable_by_others(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(dir).map_err(|e| format!("no se pudo comprobar: {e}"))?;
+    crate::voice::tts::check_owner_or_root(meta.uid(), meta.mode()).map_err(str::to_owned)
+}
+
+#[cfg(windows)]
+fn dir_not_writable_by_others(dir: &Path) -> Result<(), String> {
+    dayana_win32::check_not_writable_by_others(dir).map_err(|e| d95_reason(&e))
+}
+
+/// Windows: el motivo de un fallo de D-95. `PermissionDenied` es el veredicto (sin el SID que lleva
+/// el error); cualquier otro es que no se pudo comprobar.
+#[cfg(windows)]
+pub(crate) fn d95_reason(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        "lo puede escribir otro usuario".to_owned()
+    } else {
+        format!("no se pudo comprobar su seguridad: {e}")
+    }
 }
 
 /// Verifica `pinned` y, SOLO si pasa, llama a `launch` con el [`Verified`] vivo. Es el patrón que
@@ -348,11 +398,7 @@ fn open_read_only(path: &Path, name: &str) -> Result<File, VerifyError> {
     dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| {
         VerifyError::NotRegular {
             name: name.to_owned(),
-            reason: if e.kind() == std::io::ErrorKind::PermissionDenied {
-                "lo puede escribir otro usuario".to_owned()
-            } else {
-                format!("no se pudo comprobar su seguridad: {e}")
-            },
+            reason: d95_reason(&e),
         }
     })?;
     Ok(file)
@@ -384,6 +430,40 @@ fn check_input_path(path: &Path, name: &str) -> Result<(), VerifyError> {
         }
     }
     Ok(())
+}
+
+/// Pruebas: deja que otros usuarios creen archivos en `dir` (sin tocar los que ya hay).
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) fn open_to_others(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o757)).expect("chmod");
+    }
+    // `(CI)` sin `(OI)`: los archivos no heredan el permiso; solo la carpeta lo tiene.
+    #[cfg(windows)]
+    #[allow(clippy::disallowed_methods)]
+    // sin `reaper`; solo toca el temporal de la propia prueba
+    {
+        let status = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-5-32-545:(CI)F"])
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "icacls falló");
+    }
+}
+
+/// Pruebas: la carpeta de binarios sin escritura ajena, sea cual sea el `umask` (0002 da 0775).
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) fn close_to_others(_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +635,42 @@ mod tests {
         std::fs::write(dir.path().join("bueno.bin"), b"abc").expect("escribir");
         let seen = verify_then(dir.path(), &pinned, |verified| verified.name()).expect("pasa");
         assert_eq!(seen, "bueno.bin");
+    }
+
+    #[test]
+    fn una_carpeta_de_binarios_propia_vale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        close_to_others(dir.path());
+        check_bin_dir(dir.path()).expect("propia y sin escritura ajena");
+    }
+
+    #[test]
+    fn una_carpeta_de_binarios_que_falta_no_vale_y_no_lleva_la_ruta() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = check_bin_dir(&dir.path().join("no-existe")).expect_err("falta");
+        let text = err.to_string();
+        assert!(matches!(err, VerifyError::UnsafeDir { .. }), "{text}");
+        assert!(text.contains("no-existe"), "{text}");
+        assert!(
+            !text.contains(dir.path().to_str().expect("utf-8")),
+            "{text}"
+        );
+    }
+
+    /// #112: la carpeta es la que permite plantar una DLL, aunque cada archivo fijado sea bueno.
+    #[cfg_attr(
+        windows,
+        ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`"
+    )]
+    #[test]
+    fn una_carpeta_de_binarios_que_otros_pueden_escribir_no_vale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        close_to_others(dir.path());
+        check_bin_dir(dir.path()).expect("control: antes de abrir el permiso pasa");
+        open_to_others(dir.path());
+        let text = check_bin_dir(dir.path()).expect_err("abierta").to_string();
+        assert!(text.contains("no es segura"), "{text}");
+        assert!(!text.contains("S-1-"), "el SID no va en el mensaje: {text}");
     }
 
     // ---- fallo cerrado de Windows ----

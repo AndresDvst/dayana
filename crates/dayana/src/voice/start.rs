@@ -1,12 +1,13 @@
-//! Arranque de la voz (F3-U07b): comprobar las piezas fijas del §0.2.13 y montar las de producción
-//! (`pw-record`, Silero perezoso y Piper). `main.rs` las junta con lo que comparte el demonio.
+//! Arranque de la voz (F3-U07b, W-09c): comprobar las piezas fijas del §0.2.13 y montar las de
+//! producción. Lo común (qué piezas, el detector y Silero perezoso) está aquí; lo de cada sistema, en
+//! `os` (Linux: `pw-record`, `dayana-stt` y Piper) y en `platform::windows::voice` (WASAPI,
+//! `whisper-cli.exe` y `piper.exe`). El `main` de cada sistema las junta con lo del demonio.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::exec::{CmdSpec, CommandRunner};
 use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
 use dayana_voice::segment::{Ring, Segmenter};
@@ -14,25 +15,27 @@ use dayana_voice::vad::{SILERO_MODEL, SpeechDetector, Vad, VadError};
 use dayana_voice::wake::{
     DEFAULT_WAKE_THRESHOLD, DtwDetector, REFRACTORY_SAMPLES, Refractory, WakeDetector,
 };
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 pub use super::DETECTOR;
-use super::capture::{
-    Launcher, Pieces, RecordCommand, Source, has_node, pw_record_source, pw_record_system,
-    run_dump, spawn_recorder,
-};
-use super::stt::local::helper_path;
-use super::tts::{
-    PiperConfig, PiperSpeaker, SpeakEvent, Speaker, check_owner, check_owner_or_root,
-};
-use super::{LauncherFactory, VoiceError};
+use super::VoiceError;
+use super::capture::Pieces;
+#[cfg(windows)]
+use crate::platform::windows::voice as os;
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(target_os = "linux")]
+pub use linux::{CLEAN_SOURCE, launcher, launcher_from, pick_recorder, speaker};
+#[cfg(windows)]
+pub use os::{launcher, speaker, stt};
 
+#[cfg(target_os = "linux")]
 pub const HELPER: &str = "el ayudante dayana-stt";
+#[cfg(windows)]
+pub const HELPER: &str = "Whisper (whisper-cli.exe)";
 const WHISPER: &str = "el modelo de Whisper";
 const ORT: &str = "ONNX Runtime";
 const SILERO: &str = "el modelo Silero";
-const PIPER: &str = "piper";
+pub(crate) const PIPER: &str = "piper";
 const PIPER_VOICE: &str = "la voz de piper";
 pub const MODELS: &str = "una carpeta de modelos del usuario y sin escritura ajena";
 pub const WAKE_DIR: &str =
@@ -42,9 +45,10 @@ pub const WAKE_DIR: &str =
 /// (`ort_lib`), Silero, el detector (`models_dir/wake/` con algo dentro), piper y su voz (el `.onnx`
 /// y el `.onnx.json`, que Piper también exige).
 /// La primera que falta da `VoiceError::Missing(<nombre>)`, salvo la voz, que da
-/// `PiperVoice(<voz>)` para que el aviso diga cuál instalar. Después, el ayudante y su carpeta tienen
-/// que ser del usuario o de root y sin escritura ajena (si no, `Missing(HELPER)`), y `models_dir`, del
-/// usuario y sin escritura ajena, como piper (SEC M2 de U05; si no, `Missing(MODELS)`).
+/// `PiperVoice(<voz>)` para que el aviso diga cuál instalar. Después, los programas: en Linux, el
+/// ayudante y su carpeta, del usuario o de root y sin escritura ajena (si no, `Missing(HELPER)`); en
+/// Windows, las carpetas de Whisper y de Piper (D-95; `Missing(HELPER)` o `Missing(PIPER)`). Y
+/// `models_dir`, del usuario y sin escritura ajena (SEC M2 de U05; si no, `Missing(MODELS)`).
 pub fn check_pieces(
     paths: &Paths,
     voice: &VoiceConfig,
@@ -54,7 +58,10 @@ pub fn check_pieces(
     let models = &paths.models_dir;
     let file = |name, path: &Path| present(name, fs::metadata(path).map(|m| m.is_file()));
     let pieces = [
-        (HELPER, helper_path(exe).is_some_and(|h| file(HELPER, &h))),
+        (
+            HELPER,
+            os::helper_file(exe).is_some_and(|h| file(HELPER, &h)),
+        ),
         (WHISPER, file(WHISPER, &models.join(voice.whisper_model()))),
         (ORT, file(ORT, ort_lib)),
         (SILERO, file(SILERO, &models.join(SILERO_MODEL))),
@@ -67,7 +74,7 @@ pub fn check_pieces(
         ),
         (
             PIPER,
-            file(PIPER, &paths.data_dir.join("piper").join("piper")),
+            os::piper_file(paths, exe).is_some_and(|p| file(PIPER, &p)),
         ),
     ];
     if let Some((name, _)) = pieces.into_iter().find(|(_, there)| !there) {
@@ -80,27 +87,11 @@ pub fn check_pieces(
     {
         return Err(VoiceError::PiperVoice(piper_voice.to_owned()));
     }
-    // Hay ayudante: `helper_path` ya dio una ruta con carpeta absoluta.
-    if let Some(helper) = helper_path(exe)
-        && let Some(dir) = helper.parent()
-    {
-        for (what, path) in [("el programa", helper.as_path()), ("su carpeta", dir)] {
-            safe(path, check_owner_or_root).map_err(|e| {
-                tracing::warn!("voz: el ayudante dayana-stt no es seguro ({what}): {e}");
-                VoiceError::Missing(HELPER)
-            })?;
-        }
-    }
-    safe(models, check_owner).map_err(|e| {
+    os::check_programs(exe)?;
+    os::check_user_dir(models).map_err(|e| {
         tracing::warn!("voz: la carpeta de modelos no es segura: {e}");
         VoiceError::Missing(MODELS)
     })
-}
-
-/// `stat` (sigue enlaces, como `check_piper`) y el chequeo de dueño y modo.
-fn safe(path: &Path, check: fn(u32, u32) -> Result<(), &'static str>) -> Result<(), String> {
-    let st = rustix::fs::stat(path).map_err(|e| e.to_string())?;
-    check(st.st_uid, st.st_mode).map_err(str::to_owned)
 }
 
 /// `NotFound` es que falta; otro error de E/S (permisos, E/S rota) también cuenta como falta, pero
@@ -116,68 +107,139 @@ fn present(name: &str, probe: io::Result<bool>) -> bool {
     }
 }
 
-/// Cada `Launcher` lanza `pw-record` del sistema en cada intento: si no está, el vigilante del hilo
-/// lo reintenta y lo avisa con su calendario, sin inundar el registro.
-pub fn launcher() -> LauncherFactory {
-    Box::new(|| -> Launcher {
-        Box::new(|| {
-            let recorder = spawn_recorder(&pw_record_system()?)?;
-            Ok(Box::new(recorder) as Box<dyn Source>)
-        })
-    })
-}
+/// Lo de Linux: los programas, `pw-record` y el Piper de PipeWire.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io;
+    use std::path::{Path, PathBuf};
 
-/// Fuente de PipeWire con el micrófono limpio (guía P-20).
-pub const CLEAN_SOURCE: &str = "dayana_microfono_limpio";
+    use dayana_common::config::VoiceConfig;
+    use dayana_common::paths::Paths;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
-/// Una vez por arranque: pregunta a `pw-dump` (`dump`, en producción `pw_dump_spec()`) si existe
-/// [`CLEAN_SOURCE`]. Con ella devuelve `base` grabando de ahí. Sin ella, `base` tal cual y un
-/// `info!` (es lo normal sin la guía P-20); si la consulta falla, `base` y un único `warn!`. Ninguno
-/// cita el volcado.
-// shortcut: la fuente solo se mira al arrancar el demonio; si aparece o desaparece después (PipeWire
-// reiniciado, el módulo de eco que llega tarde al iniciar sesión) no se nota hasta reiniciar Dayana.
-// Si desaparece con la voz en marcha, `pw-record` apunta a un nodo que ya no existe: el vigilante de
-// audio avisa y relanza, pero con la misma fuente hasta reiniciar Dayana (comprobarlo en la G3 en el
-// PC). Mejorarlo si en el PC se ve que llega tarde; F6 ordena `dayana.service` tras pipewire y
-// wireplumber.
-pub async fn pick_recorder<R: CommandRunner>(
-    runner: &R,
-    cancel: &CancellationToken,
-    dump: io::Result<CmdSpec>,
-    base: RecordCommand,
-) -> RecordCommand {
-    let found = match dump {
-        Ok(spec) => run_dump(runner, &spec, cancel)
-            .await
-            .and_then(|out| has_node(&out, CLEAN_SOURCE).map_err(|e| e.to_string())),
-        Err(e) => Err(format!("no se pudo preparar pw-dump: {e}")),
+    use super::HELPER;
+    use crate::exec::{CmdSpec, CommandRunner};
+    use crate::voice::capture::{
+        Launcher, RecordCommand, Source, has_node, pw_record_source, pw_record_system, run_dump,
+        spawn_recorder,
     };
-    let why = match found {
-        Ok(true) => match pw_record_source(base.clone(), CLEAN_SOURCE) {
-            Ok(command) => {
-                tracing::info!("voz: se graba de la fuente {CLEAN_SOURCE}");
-                return command;
+    use crate::voice::stt::local::helper_path;
+    use crate::voice::tts::{
+        PiperConfig, PiperSpeaker, SpeakEvent, Speaker, check_owner, check_owner_or_root,
+    };
+    use crate::voice::{LauncherFactory, VoiceError};
+
+    pub(super) fn helper_file(exe: &Path) -> Option<PathBuf> {
+        helper_path(exe)
+    }
+
+    pub(super) fn piper_file(paths: &Paths, _exe: &Path) -> Option<PathBuf> {
+        Some(paths.data_dir.join("piper").join("piper"))
+    }
+
+    /// El ayudante y su carpeta, del usuario o de root y sin escritura ajena.
+    pub(super) fn check_programs(exe: &Path) -> Result<(), VoiceError> {
+        // Hay ayudante: `helper_path` ya dio una ruta con carpeta absoluta.
+        if let Some(helper) = helper_path(exe)
+            && let Some(dir) = helper.parent()
+        {
+            for (what, path) in [("el programa", helper.as_path()), ("su carpeta", dir)] {
+                safe(path, check_owner_or_root).map_err(|e| {
+                    tracing::warn!("voz: el ayudante dayana-stt no es seguro ({what}): {e}");
+                    VoiceError::Missing(HELPER)
+                })?;
             }
-            Err(e) => e.to_string(),
-        },
-        Ok(false) => {
-            tracing::info!(
-                "voz: PipeWire no tiene la fuente {CLEAN_SOURCE}; se graba de la entrada por defecto"
-            );
-            return base;
         }
-        Err(e) => e,
-    };
-    tracing::warn!("voz: sin la fuente {CLEAN_SOURCE} ({why}); se graba de la entrada por defecto");
-    base
-}
+        Ok(())
+    }
 
-/// Como [`launcher`], con la orden ya resuelta: cada intento la lanza igual, sin volver a detectar.
-pub fn launcher_from(command: RecordCommand) -> LauncherFactory {
-    Box::new(move || -> Launcher {
-        let command = command.clone();
-        Box::new(move || Ok(Box::new(spawn_recorder(&command)?) as Box<dyn Source>))
-    })
+    /// Del usuario y sin escritura de grupo ni de otros.
+    pub(super) fn check_user_dir(path: &Path) -> Result<(), String> {
+        safe(path, check_owner)
+    }
+
+    /// `stat` (sigue enlaces, como `check_piper`) y el chequeo de dueño y modo.
+    fn safe(path: &Path, check: fn(u32, u32) -> Result<(), &'static str>) -> Result<(), String> {
+        let st = rustix::fs::stat(path).map_err(|e| e.to_string())?;
+        check(st.st_uid, st.st_mode).map_err(str::to_owned)
+    }
+
+    /// Cada `Launcher` lanza `pw-record` del sistema en cada intento: si no está, el vigilante del hilo
+    /// lo reintenta y lo avisa con su calendario, sin inundar el registro.
+    pub fn launcher() -> LauncherFactory {
+        Box::new(|| -> Launcher {
+            Box::new(|| {
+                let recorder = spawn_recorder(&pw_record_system()?)?;
+                Ok(Box::new(recorder) as Box<dyn Source>)
+            })
+        })
+    }
+
+    /// Fuente de PipeWire con el micrófono limpio (guía P-20).
+    pub const CLEAN_SOURCE: &str = "dayana_microfono_limpio";
+
+    /// Una vez por arranque: pregunta a `pw-dump` (`dump`, en producción `pw_dump_spec()`) si existe
+    /// [`CLEAN_SOURCE`]. Con ella devuelve `base` grabando de ahí. Sin ella, `base` tal cual y un
+    /// `info!` (es lo normal sin la guía P-20); si la consulta falla, `base` y un único `warn!`. Ninguno
+    /// cita el volcado.
+    // shortcut: la fuente solo se mira al arrancar el demonio; si aparece o desaparece después (PipeWire
+    // reiniciado, el módulo de eco que llega tarde al iniciar sesión) no se nota hasta reiniciar Dayana.
+    // Si desaparece con la voz en marcha, `pw-record` apunta a un nodo que ya no existe: el vigilante de
+    // audio avisa y relanza, pero con la misma fuente hasta reiniciar Dayana (comprobarlo en la G3 en el
+    // PC). Mejorarlo si en el PC se ve que llega tarde; F6 ordena `dayana.service` tras pipewire y
+    // wireplumber.
+    pub async fn pick_recorder<R: CommandRunner>(
+        runner: &R,
+        cancel: &CancellationToken,
+        dump: io::Result<CmdSpec>,
+        base: RecordCommand,
+    ) -> RecordCommand {
+        let found = match dump {
+            Ok(spec) => run_dump(runner, &spec, cancel)
+                .await
+                .and_then(|out| has_node(&out, CLEAN_SOURCE).map_err(|e| e.to_string())),
+            Err(e) => Err(format!("no se pudo preparar pw-dump: {e}")),
+        };
+        let why = match found {
+            Ok(true) => match pw_record_source(base.clone(), CLEAN_SOURCE) {
+                Ok(command) => {
+                    tracing::info!("voz: se graba de la fuente {CLEAN_SOURCE}");
+                    return command;
+                }
+                Err(e) => e.to_string(),
+            },
+            Ok(false) => {
+                tracing::info!(
+                    "voz: PipeWire no tiene la fuente {CLEAN_SOURCE}; se graba de la entrada por defecto"
+                );
+                return base;
+            }
+            Err(e) => e,
+        };
+        tracing::warn!(
+            "voz: sin la fuente {CLEAN_SOURCE} ({why}); se graba de la entrada por defecto"
+        );
+        base
+    }
+
+    /// Como [`launcher`], con la orden ya resuelta: cada intento la lanza igual, sin volver a detectar.
+    pub fn launcher_from(command: RecordCommand) -> LauncherFactory {
+        Box::new(move || -> Launcher {
+            let command = command.clone();
+            Box::new(move || Ok(Box::new(spawn_recorder(&command)?) as Box<dyn Source>))
+        })
+    }
+
+    /// Piper con la configuración de producción.
+    pub fn speaker(
+        paths: &Paths,
+        voice: &VoiceConfig,
+    ) -> Result<(Box<dyn Speaker>, mpsc::Receiver<SpeakEvent>), VoiceError> {
+        let cfg = PiperConfig::system(paths, voice).map_err(VoiceError::Speaker)?;
+        let (speaker, events) = PiperSpeaker::new(cfg);
+        Ok((Box::new(speaker), events))
+    }
 }
 
 /// El detector de «Dayana» con las referencias de `models_dir/wake/` y el umbral de `[voice]`.
@@ -185,7 +247,7 @@ pub fn launcher_from(command: RecordCommand) -> LauncherFactory {
 /// `Missing(WAKE_DIR)`; un umbral fuera de rango o una referencia mala es `Detector`.
 pub fn detector(paths: &Paths, voice: &VoiceConfig) -> Result<Box<dyn WakeDetector>, VoiceError> {
     let dir = paths.models_dir.join("wake");
-    safe(&dir, check_owner).map_err(|e| {
+    os::check_user_dir(&dir).map_err(|e| {
         // Que no exista es que falta el detector, no un problema de permisos.
         if fs::metadata(&dir).is_err_and(|m| m.kind() == io::ErrorKind::NotFound) {
             return VoiceError::Missing(DETECTOR);
@@ -212,16 +274,6 @@ pub fn pieces(models_dir: &Path, detector: Box<dyn WakeDetector>) -> Pieces {
         vad: Box::new(LazyVad::new(models_dir.join(SILERO_MODEL))),
         segmenter: Segmenter::new(),
     }
-}
-
-/// Piper con la configuración de producción.
-pub fn speaker(
-    paths: &Paths,
-    voice: &VoiceConfig,
-) -> Result<(Box<dyn Speaker>, mpsc::Receiver<SpeakEvent>), VoiceError> {
-    let cfg = PiperConfig::system(paths, voice).map_err(VoiceError::Speaker)?;
-    let (speaker, events) = PiperSpeaker::new(cfg);
-    Ok((Box::new(speaker), events))
 }
 
 /// Silero se carga en la primera trama de `Listen`, nunca al arrancar: ONNX Runtime no se descarga
@@ -402,6 +454,8 @@ mod tests {
 
     /// PT del cierre de F3: no carga al construirse, y un modelo malo falla una vez y se queda
     /// guardado (no se relee en cada trama). Falla antes de cargar ONNX Runtime: el sha256 no casa.
+    // Con el modelo basura llega a la comprobación del sha256: en Windows fallaría antes (la DLL).
+    #[cfg(unix)]
     #[test]
     fn lazy_vad_no_carga_al_construirse_y_guarda_el_fallo() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -421,6 +475,7 @@ mod tests {
     }
 
     /// Modelo basura con permisos 0600 (con umask 002 el modelo se rechazaría por otra causa).
+    #[cfg(unix)]
     fn junk(model: &Path) {
         use std::os::unix::fs::PermissionsExt;
         fs::write(model, b"no es un modelo").expect("modelo basura");
@@ -430,6 +485,7 @@ mod tests {
     /// M4 (D-6), PT M1: tras un fallo, el modelo se relee pasada la espera, no en cada trama; la
     /// espera dobla (30, 60, 120, 240 s) y se queda en 300 s. El modelo alterna entre basura y
     /// ausente tras cada relectura, así que un mensaje distinto delata que se releyó.
+    #[cfg(unix)]
     #[test]
     fn lazy_vad_dobla_la_espera_hasta_el_tope() {
         let dir = tempfile::tempdir().expect("tempdir");
