@@ -1,12 +1,12 @@
-//! Los modelos de las páginas Historial y Notas de la ventana de Windows (W-11a, RF-06.1, RF-08,
-//! ADR-63), sin Slint. Leen SQLite directo, como la ventana de GTK; los textos y las reglas puras
+//! Los modelos de las páginas Historial, Notas y Registro de la ventana de Windows (W-11a, W-11b,
+//! RF-06.1, RF-08, ADR-63), sin Slint. Leen SQLite directo, como la ventana de GTK; los textos y las reglas puras
 //! son los de [`dayana_common::ui_views`]. `ui_pages.rs` solo pinta lo que dan.
 
 use std::path::{Path, PathBuf};
 
 use dayana_common::db::{
-    Db, DbError, HISTORY_SHOWN, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, Page,
-    SessionRow, ShownRole, ShownTurn, StoredNote,
+    ACTIONS_SHOWN, Db, DbError, HISTORY_SHOWN, NOTES_WINDOW_SHOWN, NewNote, NoteFailure,
+    NoteSource, Page, SessionRow, ShownRole, ShownTurn, StoredNote,
 };
 use dayana_common::paths::Paths;
 use dayana_common::ui_text::{one_line, strip_unsafe};
@@ -14,13 +14,13 @@ use dayana_common::ui_views::{
     ABOUT_USER_NOTICE, CONTINUES_EARLIER, HISTORY_EMPTY, HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ,
     HISTORY_PICK, NO_PREVIEW, NOTE_ALREADY_GONE, NOTE_DELETE_BODY, NOTE_DELETE_TITLE, NOTE_DELETED,
     NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE, NOTE_SAVED, NOTE_UNTITLED, NOTES_EMPTY,
-    NoteForm, Unread, bubble_attachments, bubble_visible, channel_label, cleaned_notice,
-    continues_from_text, editable_text, form_changed, more_text, note_error_text, note_subtitle,
-    note_too_long, open_db, open_with, reminder_input, reminder_line, sendable, skipped_text,
-    tool_line, turn_time,
+    NoteForm, Unread, action_subtitle, action_title, actions_empty_text, bubble_attachments,
+    bubble_visible, channel_label, cleaned_notice, continues_from_text, editable_text,
+    form_changed, more_text, note_error_text, note_subtitle, note_too_long, open_db, open_with,
+    reminder_input, reminder_line, sendable, skipped_text, tool_line, turn_time,
 };
 
-use dayana_common::{AttachKind, attach_line};
+use dayana_common::{AttachKind, attach_a11y, attach_line};
 
 use crate::Focus;
 
@@ -79,27 +79,61 @@ pub struct Bubble {
     pub skipped: Option<String>,
 }
 
+/// Un turno repartido en lo que pinta la ventana.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnBlock {
+    pub from_user: bool,
+    /// Quién lo dice; vacío si solo hay llamadas.
+    pub head: String,
+    /// `(glifo, línea)` por adjunto.
+    pub attachments: Vec<(&'static str, String)>,
+    /// El texto, la nota de lo omitido y las llamadas.
+    pub body: String,
+    /// Lo que lee el lector de pantalla: lo mismo, con el nombre accesible de cada adjunto.
+    pub spoken: String,
+}
+
+/// El icono de cada adjunto en «Segoe Fluent Icons» (documento, foto y PDF). La fuente solo está
+/// en Windows: los glifos se comprueban a la vista en el PC.
+fn attach_glyph(kind: AttachKind) -> &'static str {
+    match kind {
+        AttachKind::File => "\u{E8A5}",
+        AttachKind::Image => "\u{EB9F}",
+        AttachKind::Pdf => "\u{EA90}",
+    }
+}
+
 impl TurnView {
-    /// Quién lo dice (vacío si solo hay llamadas) y todo lo demás en un texto, que es el que se ve
-    /// y el que lee el lector de pantalla.
-    pub fn block(&self) -> (bool, String, String) {
-        let mut lines = Vec::new();
+    pub fn block(&self) -> TurnBlock {
         let (mut from_user, mut head) = (false, String::new());
+        let (mut attachments, mut spoken, mut lines) = (Vec::new(), Vec::new(), Vec::new());
         if let Some(b) = &self.bubble {
             from_user = b.from_user;
             head.clone_from(&b.head);
-            // shortcut: el adjunto sale como texto; los iconos de Fluent son de W-11b.
-            lines.extend(
-                b.attachments
-                    .iter()
-                    .map(|(kind, name)| attach_line(*kind, name)),
-            );
+            for (kind, name) in &b.attachments {
+                attachments.push((attach_glyph(*kind), attach_line(*kind, name)));
+                spoken.push(attach_a11y(*kind, name));
+            }
             lines.push(b.text.clone());
             lines.extend(b.skipped.clone());
         }
         lines.extend(self.tools.iter().map(|(_, line)| line.clone()));
         lines.retain(|line| !line.is_empty());
-        (from_user, head, lines.join("\n"))
+        let body = lines.join("\n");
+        if !body.is_empty() {
+            spoken.push(body.clone());
+        }
+        let mut spoken = spoken.join("\n");
+        if !head.is_empty() {
+            spoken = format!("{head}: {spoken}");
+        }
+        TurnBlock {
+            from_user,
+            head,
+            attachments,
+            body,
+            spoken,
+        }
     }
 }
 
@@ -666,5 +700,87 @@ fn note_item(note: &StoredNote) -> NoteItem {
             title
         },
         subtitle: note_subtitle(note),
+    }
+}
+
+/// Una fila del Registro, con sus textos ya limpios.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionItem {
+    pub title: String,
+    /// Hora, herramienta, riesgo, quién aprobó, resultado y código.
+    pub detail: String,
+}
+
+/// La página Registro (RF-08.3): las acciones más recientes, con el filtro «Solo con aprobación».
+/// Solo lee la BD.
+pub struct Actions {
+    db_path: Option<PathBuf>,
+    only_critical: bool,
+    rows: Vec<ActionItem>,
+    notice: Option<String>,
+    more: Option<String>,
+}
+
+impl Actions {
+    /// Vacía hasta el primer [`Self::reload`].
+    pub fn new(db_path: Option<PathBuf>) -> Actions {
+        Actions {
+            db_path,
+            only_critical: false,
+            rows: Vec::new(),
+            notice: None,
+            more: None,
+        }
+    }
+
+    /// Relee las acciones con el filtro de ahora.
+    pub fn reload(&mut self) {
+        let page = open_db(self.db_path.as_deref())
+            .and_then(|db| db.actions_page(self.only_critical).map_err(Unread::from));
+        match page {
+            Ok(page) => {
+                self.notice = page
+                    .rows
+                    .is_empty()
+                    .then(|| actions_empty_text(self.only_critical).to_owned());
+                self.more = page.more.then(|| more_text(ACTIONS_SHOWN));
+                self.rows = page
+                    .rows
+                    .iter()
+                    .map(|row| ActionItem {
+                        title: action_title(row),
+                        detail: action_subtitle(row),
+                    })
+                    .collect();
+            }
+            Err(e) => {
+                self.rows.clear();
+                self.more = None;
+                self.notice = Some(e.text("el registro"));
+            }
+        }
+    }
+
+    pub fn set_only_critical(&mut self, on: bool) {
+        self.only_critical = on;
+        self.reload();
+    }
+
+    pub fn only_critical(&self) -> bool {
+        self.only_critical
+    }
+
+    pub fn rows(&self) -> &[ActionItem] {
+        &self.rows
+    }
+
+    /// El aviso cuando no hay filas.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// La fila final: hay acciones más antiguas.
+    pub fn more(&self) -> Option<&str> {
+        self.more.as_deref()
     }
 }

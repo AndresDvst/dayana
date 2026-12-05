@@ -439,7 +439,7 @@ pub enum Event {
     /// El estado de Dayana (`Prop::State`), tal como llegó: puede ser uno que esta versión no conoce.
     /// Es de la isla (W-10a); la ventana lo ignora, pero sin cerrarse.
     State(String),
-    /// El acento (`Prop::Accent`), tal como llegó y sin validar. Es de la isla; la ventana lo ignora.
+    /// El acento (`Prop::Accent`), tal como llegó y sin validar. Lo pintan la isla y la ventana.
     Accent(String),
     /// La posición de la isla (`Prop::IslandPosition`), tal como llegó y sin validar. Es de la isla; la
     /// ventana la ignora.
@@ -448,13 +448,15 @@ pub enum Event {
 
 /// La conexión con rol ya establecida con el demonio: existe solo si el servidor se comprobó.
 ///
-/// Las tres llamadas devuelven el `id` con el que se pidió: la contestación llega después como
+/// Las llamadas devuelven el `id` con el que se pidió: la contestación llega después como
 /// [`Event::Reply`] con ese mismo `id`. Tras un error de protocolo o de la tubería, el enlace queda
 /// cerrado y todo da `Closed`.
 pub trait Link {
     fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<u64, LinkError>;
     fn reject(&mut self, id: u64) -> Result<u64, LinkError>;
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError>;
+    /// Pide al demonio que relea `[ui]` y aplique el acento y la posición (W-11b). Solo la ventana.
+    fn reload_ui(&mut self) -> Result<u64, LinkError>;
     fn next_event(&mut self) -> Result<Event, LinkError>;
 
     /// La aprobación que traía la primera `Prop` del saludo (la que había al abrir la ventana). Se da
@@ -520,9 +522,15 @@ pub use approval_state::{
 
 pub mod character;
 
+/// El acento y el contraste alto (W-11b): lo que se pinta con ellos.
+pub mod look;
+pub use look::{IslandColors, Ring, SystemColors, SystemLook, island_colors, window_ring};
+
 pub mod client;
 pub mod diag;
 pub mod pages;
+/// Los Ajustes de la ventana sin Slint (W-11b, RF-06.7): cargar, foto y guardar.
+pub mod settings;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
     PipeConnector, SHELL_OP_TIMEOUT, Transport, read_nonce, read_op, retry_busy,
@@ -543,6 +551,10 @@ pub mod card_host;
 /// Las pestañas Historial y Notas de la ventana (W-11a): une `ui/pages.slint` con [`pages`].
 #[cfg(windows)]
 mod ui_pages;
+
+/// La pestaña Ajustes de la ventana (W-11b): une `ui/settings.slint` con [`settings`].
+#[cfg(windows)]
+mod ui_settings;
 
 /// La ventana Slint de la isla (W-10a, ADR-64): solo existe en Windows.
 #[cfg(windows)]

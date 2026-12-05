@@ -257,6 +257,10 @@ fn every_call_roundtrips_including_awkward_text() {
         id: 0,
         call: CallKind::Cancel,
     });
+    assert_roundtrip_call(&Call {
+        id: 11,
+        call: CallKind::ReloadUi,
+    });
 }
 
 #[test]
@@ -336,6 +340,14 @@ fn the_wire_format_is_the_documented_one() {
         Call {
             id: 10,
             call: CallKind::Cancel
+        }
+    );
+    // W-11b: sin argumentos; el demonio relee `[ui]` de su propio archivo.
+    assert_eq!(
+        parse_call(br#"{"id":11,"call":"reload_ui"}"#).expect("reload_ui"),
+        Call {
+            id: 11,
+            call: CallKind::ReloadUi
         }
     );
     assert_eq!(
@@ -517,6 +529,9 @@ fn an_unknown_call_or_a_malformed_call_is_an_error() {
         r#"{"id":1,"call":{"reject":{}}}"#,
         r#"{"id":1,"call":{"send_text":{"text":5}}}"#,
         r#"{"id":1,"call":{"send_text":{}}}"#,
+        // `reload_ui` no admite argumentos: nadie le pasa una ruta ni un valor.
+        r#"{"id":1,"call":{"reload_ui":{"path":"x"}}}"#,
+        r#"{"id":1,"call":{"reload_ui":"top"}}"#,
         // Sin dígest, una aprobación no es válida (M10).
         r#"{"id":1,"call":{"approve":{"approval":3}}}"#,
     ] {

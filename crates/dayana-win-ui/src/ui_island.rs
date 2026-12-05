@@ -32,9 +32,10 @@ use crate::character::{
 use crate::ui::{UiError, hwnd_of};
 use crate::{
     ApprovalAction, ApprovalState, Connector, IslandApproval, IslandShape, IslandUpdate,
-    IslandView, Link, island_approval, island_shape, island_view, open_main_window_detached, place,
-    run_events, tint,
+    IslandView, Link, island_approval, island_colors, island_shape, island_view, look,
+    open_main_window_detached, place, run_events,
 };
+use dayana_common::accent::Rgb;
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
 mod view {
@@ -64,8 +65,11 @@ mod view {
             in property <length> frame-height: 40px;
             width: root.frame-width;
             height: root.frame-height;
-            background: #000;
+            background: root.back;
 
+            // Negro con texto blanco; con un tema de contraste, los de Windows (`look::island_colors`).
+            in property <color> back: #000;
+            in property <color> fore: white;
             in property <string> label;
             in property <string> name;
             in property <color> tint;
@@ -74,6 +78,8 @@ mod view {
             // Del hilo de eventos al de la interfaz, que es donde viven los temporizadores.
             callback state-changed(string);
             callback accent-changed(string);
+            // Cambiaron los ajustes de Windows (acento o tema de contraste).
+            callback system-changed();
 
             // La tarjeta que se contesta aquí; las mismas propiedades que en la ventana (`CardHost`).
             in property <bool> card-visible;
@@ -131,7 +137,7 @@ mod view {
 
                     Text {
                         text: root.label;
-                        color: white;
+                        color: root.fore;
                         font-size: 13px;
                         font-weight: 500;
                         vertical-alignment: center;
@@ -435,14 +441,16 @@ pub fn run_island(
     Ok(())
 }
 
-/// Recoloca la isla cuando cambia el área de trabajo. Sin vigilante la isla sigue: se recoloca igual con
-/// cada cambio de estado.
+/// Recoloca y repinta la isla cuando cambian el área de trabajo o los ajustes de Windows (acento,
+/// contraste). Sin vigilante la isla sigue: se recoloca y repinta igual con cada cambio de estado.
 fn watch_work_area(window: Weak<IslandWindow>) -> Option<MessageLoop> {
     let watched = work_area::watch(move || {
-        let delivered = window
-            .upgrade_in_event_loop(|window| settle_when_ready(window.as_weak(), SETTLE_TRIES));
+        let delivered = window.upgrade_in_event_loop(|window| {
+            window.invoke_system_changed();
+            settle_when_ready(window.as_weak(), SETTLE_TRIES);
+        });
         if let Err(e) = delivered {
-            crate::diag!("dayana-win-ui: no se pudo recolocar la isla ({e})");
+            crate::diag!("dayana-win-ui: no se pudo recolocar ni repintar la isla ({e})");
         }
     });
     match watched {
@@ -515,10 +523,12 @@ impl Stage {
             }
             on_state.enter();
         });
+        let on_accent = stage.clone();
         window.on_accent_changed(move |accent| {
-            stage.scene.borrow_mut().accent = Some(accent.to_string());
-            stage.paint_tint();
+            on_accent.scene.borrow_mut().accent = Some(accent.to_string());
+            on_accent.paint_colors();
         });
+        window.on_system_changed(move || stage.paint_colors());
     }
 
     /// Entra en el estado de la escena: carga sus imágenes, pinta el primer fotograma y arma lo que
@@ -538,7 +548,7 @@ impl Stage {
             self.items.set_vec(blank);
             timers(scene.state.as_deref(), scene.animate, 0, None).blink
         };
-        self.paint_tint();
+        self.paint_colors();
         if self.render() {
             self.run_frames();
         }
@@ -547,13 +557,21 @@ impl Stage {
         }
     }
 
-    fn paint_tint(&self) {
+    /// Los colores de la píldora y del personaje, con lo que diga Windows ahora (W-11b).
+    fn paint_colors(&self) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
         let scene = self.scene.borrow();
-        let color = tint(scene.state.as_deref(), scene.accent.as_deref());
-        window.set_tint(slint::Color::from_rgb_u8(color.r, color.g, color.b));
+        let colors = island_colors(
+            scene.state.as_deref(),
+            scene.accent.as_deref(),
+            &look::read(),
+        );
+        let color = |c: Rgb| slint::Color::from_rgb_u8(c.r, c.g, c.b);
+        window.set_back(color(colors.background));
+        window.set_fore(color(colors.text));
+        window.set_tint(color(colors.tint));
     }
 
     /// Pinta el instante actual y dice si hacen falta más fotogramas.
@@ -758,7 +776,7 @@ mod tests {
 
     use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 
-    use super::{IslandWindow, Panel, shape_of};
+    use super::{IslandWindow, Panel, Stage, shape_of};
     use crate::approval_state::ISLAND_DETAIL_MAX;
     use crate::{Connector, Event, Launch, Link, LinkError};
 
@@ -916,6 +934,28 @@ mod tests {
         Ok(())
     }
 
+    /// W-11b (RF-06.9): el acento que llega tiñe el personaje, y un cambio de ajustes de Windows
+    /// vuelve a pintar la píldora.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn the_island_takes_the_accent_and_repaints_on_a_system_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen)))?;
+        let window = IslandWindow::new()?;
+        Stage::attach(&window);
+        window.invoke_state_changed("listening".into());
+        window.invoke_accent_changed("#38BDF8".into());
+        let picked = slint::Color::from_rgb_u8(0x38, 0xBD, 0xF8);
+        assert_eq!(window.get_tint(), picked);
+        window.set_tint(slint::Color::from_rgb_u8(1, 2, 3));
+        window.set_back(slint::Color::from_rgb_u8(1, 2, 3));
+        window.invoke_system_changed();
+        assert_eq!(window.get_tint(), picked);
+        assert_eq!(window.get_back(), slint::Color::from_rgb_u8(0, 0, 0));
+        Ok(())
+    }
+
     /// El demonio doble de [`Panel`]: apunta lo que se le pide. Un `approve` de `id` da la llamada `100 + id`.
     struct Double(Rc<RefCell<Vec<String>>>);
 
@@ -929,6 +969,9 @@ mod tests {
             Ok(200 + id)
         }
         fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn reload_ui(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
         fn next_event(&mut self) -> Result<Event, LinkError> {

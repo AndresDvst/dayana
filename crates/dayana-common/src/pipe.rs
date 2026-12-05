@@ -136,6 +136,9 @@ pub enum CallKind {
         approval: u64,
     },
     Cancel,
+    /// Tras un Guardar de Ajustes: el demonio relee SOLO `[ui]` de su `config.toml` y manda el acento y
+    /// la posición nuevos (W-11b). Sin argumentos. Solo la clase `Window`.
+    ReloadUi,
 }
 
 /// Del servidor al cliente.

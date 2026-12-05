@@ -304,7 +304,7 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
     fn event_of(&self, msg: ServerMsg) -> Result<Option<Event>, LinkError> {
         match msg {
             ServerMsg::Prop(Prop::Approval(approval)) => Ok(Some(Event::Approval(approval))),
-            // El estado, el acento y la posición son de la isla: llegan como eventos tal cual, sin validar.
+            // El estado, el acento y la posición llegan como eventos tal cual, sin validar.
             ServerMsg::Prop(Prop::State(state)) => Ok(Some(Event::State(state))),
             ServerMsg::Prop(Prop::Accent(accent)) => Ok(Some(Event::Accent(accent))),
             ServerMsg::Prop(Prop::IslandPosition(position)) => {
@@ -343,6 +343,10 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
         self.call(|| CallKind::SendText {
             text: text.to_owned(),
         })
+    }
+
+    fn reload_ui(&mut self) -> Result<u64, LinkError> {
+        self.call(|| CallKind::ReloadUi)
     }
 
     fn next_event(&mut self) -> Result<Event, LinkError> {

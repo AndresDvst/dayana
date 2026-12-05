@@ -1,24 +1,19 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
-//! W-P5 tanda 2 (RF-06.9, RF-06.4, RF-05, D-60, ADR-74), fase RED: el color de acento en la ventana
-//! y su selector en Ajustes. Todo es puro, sin GTK (la VPS no tiene pantalla).
+//! W-P5 tanda 2 (RF-06.9, RF-06.4, RF-05, D-60, ADR-74), fase RED: el color de acento en la ventana.
+//! Todo es puro, sin GTK (la VPS no tiene pantalla). El selector de Ajustes se prueba en
+//! `dayana-common/tests/ui_settings.rs` (W-11b).
 //!
-//! Contrato nuevo de `dayana_ui` (módulo `view/accent.rs` + `view/settings.rs`; `tint_svg` cambia):
+//! Contrato nuevo de `dayana_ui` (módulo `view/accent.rs`; `tint_svg` cambia):
 //! - `rgb_from_unit(r: f32, g: f32, b: f32) -> Rgb`
 //! - `accent_css(accent: Rgb) -> String`
 //! - `character_color(state: Option<&str>, accent: Rgb) -> String`
-//! - `ACCENTS: [(Accent, &str); 6]`, `accent_index(Accent) -> Option<u32>`, `accent_at(u32) -> Option<Accent>`
-//! - `accent_to_save(loaded: &SettingsSnapshot, now: &SettingsSnapshot) -> Option<Accent>`
-//! - `SettingsSnapshot.accent: Accent`
 //! - `tint_svg` admite cualquier `#RRGGBB` (ya no solo `STATE_COLORS`).
 
 use dayana_common::accent::{Accent, Rgb, accent_for, contrast};
 use dayana_common::ui_text::state_color;
-use dayana_ui::{
-    ACCENTS, SettingsSnapshot, accent_at, accent_choice, accent_css, accent_index, accent_to_apply,
-    accent_to_save, character_color, rgb_from_unit, tint_svg,
-};
+use dayana_ui::{accent_css, accent_to_apply, character_color, rgb_from_unit, tint_svg};
 
 const STYLE_CSS: &str = include_str!("../src/window/style.css");
 
@@ -452,91 +447,5 @@ fn tint_svg_accepts_any_rrggbb_and_rejects_the_rest() {
         "#123456\"/><script>alert(1)</script><path fill=\"",
     ] {
         assert!(tint_svg(svg, bad).is_err(), "{bad:?} debía rechazarse");
-    }
-}
-
-// ---------- el selector de Ajustes ----------
-
-fn snap(accent: Accent) -> SettingsSnapshot {
-    SettingsSnapshot {
-        accent,
-        ..SettingsSnapshot::default()
-    }
-}
-
-#[test]
-fn selector_options_are_system_plus_five_fixed_colors_in_order() {
-    let want = [
-        (Accent::System, "Del sistema"),
-        (Accent::Color(hex("#A78BFA")), "Violeta"),
-        (Accent::Color(hex("#3584E4")), "Azul"),
-        (Accent::Color(hex("#3A944A")), "Verde"),
-        (Accent::Color(hex("#ED5B00")), "Naranja"),
-        (Accent::Color(hex("#D56199")), "Rosa"),
-    ];
-    assert_eq!(ACCENTS, want);
-}
-
-#[test]
-fn selector_index_and_at_are_inverse_and_reject_the_unlisted() {
-    for (i, (accent, _)) in ACCENTS.iter().enumerate() {
-        let i = u32::try_from(i).expect("cabe");
-        assert_eq!(accent_index(*accent), Some(i));
-        assert_eq!(accent_at(i), Some(*accent));
-    }
-    // Un color válido del archivo que la lista no tiene: sin índice.
-    assert_eq!(accent_index(Accent::Color(hex("#112233"))), None);
-    // Fuera de la lista (también `GTK_INVALID_LIST_POSITION`).
-    assert_eq!(accent_at(6), None);
-    assert_eq!(accent_at(u32::MAX), None);
-    // El de la plataforma siempre está en la lista.
-    assert!(accent_index(Accent::default()).is_some());
-}
-
-#[test]
-fn accent_to_save_is_none_unless_the_selector_changed() {
-    let violet = Accent::Color(hex("#A78BFA"));
-    let blue = Accent::Color(hex("#3584E4"));
-    for same in [Accent::System, violet, blue] {
-        assert_eq!(accent_to_save(&snap(same), &snap(same)), None, "{same:?}");
-    }
-    // Un `#112233` del archivo que el selector no puede mostrar: sin tocarlo no se pisa.
-    let unlisted = Accent::Color(hex("#112233"));
-    assert_eq!(accent_to_save(&snap(unlisted), &snap(unlisted)), None);
-    // Cambió: se guarda lo nuevo, también volver a «Del sistema» o al violeta.
-    assert_eq!(accent_to_save(&snap(violet), &snap(blue)), Some(blue));
-    assert_eq!(
-        accent_to_save(&snap(blue), &snap(Accent::System)),
-        Some(Accent::System)
-    );
-    assert_eq!(
-        accent_to_save(&snap(Accent::System), &snap(violet)),
-        Some(violet)
-    );
-    assert_eq!(accent_to_save(&snap(unlisted), &snap(blue)), Some(blue));
-}
-
-#[test]
-fn accent_choice_keeps_the_loaded_one_without_a_valid_row() {
-    let unlisted = Accent::Color(hex("#112233"));
-    // Sin elección (`GTK_INVALID_LIST_POSITION` o fuera de la lista): el cargado, aunque no esté en la lista.
-    assert_eq!(accent_choice(u32::MAX, unlisted), unlisted);
-    assert_eq!(accent_choice(6, Accent::System), Accent::System);
-    // Con elección, manda la fila.
-    for (i, (accent, _)) in ACCENTS.iter().enumerate() {
-        let row = u32::try_from(i).expect("cabe");
-        assert_eq!(accent_choice(row, unlisted), *accent);
-    }
-}
-
-#[test]
-fn changing_the_accent_counts_as_unsaved() {
-    let loaded = snap(Accent::Color(hex("#A78BFA")));
-    assert!(!loaded.has_unsaved(&loaded.clone(), false));
-    for (other, _) in ACCENTS {
-        if other == loaded.accent {
-            continue;
-        }
-        assert!(loaded.has_unsaved(&snap(other), false), "{other:?}");
     }
 }

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::db::{ACTIONS_SHOWN, ActionRow};
-use dayana_ui::{action_subtitle, one_line, strip_unsafe};
+use dayana_ui::{ACTIONS_ONLY_CRITICAL_LABEL, action_subtitle, action_title, actions_empty_text};
 
 use super::text;
 use super::turns::{Unread, clear_list, more_note, open_db, placeholder};
@@ -21,7 +21,7 @@ pub struct Actions {
 impl Actions {
     pub fn new(db_path: Option<PathBuf>) -> Rc<Actions> {
         // Filtra por `approval != 'no_requerida'`: las que pedían una aprobación.
-        let label = text("Solo con aprobación", &[]);
+        let label = text(ACTIONS_ONLY_CRITICAL_LABEL, &[]);
         let only_critical = gtk::Switch::builder().valign(gtk::Align::Center).build();
         only_critical
             .update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
@@ -77,12 +77,8 @@ impl Actions {
                 return;
             }
         };
-        let empty = if only_critical {
-            "No hay acciones que pidieran aprobación."
-        } else {
-            "Dayana todavía no ha hecho nada en el equipo."
-        };
-        self.list.set_placeholder(Some(&placeholder(empty)));
+        self.list
+            .set_placeholder(Some(&placeholder(actions_empty_text(only_critical))));
         for row in &page.rows {
             self.list.append(&action_row(row));
         }
@@ -94,14 +90,9 @@ impl Actions {
 
 /// El resumen y, debajo, hora, herramienta, riesgo, aprobación, resultado y código.
 fn action_row(row: &ActionRow) -> adw::ActionRow {
-    let summary = one_line(&strip_unsafe(&row.summary));
     // `AdwActionRow` interpreta markup por defecto (O-2), en el título y en el subtítulo.
     adw::ActionRow::builder()
-        .title(if summary.is_empty() {
-            "(sin resumen)".to_owned()
-        } else {
-            summary
-        })
+        .title(action_title(row))
         .subtitle(action_subtitle(row))
         .use_markup(false)
         .title_lines(2)
