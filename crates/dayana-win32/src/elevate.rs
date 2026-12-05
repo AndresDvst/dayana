@@ -14,6 +14,8 @@
 //!   pub fn grants_write_to_non_admins(owner, aces) -> Result<(), String>   // pura, sin contar al usuario
 //!   pub fn admin_only_dir(path: &Path) -> io::Result<bool>
 //!   pub fn has_reparse_in_path(path: &Path) -> io::Result<bool>
+//!   pub fn ancestor_replaceable_check(owner, aces) -> Result<(), String>   // pura: antepasados
+//!   pub fn admin_only_exe(path: &Path) -> io::Result<bool>
 //!   pub(crate) fn drive_type_has_recycle_bin(drive_type: u32) -> bool        // pura: solo `DRIVE_FIXED`
 //!   pub fn volume_has_recycle_bin(path: &Path) -> io::Result<bool>
 //!   pub(crate) fn is_valid_family_name(family: &str) -> bool       // pura
@@ -197,6 +199,48 @@ pub fn admin_only_dir(path: &Path) -> io::Result<bool> {
     let file = open_read_control(path)?;
     let (owner, aces) = owner_and_aces(file.as_raw_handle())?;
     Ok(grants_write_to_non_admins(&owner, aces.as_deref()).is_ok())
+}
+
+/// La regla de los antepasados de la carpeta de un `.exe`: solo cuenta lo que permite cambiar o
+/// sustituir un componente que ya existe. Crear carpetas nuevas (`FILE_ADD_SUBDIRECTORY`, lo normal en
+/// `C:\`) y las ACE solo de herencia no lo permiten.
+pub fn ancestor_replaceable_check(owner: &str, aces: Option<&[AceInfo]>) -> Result<(), String> {
+    const FILE_ADD_SUBDIRECTORY: u32 = 0x4;
+    let aces: Option<Vec<AceInfo>> = aces.map(|list| {
+        list.iter()
+            .filter(|a| !a.inherit_only)
+            .map(|a| AceInfo {
+                mask: a.mask & !FILE_ADD_SUBDIRECTORY,
+                ..a.clone()
+            })
+            .collect()
+    });
+    grants_write_to_non_admins(owner, aces.as_deref())
+}
+
+/// `true` solo si el `.exe` de `path` solo lo pueden cambiar o sustituir los administradores: regla
+/// estricta para él y su carpeta, y [`ancestor_replaceable_check`] para el resto hasta la raíz. UNC y
+/// puntos de reanálisis dan `false`; cualquier fallo de lectura, `Err`.
+pub fn admin_only_exe(path: &Path) -> io::Result<bool> {
+    check_input_path(path)?;
+    if path.to_string_lossy().replace('/', "\\").starts_with(r"\\") {
+        return Ok(false);
+    }
+    // Sin nombre final (una raíz o un `..` al final), `parent()` no sería la carpeta del archivo.
+    let (Some(_), Some(dir)) = (path.file_name(), path.parent()) else {
+        return Ok(false);
+    };
+    if has_reparse_in_path(path)? || !admin_only_dir(path)? || !admin_only_dir(dir)? {
+        return Ok(false);
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        let file = open_read_control(ancestor)?;
+        let (owner, aces) = owner_and_aces(file.as_raw_handle())?;
+        if ancestor_replaceable_check(&owner, aces.as_deref()).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// ¿El destino o algún antepasado es un punto de reanálisis (enlace simbólico o unión)?
@@ -1020,6 +1064,110 @@ mod tests {
             // Una ruta de red no tiene papelera: `false` o `Err`, nunca `true`.
             let net = volume_has_recycle_bin(Path::new(r"\\localhost\C$\Windows"));
             assert!(!net.unwrap_or(false));
+        }
+    }
+
+    // ---------- ancestor_replaceable_check y admin_only_exe ----------
+
+    /// `C:\` real: dueño TrustedInstaller; cualquier autenticado puede crear carpetas.
+    fn root_aces() -> Vec<AceInfo> {
+        vec![
+            allow(AUTHENTICATED, 0x4),
+            ace(AUTHENTICATED, true, true, 0xE001_0000),
+            allow(SYSTEM, FULL),
+            allow(ADMINS, FULL),
+            allow(USERS, READ_EXEC),
+        ]
+    }
+
+    /// `System32` y `Program Files` reales.
+    fn program_files_aces() -> Vec<AceInfo> {
+        vec![
+            ace(CREATOR_OWNER, true, true, 0x1000_0000),
+            ace(SYSTEM, true, true, 0x1000_0000),
+            ace(ADMINS, true, true, 0x1000_0000),
+            allow(SYSTEM, 0x0013_01BF),
+            allow(ADMINS, 0x0013_01BF),
+            allow(USERS, READ_EXEC),
+            ace(USERS, true, true, 0xA000_0000),
+            allow(TRUSTED_INSTALLER, FULL),
+        ]
+    }
+
+    #[test]
+    fn ancestor_accepts_the_real_drive_root_that_the_strict_rule_rejects() {
+        let aces = root_aces();
+        assert_eq!(
+            ancestor_replaceable_check(TRUSTED_INSTALLER, Some(&aces)),
+            Ok(())
+        );
+        assert!(grants_write_to_non_admins(TRUSTED_INSTALLER, Some(&aces)).is_err());
+    }
+
+    #[test]
+    fn both_rules_accept_program_files_and_the_winget_package() {
+        let winget = vec![allow(USERS, 0x0012_0089), allow(ADMINS, READ_EXEC)];
+        for (owner, aces) in [(TRUSTED_INSTALLER, program_files_aces()), (SYSTEM, winget)] {
+            assert_eq!(ancestor_replaceable_check(owner, Some(&aces)), Ok(()));
+            assert_eq!(grants_write_to_non_admins(owner, Some(&aces)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn ancestor_rejects_what_lets_others_replace_an_existing_component() {
+        for mask in [
+            0x40,
+            0x1_0000,
+            0x4_0000,
+            0x8_0000,
+            0x1000_0000,
+            0x4000_0000,
+            0x2,
+            0x100,
+        ] {
+            let mut aces = program_files_aces();
+            aces.push(allow(AUTHENTICATED, mask));
+            assert!(
+                ancestor_replaceable_check(TRUSTED_INSTALLER, Some(&aces)).is_err(),
+                "{mask:#x}"
+            );
+        }
+        assert!(ancestor_replaceable_check(AUTHENTICATED, Some(&program_files_aces())).is_err());
+        assert!(ancestor_replaceable_check(TRUSTED_INSTALLER, None).is_err());
+    }
+
+    #[test]
+    fn admin_only_exe_rejects_bad_paths_and_unc() {
+        let err = admin_only_exe(Path::new("relativa.exe")).expect_err("relativa");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for unc in [r"\\srv\share\x.exe", "//srv/share/x.exe"] {
+            assert!(!admin_only_exe(Path::new(unc)).expect(unc), "{unc}");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = admin_only_exe(&dir.path().join("no-existe.exe")).expect_err("no existe");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    #[ignore = "PC real: las DACL de System32, WindowsApps y un temporal, sin elevar"]
+    fn admin_only_exe_system_and_winget_true_own_file_false() {
+        assert!(
+            !crate::is_elevated().expect("TokenElevation"),
+            "se ejecuta sin elevar"
+        );
+        let winget = appx_package_dir("Microsoft.DesktopAppInstaller_8wekyb3d8bbwe")
+            .expect("consulta")
+            .expect("App Installer está instalado")
+            .join("winget.exe");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let own = tmp.path().join("propio.exe");
+        std::fs::write(&own, b"MZ").expect("archivo propio");
+        let cmd = system_dir().expect("system_dir").join("cmd.exe");
+        for _ in 0..3 {
+            for (path, expected) in [(&cmd, true), (&winget, true), (&own, false)] {
+                let got = admin_only_exe(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+                assert_eq!(got, expected, "{path:?}");
+            }
         }
     }
 
