@@ -452,8 +452,10 @@ fn each_zip_lands_where_the_daemon_looks() {
 /// La carpeta de modelos del instalador es la que resuelve el demonio en Windows.
 #[test]
 fn the_models_dir_is_the_one_the_daemon_resolves() {
+    let home = std::path::Path::new("/H");
+    let roaming = std::path::Path::new("/R");
     let local = std::path::Path::new("/L");
-    let paths = dayana_common::paths::Paths::resolve_windows(local, local, local);
+    let paths = dayana_common::paths::Paths::resolve_windows(home, roaming, local);
     let name = paths
         .models_dir
         .strip_prefix(local)
