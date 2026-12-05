@@ -20,6 +20,7 @@ pub mod secrets;
 pub mod sha256;
 pub mod shell_op;
 pub mod ui_text;
+pub mod ui_views;
 
 /// Contexto del codificador de Whisper (AR-06) para `samples` muestras a 16 kHz: una trama cada 320
 /// muestras más 150 de margen (3 s), entre 384 (7,7 s) y 1500 (los 30 s, tope de whisper.cpp). Así

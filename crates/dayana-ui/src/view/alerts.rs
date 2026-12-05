@@ -1,9 +1,6 @@
 //! La página Avisos de la ventana (MB-17b, ADR-47 §5, D-64): la misma regla que `alertsView` de
 //! la isla (`model.js`). Los casos compartidos están en `extension/…/tests/alerts_cases.tsv`.
 
-use dayana_common::cut_chars;
-
-use crate::{one_line, strip_unsafe};
 use zbus::fdo;
 
 // Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
@@ -66,20 +63,8 @@ pub fn notes_badge_name(notes: i64) -> String {
     }
 }
 
-/// Caracteres del título del recordatorio en la tarjeta.
-pub const REMINDER_TITLE_MAX: usize = 80;
-
-/// La tarjeta del próximo recordatorio: `local` es su hora local y el título se limpia (una
-/// línea, sin caracteres invisibles) y se recorta a [`REMINDER_TITLE_MAX`].
-pub fn reminder_line(next: Option<(&str, &str)>) -> String {
-    match next {
-        Some((local, title)) => format!(
-            "Próximo recordatorio: {local} · {}",
-            cut_chars(one_line(&strip_unsafe(title)).chars(), REMINDER_TITLE_MAX)
-        ),
-        None => "Sin recordatorios pendientes".to_owned(),
-    }
-}
+// Movidos a `dayana-common` (W-11a): los comparte la ventana de Windows.
+pub use dayana_common::ui_views::{REMINDER_TITLE_MAX, reminder_line};
 
 /// El aviso de un Entendido que no se pudo quitar, sin más detalle.
 pub const DISMISS_FAILED: &str = "No se pudo quitar el aviso";

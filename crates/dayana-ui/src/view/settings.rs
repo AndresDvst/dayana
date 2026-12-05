@@ -667,25 +667,8 @@ pub fn apps_in(section: AppSection) -> impl Iterator<Item = dayana_common::confi
         .filter(move |app| section_of(*app) == section)
 }
 
-/// El nombre de cada app en Ajustes. Sin `_ =>`: una app nueva no compila sin su nombre.
-#[must_use]
-pub fn app_label(app: dayana_common::config::App) -> &'static str {
-    use dayana_common::config::App;
-    match app {
-        App::Music => "Música y YouTube",
-        App::Apps => "Abrir y cerrar apps",
-        App::WifiBluetooth => "Wi-Fi y Bluetooth",
-        App::ClaudeCode => "Claude Code",
-        App::Screen => "Mirar la pantalla",
-        App::Meet => "Meet",
-        App::Terminal => "Terminal",
-        App::Calendar => "Calendar",
-        App::Gmail => "Gmail",
-        App::Drive => "Drive",
-        App::Github => "GitHub",
-        App::Gitlab => "GitLab",
-    }
-}
+// Movido a `dayana-common` (W-11a): lo comparte la ventana de Windows.
+pub use dayana_common::ui_views::app_label;
 
 /// Lo que no se puede apagar (CC-11.8): se enseña sin interruptor.
 pub const ALWAYS_ON: &[&str] = &[

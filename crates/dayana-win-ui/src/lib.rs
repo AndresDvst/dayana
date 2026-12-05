@@ -519,6 +519,7 @@ pub mod character;
 
 pub mod client;
 pub mod diag;
+pub mod pages;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
     PipeConnector, SHELL_OP_TIMEOUT, Transport, read_nonce, read_op, retry_busy,
@@ -535,6 +536,10 @@ pub mod ui;
 /// La tarjeta de aprobación como lógica propia (W-10a C2, #43): solo existe en Windows.
 #[cfg(windows)]
 pub mod card_host;
+
+/// Las pestañas Historial y Notas de la ventana (W-11a): une `ui/pages.slint` con [`pages`].
+#[cfg(windows)]
+mod ui_pages;
 
 /// La ventana Slint de la isla (W-10a, ADR-64): solo existe en Windows.
 #[cfg(windows)]
