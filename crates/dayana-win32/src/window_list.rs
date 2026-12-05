@@ -113,7 +113,9 @@ fn shell_verdict(pid: u32, shell: u32, image: io::Result<PathBuf>) -> io::Result
 }
 
 /// Si el proceso sigue vivo (`OpenProcess` + `WaitForSingleObject(0)`). Un PID que no existe da
-/// `Ok(false)`; acceso denegado da `Ok(true)` (existe).
+/// `Ok(false)`; acceso denegado da `Ok(true)` (existe). Si el handle queda abandonado
+/// (`WAIT_ABANDONED`), se trata como terminado (`Ok(false)`); si solo se puede abrir en consulta
+/// limitada por permisos, sigue contando como vivo aunque Windows reutilice PID más tarde.
 pub fn process_alive(pid: u32) -> io::Result<bool> {
     match ProcessWatch::open(pid) {
         Ok(watch) => watch.alive(),

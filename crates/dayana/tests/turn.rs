@@ -26,7 +26,9 @@ use std::time::Duration;
 use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
-use dayana::agent::turn::{COMPACT_PROMPT, Input, SYSTEM_TEXT, close_cut_turn, tool_result};
+use dayana::agent::turn::{
+    COMPACT_PROMPT, Input, OS_NAME, SYSTEM_TEXT, close_cut_turn, fill, tool_result,
+};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
 #[cfg(target_os = "linux")]
 use dayana::alerts::{AlertStore, Level};
@@ -347,7 +349,7 @@ async fn first_send_creates_text_session_with_dated_prompt_and_tools() {
     e.send("buenas", false).await.expect("turno");
     let s = e.conv.current().expect("sesión");
     assert_eq!(s.channel(), Channel::Text);
-    let expected = SYSTEM_TEXT.replace("{fecha_hora}", NOW);
+    let expected = fill(SYSTEM_TEXT, NOW, OS_NAME, None);
     assert_eq!(s.system_prompt(), expected);
     assert!(!s.system_prompt().contains("{fecha_hora}"));
     // F2-U07a: la sesión de texto lleva las herramientas (antes iba sin ninguna).
@@ -428,7 +430,7 @@ async fn compacts_before_sending_when_estimate_passes_threshold() {
     assert_eq!(texts[1].4, Some(old.get()));
     assert_eq!(
         texts[1].2,
-        SYSTEM_TEXT.replace("{fecha_hora}", NOW),
+        fill(SYSTEM_TEXT, NOW, OS_NAME, None),
         "la sesión compactada va fechada con `now`"
     );
     assert_eq!(texts[1].3, specs_json());
@@ -1024,7 +1026,7 @@ async fn new_local_day_opens_a_new_session_without_summary() {
     assert_ne!(s.id(), first);
     assert_eq!(
         s.system_prompt(),
-        SYSTEM_TEXT.replace("{fecha_hora}", "2026-11-05 00:01")
+        fill(SYSTEM_TEXT, "2026-11-05 00:01", OS_NAME, None)
     );
     assert_eq!(s.turns().len(), 2);
     assert_eq!(s.turns()[0].parts, vec![Part::Text("buenos días".into())]);
@@ -1139,7 +1141,7 @@ async fn fallback_cooldown_and_return_end_to_end() {
     assert_eq!(
         messages,
         json!([
-            {"role": "system", "content": SYSTEM_TEXT.replace("{fecha_hora}", NOW)},
+            {"role": "system", "content": fill(SYSTEM_TEXT, NOW, OS_NAME, None)},
             {"role": "user", "content": "hola"},
             {"role": "assistant", "content": "soy groq"},
             {"role": "user", "content": "sigue"},
@@ -4306,7 +4308,7 @@ async fn a_new_text_session_ends_its_prompt_with_the_about_user_notes_newest_fir
     e.seed_note("ajena", "no entra", false);
     e.seed_note("nueva", "dos", true);
     e.send("buenas", false).await.expect("turno");
-    let base = SYSTEM_TEXT.replace("{fecha_hora}", NOW);
+    let base = fill(SYSTEM_TEXT, NOW, OS_NAME, None);
     let block = format!("{USER_DATA_OPEN}\n- nueva: dos\n- vieja: uno\n{USER_DATA_CLOSE}");
     let prompt = e.conv.current().expect("sesión").system_prompt().to_owned();
     assert!(prompt.starts_with(&base), "{prompt}");
@@ -4323,7 +4325,7 @@ async fn without_about_user_notes_the_prompt_has_no_block() {
     e.seed_note("compra", "leche", false);
     e.send("buenas", false).await.expect("turno");
     let prompt = e.conv.current().expect("sesión").system_prompt().to_owned();
-    assert_eq!(prompt, SYSTEM_TEXT.replace("{fecha_hora}", NOW));
+    assert_eq!(prompt, fill(SYSTEM_TEXT, NOW, OS_NAME, None));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4431,7 +4433,7 @@ async fn a_database_failure_reading_the_notes_does_not_block_the_session() {
         .expect("borrar la tabla");
     assert_eq!(e.send("buenas", false).await.expect("turno"), "hola");
     let prompt = e.conv.current().expect("sesión").system_prompt().to_owned();
-    let base = SYSTEM_TEXT.replace("{fecha_hora}", NOW);
+    let base = fill(SYSTEM_TEXT, NOW, OS_NAME, None);
     assert_eq!(
         prompt,
         format!("{base}\n(no se pudieron leer las notas del usuario)")

@@ -129,8 +129,10 @@ use windows_sys::Win32::System::Threading::{
     THREAD_ALL_ACCESS, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
-    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramData,
+    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
 };
 
 mod bt;
@@ -847,6 +849,12 @@ pub enum KnownFolder {
     ProgramData,
     /// `%ProgramFiles%` (W-07b T3: el PATH del sistema incluye `Git\cmd`).
     ProgramFiles,
+    /// Las del usuario que se le dicen al modelo (#130), estén donde estén (p. ej. en OneDrive).
+    Desktop,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
 }
 
 /// La memoria que reservó el shell: se libera con `CoTaskMemFree`, también si la llamada falló.
@@ -872,6 +880,11 @@ pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
         KnownFolder::Profile => FOLDERID_Profile,
         KnownFolder::ProgramData => FOLDERID_ProgramData,
         KnownFolder::ProgramFiles => FOLDERID_ProgramFiles,
+        KnownFolder::Desktop => FOLDERID_Desktop,
+        KnownFolder::Downloads => FOLDERID_Downloads,
+        KnownFolder::Pictures => FOLDERID_Pictures,
+        KnownFolder::Music => FOLDERID_Music,
+        KnownFolder::Videos => FOLDERID_Videos,
     };
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del
@@ -3157,9 +3170,15 @@ struct RealDesktop {
 
 impl Drop for RealDesktop {
     fn drop(&mut self) {
-        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. El valor se
-        // descarta porque en `Drop` no hay a quién informar.
-        unsafe { CloseDesktop(self.raw as HANDLE) };
+        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. Si el cierre
+        // falla, solo queda registrarlo: en `Drop` no hay a quién devolver un error.
+        let ok = unsafe { CloseDesktop(self.raw as HANDLE) };
+        if ok == 0 {
+            tracing::warn!(
+                error = %io::Error::last_os_error(),
+                "no se pudo cerrar el escritorio privado"
+            );
+        }
     }
 }
 
@@ -4433,7 +4452,10 @@ mod tests {
     fn memory_status_gives_a_total_and_an_available_that_fits_in_it() {
         let (total, avail) = memory_status().expect("memoria");
         assert!(total > 0, "total {total}");
-        assert!(avail <= total, "disponible {avail} > total {total}");
+        // Wine a veces reporta disponible > total; Windows real no.
+        if std::env::var_os("WINELOADER").is_none() {
+            assert!(avail <= total, "disponible {avail} > total {total}");
+        }
     }
 
     // --- tubería ---
@@ -7929,6 +7951,11 @@ mod tests {
             KnownFolder::LocalAppData,
             KnownFolder::Documents,
             KnownFolder::Profile,
+            KnownFolder::Desktop,
+            KnownFolder::Downloads,
+            KnownFolder::Pictures,
+            KnownFolder::Music,
+            KnownFolder::Videos,
         ];
         let paths: Vec<PathBuf> = all
             .into_iter()

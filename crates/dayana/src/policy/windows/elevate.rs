@@ -1050,11 +1050,16 @@ mod tests {
         }
     }
 
-    /// Una ruta con esquema (2+ caracteres antes de `:`) no se abre sin preguntar.
+    /// Una ruta con esquema (2+ caracteres antes de `:`) se niega con `OPEN_SCHEME` (no solo «no Allow»).
     #[test]
     fn open_path_niega_un_esquema_dentro_de_una_ruta() {
-        for path in ["ms-settings:x", "http://example.com", "file:///C:/x"] {
-            assert_ne!(open_path_risk(path, &no), Risk::Allow, "{path}");
+        for path in [
+            "ms-settings:x",
+            "ms-settings:a.txt",
+            "http://example.com",
+            "file:///C:/x",
+        ] {
+            assert_eq!(open_path_risk(path, &no), Risk::Deny(OPEN_SCHEME), "{path}");
         }
     }
 
