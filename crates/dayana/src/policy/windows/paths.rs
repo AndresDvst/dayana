@@ -2027,6 +2027,37 @@ mod tests {
     }
 
     #[test]
+    fn un_enlace_colgante_hacia_un_antepasado_de_lo_protegido_cuenta_al_cambiarlo() {
+        let never = |d: &Disk| takes_never(LINK, &kf(), &paths(), d);
+        let protected = |d: &Disk| takes_protected(LINK, &kf(), &paths(), d);
+        // `AppData` queda por encima de `gcloud` y de los secretos.
+        let appdata = dangling(&format!(r"{U}\AppData"));
+        assert!(never(&appdata));
+        // Bajo `ProgramData\Microsoft` está el menú Inicio, pero nada de «nunca».
+        let program_data = dangling(r"C:\ProgramData\Microsoft");
+        assert!(protected(&program_data));
+        assert!(!never(&program_data));
+    }
+
+    #[test]
+    fn un_enlace_colgante_a_traves_de_otro_enlace_no_queda_libre_al_escribir() {
+        let disk = Disk {
+            links: vec![
+                (LINK.to_string(), r"D:\medio\ido".to_string()),
+                (r"D:\medio".to_string(), r"D:\otro".to_string()),
+            ],
+            missing: vec![r"D:\otro\ido".to_string()],
+        };
+        for input in [LINK.to_string(), format!(r"{LINK}\nuevo")] {
+            assert_eq!(
+                on_disk(&input, Access::Write, &disk),
+                Protection::Confirm,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
     fn un_nombre_8_3_no_se_expande_en_la_politica() {
         // La política es pura: con el resolutor identidad `PROGRA~1` queda como está. En producción lo
         // expande el resolutor real (`GetFinalPathNameByHandleW`); aquí solo se fija lo que pasa sin él.
