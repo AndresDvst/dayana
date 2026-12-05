@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use dayana_common::audio_ctx_for;
 use dayana_common::ram::RamInfo;
 use dayana_voice::stt_wire::MAX_SAMPLES;
 use dayana_voice::wav::wav_bytes;
@@ -142,6 +143,7 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
                 args: whisper_args(
                     &self.files.model_dir.join(self.files.model.name),
                     self.threads,
+                    audio.len(),
                 ),
                 cwd: self.files.bin_dir.clone(),
                 memory_limit: MEMORY_LIMIT,
@@ -256,9 +258,10 @@ enum Outcome {
 /// por stdin (`-f -`) y el texto sale por stdout: ninguno va aquí. `-otxt` es obligatorio: con `-f -`
 /// el nombre de salida es `-` y whisper-cli (b5907) deja de imprimir los segmentos; solo escribe en
 /// stdout el formato pedido. `-bs 1 -bo 1`: búsqueda voraz, como en Linux (`dayana-stt`).
-/// `threads` se acota a 1..=4.
-fn whisper_args(model: &Path, threads: usize) -> Vec<OsString> {
+/// `-ac`: contexto del codificador según las `samples`, como en Linux. `threads` se acota a 1..=4.
+fn whisper_args(model: &Path, threads: usize, samples: usize) -> Vec<OsString> {
     let threads = threads.clamp(1, 4).to_string();
+    let audio_ctx = audio_ctx_for(samples).to_string();
     let mut args: Vec<OsString> = vec!["-m".into(), model.into()];
     args.extend(
         [
@@ -274,6 +277,8 @@ fn whisper_args(model: &Path, threads: usize) -> Vec<OsString> {
             "1",
             "-bo",
             "1",
+            "-ac",
+            audio_ctx.as_str(),
             "-otxt",
             "-f",
             "-",
@@ -805,8 +810,8 @@ mod tests {
         let mut args: Vec<OsString> = vec!["-m".into(), model.into()];
         args.extend(
             [
-                "-l", "es", "-t", "2", "-nt", "-np", "-nf", "-sns", "-bs", "1", "-bo", "1",
-                "-otxt", "-f", "-",
+                "-l", "es", "-t", "2", "-nt", "-np", "-nf", "-sns", "-bs", "1", "-bo", "1", "-ac",
+                "384", "-otxt", "-f", "-",
             ]
             .map(Into::into),
         );
@@ -819,6 +824,15 @@ mod tests {
                 memory_limit: 1 << 30,
             }]
         );
+    }
+
+    #[test]
+    fn el_contexto_del_codificador_sigue_a_la_duracion_como_en_linux() {
+        for (secs, ctx) in [(0, "384"), (3, "384"), (10, "650"), (30, "1500")] {
+            let args = whisper_args(Path::new("m"), 4, secs * 16_000);
+            let at = args.iter().position(|a| a == "-ac").expect("-ac");
+            assert_eq!(args[at + 1], *ctx, "{secs} s");
+        }
     }
 
     #[tokio::test]
@@ -1138,7 +1152,7 @@ mod tests {
     #[allow(clippy::disallowed_methods)]
     fn run_without_barrier(files: &WhisperFiles, audio: &[f32]) {
         let _held = verify_files(files).expect("verificar");
-        let args = whisper_args(&files.model_dir.join(files.model.name), 4);
+        let args = whisper_args(&files.model_dir.join(files.model.name), 4, audio.len());
         println!("\n--- sin barrera\nargumentos: {args:?}");
         let mut child = {
             let _lock = dayana_win32::spawn_lock();
