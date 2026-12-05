@@ -247,6 +247,16 @@ fn has_data_ext(p: &str) -> bool {
     }
 }
 
+/// Tras `http(s)://`, la autoridad va hasta `/`, `\`, `?` o `#`. Hay `userinfo` si hay un `@` con
+/// texto no vacío antes (el host que ve el usuario puede ser engañoso).
+fn http_url_authority_has_userinfo(rest: &str) -> bool {
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    authority
+        .find('@')
+        .is_some_and(|i| !authority[..i].is_empty())
+}
+
 /// Tras `http(s)://`, la autoridad va hasta `/`, `?` o `#`. El nombre de servidor (sin usuario ni
 /// puerto) tiene que ser no vacío; un `userinfo` vacío antes de `@` también se rechaza.
 fn http_url_has_server(rest: &str) -> bool {
@@ -296,12 +306,17 @@ pub fn open_url_risk(target: &str) -> Risk {
     // una URL sin servidor no se abren sin preguntar.
     let rest = &target[prefix_len..];
     if target.contains(['"', '<', '>', '^', '|', '`', '\\'])
-        || target.chars().any(|c| c.is_control() || c == ' ')
+        || target
+            .chars()
+            .any(|c| c == ' ' || dayana_common::is_unsafe_char(c))
         || rest.is_empty()
         || rest.starts_with('/')
         || !http_url_has_server(rest)
     {
         return Risk::Deny(OPEN_BAD_URL);
+    }
+    if http_url_authority_has_userinfo(rest) {
+        return Risk::Confirm(Reason::Execute);
     }
     Risk::Allow
 }
@@ -1053,6 +1068,38 @@ mod tests {
 
     /// Los caracteres que `cmd` o `ShellExecuteExW` tratan como especiales dentro de una URL: si pasan
     /// el filtro `http(s)`, se rechazan igualmente.
+    /// Un `@` en la autoridad (antes de `/`, `\`, `?` o `#`) engaña sobre el host real: pide confirmación.
+    #[test]
+    fn open_url_pide_confirmacion_si_la_autoridad_lleva_userinfo() {
+        for url in [
+            "https://google.com@evil.com/",
+            "http://a:b@host",
+            "https://user@example.com/path",
+        ] {
+            assert_eq!(open_url_risk(url), EXEC, "{url}");
+        }
+        for url in [
+            "https://example.com/",
+            "https://example.com/a@b",
+            "https://example.com/?m=a@b.com",
+            "https://es.wikipedia.org/wiki/Ñandú",
+        ] {
+            assert_eq!(open_url_risk(url), Risk::Allow, "{url}");
+        }
+    }
+
+    /// Bidi, invisibles y lo que marca `is_unsafe_char` no se abren sin preguntar.
+    #[test]
+    fn open_url_niega_los_caracteres_inseguros_de_la_url() {
+        for url in ["http://\u{200B}/", "https://exa\u{202E}mple.com"] {
+            assert_ne!(open_url_risk(url), Risk::Allow, "{url:?}");
+        }
+        assert_eq!(
+            open_url_risk("https://exa\u{202E}mple.com"),
+            Risk::Deny(OPEN_BAD_URL)
+        );
+    }
+
     #[test]
     fn open_url_niega_los_caracteres_peligrosos_de_la_url() {
         for bad in [
