@@ -14,6 +14,7 @@
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A, B1 y **A2** ✅ en main (A2: la ventana vuelve al frente al pulsar la isla, abierta, tapada o minimizada, y la isla pegada al borde; PC 17/17, 11/11, 2/2, 1/1 y clics simulados 3/3). **B2** ✅ en main (personaje, acento y animaciones; PC: capturas de los 10 estados, reposo 31 ms de CPU en 30 s, isla 31,6 MB + demonio 20,8 MB). **C** ✅ en main (aprobaciones desde la isla: 1,5 s, foco en «Cancelar», el clic inyectado en «Aprobar» se rechaza con aviso, sudo solo avisa; PC 21/21 e isla real 1/1 con capturas). Queda para Andrés: aprobar con el ratón de verdad, Narrador, 125/150 %. Siguen W-10d y W-11a (E6) |
 | #108 W-09c | Enlazar la voz al demonio de Windows (controlador, bucle de voz, bloqueo y VoiceLink) | alta | — | ⬜ E8, tras W-09b (hueco del plan) |
 | #111 | Windows: aprobar por voz sin `no_speech` de whisper-cli (hoy falla cerrado: solo con clic) | media | Decidir: sin voz, otro dato de whisper-cli o whisper-rs con msvc | ⏸ |
+| #114 | Notas «sobre ti»: ¿pedir aprobación para crearlas? (entran en todas las instrucciones) | media | Decidir: así o con aprobación | ⏸ |
 | #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ Esta noche (E6), tras W-10a |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ Esta noche (E7), tras W-08a |
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ Esta noche (E6), en paralelo con W-10a |
