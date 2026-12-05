@@ -87,10 +87,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_FATAL, ClientInfo, Closed, Ctx, IDLE_LIMIT,
+    BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
     MAX_CONNECTIONS, MeetControl, NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher,
-    Transport, UiPrefs, UiSource, WRITE_LIMIT, digest_matches, handle_connection, log_closed,
-    next_backoff, should_log_failure,
+    Transport, UiPrefs, UiSource, WRITE_LIMIT, connect_failure_level, digest_matches,
+    handle_connection, log_closed, next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -1872,10 +1872,20 @@ fn only_the_first_failure_and_one_in_ten_are_logged() {
 }
 
 #[test]
-fn many_connect_failures_use_the_fatal_threshold() {
-    assert_eq!(CONNECT_FAIL_FATAL, 20);
-    // El 20 también cumple should_log_failure; en os.rs el error! va antes y no se duplica el warn!.
-    assert!(should_log_failure(CONNECT_FAIL_FATAL));
+fn connect_failure_level_for_each_attempt_up_to_forty() {
+    use tracing::Level;
+
+    assert_eq!(CONNECT_FAIL_ERROR, 20);
+    for failures in 1..=40 {
+        let level = connect_failure_level(failures);
+        if !should_log_failure(failures) {
+            assert_eq!(level, None, "fallo {failures}");
+        } else if failures >= CONNECT_FAIL_ERROR {
+            assert_eq!(level, Some(Level::ERROR), "fallo {failures}");
+        } else {
+            assert_eq!(level, Some(Level::WARN), "fallo {failures}");
+        }
+    }
 }
 
 // -- Meet por la tubería (W-12a, RF-06.5, RF-07.13) --

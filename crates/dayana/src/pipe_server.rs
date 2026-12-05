@@ -67,9 +67,22 @@ pub fn should_log_failure(failures: u32) -> bool {
     failures == 1 || failures.is_multiple_of(10)
 }
 
-/// #84: a partir de este número de fallos seguidos de `connect`, además del `warn!` espaciado
-/// se deja un `error!` (la instancia sigue reintentando).
-pub const CONNECT_FAIL_FATAL: u32 = 20;
+/// #84: a partir de este número de fallos seguidos de `connect`, el registro espaciado pasa de
+/// `warn!` a `error!` (la instancia sigue reintentando).
+pub const CONNECT_FAIL_ERROR: u32 = 20;
+
+/// Nivel con el que registrar el fallo número `failures` de `connect` seguido (1 el primero), o
+/// `None` si en ese intento no se escribe en el registro.
+pub fn connect_failure_level(failures: u32) -> Option<tracing::Level> {
+    if !should_log_failure(failures) {
+        return None;
+    }
+    if failures >= CONNECT_FAIL_ERROR {
+        Some(tracing::Level::ERROR)
+    } else {
+        Some(tracing::Level::WARN)
+    }
+}
 
 /// El hijo `dayana-win-ui --sudo <id>` recién lanzado (W-08a, ADR-65).
 pub trait SudoUiChild: WindowChild {
