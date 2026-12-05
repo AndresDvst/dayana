@@ -732,13 +732,14 @@ impl Session {
                     ApprovalAction::Show(wire) => {
                         if !self.window.show_approval(&wire) {
                             self.window.hide_card();
+                            self.approvals.borrow_mut().clear();
                         }
                     }
                     ApprovalAction::Hide => self.window.hide_card(),
                     // La misma tarjeta otra vez: no reinicia el retardo.
                     ApprovalAction::Ignore => {}
-                    // `on_approval` nunca vuelve a mostrar; ese caso es del `Reply`.
-                    ApprovalAction::ShowAgain(_, _) => {}
+                    // `on_approval` nunca vuelve a mostrar ni da error suelto; eso es del `Reply`.
+                    ApprovalAction::ShowAgain(_, _) | ApprovalAction::Error(_) => {}
                 }
             }
             Event::Message { role, text } => {
@@ -754,9 +755,12 @@ impl Session {
                     // Un `approve` rechazado deja la aprobación pendiente: vuelve con el error.
                     ApprovalAction::ShowAgain(wire, error) => {
                         if !self.window.show_approval_again(&wire, &error) {
+                            self.approvals.borrow_mut().clear();
                             self.error(&error);
                         }
                     }
+                    // Un `Reply` con error que no era de un `approve` nuestro: error suelto.
+                    ApprovalAction::Error(error) => self.error(&error),
                     ApprovalAction::Ignore => {}
                     ApprovalAction::Show(_) | ApprovalAction::Hide => {}
                 }

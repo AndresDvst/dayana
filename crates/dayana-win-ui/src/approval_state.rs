@@ -22,6 +22,9 @@ pub enum ApprovalAction {
     Ignore,
     /// Volver a mostrar esta tarjeta porque el servidor rechazó su `approve`, con el error a la vista.
     ShowAgain(ApprovalWire, String),
+    /// Mostrar el error del servidor tal cual: un `Reply` con error que NO era de un `approve`
+    /// nuestro (p. ej. un `send_text` rechazado). Se muestra como error suelto.
+    Error(String),
 }
 
 /// El estado puro de las aprobaciones: la que está en pantalla y los `approve` en vuelo.
@@ -85,7 +88,8 @@ impl ApprovalState {
                 self.current = Some(wire.clone());
                 ApprovalAction::ShowAgain(wire, error)
             }
-            None => ApprovalAction::Ignore,
+            // No era de un `approve` nuestro: se muestra el error suelto (p. ej. un `send_text`).
+            None => ApprovalAction::Error(error),
         }
     }
 

@@ -179,14 +179,24 @@ fn an_accepted_approve_does_not_resurface() {
     assert_eq!(state.on_reply(10, true, None), ApprovalAction::Ignore);
 }
 
-/// Un `Reply` con error sin `approve` reconocido no muestra nada (lo comunica quien llama).
+/// Un `Reply` con error sin `approve` reconocido da el error suelto (p. ej. un `send_text` rechazado).
 #[test]
-fn an_unrelated_error_reply_does_not_show_anything() {
+fn an_unrelated_error_reply_gives_a_loose_error() {
     let mut state = ApprovalState::new();
     let _ = state.on_approval(Some(normal(1, "a")), showable);
     assert_eq!(
         state.on_reply(99, false, Some("x".to_owned())),
-        ApprovalAction::Ignore
+        ApprovalAction::Error("x".to_owned())
+    );
+}
+
+/// Sin texto de error, el mensaje por defecto.
+#[test]
+fn an_unrelated_error_reply_without_text_uses_the_default() {
+    let mut state = ApprovalState::new();
+    assert_eq!(
+        state.on_reply(99, false, None),
+        ApprovalAction::Error("Dayana no aceptó la petición.".to_owned())
     );
 }
 
