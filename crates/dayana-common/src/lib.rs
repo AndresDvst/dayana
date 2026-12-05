@@ -18,6 +18,7 @@ pub mod proc;
 pub mod ram;
 pub mod secrets;
 pub mod sha256;
+pub mod ui_settings;
 pub mod ui_text;
 pub mod ui_views;
 
