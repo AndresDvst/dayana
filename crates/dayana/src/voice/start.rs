@@ -25,6 +25,7 @@ use crate::platform::windows::voice as os;
 use linux as os;
 #[cfg(target_os = "linux")]
 pub use linux::{CLEAN_SOURCE, launcher, launcher_from, pick_recorder, speaker};
+pub(crate) use os::check_user_dir;
 #[cfg(windows)]
 pub use os::{launcher, speaker, stt};
 
@@ -88,7 +89,7 @@ pub fn check_pieces(
         return Err(VoiceError::PiperVoice(piper_voice.to_owned()));
     }
     os::check_programs(exe)?;
-    os::check_user_dir(models).map_err(|e| {
+    check_user_dir(models).map_err(|e| {
         tracing::warn!("voz: la carpeta de modelos no es segura: {e}");
         VoiceError::Missing(MODELS)
     })
@@ -155,7 +156,7 @@ mod linux {
     }
 
     /// Del usuario y sin escritura de grupo ni de otros.
-    pub(super) fn check_user_dir(path: &Path) -> Result<(), String> {
+    pub(crate) fn check_user_dir(path: &Path) -> Result<(), String> {
         safe(path, check_owner)
     }
 
@@ -247,7 +248,7 @@ mod linux {
 /// `Missing(WAKE_DIR)`; un umbral fuera de rango o una referencia mala es `Detector`.
 pub fn detector(paths: &Paths, voice: &VoiceConfig) -> Result<Box<dyn WakeDetector>, VoiceError> {
     let dir = paths.models_dir.join("wake");
-    os::check_user_dir(&dir).map_err(|e| {
+    check_user_dir(&dir).map_err(|e| {
         // Que no exista es que falta el detector, no un problema de permisos.
         if fs::metadata(&dir).is_err_and(|m| m.kind() == io::ErrorKind::NotFound) {
             return VoiceError::Missing(DETECTOR);

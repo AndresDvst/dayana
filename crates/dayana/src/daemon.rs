@@ -19,6 +19,7 @@ use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
 use dayana_common::{cut_chars, is_unsafe_char};
+use dayana_voice::wake::MAX_REFS;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +36,7 @@ use crate::exec::CommandRunner;
 use crate::google::GoogleApp;
 use crate::logging::RedactingMakeWriter;
 use crate::providers::Router;
+use crate::voice::record_wake;
 
 /// Por qué un dictado no dio texto (PN4b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +175,7 @@ pub fn may_reload(state: State) -> bool {
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail] [drive]] (en Windows: dayana --text | --pipe)"
+    "uso: dayana [--muted | --record-wake [1-8] | --google-login [<client_secret.json>] [calendar] [gmail] [drive]] (en Windows: dayana --text | --pipe | --record-wake [1-8])"
 )]
 pub struct UsageError;
 
@@ -193,9 +195,13 @@ pub enum DaemonMode {
     /// `--pipe` (W-05, D5): el demonio de Windows con la tubería con nombre y aprobaciones de verdad.
     /// En Linux no existe.
     Pipe,
+    /// `--record-wake [N]` (#119): graba `takes` referencias de «Dayana» por la consola y sale. En
+    /// los dos sistemas.
+    RecordWake { takes: usize },
 }
 
 /// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`, solo `--text`, solo `--pipe`,
+/// `--record-wake` con como mucho un número de 1 a `MAX_REFS`,
 /// `--google-login` con como mucho una ruta (no vacía ni con forma de opción) y nombres de apps, o
 /// el alias de siempre, `--calendar-login` con exactamente una ruta.
 pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
@@ -205,6 +211,13 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
         [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
         [one] if one == "--text" => Ok(DaemonMode::Text),
         [one] if one == "--pipe" => Ok(DaemonMode::Pipe),
+        [flag] if flag == "--record-wake" => Ok(DaemonMode::RecordWake {
+            takes: record_wake::DEFAULT_TAKES,
+        }),
+        [flag, n] if flag == "--record-wake" => (1..=MAX_REFS)
+            .find(|takes| n.to_str() == Some(takes.to_string().as_str()))
+            .map(|takes| DaemonMode::RecordWake { takes })
+            .ok_or(UsageError),
         [flag, path] if flag == "--calendar-login" && is_path(path) => {
             Ok(DaemonMode::GoogleLogin {
                 json: Some(PathBuf::from(path)),
@@ -1828,6 +1841,28 @@ mod tests {
         let err = StartError::Subreaper(std::io::Error::other("prctl falló"));
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("subreaper"), "{err}");
+    }
+
+    /// #119: sin número, 5 tomas; con número, de 1 a 8; cualquier otra cosa es un error de uso.
+    #[test]
+    fn record_wake_takes_from_one_to_eight_and_five_by_default() {
+        let parse = |list: &[&str]| {
+            parse_daemon_args(&list.iter().map(|s| OsString::from(*s)).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parse(&["--record-wake"]),
+            Ok(DaemonMode::RecordWake { takes: 5 })
+        );
+        for n in [1, 8] {
+            assert_eq!(
+                parse(&["--record-wake", &n.to_string()]),
+                Ok(DaemonMode::RecordWake { takes: n })
+            );
+        }
+        for bad in ["0", "9", "-1", "tres", "", "+3 "] {
+            assert_eq!(parse(&["--record-wake", bad]), Err(UsageError), "{bad:?}");
+        }
+        assert_eq!(parse(&["--record-wake", "3", "4"]), Err(UsageError));
     }
 
     /// ADR-77: solo el demonio `--pipe` (él solo) va sin consola; todo lo demás la abre.
