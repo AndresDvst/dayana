@@ -47,7 +47,7 @@ fn seen_end<W: CardWindow>(window: &W) -> bool {
 }
 
 /// El rasgo mínimo que la tarjeta necesita de la ventana: los *getters* y *setters* que usa y su
-/// `slint::Window`. Lo implementa `MainWindow`. `StrongHandle` viene de Slint: `Weak<W>` lo exige.
+/// `slint::Window`. Lo implementan `MainWindow` e `IslandWindow`. `StrongHandle` viene de Slint: `Weak<W>` lo exige.
 pub(crate) trait CardWindow: slint::StrongHandle {
     fn set_card_visible(&self, visible: bool);
     fn set_approve_enabled(&self, enabled: bool);
@@ -61,6 +61,48 @@ pub(crate) trait CardWindow: slint::StrongHandle {
     fn scroll_upper(&self) -> f32;
     fn slint_window(&self) -> &slint::Window;
 }
+
+/// Implementa [`CardWindow`] sobre una ventana generada por Slint con las propiedades de la tarjeta.
+macro_rules! impl_card_window {
+    ($window:ty) => {
+        impl $crate::card_host::CardWindow for $window {
+            fn set_card_visible(&self, visible: bool) {
+                <$window>::set_card_visible(self, visible);
+            }
+            fn set_approve_enabled(&self, enabled: bool) {
+                <$window>::set_approve_enabled(self, enabled);
+            }
+            fn set_card_note(&self, note: slint::SharedString) {
+                <$window>::set_card_note(self, note);
+            }
+            fn set_card_title(&self, title: slint::SharedString) {
+                <$window>::set_card_title(self, title);
+            }
+            fn set_card_text(&self, text: slint::SharedString) {
+                <$window>::set_card_text(self, text);
+            }
+            fn card_serial(&self) -> i32 {
+                <$window>::get_card_serial(self)
+            }
+            fn set_card_serial(&self, serial: i32) {
+                <$window>::set_card_serial(self, serial);
+            }
+            fn scroll_value(&self) -> f32 {
+                <$window>::get_scroll_value(self)
+            }
+            fn scroll_page(&self) -> f32 {
+                <$window>::get_scroll_page(self)
+            }
+            fn scroll_upper(&self) -> f32 {
+                <$window>::get_scroll_upper(self)
+            }
+            fn slint_window(&self) -> &slint::Window {
+                slint::ComponentHandle::window(self)
+            }
+        }
+    };
+}
+pub(crate) use impl_card_window;
 
 /// Aviso cuando no hay *hooks* de entrada: sin ellos no se puede comprobar que la pulsación es real.
 const NO_GUARD_NOTE: &str = "No puedo comprobar que la pulsación es tuya, así que «Aprobar» está desactivado. Puedes cancelar.";

@@ -478,7 +478,8 @@ pub fn start(
 
 pub mod island;
 pub use island::{
-    IslandUpdate, IslandView, island_view, open_main_window, run_events, tint, work_area_rect,
+    IslandShape, IslandUpdate, IslandView, island_shape, island_view, open_main_window,
+    open_main_window_detached, run_events, tint, work_area_rect,
 };
 
 pub mod approval_state;

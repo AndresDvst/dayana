@@ -1,7 +1,7 @@
 //! Tarjeta de aprobación de la ventana de Windows (W-10a C2, #43, RF-05).
 //!
-//! Extraída de MainWindow tal cual: mismos textos, propiedades, callbacks, foco inicial en «Cancelar»
-//! y accesibilidad. No decide nada; solo pinta y avisa (la decisión es de Rust).
+//! La usan la ventana y la isla: mismos textos, foco inicial en «Cancelar» y accesibilidad. No decide
+//! nada; solo pinta y avisa (la decisión es de Rust).
 
 import { Button, ScrollView, Palette } from "std-widgets.slint";
 
@@ -18,6 +18,11 @@ export component ApprovalPanel inherits Rectangle {
     in property <string> card-note;
     // Solo visual: «Aprobar» se ve habilitado cuando Rust lo permite; la decisión es de Rust.
     in property <bool> approve-enabled;
+    // Qué botones hay. La isla quita «Aprobar» (y a veces «Cancelar») cuando no se contesta desde ella.
+    in property <bool> can-approve: true;
+    in property <bool> can-reject: true;
+    // «Ver en la ventana», solo en la isla.
+    in property <bool> can-open: false;
     // Desplazamiento del texto de la tarjeta, para `ui_text::seen_all` (la regla vive en Rust).
     in-out property <length> scroll-value;
     in-out property <length> scroll-page;
@@ -25,6 +30,7 @@ export component ApprovalPanel inherits Rectangle {
 
     callback approve-clicked(float, float, float, float, bool);
     callback reject-clicked();
+    callback open-clicked();
     // «Aprobar» ganó (true) o perdió (false) el foco del teclado.
     callback approve-focus-changed(bool);
 
@@ -36,7 +42,6 @@ export component ApprovalPanel inherits Rectangle {
 
     in property <int> serial: root.card-serial;
     changed serial => {
-        cancel.focus();
         body.content-y = 0px;
         // Una tarjeta nueva de la misma altura no cambia `content-height`: se recalcula aquí.
         root.update-scroll(body.content-y, body.visible-height, body.content-height);
@@ -101,17 +106,26 @@ export component ApprovalPanel inherits Rectangle {
                 spacing: 8px;
                 alignment: end;
 
-                cancel := Button {
+                if root.can-open : Button {
+                    text: "Ver en la ventana";
+                    accessible-role: button;
+                    accessible-label: "Ver en la ventana: abrir la ventana de Dayana";
+                    clicked => { root.open-clicked(); }
+                }
+
+                if root.can-reject : Button {
                     text: "Cancelar";
                     primary: true;
                     accessible-role: button;
                     accessible-label: "Cancelar: rechazar la acción";
                     clicked => { root.reject-clicked(); }
-                    // El foco empieza en «Cancelar», nunca en «Aprobar» (M10).
+                    // El foco empieza en «Cancelar», nunca en «Aprobar» (M10), también con cada tarjeta nueva.
                     init => { self.focus(); }
+                    property <int> serial: root.card-serial;
+                    changed serial => { self.focus(); }
                 }
 
-                Button {
+                if root.can-approve : Button {
                     text: "Aprobar";
                     enabled: root.approve-enabled;
                     changed has-focus => { root.approve-focus-changed(self.has-focus); }

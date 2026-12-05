@@ -1,11 +1,15 @@
 //! W-10a, tanda B1 (#43, RF-06.2, RF-06.3, ADR-64): lo que decide la isla de Windows, sin nada de Windows
 //! para probarlo en Linux. La ventana Slint (`ui_island`) solo pinta lo que sale de aquí.
 
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::{Connector, Event, Link, LinkError};
 use dayana_common::accent::{Accent, Rgb, VIOLET};
 use dayana_common::character::character_color;
 use dayana_common::dbus_api::ApprovalWire;
-use dayana_common::island::Rect;
+use dayana_common::island::{Rect, Size};
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
 /// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`), más el
@@ -34,6 +38,27 @@ pub enum IslandUpdate {
         ok: bool,
         error: Option<String>,
     },
+}
+
+/// La forma de la isla según tenga o no una tarjeta de aprobación (RF-05.11, RF-06.2, ADR-64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IslandShape {
+    /// Tamaño en píxeles lógicos.
+    pub size: Size,
+    /// Sin `WS_EX_NOACTIVATE`: solo con tarjeta, para que se pueda pulsar de verdad en ella.
+    pub activatable: bool,
+    /// Si pulsar el cuerpo (o su acción por defecto de UIA) abre la ventana.
+    pub body_responds: bool,
+}
+
+/// La píldora sin tarjeta; la tarjeta, ancha y alta para título, texto con desplazamiento y botones.
+pub fn island_shape(card: bool) -> IslandShape {
+    let (w, h) = if card { (440, 400) } else { (240, 40) };
+    IslandShape {
+        size: Size { w, h },
+        activatable: card,
+        body_responds: !card,
+    }
 }
 
 /// La etiqueta de reposo: «Dayana» es el estado `idle`, y es también lo que se pinta cuando no hay
@@ -95,6 +120,29 @@ pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) 
 /// para que quien llama lo registre; la isla sigue viva y la siguiente pulsación lo reintenta.
 pub fn open_main_window(connector: &dyn Connector) -> Result<(), LinkError> {
     connector.open_window()
+}
+
+/// [`open_main_window`] en otro hilo: la tubería puede tardar segundos, y el hilo de la interfaz tiene
+/// los *hooks* de entrada de la tarjeta, así que bloquearlo retrasaría la entrada de todo el sistema.
+/// Con una petición en curso (`busy`), las siguientes se ignoran.
+pub fn open_main_window_detached(
+    connector: &Arc<dyn Connector + Send + Sync>,
+    busy: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    if busy.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (connector, done) = (Arc::clone(connector), Arc::clone(busy));
+    std::thread::Builder::new()
+        .name("dayana-abrir".to_owned())
+        .spawn(move || {
+            if let Err(e) = open_main_window(&*connector) {
+                eprintln!("dayana-win-ui: no se pudo abrir la ventana ({e})");
+            }
+            done.store(false, Ordering::SeqCst);
+        })
+        .map(drop)
+        .inspect_err(|_| busy.store(false, Ordering::SeqCst))
 }
 
 /// El color con el que se tintan las capas de estado (`*-symbolic.svg`) del personaje: el acento del

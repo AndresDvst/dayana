@@ -80,6 +80,31 @@ fn an_unknown_kind_never_has_buttons() {
     assert_eq!(card.approve_id, None, "desconocido nunca lleva id");
 }
 
+/// «Cancelar» solo donde la ventana también deja rechazar, y «Ver en la ventana» solo donde allí hay
+/// algo que contestar (W-10a C4): sudo y los tipos desconocidos, sin ningún botón.
+#[test]
+fn the_buttons_without_approve_depend_on_the_case() {
+    let long = "a".repeat(16385);
+    for (wire, reject, open) in [
+        (normal(1, "corto"), Some(1), false),
+        (normal(2, ""), Some(2), true),
+        (normal(3, &long), Some(3), true),
+        (wire(4, KIND_SUDO, "corto"), None, false),
+        (wire(5, "loquesea", "corto"), None, false),
+    ] {
+        let (IslandApproval::Buttons(card)
+        | IslandApproval::SeeInWindow(card)
+        | IslandApproval::SudoNotice(card)) =
+            island_approval(&wire).unwrap_or_else(|| panic!("hay tarjeta: {}", wire.id));
+        assert_eq!(
+            (card.reject_id, card.open_window),
+            (reject, open),
+            "{}",
+            wire.id
+        );
+    }
+}
+
 /// Sin pendiente (id 0) no hay nada que enseñar.
 #[test]
 fn no_pending_approval_shows_nothing() {

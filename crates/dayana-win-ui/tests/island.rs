@@ -9,13 +9,17 @@
 //! - `open_main_window(&dyn Connector) -> Result<(), LinkError>`: pulsar la isla = `open_window()`, una vez.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 use dayana_common::accent::{Rgb, contrast};
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::island::Size;
 use dayana_win_ui::{
-    Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
-    open_main_window, run_events, tint, work_area_rect,
+    Connector, Event, IslandShape, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole,
+    island_shape, island_view, open_main_window, open_main_window_detached, run_events, tint,
+    work_area_rect,
 };
 
 const OPEN_HINT: &str = "Abrir la ventana de Dayana";
@@ -355,4 +359,84 @@ fn a_failed_open_returns_the_error_and_the_next_click_tries_again() {
     // La isla sigue viva: otra pulsación lo vuelve a intentar.
     assert_eq!(open_main_window(&connector), Err(LinkError::Closed));
     assert_eq!(connector.opened(), 2);
+}
+
+// ---- W-10a C4: la forma de la isla y abrir la ventana sin bloquear ----
+
+/// Sin tarjeta, la píldora: 240x40, no activable y pulsable. Con tarjeta crece, se puede activar y el
+/// cuerpo no responde (RF-05.11).
+#[test]
+fn the_shape_follows_the_card() {
+    assert_eq!(
+        island_shape(false),
+        IslandShape {
+            size: Size { w: 240, h: 40 },
+            activatable: false,
+            body_responds: true,
+        }
+    );
+    assert_eq!(
+        island_shape(true),
+        IslandShape {
+            size: Size { w: 440, h: 400 },
+            activatable: true,
+            body_responds: false,
+        }
+    );
+}
+
+/// Una tubería que no contesta hasta que se le deja.
+struct SlowConnector {
+    started: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Connector for SlowConnector {
+    fn connect(&self, _launch: &Launch) -> Result<Box<dyn Link>, LinkError> {
+        Err(LinkError::Closed)
+    }
+
+    fn open_window(&self) -> Result<(), LinkError> {
+        let started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        started.send(()).map_err(|_| LinkError::Closed)?;
+        let release = self.release.lock().unwrap_or_else(PoisonError::into_inner);
+        release
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| LinkError::Timeout)
+    }
+}
+
+/// Pedir la ventana vuelve enseguida aunque la tubería tarde; con una petición en curso no se lanza
+/// otra, y al acabar se puede volver a pedir.
+#[test]
+fn opening_the_window_never_blocks_the_caller_nor_piles_up() {
+    const WAIT: Duration = Duration::from_secs(5);
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let connector: Arc<dyn Connector + Send + Sync> = Arc::new(SlowConnector {
+        started: Mutex::new(started_tx),
+        release: Mutex::new(release_rx),
+    });
+    let busy = Arc::new(AtomicBool::new(false));
+    let open = || assert!(open_main_window_detached(&connector, &busy).is_ok());
+
+    open();
+    assert!(started.recv_timeout(WAIT).is_ok(), "se pidió");
+    open();
+    assert!(
+        started.recv_timeout(Duration::from_millis(200)).is_err(),
+        "con una en curso no se pide otra"
+    );
+    assert!(release.send(()).is_ok());
+    let deadline = std::time::Instant::now() + WAIT;
+    while busy.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "no se liberó");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    open();
+    assert!(
+        started.recv_timeout(WAIT).is_ok(),
+        "se puede volver a pedir"
+    );
+    assert!(release.send(()).is_ok());
 }

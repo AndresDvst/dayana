@@ -6,8 +6,10 @@
 //! Solo en el PC (`--include-ignored`), en la sesión interactiva y desbloqueada, sin tocar ratón ni
 //! teclado mientras corre. Lanza `dayana-win-ui.exe --island` y comprueba la ventana real (estilos,
 //! primer plano y posición) con todos los estados y dos acentos, y que al cerrar la tubería el proceso
-//! sale en menos de dos segundos. Para hacer capturas desde fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la
-//! prueba ese tiempo tras cada estado y acento e imprime su nombre (con `--nocapture`).
+//! sale en menos de dos segundos. Después envía una aprobación normal y una `sudo` (W-10a C4): la isla
+//! crece sin tomar el primer plano, se puede activar, no manda nada sin entrada real y vuelve a la
+//! píldora. Para hacer capturas desde fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la prueba ese tiempo tras
+//! cada estado, acento y tarjeta e imprime su nombre (con `--nocapture`).
 //!
 //! Compilada en otro equipo, la ruta de `CARGO_BIN_EXE_dayana-win-ui` no existe en el PC: se pone
 //! `DAYANA_WIN_UI_EXE` con la ruta absoluta del ejecutable (como en `island_process.rs` de `dayana`).
@@ -22,9 +24,10 @@ use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 use dayana_common::island::{IslandPosition, Size, island_origin};
 use dayana_common::pipe::{Opening, Prop, ServerMsg, encode_line, parse_opening, pipe_name};
-use dayana_win_ui::work_area_rect;
+use dayana_win_ui::{island_shape, work_area_rect};
 use dayana_win32::window_list::visible_windows;
 use dayana_win32::window_style::{
     self, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -149,13 +152,17 @@ fn assert_never_steals(hwnd: NonZeroIsize, step: &str) {
     );
 }
 
-fn styles_ok(style: u32) -> bool {
-    let wanted = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    style & wanted == wanted && style & WS_EX_APPWINDOW == 0
+/// Siempre encima y fuera de la barra de tareas; sin tarjeta además `NOACTIVATE`, y con ella no.
+fn styles_ok(style: u32, card: bool) -> bool {
+    let wanted = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    style & wanted == wanted
+        && style & WS_EX_APPWINDOW == 0
+        && (style & WS_EX_NOACTIVATE == 0) == island_shape(card).activatable
 }
 
-/// El rect de la isla si tiene sus estilos y está arriba al centro del área de trabajo; si no, qué hay.
-fn docked(hwnd: NonZeroIsize) -> Result<Rect, String> {
+/// El rect de la isla si tiene sus estilos y su tamaño y está arriba al centro del área de trabajo; si
+/// no, qué hay.
+fn docked(hwnd: NonZeroIsize, card: bool) -> Result<Rect, String> {
     let style = window_style::window_ex_style(hwnd).expect("estilos de la isla");
     let rect = window_style::window_rect(hwnd).expect("rect de la isla");
     let (left, top, right, bottom) = window_style::primary_work_area().expect("área de trabajo");
@@ -168,9 +175,12 @@ fn docked(hwnd: NonZeroIsize) -> Result<Rect, String> {
         size,
         IslandPosition::Top,
     );
-    // 240x40 lógicos: en píxeles físicos nunca menos, y como mucho a escala 400 %.
-    let sized = (240..=960).contains(&size.w) && (40..=160).contains(&size.h);
-    if styles_ok(style) && sized && (rect.0, rect.1) == (origin.x, origin.y) {
+    // El tamaño lógico por la escala (de 100 % a 400 %), la misma en los dos ejes salvo el redondeo.
+    let logical = island_shape(card).size;
+    let scale = f64::from(size.w) / f64::from(logical.w);
+    let sized = (0.99..=4.01).contains(&scale)
+        && (f64::from(size.h) - f64::from(logical.h) * scale).abs() <= 2.0;
+    if styles_ok(style, card) && sized && (rect.0, rect.1) == (origin.x, origin.y) {
         Ok(rect)
     } else {
         Err(format!(
@@ -179,11 +189,11 @@ fn docked(hwnd: NonZeroIsize) -> Result<Rect, String> {
     }
 }
 
-fn wait_docked(hwnd: NonZeroIsize, step: &str) -> Rect {
+fn wait_docked(hwnd: NonZeroIsize, card: bool, step: &str) -> Rect {
     let deadline = Instant::now() + READY_WITHIN;
     loop {
         assert_never_steals(hwnd, step);
-        match docked(hwnd) {
+        match docked(hwnd, card) {
             Ok(rect) => return rect,
             Err(seen) => assert!(
                 Instant::now() < deadline,
@@ -195,10 +205,58 @@ fn wait_docked(hwnd: NonZeroIsize, step: &str) -> Rect {
 }
 
 /// Tras un rato en reposo la isla sigue colocada y sin el primer plano.
-fn still_docked(hwnd: NonZeroIsize, step: &str) -> Rect {
+fn still_docked(hwnd: NonZeroIsize, card: bool, step: &str) -> Rect {
     sleep(SETTLED);
     assert_never_steals(hwnd, step);
-    docked(hwnd).unwrap_or_else(|seen| panic!("{step}: la isla no siguió colocada: {seen}"))
+    docked(hwnd, card).unwrap_or_else(|seen| panic!("{step}: la isla no siguió colocada: {seen}"))
+}
+
+/// Durante `during` la isla no escribe nada: sin entrada real no sale ningún `approve` (RF-05.11).
+fn assert_silent(
+    runtime: &Runtime,
+    pipe: &mut BufReader<NamedPipeServer>,
+    during: Duration,
+    step: &str,
+) {
+    let mut line = Vec::new();
+    let read = runtime
+        .block_on(async { tokio::time::timeout(during, pipe.read_until(b'\n', &mut line)).await });
+    assert!(
+        read.is_err() && line.is_empty(),
+        "{step}: la isla escribió {:?} ({read:?})",
+        String::from_utf8_lossy(&line)
+    );
+}
+
+/// Una aprobación en la isla de principio a fin: crece, no roba el foco, aguanta un `State` sin volver
+/// a ser `NOACTIVATE`, calla y, al resolverse, vuelve a la píldora.
+fn show_card(
+    runtime: &Runtime,
+    pipe: &mut BufReader<NamedPipeServer>,
+    hwnd: NonZeroIsize,
+    (id, kind): (u64, &str),
+    pause: Option<Duration>,
+) {
+    let wire = ApprovalWire {
+        id,
+        kind: kind.to_owned(),
+        title: "Borrar archivo".to_owned(),
+        detail: "Se va a borrar un archivo de prueba.\n".repeat(40),
+        expires_at: 0,
+        voice_ok: true,
+    };
+    send(runtime, pipe, Prop::Approval(Some(wire)));
+    wait_docked(hwnd, true, kind);
+    send(runtime, pipe, Prop::State("approval".to_owned()));
+    still_docked(hwnd, true, kind);
+    pause_for_capture(pause, kind);
+    // Más que el retardo de «Aprobar».
+    assert_silent(runtime, pipe, Duration::from_millis(2500), kind);
+    still_docked(hwnd, true, kind);
+    send(runtime, pipe, Prop::Approval(None));
+    send(runtime, pipe, Prop::State("idle".to_owned()));
+    wait_docked(hwnd, false, kind);
+    still_docked(hwnd, false, kind);
 }
 
 #[test]
@@ -254,12 +312,12 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
     send(&runtime, &mut pipe, Prop::Approval(None));
 
     let hwnd = wait_for_window(&island);
-    wait_docked(hwnd, "al arrancar");
+    wait_docked(hwnd, false, "al arrancar");
     assert!(window_style::is_shown(hwnd), "la isla no se ve");
 
     let pause = capture_pause();
     for state in STATES {
-        let rect = still_docked(hwnd, state);
+        let rect = still_docked(hwnd, false, state);
         // Se saca de su sitio y se comprueba que no vuelve sola: así, que vuelva tras el `State`
         // demuestra que la isla lo recibió y se recolocó.
         let moved = (rect.0 + OFFSET, rect.1 + OFFSET);
@@ -268,17 +326,20 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
         let now = window_style::window_rect(hwnd).expect("rect de la isla");
         assert_eq!((now.0, now.1), moved, "{state}: volvió sin ningún `State`");
         let style = window_style::window_ex_style(hwnd).expect("estilos de la isla");
-        assert!(styles_ok(style), "{state}: estilos antes: {style:#x}");
+        assert!(
+            styles_ok(style, false),
+            "{state}: estilos antes: {style:#x}"
+        );
         assert_never_steals(hwnd, state);
 
         send(&runtime, &mut pipe, Prop::State(state.to_owned()));
-        wait_docked(hwnd, state);
+        wait_docked(hwnd, false, state);
         pause_for_capture(pause, state);
         if HIT_STATES.contains(&state) {
             sleep(HIT_DONE);
         }
         assert_alive(&island, state);
-        still_docked(hwnd, state);
+        still_docked(hwnd, false, state);
     }
     // El acento solo tiñe los estados activos: se mira escuchando, que tiñe los arcos.
     send(&runtime, &mut pipe, Prop::State("listening".to_owned()));
@@ -287,9 +348,13 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
         pause_for_capture(pause, accent);
         sleep(HIT_DONE);
         assert_alive(&island, accent);
-        still_docked(hwnd, accent);
+        still_docked(hwnd, false, accent);
     }
-    let rect = still_docked(hwnd, "tras el último estado");
+    for card in [(1, KIND_NORMAL), (2, KIND_SUDO)] {
+        show_card(&runtime, &mut pipe, hwnd, card, pause);
+        assert_alive(&island, card.1);
+    }
+    let rect = still_docked(hwnd, false, "tras el último estado");
     println!(
         "isla en {rect:?}; primer plano antes {before}, ahora {:?}, isla {hwnd}",
         window_style::foreground_window()

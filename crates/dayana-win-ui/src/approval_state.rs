@@ -111,7 +111,6 @@ impl ApprovalState {
 /// se puede contestar desde la isla. El texto y el *digest* salen del MISMO `approval_card` que usa
 /// la ventana, para que lo aprobado sea lo mismo que se vio.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // W-10a C4 engancha esto a la isla; C1 lo deja puro y probado
 pub enum IslandApproval {
     /// Una aprobación normal con detalle no vacío y de 16 KiB como mucho: se puede contestar aquí.
     Buttons(IslandApprovalCard),
@@ -122,28 +121,33 @@ pub enum IslandApproval {
 }
 
 /// La tarjeta tal como se enseña en la isla: el título y el texto del MISMO `approval_card` de la
-/// ventana, más el *digest* de lo mostrado. `approve_id` solo existe cuando hay botones.
+/// ventana, más el *digest* de lo mostrado. `approve_id` solo existe cuando se puede aprobar aquí.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // W-10a C4 la usa
 pub struct IslandApprovalCard {
     pub title: String,
     pub text: String,
     pub digest: [u8; 32],
     pub approve_id: Option<u64>,
+    /// El id que responde «Cancelar»: solo si la ventana también deja rechazar este caso.
+    pub reject_id: Option<u64>,
+    /// Si se ofrece «Ver en la ventana»: solo cuando allí sí se puede ver y contestar.
+    pub open_window: bool,
 }
 
 /// El detalle de una `normal` cabe en la isla si no está vacío y no pasa de 16 KiB.
-#[allow(dead_code)] // W-10a C4 la usa
 pub const ISLAND_DETAIL_MAX: usize = 16 * 1024;
 
 /// Qué enseña la isla ante una aprobación. El texto y el *digest* salen del MISMO `approval_card` que
-/// usa la ventana. Sudo y los tipos desconocidos no se aprueban desde la isla: sin botones.
-#[allow(dead_code)] // W-10a C4 la usa
+/// usa la ventana. Sudo y los tipos desconocidos no se aprueban desde la isla: sin botones. Una `normal`
+/// que no cabe se ve (y se puede cancelar) aquí, pero solo se aprueba en la ventana.
 pub fn island_approval(wire: &ApprovalWire) -> Option<IslandApproval> {
     let card = dayana_common::ui_text::approval_card(wire)?;
     let digest = dayana_common::ui_text::shown_digest(&card);
     let loaded = IslandApprovalCard {
         approve_id: card.approve_id,
+        // Solo las `normal` traen id; la ventana las pinta todas y deja cancelarlas.
+        reject_id: card.approve_id,
+        open_window: false,
         title: card.title,
         text: card.text,
         digest,
@@ -158,6 +162,7 @@ pub fn island_approval(wire: &ApprovalWire) -> Option<IslandApproval> {
                 // Sin botones en la isla: no se contesta aquí, así que no lleva id.
                 Some(IslandApproval::SeeInWindow(IslandApprovalCard {
                     approve_id: None,
+                    open_window: true,
                     ..loaded
                 }))
             }

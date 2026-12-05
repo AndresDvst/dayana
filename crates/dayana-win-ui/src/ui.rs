@@ -1,7 +1,7 @@
 //! Ventana de Windows de Dayana: conversación y tarjeta de aprobación (W-06b, ADR-63, RF-06.1).
 //!
 //! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43); aquí queda el marco de la ventana
-//! (conversación, Mica, enlace con el demonio) y lo que implementa `CardWindow` sobre `MainWindow`.
+//! (conversación, Mica y enlace con el demonio).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -14,7 +14,7 @@ use dayana_win32::window_style;
 use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecModel, Weak};
 
 pub(crate) use crate::card_host::hwnd_of;
-use crate::card_host::{CardHost, CardWindow};
+use crate::card_host::{CardHost, impl_card_window};
 use crate::{
     Activation, ApprovalAction, ApprovalState, ApprovalView, Event, Link, LinkError, MessageRole,
 };
@@ -175,43 +175,7 @@ impl From<PlatformError> for UiError {
     }
 }
 
-/// `MainWindow` como ventana de la tarjeta: los *getters* y *setters* que usa `CardHost` y su
-/// `slint::Window`. Fiel a los nombres generados por Slint.
-impl CardWindow for MainWindow {
-    fn set_card_visible(&self, visible: bool) {
-        MainWindow::set_card_visible(self, visible);
-    }
-    fn set_approve_enabled(&self, enabled: bool) {
-        MainWindow::set_approve_enabled(self, enabled);
-    }
-    fn set_card_note(&self, note: SharedString) {
-        MainWindow::set_card_note(self, note);
-    }
-    fn set_card_title(&self, title: SharedString) {
-        MainWindow::set_card_title(self, title);
-    }
-    fn set_card_text(&self, text: SharedString) {
-        MainWindow::set_card_text(self, text);
-    }
-    fn card_serial(&self) -> i32 {
-        MainWindow::get_card_serial(self)
-    }
-    fn set_card_serial(&self, serial: i32) {
-        MainWindow::set_card_serial(self, serial);
-    }
-    fn scroll_value(&self) -> f32 {
-        MainWindow::get_scroll_value(self)
-    }
-    fn scroll_page(&self) -> f32 {
-        MainWindow::get_scroll_page(self)
-    }
-    fn scroll_upper(&self) -> f32 {
-        MainWindow::get_scroll_upper(self)
-    }
-    fn slint_window(&self) -> &slint::Window {
-        MainWindow::window(self)
-    }
-}
+impl_card_window!(MainWindow);
 
 /// La ventana de Dayana. Se cierra el proceso al cerrarla (`run` vuelve).
 pub struct DayanaWindow {
