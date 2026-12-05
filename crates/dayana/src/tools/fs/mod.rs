@@ -2,10 +2,11 @@
 //! D-14, CC-09.9).
 //!
 //! El trabajo de disco completo es el de Linux (`linux.rs`: `openat`, descriptores, `/proc/self/fd`).
-//! Aquí viven los tipos que el código común necesita en las dos plataformas, y `text.rs`, el texto y
-//! el formato de `read` y `list`. Windows tiene de momento `list` y `read` (`windows.rs`, ADR-68: se
-//! clasifica y se lee con el mismo *handle*), el PDF adjunto (`pdf_windows.rs`) y, para lo demás,
-//! *stubs* que **fallan cerrado** (`unsupported.rs`).
+//! Aquí viven los tipos que el código común necesita en las dos plataformas, `text.rs`, el texto y
+//! el formato de `read` y `list`, y `search.rs`, los topes y el texto de `search`. Windows tiene de
+//! momento `list`, `read` y `search` (`windows.rs`, ADR-68: se clasifica y se lee con el mismo
+//! *handle*), el PDF adjunto (`pdf_windows.rs`) y, para lo demás, *stubs* que **fallan cerrado**
+//! (`unsupported.rs`).
 //!
 //! En Linux:
 //!
@@ -28,6 +29,8 @@ mod linux;
 mod pdf;
 #[cfg(windows)]
 mod pdf_windows;
+#[cfg(any(target_os = "linux", windows))]
+mod search;
 mod text;
 #[cfg(windows)]
 mod unsupported;
