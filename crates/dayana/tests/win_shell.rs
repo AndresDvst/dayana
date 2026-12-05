@@ -185,3 +185,57 @@ async fn without_the_child_connected_nothing_is_executed() {
         .await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
 }
+
+/// #131: `fs.read` y `fs.list` llegan al disco por `Executor::run`; lo protegido, solo aprobado.
+#[tokio::test]
+async fn fs_read_and_list_run_through_the_executor() {
+    let (dir, env) = setup();
+    // `%TEMP%` puede venir en 8.3, y lo aprobado exige que la ruta final sea la pedida.
+    let root = dayana_win32::final_path(dir.path()).expect("final_path");
+    std::fs::write(root.join("a.txt"), "hola").expect("archivo");
+    let rec = Arc::new(Rec::default());
+
+    let read = Action::Fs(FsAction::Read {
+        path: root.join("a.txt"),
+    });
+    let out = run(&rec, authorize(read, &env, None).expect("leer es libre")).await;
+    assert_eq!((out.outcome, out.content.as_str()), (Outcome::Ok, "hola"));
+
+    let list = Action::Fs(FsAction::List { path: root.clone() });
+    let out = run(&rec, authorize(list, &env, None).expect("listar es libre")).await;
+    assert_eq!(
+        (out.outcome, out.content.as_str()),
+        (Outcome::Ok, "a.txt\tarchivo\t4 bytes")
+    );
+
+    std::fs::write(root.join(".env"), "CLAVE=falsa").expect("archivo");
+    let secret = Action::Fs(FsAction::Read {
+        path: root.join(".env"),
+    });
+    assert_eq!(
+        authorize(secret.clone(), &env, None).expect_err("una ruta protegida pide aprobación"),
+        Denied::NotAsked
+    );
+    let out = run(&rec, approved(secret, &env)).await;
+    assert_eq!(
+        (out.outcome, out.content.as_str()),
+        (Outcome::Ok, "CLAVE=falsa")
+    );
+    assert!(rec.ops().is_empty(), "leer no lanza ningún hijo");
+}
+
+/// #131: la lectura se autorizó libre; si antes de ejecutar gana un enlace duro, ahora pide una
+/// aprobación que nadie dio.
+#[tokio::test]
+async fn a_free_read_that_became_protected_does_not_run_without_approval() {
+    let (dir, env) = setup();
+    let root = dayana_win32::final_path(dir.path()).expect("final_path");
+    let file = root.join("a.txt");
+    std::fs::write(&file, "SECRETO").expect("archivo");
+    let read = Action::Fs(FsAction::Read { path: file.clone() });
+    let a = authorize(read, &env, None).expect("leer es libre");
+    std::fs::hard_link(&file, root.join("b.txt")).expect("enlace duro");
+    let out = run(&Arc::new(Rec::default()), a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
+    assert!(!out.content.contains("SECRETO"), "{out:?}");
+}

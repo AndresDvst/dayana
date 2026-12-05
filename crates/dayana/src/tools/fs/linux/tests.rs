@@ -1,12 +1,13 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use super::*;
-use super::{guard::*, read::*, trash::*, write::*};
+use super::{guard::*, trash::*, write::*};
 use crate::exec::{CmdOutput, CmdSpec, CommandRunner};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
 use crate::policy::authorize;
 use crate::policy::paths::Protection;
 use crate::policy::risk::PolicyEnv;
+use crate::tools::fs::text::tail;
 use rustix::fs::{CWD, FileType, Mode, mknodat, openat};
 use rustix::io::Errno;
 use std::ffi::OsStr;
