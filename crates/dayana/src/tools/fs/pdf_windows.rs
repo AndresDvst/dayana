@@ -743,7 +743,11 @@ mod tests {
             };
             assert!(
                 held,
-                "vuelta {round}: el hijo nunca tuvo la copia abierta: {out:?}"
+                "vuelta {round}: el hijo nunca tuvo la copia abierta: código {:?}, stderr {:?}, \
+                 stdout {:?}, {out:?}",
+                out.exit_code,
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout),
             );
             assert_eq!(
                 (out.cancelled, out.timed_out),

@@ -3329,7 +3329,10 @@ mod tests {
     use std::ffi::OsStr;
     use std::ptr;
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::TokenRestrictedSids;
+    use windows_sys::Win32::Security::{
+        IsTokenRestricted, LUID_AND_ATTRIBUTES, TOKEN_ACCESS_INFORMATION, TOKEN_PRIVILEGES,
+        TokenAccessInformation, TokenGroups, TokenPrivileges, TokenRestrictedSids,
+    };
     use windows_sys::Win32::System::JobObjects::{
         IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         QueryInformationJobObject,
@@ -4252,7 +4255,16 @@ mod tests {
 
     /// Los SID de una clase de `TOKEN_GROUPS` (p. ej. `TokenRestrictedSids`), en texto.
     fn token_group_sids(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Vec<String> {
-        let buf = token_info(token, class).expect("GetTokenInformation");
+        let sids = try_group_sids(token, class).expect("GetTokenInformation");
+        sids.into_iter().map(|(sid, _)| sid).collect()
+    }
+
+    /// Como `token_group_sids`, con los atributos de cada SID y sin pánico.
+    fn try_group_sids(
+        token: &OwnedHandle,
+        class: TOKEN_INFORMATION_CLASS,
+    ) -> io::Result<Vec<(String, u32)>> {
+        let buf = token_info(token, class)?;
         let groups = buf.as_ptr().cast::<TOKEN_GROUPS>();
         // SAFETY: la llamada tuvo éxito, así que `buf` empieza con un `TOKEN_GROUPS` inicializado.
         let count = unsafe { (*groups).GroupCount } as usize;
@@ -4263,7 +4275,7 @@ mod tests {
                 let slot = first.wrapping_add(i);
                 // SAFETY: Windows escribió `GroupCount` elementos seguidos dentro de `buf`, y `i < count`.
                 let entry = unsafe { ptr::read(slot) };
-                sid_to_string(entry.Sid).expect("SID en texto")
+                Ok((sid_to_string(entry.Sid)?, entry.Attributes))
             })
             .collect()
     }
@@ -5819,19 +5831,7 @@ mod tests {
     /// stderr juntos), que explica el porqué si falla.
     fn run_probe_in(config: Config, mode: &str, arg: &str) -> io::Result<(u32, String)> {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = BarrierSpec {
-            exe: std::env::current_exe().expect("current_exe"),
-            args: [
-                "--exact",
-                "tests::barrier_probe_child",
-                "--ignored",
-                "--nocapture",
-            ]
-            .map(OsString::from)
-            .to_vec(),
-            env: os_pairs(&[(PROBE_MODE, mode), (PROBE_ARG, arg)]),
-            cwd: dir.path().to_path_buf(),
-        };
+        let spec = probe_spec(mode, arg, dir.path());
         let (code, text) = run_spec(config, &spec, Duration::from_secs(90))?;
         eprintln!(
             "sonda {mode} ({}): código {code} ({code:#x})\n{text}",
@@ -5844,6 +5844,23 @@ mod tests {
             )));
         }
         Ok((code, text))
+    }
+
+    /// Este binario de pruebas como hijo, corriendo `barrier_probe_child` en el modo dado.
+    fn probe_spec(mode: &str, arg: &str, cwd: &Path) -> BarrierSpec {
+        BarrierSpec {
+            exe: std::env::current_exe().expect("current_exe"),
+            args: [
+                "--exact",
+                "tests::barrier_probe_child",
+                "--ignored",
+                "--nocapture",
+            ]
+            .map(OsString::from)
+            .to_vec(),
+            env: os_pairs(&[(PROBE_MODE, mode), (PROBE_ARG, arg)]),
+            cwd: cwd.to_path_buf(),
+        }
     }
 
     /// `run_probe_in` con la configuración de producción.
@@ -6334,6 +6351,7 @@ mod tests {
             "write_dac" => probe_dac_rights(&arg, WRITE_DAC, true),
             "read_control" => probe_dac_rights(&arg, READ_CONTROL, false),
             "user32" => probe_user32(),
+            "read_file" => probe_read_file(&arg),
             other => {
                 eprintln!("modo de sonda desconocido: {other:?}");
                 3
@@ -7390,8 +7408,11 @@ mod tests {
         io::Write::write_all(&mut file, b"contenido").expect("escribir");
         drop(file);
         let (file_arg, sub_arg) = (path.to_str().expect("utf8"), sub.to_str().expect("utf8"));
-        let (_, read, _) = run_to_end(&["type", file_arg]);
-        assert!(read.contains("contenido"), "no pudo leer: {read:?}");
+        let (code, read, err) = run_to_end(&["type", file_arg]);
+        assert!(
+            read.contains("contenido"),
+            "no pudo leer: código {code:#x}, stdout {read:?}, stderr {err:?}"
+        );
         let (_, listed, _) = run_to_end(&["dir", "/b", sub_arg]);
         assert!(!listed.contains("in.pdf"), "listó la carpeta: {listed:?}");
         run_to_end(&["del", "/q", file_arg]);
@@ -7400,6 +7421,278 @@ mod tests {
         run_to_end(&["copy", "nul", &other]);
         assert_eq!(std::fs::read(&path).expect("sigue"), b"contenido");
         assert!(!Path::new(&other).exists(), "creó un archivo");
+    }
+
+    // --- W-12c: sonda del PC para la lectura de la entrada N1 (solo informa; no cambia nada) ---
+
+    /// Lanza `spec` con la barrera de producción, con plazos, e imprime código, stdout y stderr. Nunca
+    /// hace fallar la prueba: un fallo es un dato.
+    fn probe_show(label: &str, spec: &BarrierSpec) {
+        println!("\n--- {label}");
+        let mut child = match barrier_spawn(spec) {
+            Ok(child) => child,
+            Err(e) => return println!("no se lanzó: {e}"),
+        };
+        let out = child.take_stdout().map(read_in_thread);
+        let err = child.take_stderr().map(read_in_thread);
+        match child.wait(Duration::from_secs(20)) {
+            Ok(code) => println!("código: {code} ({code:#x})"),
+            Err(e) => println!("código: ninguno ({e})"),
+        }
+        // Antes de esperar a los lectores: un nieto podría tener las tuberías abiertas.
+        if let Err(e) = child.kill() {
+            println!("kill: {e}");
+        }
+        for (name, rx) in [("stdout", out), ("stderr", err)] {
+            match rx.map(|rx| rx.recv_timeout(Duration::from_secs(10))) {
+                Some(Ok(text)) => println!("{name}: {}", text.trim_end()),
+                other => println!("{name}: sin leer ({other:?})"),
+            }
+        }
+    }
+
+    /// `program args…` desde el padre (sin barrera), con plazo, e imprime lo que diga.
+    // Prueba sin reaper y de solo lectura.
+    #[allow(clippy::disallowed_methods)]
+    fn probe_parent_run(program: PathBuf, args: Vec<OsString>) {
+        println!("\n--- padre: {} {args:?}", program.display());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Si el receptor ya no está, venció el plazo.
+            tx.send(std::process::Command::new(program).args(args).output())
+                .ok();
+        });
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(o)) => println!(
+                "{}\n{}{}",
+                o.status,
+                String::from_utf8_lossy(&o.stdout).trim_end(),
+                String::from_utf8_lossy(&o.stderr).trim_end()
+            ),
+            other => println!("sin resultado: {other:?}"),
+        }
+    }
+
+    /// El token restringido real, preguntado desde el padre.
+    fn probe_token() {
+        println!("\n=== token restringido (configuración de producción)");
+        let own = open_own_token(TOKEN_QUERY).and_then(|t| logon_sid(&t));
+        match (current_user_sid(), own) {
+            (Ok(user), Ok(logon)) => println!(
+                "SID restrictivos pedidos en el código (marcador el último): {:?}",
+                restricting_sids(&user, &logon)
+            ),
+            other => println!("sin usuario o inicio de sesión: {other:?}"),
+        }
+        let token = match RealSys::PRODUCTION.restricted_token() {
+            Ok(token) => token,
+            Err(e) => return println!("no se pudo crear: {e}"),
+        };
+        // SAFETY: `token` es un handle de token abierto con `TOKEN_QUERY`.
+        let restricted = unsafe { IsTokenRestricted(token.as_raw_handle()) };
+        println!("IsTokenRestricted: {restricted}");
+        for (name, class) in [
+            ("TokenRestrictedSids", TokenRestrictedSids),
+            ("TokenGroups", TokenGroups),
+        ] {
+            match try_group_sids(&token, class) {
+                Ok(sids) => {
+                    println!("{name} ({}):", sids.len());
+                    for (sid, attributes) in sids {
+                        let mark = if sid == MARKER_SID {
+                            " <- marcador"
+                        } else {
+                            ""
+                        };
+                        println!("  {sid} atributos {attributes:#x}{mark}");
+                    }
+                }
+                Err(e) => println!("{name}: {e}"),
+            }
+        }
+        match token_info(&token, TokenPrivileges) {
+            Ok(buf) => {
+                let privileges = buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+                // SAFETY: la llamada tuvo éxito: `buf` empieza con un `TOKEN_PRIVILEGES` inicializado.
+                let count = unsafe { (*privileges).PrivilegeCount } as usize;
+                // SAFETY: solo se calcula la dirección del primer elemento, dentro de `buf`.
+                let first = unsafe { ptr::addr_of!((*privileges).Privileges) }
+                    .cast::<LUID_AND_ATTRIBUTES>();
+                println!("privilegios ({count}); SeChangeNotifyPrivilege es el LUID 23:");
+                for i in 0..count {
+                    let slot = first.wrapping_add(i);
+                    // SAFETY: hay `PrivilegeCount` elementos seguidos dentro de `buf`, y `i < count`.
+                    let p = unsafe { ptr::read(slot) };
+                    println!("  LUID {} atributos {:#x}", p.Luid.LowPart, p.Attributes);
+                }
+            }
+            Err(e) => println!("TokenPrivileges: {e}"),
+        }
+        match token_info(&token, TokenAccessInformation) {
+            Ok(buf) => {
+                // SAFETY: la llamada tuvo éxito: `buf` empieza con un `TOKEN_ACCESS_INFORMATION`.
+                let flags = unsafe { (*buf.as_ptr().cast::<TOKEN_ACCESS_INFORMATION>()).Flags };
+                // `TOKEN_WRITE_RESTRICTED` = 0x8 y `TOKEN_IS_RESTRICTED` = 0x10 (winnt.h).
+                println!(
+                    "TokenAccessInformation.Flags {flags:#x}: WRITE_RESTRICTED={}, IS_RESTRICTED={}",
+                    flags & 0x8 != 0,
+                    flags & 0x10 != 0
+                );
+            }
+            Err(e) => println!("TokenAccessInformation: {e}"),
+        }
+    }
+
+    /// Hija: abre el archivo y sus carpetas directamente, sin `cmd`, e imprime el error de cada acceso.
+    fn probe_read_file(arg: &str) -> i32 {
+        use std::os::windows::fs::OpenOptionsExt;
+        fn show<T: std::fmt::Debug>(what: &str, result: io::Result<T>) {
+            match result {
+                Ok(v) => println!("{what}: OK {v:?}"),
+                Err(e) => println!("{what}: ERROR {:?} {e}", e.raw_os_error()),
+            }
+        }
+        let open = |path: &Path, access: u32| {
+            File::options()
+                .access_mode(access)
+                // Sin él no se puede abrir una carpeta.
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .map(drop)
+        };
+        let file = Path::new(arg);
+        show("std::fs::read", std::fs::read(file).map(|b| b.len()));
+        show(
+            "std::fs::metadata",
+            std::fs::metadata(file).map(|m| m.len()),
+        );
+        for (name, access) in [
+            ("sin acceso", 0),
+            ("FILE_READ_DATA", 0x1),
+            ("FILE_READ_EA", 0x8),
+            ("FILE_READ_ATTRIBUTES", 0x80),
+            ("READ_CONTROL", 0x2_0000),
+            ("SYNCHRONIZE", 0x10_0000),
+            ("FILE_GENERIC_READ", 0x12_0089),
+            ("GENERIC_READ", GENERIC_READ),
+        ] {
+            show(&format!("archivo, {name}"), open(file, access));
+        }
+        for (level, dir) in file.ancestors().enumerate().skip(1).take(2) {
+            for (name, access) in [
+                ("FILE_LIST_DIRECTORY", 0x1),
+                ("FILE_TRAVERSE", 0x20),
+                ("FILE_READ_ATTRIBUTES", 0x80),
+            ] {
+                show(&format!("carpeta -{level}, {name}"), open(dir, access));
+            }
+            show(
+                &format!("carpeta -{level}, read_dir"),
+                std::fs::read_dir(dir).map(Iterator::count),
+            );
+        }
+        PROBE_DENIED
+    }
+
+    /// Qué falla de verdad cuando el hijo con barrera no lee la entrada N1. Se lanza con
+    ///   <exe> --ignored --nocapture --exact tests::pc_probe_barrier_child_input_read
+    #[test]
+    #[ignore = "sonda del PC (W-12c): solo informa; con --nocapture"]
+    fn pc_probe_barrier_child_input_read() {
+        probe_token();
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let spec = |exe: PathBuf, args: &[&str]| BarrierSpec {
+            exe,
+            args: args.iter().map(OsString::from).collect(),
+            env: Vec::new(),
+            cwd: cwd.path().to_path_buf(),
+        };
+        match system_dir() {
+            Ok(system32) => {
+                for arg in ["/groups", "/priv"] {
+                    probe_show(
+                        &format!("barrera: whoami {arg}"),
+                        &spec(system32.join("whoami.exe"), &[arg]),
+                    );
+                }
+            }
+            Err(e) => println!("sin System32: {e}"),
+        }
+        let user = current_user_sid().expect("usuario");
+        // El control positivo: la carpeta de producción, pero el marcador además la lista (0x1).
+        let listable = format!(
+            "D:P(D;;0x000D0156;;;{MARKER_SID})(A;;0x001200A1;;;{MARKER_SID})(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)"
+        );
+        for (label, dir_kind, n1_file) in [
+            ("A producción: carpeta N1 + archivo N1", 0, true),
+            (
+                "B control: carpeta N1 que además deja listar + archivo N1",
+                1,
+                true,
+            ),
+            ("C carpeta normal + archivo N1", 2, true),
+            ("D carpeta normal + archivo normal", 2, false),
+        ] {
+            println!("\n=================== {label}");
+            let parent = tempfile::tempdir().expect("tempdir");
+            let sub = parent.path().join("entrada");
+            let made = match dir_kind {
+                0 => create_new_dir(&sub, &child_input_dir_sddl(&user)),
+                1 => create_new_dir(&sub, &listable),
+                _ => std::fs::create_dir(&sub),
+            };
+            let path = sub.join("in.pdf");
+            let content: &[u8] = b"x contenido\r\n";
+            let written = made.and_then(|()| {
+                if n1_file {
+                    let (mut file, _) = create_child_input_file(&sub, "in.pdf")?;
+                    io::Write::write_all(&mut file, content)
+                } else {
+                    std::fs::write(&path, content)
+                }
+            });
+            if let Err(e) = written {
+                println!("no se pudo preparar: {e}");
+                continue;
+            }
+            for (name, p) in [
+                ("madre", parent.path()),
+                ("carpeta", &sub),
+                ("archivo", &path),
+            ] {
+                println!("SDDL {name} {}: {:?}", p.display(), file_dacl_sddl(p));
+                match system_dir() {
+                    Ok(system32) => {
+                        probe_parent_run(system32.join("icacls.exe"), vec![p.into()]);
+                    }
+                    Err(e) => println!("sin System32: {e}"),
+                }
+            }
+            let (Some(file), Some(dir)) = (path.to_str(), sub.to_str()) else {
+                println!("la ruta no es texto");
+                continue;
+            };
+            let commands: [&[&str]; 6] = [
+                &["type", file],
+                &["findstr", "x", "<", file],
+                &["<", file, "echo", "redirigido"],
+                &[
+                    "<", file, "(for", "/l", "%i", "in", "(1,1,1)", "do", "@echo", "dentro)",
+                ],
+                &["dir", "/b", dir],
+                &["dir", "/b", file],
+            ];
+            for args in commands {
+                probe_show(
+                    &format!("barrera: cmd /d /c {}", args.join(" ")),
+                    &cmd_spec(args, cwd.path()),
+                );
+            }
+            probe_show(
+                "barrera: apertura directa (este binario como hijo)",
+                &probe_spec("read_file", file, cwd.path()),
+            );
+        }
     }
 
     #[test]
