@@ -34,11 +34,126 @@ pub struct Pinned {
 /// Los archivos que la voz está dispuesta a ejecutar o cargar. Un archivo que no esté aquí (o que no
 /// coincida con su fila) no se usa.
 ///
-/// GREEN: cada fila se fija contra el archivo realmente descargado (tamaño y sha256) y su
-/// procedencia y versión quedan en la bitácora (R-146). Hasta entonces el tamaño 0 y el sha256 vacío
-/// no coinciden con nada, así que nada pasa la barrera.
-// shortcut: tabla vacía hasta fijarla en GREEN; fail-closed mientras tanto.
-pub const PINNED: &[Pinned] = &[];
+/// Procedencia (R-146): `whisper.cpp` b5907 (`whisper-bin-x64.zip`, sha256
+/// `ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b`); `rhasspy/piper`
+/// 2023.11.14-2; y los modelos de voz de Hugging Face.
+// El nombre es el del archivo sin su carpeta: `Release/` y `piper/` del zip de origen no forman parte
+// de la ruta final, así que `verify_named` los encuentra por su nombre suelto.
+pub const PINNED: &[Pinned] = &[
+    // whisper.cpp b5907 · Release/
+    Pinned {
+        name: "ggml-base.dll",
+        size: 730112,
+        sha256: "8d39c07aa87336605b9f635a620dca54717a05ee469a0a8360a98548c13f79f0",
+    },
+    Pinned {
+        name: "ggml-cpu-alderlake.dll",
+        size: 1020928,
+        sha256: "ad8f82b0844638d32ae3430164253c2959c6ced3df91dfe537bf4a4659a78192",
+    },
+    Pinned {
+        name: "ggml-cpu-cannonlake.dll",
+        size: 1064448,
+        sha256: "ee77279108cabd969f343d59e1b276cd4865e253fd9a95ff2964a3ffc8deb1e1",
+    },
+    Pinned {
+        name: "ggml-cpu-cascadelake.dll",
+        size: 1069056,
+        sha256: "5fc36128c3fd4bdd9695a15a6fb107f0ddae8dfdfff5ebeb2c164cb86fab6c44",
+    },
+    Pinned {
+        name: "ggml-cpu-haswell.dll",
+        size: 1021952,
+        sha256: "4f73242546d21ac9d969d7f0b65b59425b6735f200a282217e4bcdb1241b7412",
+    },
+    Pinned {
+        name: "ggml-cpu-icelake.dll",
+        size: 1069056,
+        sha256: "0c81fb0c1eb667d16704db6769746452204765948e0acccf5a4ac0c24d48de87",
+    },
+    Pinned {
+        name: "ggml-cpu-sandybridge.dll",
+        size: 1051136,
+        sha256: "7359322839c10611644a5f4905ae2bf94727f0d75199f7952c0156bbc07428a4",
+    },
+    Pinned {
+        name: "ggml-cpu-skylakex.dll",
+        size: 1064448,
+        sha256: "1677c24c9dfc47e78af1a23151c39d7275198bc6195c6d3c6b303ab845527d48",
+    },
+    Pinned {
+        name: "ggml-cpu-sse42.dll",
+        size: 854016,
+        sha256: "12750ca1f363f89aac65897eec07e263f529fd4935d0ee12922663c7904b95e2",
+    },
+    Pinned {
+        name: "ggml-cpu-x64.dll",
+        size: 859136,
+        sha256: "c693e520294a5c4c664676d32a5adbd4dd4afc737abd7f722299833d46807ad1",
+    },
+    Pinned {
+        name: "ggml.dll",
+        size: 62464,
+        sha256: "854b3c776bf7b5dfe12dc64206a81fece241582d49adff87346b934e1f006361",
+    },
+    Pinned {
+        name: "whisper-cli.exe",
+        size: 500736,
+        sha256: "5d6dfed3346283b7deda6059540903c9fcffb438bdb9691dbbef8703215e74ab",
+    },
+    Pinned {
+        name: "whisper.dll",
+        size: 1315840,
+        sha256: "9b97c86cc0980bf630c673916b2ab7a3f8f591bc8ed59361210d21d111b61e79",
+    },
+    // rhasspy/piper 2023.11.14-2 · piper/
+    Pinned {
+        name: "espeak-ng.dll",
+        size: 380928,
+        sha256: "9588480f8197df62fd8461a8431f8eaec6e8e7749c5ffcbe7fee656fe40a2189",
+    },
+    Pinned {
+        name: "libtashkeel_model.ort",
+        size: 10261536,
+        sha256: "9f27090af3e0f661913af048a739632a3f577b3233512551d8c90580ccad4aa8",
+    },
+    Pinned {
+        name: "onnxruntime_providers_shared.dll",
+        size: 22424,
+        sha256: "71705b9bd76baced583eb37fe5ec2101946b4de50f1e9bdb156109f7e8082980",
+    },
+    Pinned {
+        name: "onnxruntime.dll",
+        size: 9271704,
+        sha256: "a630f67f4a82b6689e4178bf81d362d945522dd907b2a92cb43cebf72c83a06f",
+    },
+    Pinned {
+        name: "piper_phonemize.dll",
+        size: 407040,
+        sha256: "4b5f344b2f31204a8a94a0bf485f93e4971671e81188a0d67f326e113bfb0b2e",
+    },
+    Pinned {
+        name: "piper.exe",
+        size: 509952,
+        sha256: "96f3da3811151580073e40bb4dd20eb0fb8115f5f5f76e2fb54282b3edfa5c1f",
+    },
+    // Modelos · Hugging Face
+    Pinned {
+        name: "ggml-small-q5_1.bin",
+        size: 190085487,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    },
+    Pinned {
+        name: "es_AR-daniela-high.onnx",
+        size: 114199011,
+        sha256: "7ceb1fc0dab349418c5b54a639ae9ee595212d7c9ea422220d8419163d5cc985",
+    },
+    Pinned {
+        name: "es_AR-daniela-high.onnx.json",
+        size: 7248,
+        sha256: "aedbf69647e1d754c62ecf8e0366ca5f16af3e768e3c6b5329af6eb6bde3852b",
+    },
+];
 
 /// Por qué un archivo no pasó la barrera. Los textos llevan el nombre del archivo, nunca la ruta
 /// completa (puede llevar el nombre del usuario).
@@ -367,6 +482,40 @@ mod tests {
         };
         let verified = verify(dir.path(), &pinned).expect("coincide");
         assert_eq!(verified.name(), "grande.bin");
+    }
+
+    #[test]
+    fn la_tabla_fijada_es_coherente() {
+        let mut names: Vec<&str> = PINNED.iter().map(|p| p.name).collect();
+        // Sin nombres repetidos: dos filas con el mismo nombre serían una tabla ambigua.
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "hay nombres repetidos en PINNED");
+
+        for p in PINNED {
+            assert_eq!(p.sha256.len(), 64, "«{}» no tiene 64 hex", p.name);
+            assert!(
+                p.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "«{}» tiene un sha256 que no es hexadecimal",
+                p.name
+            );
+            assert!(p.size > 0, "«{}» tiene tamaño 0", p.name);
+        }
+
+        // Los cuatro archivos que la unidad fija de verdad están en la tabla.
+        for name in [
+            "whisper-cli.exe",
+            "piper.exe",
+            "ggml-small-q5_1.bin",
+            "es_AR-daniela-high.onnx",
+            "es_AR-daniela-high.onnx.json",
+        ] {
+            assert!(
+                PINNED.iter().any(|p| p.name == name),
+                "falta «{name}» en PINNED"
+            );
+        }
     }
 
     #[test]
