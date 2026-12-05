@@ -17,7 +17,9 @@
 //!   → `Delete`; la forja (`git push`, `gh`, `glab`) → `GitForge`; energía → `Power`.
 //! - Las rutas pasan por `paths::protection_via` (`Never` → `Deny`; `Confirm` → `ProtectedPath` si la
 //!   línea no pedía ya aprobación por otra razón). Todo operando de un programa (menos `echo`) es una
-//!   ruta, también el valor de `-x=…` y `/x:…`; en `findstr` y `where` el primero es el patrón. Un
+//!   ruta, también el valor de `-x=…` y `/x:…`; en `findstr` y `where` el primero es el patrón. En
+//!   `findstr`, cada carpeta de `/d:…` (lista con `;`) se mira con búsqueda; `/f:` y `/g:` no dejan
+//!   leer el archivo en la política: la línea pide al menos confirmación (`UnverifiedCommand`). Un
 //!   operando que empieza por `/` es una ruta si empieza por `//` o lleva otra barra después del
 //!   nombre; si no, es un interruptor. Se miran como lectura y, en los programas que escriben, borran,
 //!   instalan o cambian ajustes, también como escritura. Con un interruptor recursivo (`/s`, `/r`, `/t`,
@@ -279,6 +281,7 @@ fn git(args: &[&str]) -> Risk {
     let runs_code = args.iter().any(|a| {
         let low = a.to_lowercase();
         a.starts_with("-O")
+            || low.starts_with("--show-sig")
             || (["--e", "--o", "--t"].iter().any(|p| low.starts_with(p)) && low != "--oneline")
     });
     match sub.as_str() {
@@ -484,6 +487,46 @@ fn as_slash(eff: &str, arg: &str) -> String {
     }
 }
 
+/// Texto para el chequeo de metacaracteres: en `findstr`, el `;` de `/d:a;b` va en el mismo token.
+fn line_for_unparseable_check(line: &str) -> String {
+    let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
+    let Some(argv0) = words.next() else {
+        return line.to_string();
+    };
+    if !program_name(argv0).eq_ignore_ascii_case("findstr") {
+        return line.to_string();
+    }
+    let mut out = argv0.to_string();
+    for w in words {
+        let piece = {
+            let s = as_slash("findstr", w);
+            if let Some((key, val)) = s.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
+                if key.eq_ignore_ascii_case("/d") {
+                    format!("{key}:{}", val.replace(';', ""))
+                } else {
+                    w.to_string()
+                }
+            } else {
+                w.to_string()
+            }
+        };
+        out.push(' ');
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// `/f:` y `/g:` en `findstr`: el patrón sale de un archivo que la política no abre.
+fn findstr_reads_pattern_file(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        let a = as_slash("findstr", a);
+        let low = a.to_ascii_lowercase();
+        ["/f:", "/f=", "/g:", "/g="]
+            .iter()
+            .any(|p| low.starts_with(p))
+    })
+}
+
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
 fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathArg> {
     let mut out: Vec<PathArg> = Vec::new();
@@ -529,7 +572,17 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
             if let Some((key, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
                 // El valor de `/c:` en `findstr` es un texto.
-                if !(eff == "findstr" && key.eq_ignore_ascii_case("/c")) {
+                if eff == "findstr" && key.eq_ignore_ascii_case("/c") {
+                    // nada
+                } else if eff == "findstr" && key.eq_ignore_ascii_case("/d") {
+                    for part in v.split(';').filter(|p| !p.is_empty()) {
+                        add(
+                            absolute(part, profile),
+                            Access::Search,
+                            !is_strict_path(part),
+                        );
+                    }
+                } else {
                     add(absolute(v, profile), walk_access, !is_strict_path(v));
                 }
             }
@@ -739,7 +792,7 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     if names_something_never(line, ctx.paths) {
         return DENY;
     }
-    if line.len() > MAX_COMMAND || line.chars().any(is_unparseable) {
+    if line.len() > MAX_COMMAND || line_for_unparseable_check(line).chars().any(is_unparseable) {
         return UNV;
     }
     // Solo se parte por ` ` y tab: es lo que parte `cmd`.
@@ -831,6 +884,9 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     // Ya pide aprobación por otra razón más grave: la ruta no cambia el motivo.
     if protected && risk == Risk::Allow {
         risk = Risk::Confirm(Reason::ProtectedPath);
+    }
+    if eff.eq_ignore_ascii_case("findstr") && findstr_reads_pattern_file(&args) {
+        risk = risk.worst(UNV);
     }
     risk
 }
@@ -2603,6 +2659,74 @@ mod tests {
             risk(r"findstr -i x C:\Users\x\Documents\a.txt"),
             Risk::Allow
         );
+    }
+
+    /// #70: cada carpeta de `/d:` (lista con `;`) se mira con búsqueda, con o sin `/s`.
+    #[test]
+    fn findstr_d_con_varias_carpetas_mira_cada_una_con_busqueda() {
+        let ops = super::path_args(
+            "findstr",
+            &[r"/d:C:\Users\x\Documents;C:\Users\x\.ssh"],
+            r"C:\Users\x",
+            false,
+        );
+        assert!(ops.iter().any(|o| {
+            o.path.eq_ignore_ascii_case(r"C:\Users\x\Documents") && o.access == Access::Search
+        }));
+        assert!(ops.iter().any(|o| {
+            o.path.eq_ignore_ascii_case(r"C:\Users\x\.ssh") && o.access == Access::Search
+        }));
+        assert_eq!(
+            risk(r"findstr /d:C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            PROT
+        );
+        assert_eq!(
+            risk(r"findstr -d:C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            PROT
+        );
+        assert_eq!(
+            risk(r"findstr /d=C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            PROT
+        );
+    }
+
+    /// #70: `/f:` y `/g:` no permiten analizar el contenido; `/c:` no cambia.
+    #[test]
+    fn findstr_f_o_g_piden_confirmacion_salvo_deny() {
+        assert_eq!(
+            risk(r"findstr /f:C:\Users\x\Documents\lista.txt x a.txt"),
+            UNV
+        );
+        assert_eq!(risk(r"findstr /F:C:\Users\x\Documents\lista.txt x"), UNV);
+        assert_eq!(
+            risk(r"findstr -g:C:\Users\x\Documents\patrones.txt x a.txt"),
+            UNV
+        );
+        denied(r"findstr /g:C:\Users\x\AppData\Local\Dayana\secrets.bin x a.txt");
+        assert_eq!(
+            risk(r"findstr /g:C:\Users\x\.ssh\id_rsa x"),
+            PROT,
+            "/g: de ruta protegida sigue ganando a UnverifiedCommand"
+        );
+        assert_eq!(
+            risk(r"findstr /c:x C:\Users\x\Documents\a.txt"),
+            Risk::Allow
+        );
+        assert_eq!(risk(r"findstr /c:x .env"), PROT);
+    }
+
+    /// #70: `git log --show-signature` (y abreviaturas) puede lanzar `gpg`.
+    #[test]
+    fn git_log_show_signature_pide_confirmacion() {
+        all(
+            &[
+                "git log --show-signature",
+                "git log --show-sig",
+                "git show --show-signature",
+            ],
+            UNV,
+        );
+        assert_eq!(risk("git log --oneline"), Risk::Allow);
     }
 
     #[test]
