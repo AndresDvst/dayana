@@ -77,7 +77,7 @@ async fn every_pc_tool_group_comes_back_not_executed_and_as_an_error() {
     let (_dir, env) = env();
     let cases = [
         ("fs", json!({ "action": "list", "path": "~" })),
-        ("fs", json!({ "action": "trash", "path": "~/a.txt" })),
+        // `trash` pide la política instalada (aquí nadie la instala): va en `tests/security.rs`.
         ("desktop", json!({ "action": "clipboard_read" })),
         // Sin `with_os` (este `Executor` no lo lleva), hasta la batería queda sin ejecutar.
         ("system", json!({ "action": "battery" })),

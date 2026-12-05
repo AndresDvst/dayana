@@ -14,6 +14,7 @@ use std::time::Duration;
 use dayana_common::accent::Accent;
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{MAX_LINE, NonceRole};
+use dayana_common::shell_op::ShellOp;
 use dayana_win32::{
     Child, disconnect_pipe, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
     same_image, spawn_child, window_list, window_style,
@@ -31,6 +32,7 @@ use super::{
 use crate::daemon::{Request, State, TurnSlot, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
 use crate::policy::approval::Approvals;
+use crate::tools::shell_windows::ShellOpRunner;
 
 /// Una conexión de la tubería como líneas. Lo leído y aún no entregado vive en `buf`, así que
 /// `read_line` se puede cancelar (lo usan un `select!` y un plazo) sin perder bytes.
@@ -146,6 +148,52 @@ fn spawn_ui(ui_exe: &Path, mode: ChildMode) -> io::Result<(Child, File)> {
     let child = spawn_child(ui_exe, &args, &[read.as_handle()])?;
     drop(read);
     Ok((child, write))
+}
+
+/// Los argumentos del hijo de una orden: `--shell-op --op-handle <n>`.
+fn shell_op_args(read_handle: usize) -> Vec<OsString> {
+    vec![
+        OsString::from("--shell-op"),
+        OsString::from("--op-handle"),
+        OsString::from(read_handle.to_string()),
+    ]
+}
+
+/// El [`ShellOpRunner`] real (W-08a, ADR-66): `dayana-win-ui --shell-op` con la lectura de una
+/// tubería anónima como único *handle* heredado. Cada orden, un hijo.
+#[derive(Debug)]
+pub struct ShellOpSpawner {
+    ui_exe: PathBuf,
+}
+
+impl ShellOpSpawner {
+    /// `ui_exe`: ruta absoluta de `dayana-win-ui.exe`.
+    pub fn new(ui_exe: PathBuf) -> Self {
+        Self { ui_exe }
+    }
+}
+
+impl ShellOpRunner for ShellOpSpawner {
+    fn run(&self, op: &ShellOp, timeout: Duration) -> io::Result<u32> {
+        let line = op.to_line().map_err(io::Error::other)?;
+        let (read, mut write) = nonce_pipe()?;
+        let args = shell_op_args(read.as_raw_handle() as usize);
+        let child = spawn_child(&self.ui_exe, &args, &[read.as_handle()])?;
+        // Sin la lectura aquí, un hijo muerto rompe la escritura en vez de dejarla colgada.
+        drop(read);
+        // shortcut: la escritura no tiene plazo propio; la acota el hijo, que sale si no lee la orden
+        // en 5 s. Escribir desde otro hilo si un hijo colgado sin leer llega a verse.
+        let sent = write.write_all(line.as_bytes());
+        // El final de la tubería es lo que le dice al hijo que la orden está entera.
+        drop(write);
+        let ended = sent.and_then(|()| child.wait(timeout));
+        if ended.is_err()
+            && let Err(e) = child.terminate()
+        {
+            tracing::warn!(error = %e, "no se pudo terminar el proceso auxiliar");
+        }
+        ended
+    }
 }
 
 /// Lanza `dayana-win-ui --window` con su *nonce* (ADR-65, M11) y no deja más de una ventana viva.
@@ -608,6 +656,63 @@ mod tests {
             .expect("hay línea");
         assert_eq!(line.len(), MAX_LINE);
         client.join().expect("el cliente termina");
+    }
+
+    /// La forma que entiende `parse_args` de `dayana-win-ui` para `--shell-op`.
+    #[test]
+    fn shell_op_args_are_exactly_the_mode_and_its_handle() {
+        assert_eq!(
+            shell_op_args(1234),
+            ["--shell-op", "--op-handle", "1234"].map(OsString::from)
+        );
+    }
+
+    /// Un hijo que no se puede lanzar es un error, nunca un código de salida.
+    #[test]
+    fn a_shell_op_without_its_executable_is_an_error() {
+        let spawner = ShellOpSpawner::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
+        let op = ShellOp::Trash {
+            path: r"C:\no\existe\a.txt".to_owned(),
+        };
+        assert!(spawner.run(&op, Duration::from_secs(5)).is_err());
+    }
+
+    /// El hijo de verdad lee la orden por la tubería heredada. La ruta no existe: no se borra nada y
+    /// sale con `EXIT_FAILED` (con `EXIT_BAD_REQUEST` no habría leído la orden).
+    #[test]
+    #[ignore = "PC: lanza dayana-win-ui.exe; necesita DAYANA_WIN_UI_EXE"]
+    fn the_real_child_reads_the_order_and_fails_on_a_path_that_does_not_exist() {
+        let exe = std::env::var_os("DAYANA_WIN_UI_EXE").expect("falta DAYANA_WIN_UI_EXE");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let op = ShellOp::Trash {
+            path: dir
+                .path()
+                .join("no-existe.txt")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let code = ShellOpSpawner::new(PathBuf::from(exe))
+            .run(&op, Duration::from_secs(30))
+            .expect("el hijo termina");
+        assert_eq!(code, u32::from(dayana_common::shell_op::EXIT_FAILED));
+    }
+
+    /// El reparto de verdad: el hijo manda a la papelera un archivo temporal propio.
+    #[test]
+    #[ignore = "PC real: manda un .txt temporal propio a la papelera; necesita DAYANA_WIN_UI_EXE"]
+    fn the_real_child_sends_its_own_temporary_file_to_the_recycle_bin() {
+        let exe = std::env::var_os("DAYANA_WIN_UI_EXE").expect("falta DAYANA_WIN_UI_EXE");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("dayana-papelera-prueba.txt");
+        std::fs::write(&file, "prueba de Dayana").expect("archivo");
+        let op = ShellOp::Trash {
+            path: file.to_str().expect("UTF-8").to_owned(),
+        };
+        let code = ShellOpSpawner::new(PathBuf::from(exe))
+            .run(&op, Duration::from_secs(30))
+            .expect("el hijo termina");
+        assert_eq!(code, u32::from(dayana_common::shell_op::EXIT_OK));
+        assert!(!file.exists(), "el archivo sigue en su sitio");
     }
 
     /// Mata al hijo del lanzador al soltarse, aunque la prueba falle a medias.

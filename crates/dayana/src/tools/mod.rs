@@ -21,6 +21,7 @@ pub mod mail;
 pub mod notes;
 #[cfg(target_os = "linux")]
 pub mod process;
+pub mod shell_windows;
 
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};

@@ -264,9 +264,15 @@ fn table() -> Vec<(Action, Expect)> {
         ),
         // MA-03: al final para no renumerar. Una ruta de datos de la lista blanca (con extensión)
         // se abre sin preguntar; una sin extensión pediría confirmación, que es correcto.
+        // En Windows manda la política real: una carpeta padre que no existe pide confirmación, así que
+        // la muestra libre vive en `Public`.
         (
             Action::Desktop(DesktopAction::OpenPath {
-                path: p("/home/prueba/foto.png"),
+                path: if cfg!(windows) {
+                    PathBuf::from(r"C:\Users\Public\foto.png")
+                } else {
+                    p("/home/prueba/foto.png")
+                },
             }),
             ALLOW,
         ),
@@ -1118,11 +1124,18 @@ fn claude_code_con_un_nombre_sin_resolver_se_niega() {
 fn mandar_a_la_papelera_una_ruta_prohibida_se_niega_incluso_con_la_ventana_sudo() {
     let h = home();
     h.file(".config/dayana/secrets.toml");
-    for rel in [".config/dayana/secrets.toml", ".config/gcloud/x"] {
-        let a = Action::Fs(FsAction::Trash { path: h.h(rel) });
-        assert!(is_deny(h.risk(&a)), "{rel}");
+    // En Windows, `gcloud` es el de `%APPDATA%`; la configuración sigue siendo la del `home` de prueba.
+    #[cfg(not(windows))]
+    let gcloud = h.h(".config/gcloud/x");
+    #[cfg(windows)]
+    let gcloud = common::real_policy::install()
+        .profile
+        .join(r"AppData\Roaming\gcloud\x");
+    for path in [h.h(".config/dayana/secrets.toml"), gcloud] {
+        let a = Action::Fs(FsAction::Trash { path: path.clone() });
+        assert!(is_deny(h.risk(&a)), "{path:?}");
         let r = authorize(a, &h.env, approved(ApprovedBy::SudoWindow));
-        assert!(matches!(r, Err(Denied::Forbidden(_))), "{rel}: {r:?}");
+        assert!(matches!(r, Err(Denied::Forbidden(_))), "{path:?}: {r:?}");
     }
 }
 
@@ -4332,12 +4345,23 @@ fn abrir_secrets_toml_o_gcloud_esta_prohibido_incluso_con_la_ventana_sudo() {
     let h = home();
     h.file(".config/dayana/secrets.toml");
     h.file(".config/gcloud/a");
-    for rel in [".config/dayana/secrets.toml", ".config/gcloud/a"] {
-        let a = open_path(h.h(rel));
-        assert!(is_deny(h.risk(&a)), "{rel}");
+    #[cfg(not(windows))]
+    let forbidden = [".config/dayana/secrets.toml", ".config/gcloud/a"].map(|rel| h.h(rel));
+    // En Windows lo prohibido son `secrets.bin` y `%APPDATA%\gcloud` (ADR-68).
+    #[cfg(windows)]
+    let forbidden = {
+        let real = common::real_policy::install();
+        [
+            real.paths.secrets_file.clone(),
+            real.profile.join(r"AppData\Roaming\gcloud\a"),
+        ]
+    };
+    for path in forbidden {
+        let a = open_path(path.clone());
+        assert!(is_deny(h.risk(&a)), "{path:?}");
         for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
             let r = authorize(a.clone(), &h.env, approved(by));
-            assert!(matches!(r, Err(Denied::Forbidden(_))), "{rel}: {r:?}");
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{path:?}: {r:?}");
         }
     }
 }
@@ -5635,4 +5659,79 @@ fn un_interrogante_casa_con_un_caracter_utf8_de_la_carpeta_personal() {
     ] {
         assert_eq!(classify(&run(cmd), &e), PROTECTED, "{cmd}");
     }
+}
+
+// ---- W-08a parte 3: `open` y la papelera usan las rutas de Windows (ADR-68, ADR-70) ----
+
+/// Lo que el TEXTO ya rechaza se niega sin tocar disco (un `stat` de una UNC filtra NTLM), ni aprobado.
+#[cfg(windows)]
+#[test]
+fn en_windows_abrir_o_borrar_una_unc_o_un_dispositivo_se_niega_incluso_aprobado() {
+    let h = home();
+    for raw in [
+        r"\\srv\share\foto.png",
+        "//srv/share/foto.png",
+        r"\\?\C:\x.png",
+        r"\??\UNC\srv\share",
+        "",
+        "C:\\a\nb.png",
+    ] {
+        let path = PathBuf::from(raw);
+        for a in [
+            Action::Desktop(DesktopAction::OpenPath { path: path.clone() }),
+            Action::Fs(FsAction::Trash { path: path.clone() }),
+        ] {
+            assert!(is_deny(h.risk(&a)), "{a:?}: {:?}", h.risk(&a));
+            let r = authorize(a, &h.env, approved(ApprovedBy::SudoWindow));
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{raw:?}: {r:?}");
+        }
+    }
+}
+
+/// Con la política real: una credencial pide confirmación por su ruta de Windows, y A6 se mantiene
+/// (un ejecutable pide `Execute`; borrar nunca baja de `Confirm`).
+#[cfg(windows)]
+#[test]
+fn en_windows_open_y_papelera_siguen_la_politica_de_rutas() {
+    let h = home();
+    let real = common::real_policy::install();
+    let open = |path: PathBuf| Action::Desktop(DesktopAction::OpenPath { path });
+    let trash = |path: PathBuf| Action::Fs(FsAction::Trash { path });
+    let key = real.profile.join(r".ssh\id_ed25519.txt");
+    assert_eq!(h.risk(&open(key.clone())), PROTECTED);
+    assert!(matches!(h.risk(&trash(key)), Risk::Confirm(_)));
+    let secrets = real.paths.secrets_file.clone();
+    assert!(is_deny(h.risk(&trash(secrets))));
+    let public = PathBuf::from(r"C:\Users\Public");
+    assert_eq!(
+        h.risk(&open(public.join("x.wsf"))),
+        Risk::Confirm(Reason::Execute)
+    );
+    assert_eq!(
+        h.risk(&open(public.join("x.EXE"))),
+        Risk::Confirm(Reason::Execute)
+    );
+    assert_eq!(h.risk(&open(public.join("foto.png"))), Risk::Allow);
+    // Abrir una carpeta no suma `Execute`.
+    assert_eq!(h.risk(&open(public.clone())), Risk::Allow);
+    // Aprobado, el ejecutor de Windows todavía no borra: lo dice.
+    let ok = authorize(
+        trash(public.join("no-existe.txt")),
+        &h.env,
+        approved(ApprovedBy::Window),
+    )
+    .expect("autorizada");
+    let out = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(
+            dayana::exec::Executor::new(dayana::exec::RealRunner)
+                .run(ok, &tokio_util::sync::CancellationToken::new()),
+        );
+    assert_eq!(out.outcome, dayana_common::db::Outcome::NotExecuted);
+    assert_eq!(
+        h.risk(&trash(public.join("foto.png"))),
+        Risk::Confirm(Reason::Delete)
+    );
 }

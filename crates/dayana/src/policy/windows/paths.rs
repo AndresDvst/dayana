@@ -270,6 +270,39 @@ pub(super) fn never_roots_windows(paths: &Paths, kf: &KnownFolders, write: bool)
     roots
 }
 
+/// `input` (como se escribió, o su ruta final: sin 8.3 ni uniones) es una raíz de «nunca» al escribir
+/// o un antepasado suyo, por componentes enteros y sin distinguir mayúsculas: quitarla de su sitio se
+/// la llevaría. Lo que [`text_check`] ya rechaza o desvía no se abre aquí: lo decide quien llama.
+pub(super) fn takes_never(
+    input: &str,
+    kf: &KnownFolders,
+    paths: &Paths,
+    resolver: &dyn PathResolver,
+) -> bool {
+    if text_check(input).is_some() {
+        return false;
+    }
+    let roots: Vec<Vec<String>> = never_roots_windows(paths, kf, true)
+        .iter()
+        .map(|r| norm(r))
+        .collect();
+    let above = |path: &str| {
+        let comps = norm(path);
+        !comps.is_empty() && roots.iter().any(|r| r.starts_with(&comps))
+    };
+    if above(input) {
+        return true;
+    }
+    match resolver.resolve(input) {
+        Ok(r) => above(r.final_path.strip_prefix(r"\\?\").unwrap_or(&r.final_path)),
+        // Sin ruta final queda lo escrito; `path_risk` ya no la da por libre.
+        Err(e) => {
+            tracing::debug!(kind = ?e.kind(), "papelera: sin ruta final que comparar");
+            false
+        }
+    }
+}
+
 /// Una raíz o una ruta: sus componentes en minúsculas, con `.` y `..` quitados como texto.
 // shortcut: minúsculas de Unicode; NTFS usa su propia tabla ($UpCase), no la de Unicode. Usar
 // CompareStringOrdinal en el adaptador real si aparece un caso.
