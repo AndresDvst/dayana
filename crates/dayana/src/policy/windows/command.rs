@@ -18,8 +18,9 @@
 //! - Las rutas pasan por `paths::protection_via` (`Never` → `Deny`; `Confirm` → `ProtectedPath` si la
 //!   línea no pedía ya aprobación por otra razón). Todo operando de un programa (menos `echo`) es una
 //!   ruta, también el valor de `-x=…` y `/x:…`; en `findstr` y `where` el primero es el patrón. En
-//!   `findstr`, cada carpeta de `/d:…` (lista con `;`) se mira con búsqueda; `/f:` y `/g:` no dejan
-//!   leer el archivo en la política: la línea pide al menos confirmación (`UnverifiedCommand`). Un
+//!   `findstr`, el valor de `/d:…` (una carpeta) se mira con búsqueda y ancla rutas relativas; una
+//!   lista con `;` en el mismo token es no analizable. Con letras pegadas (`/ig:`, `/sf:`…), cuenta la
+//!   última letra: `/f:` y `/g:` piden al menos confirmación (`UnverifiedCommand`). Un
 //!   operando que empieza por `/` es una ruta si empieza por `//` o lleva otra barra después del
 //!   nombre; si no, es un interruptor. Se miran como lectura y, en los programas que escriben, borran,
 //!   instalan o cambian ajustes, también como escritura. Con un interruptor recursivo (`/s`, `/r`, `/t`,
@@ -487,44 +488,24 @@ fn as_slash(eff: &str, arg: &str) -> String {
     }
 }
 
-/// Texto para el chequeo de metacaracteres: en `findstr`, el `;` de `/d:a;b` va en el mismo token.
-fn line_for_unparseable_check(line: &str) -> String {
-    let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
-    let Some(argv0) = words.next() else {
-        return line.to_string();
-    };
-    if !program_name(argv0).eq_ignore_ascii_case("findstr") {
-        return line.to_string();
+/// En `findstr`, la última letra de `/s/f:x` o `/ig:archivo` indica qué hace el valor.
+fn findstr_value_switch_letter(arg: &str) -> Option<char> {
+    let s = as_slash("findstr", arg);
+    let (head, val) = s.split_once([':', '='])?;
+    if val.is_empty() || !head.starts_with('/') {
+        return None;
     }
-    let mut out = argv0.to_string();
-    for w in words {
-        let piece = {
-            let s = as_slash("findstr", w);
-            if let Some((key, val)) = s.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
-                if key.eq_ignore_ascii_case("/d") {
-                    format!("{key}:{}", val.replace(';', ""))
-                } else {
-                    w.to_string()
-                }
-            } else {
-                w.to_string()
-            }
-        };
-        out.push(' ');
-        out.push_str(&piece);
+    let flags = &head[1..];
+    if flags.is_empty() || !flags.chars().all(|c| c.is_ascii_alphabetic() || c == '/') {
+        return None;
     }
-    out
+    flags.chars().last().map(|c| c.to_ascii_lowercase())
 }
 
-/// `/f:` y `/g:` en `findstr`: el patrón sale de un archivo que la política no abre.
+/// `/f:` y `/g:` en `findstr` (también `/if:`, `/ig:`…): el patrón sale de un archivo.
 fn findstr_reads_pattern_file(args: &[&str]) -> bool {
-    args.iter().any(|a| {
-        let a = as_slash("findstr", a);
-        let low = a.to_ascii_lowercase();
-        ["/f:", "/f=", "/g:", "/g="]
-            .iter()
-            .any(|p| low.starts_with(p))
-    })
+    args.iter()
+        .any(|a| matches!(findstr_value_switch_letter(a), Some('f' | 'g')))
 }
 
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
@@ -536,19 +517,25 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         return out;
     }
     let path_prog = matches!(eff, "type" | "dir" | "findstr" | "where");
+    let findstr_plain_switch =
+        |a: &str| eff != "findstr" || findstr_value_switch_letter(a).is_none();
     let search_all = RECURSIVE.contains(&eff)
-        || args.iter().any(|a| is_recursive_switch(a))
-        || (matches!(eff, "dir" | "findstr") && args.iter().any(|a| has_combined_s(a)));
+        || args
+            .iter()
+            .any(|a| is_recursive_switch(a) && findstr_plain_switch(a))
+        || (matches!(eff, "dir" | "findstr")
+            && args
+                .iter()
+                .any(|a| has_combined_s(a) && findstr_plain_switch(a)));
     // Con recorrido, tanto los operandos como los valores de `--x=v` se miran como búsqueda.
     let walks = search_all && eff != "where";
     let walk_access = if walks { Access::Search } else { Access::Read };
     // `findstr /c:texto` y `/g:archivo` dan el patrón: entonces todos los operandos son archivos.
     let mut pattern_next = match eff {
         "where" => true,
-        "findstr" => !args.iter().any(|a| {
-            let low = a.to_ascii_lowercase();
-            low.starts_with("/c:") || low.starts_with("/g:")
-        }),
+        "findstr" => !args
+            .iter()
+            .any(|a| matches!(findstr_value_switch_letter(a), Some('c' | 'f' | 'g'))),
         _ => false,
     };
     let mut add = |path: String, access: Access, bare: bool| {
@@ -566,24 +553,25 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         }
     };
     let (mut root_next, mut files) = (false, 0);
+    let mut findstr_d_root: Option<String> = None;
     for a in &args {
+        let operand_base = findstr_d_root.as_deref().unwrap_or(profile);
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal.
         if is_switch(a) && !(path_prog && a.starts_with('-')) {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
-            if let Some((key, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
-                // El valor de `/c:` en `findstr` es un texto.
-                if eff == "findstr" && key.eq_ignore_ascii_case("/c") {
-                    // nada
-                } else if eff == "findstr" && key.eq_ignore_ascii_case("/d") {
-                    for part in v.split(';').filter(|p| !p.is_empty()) {
-                        add(
-                            absolute(part, profile),
-                            Access::Search,
-                            !is_strict_path(part),
-                        );
-                    }
-                } else {
-                    add(absolute(v, profile), walk_access, !is_strict_path(v));
+            if let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
+                match eff {
+                    "findstr" => match findstr_value_switch_letter(a) {
+                        Some('c') => {}
+                        Some('d') => {
+                            let dir = absolute(v, profile);
+                            findstr_d_root = Some(dir.clone());
+                            add(dir, Access::Search, !is_strict_path(v));
+                        }
+                        Some(_) => add(absolute(v, profile), walk_access, !is_strict_path(v)),
+                        None => add(absolute(v, profile), walk_access, !is_strict_path(v)),
+                    },
+                    _ => add(absolute(v, profile), walk_access, !is_strict_path(v)),
                 }
             }
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
@@ -611,7 +599,14 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             walk_access
         };
         root_next = false;
-        let full = absolute(a, profile);
+        let full = absolute(
+            a,
+            if eff == "findstr" {
+                operand_base
+            } else {
+                profile
+            },
+        );
         // `findstr /s x C:\a\b.txt` busca `b.txt` desde `C:\a` y sus subcarpetas.
         let parent = full
             .rsplit_once(['\\', '/'])
@@ -792,7 +787,7 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     if names_something_never(line, ctx.paths) {
         return DENY;
     }
-    if line.len() > MAX_COMMAND || line_for_unparseable_check(line).chars().any(is_unparseable) {
+    if line.len() > MAX_COMMAND || line.chars().any(is_unparseable) {
         return UNV;
     }
     // Solo se parte por ` ` y tab: es lo que parte `cmd`.
@@ -2661,32 +2656,55 @@ mod tests {
         );
     }
 
-    /// #70: cada carpeta de `/d:` (lista con `;`) se mira con búsqueda, con o sin `/s`.
+    /// #70: `/d:` con `;` en el mismo token vuelve a ser no analizable; una sola carpeta sigue en PROT.
     #[test]
-    fn findstr_d_con_varias_carpetas_mira_cada_una_con_busqueda() {
-        let ops = super::path_args(
-            "findstr",
-            &[r"/d:C:\Users\x\Documents;C:\Users\x\.ssh"],
-            r"C:\Users\x",
-            false,
-        );
-        assert!(ops.iter().any(|o| {
-            o.path.eq_ignore_ascii_case(r"C:\Users\x\Documents") && o.access == Access::Search
-        }));
-        assert!(ops.iter().any(|o| {
-            o.path.eq_ignore_ascii_case(r"C:\Users\x\.ssh") && o.access == Access::Search
-        }));
+    fn findstr_d_con_lista_semicolon_es_no_analizable() {
         assert_eq!(
             risk(r"findstr /d:C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
-            PROT
+            UNV
         );
         assert_eq!(
             risk(r"findstr -d:C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            UNV
+        );
+        assert_eq!(risk(r"findstr /d:C:\Users\x\.ssh x a.txt"), PROT);
+    }
+
+    /// #70: letras pegadas en interruptores con valor (`/ig:`, `/if:`…).
+    #[test]
+    fn findstr_con_letras_pegadas_en_interruptores() {
+        for line in [
+            r"findstr /if:C:\Users\x\Documents\lista.txt x",
+            r"findstr /sf:x C:\Users\x\Documents\a.txt",
+            r"findstr /s/f:x a.txt",
+            r"findstr -sf:x a.txt",
+            r"findstr /vig:C:\Users\x\Documents\p.txt x",
+            r"findstr /f=C:\Users\x\Documents\lista.txt x",
+            r"findstr /g=C:\Users\x\Documents\p.txt x",
+        ] {
+            assert_eq!(risk(line), UNV, "{line}");
+        }
+        assert_eq!(
+            risk(r"findstr /ic:BEGIN C:\Users\x\.ssh\id_rsa"),
+            PROT,
+            "el operando es archivo, no texto del patrón"
+        );
+        assert_eq!(risk(r"findstr /s/c:KEY C:\Users\x\.ssh\id_rsa"), PROT);
+        assert_eq!(
+            risk(r"findstr /ig:C:\Users\x\Documents\p.txt C:\Users\x\.ssh\id_rsa"),
             PROT
         );
         assert_eq!(
-            risk(r"findstr /d=C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            risk(r"findstr /d:C:\Users\x\Documents x ..\.ssh\config"),
             PROT
+        );
+        assert_eq!(
+            risk(r"findstr /sd:C:\Users\x\Documents x ..\.ssh\config"),
+            PROT
+        );
+        assert_eq!(
+            risk(r"findstr /c:a.b C:\Users\x\Documents\a.txt"),
+            Risk::Allow
         );
     }
 

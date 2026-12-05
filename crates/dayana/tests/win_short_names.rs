@@ -8,7 +8,7 @@ use dayana::policy::windows::paths::PathResolver;
 
 #[test]
 #[ignore = "PC real: nombres cortos 8.3 de verdad (Wine no los genera igual)"]
-fn progra_short_name_resolves_to_program_files_before_policy() {
+fn progra_short_name_resolves_to_program_files() {
     let resolved = RealResolver
         .resolve(r"C:\PROGRA~1")
         .expect("PROGRA~1 debe existir en un Windows real");
