@@ -6,6 +6,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use dayana_common::config::{LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
 use crate::daemon::VoiceSample;
 use crate::voice::text::normalize;
 
@@ -71,6 +74,24 @@ pub enum TtsError {
     Helper(String),
 }
 
+/// Envía `event` salvo que se haya cortado; `false` si se cortó.
+async fn send(
+    events: &mpsc::Sender<SpeakEvent>,
+    cancel: &CancellationToken,
+    event: SpeakEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        sent = events.send(event) => {
+            if sent.is_err() {
+                tracing::debug!("voz: nadie escucha los eventos del hablante");
+            }
+            true
+        }
+    }
+}
+
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Quien habla. Los eventos llegan por el canal que da el constructor de cada implementación.
@@ -134,7 +155,7 @@ fn is_line_break(c: char) -> bool {
 
 /// Argumentos `--length_scale`, `--noise_scale` y `--noise_w` de los que estén puestos. Un valor no
 /// finito o fuera de rango se omite con un aviso: no llega a Piper.
-pub(super) fn voice_args(
+fn voice_args(
     length_scale: Option<f32>,
     noise_scale: Option<f32>,
     noise_w: Option<f32>,
@@ -162,7 +183,7 @@ pub(super) fn voice_args(
 /// recorta a [`MAX_SENTENCE_CHARS`] y descarta las que quedan vacías. Devuelve los índices que
 /// sobreviven y el texto ya unido (una frase por línea), porque el trait no obliga a pasar por
 /// [`sentences`].
-pub(super) fn sanitized_lines(sentences: &[String]) -> (Vec<usize>, String) {
+fn sanitized_lines(sentences: &[String]) -> (Vec<usize>, String) {
     let mut wanted = Vec::new();
     let mut text = String::new();
     for (i, s) in sentences.iter().enumerate() {

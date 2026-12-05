@@ -204,6 +204,7 @@ pub(super) fn empty(fd: &OwnedFd) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dayana_common::config::{LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE};
     use std::ffi::OsStr;
 
     fn paths() -> Paths {
