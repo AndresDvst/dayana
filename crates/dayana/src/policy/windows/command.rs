@@ -25,7 +25,8 @@
 //!   nombre; si no, es un interruptor. Se miran como lectura y, en los programas que escriben, borran,
 //!   instalan o cambian ajustes, también como escritura. Con un interruptor recursivo (`/s`, `/r`, `/t`,
 //!   `/e`, `-r`, `--recursive`) o en `tar`, `7z`, `xcopy`, `robocopy`, `compact` y `cipher` cuenta la
-//!   regla del antepasado. Un argumento relativo se resuelve contra el perfil. Un comodín (`*`, `?`) en cualquier
+//!   regla del antepasado; en `git`, cada operando de ruta también (como `git diff Music .` fuera de un
+//!   repositorio). Un argumento relativo se resuelve contra el perfil. Un comodín (`*`, `?`) en cualquier
 //!   componente pide confirmación (salvo `dir` sin recorrer); `Deny` si podría casar lo de «nunca».
 //! - Las internas de `cmd` fuera de `INTERNAL` (`del`, `copy`, `mklink`…) se clasifican, pero `run_plan`
 //!   no las conoce: dan `NotFound` y no se ejecutan (W-07b).
@@ -268,6 +269,27 @@ fn extension(path: &str) -> Option<String> {
         .map(|(_, ext)| ext.to_lowercase())
 }
 
+/// Alguna opción larga de git es `full`, también abreviada (`--no-ind` → `--no-index`).
+fn git_is_long(arg: &str, full: &str) -> bool {
+    arg.strip_prefix("--")
+        .and_then(|n| {
+            let name = n.split_once('=').map_or(n, |(n, _)| n);
+            (!name.is_empty()).then_some(name)
+        })
+        .is_some_and(|name| full.starts_with(name))
+}
+
+/// Opción corta de git (`-a`, `-rf`…); laxa a propósito para endurecer la regla.
+fn git_has_short(args: &[&str], c: char) -> bool {
+    args.iter()
+        .any(|a| !a.starts_with("--") && a.strip_prefix('-').is_some_and(|s| s.contains(c)))
+}
+
+/// `diff`, `log` y `show` con `--no-index` o `-a` comparan carpetas arbitrarias (CC-09.2, SEC A1).
+fn git_diff_log_show_unv(rest: &[&str]) -> bool {
+    rest.iter().any(|a| git_is_long(a, "no-index")) || git_has_short(rest, 'a')
+}
+
 /// Git (CC-09): lo de solo lectura, sin preguntar; destruir y la forja, con su motivo; el resto
 /// (alias, `-c`, `config`, hooks al hacer commit…) puede ejecutar código.
 // shortcut: una opción global (`-C dir`) ya no se analiza; analizarla si estorba en el uso real.
@@ -275,6 +297,7 @@ fn git(args: &[&str]) -> Risk {
     let Some(sub) = args.first().map(|a| a.to_lowercase()) else {
         return Risk::Allow;
     };
+    let rest = args.get(1..).unwrap_or(&[]);
     // Git acepta abreviaturas de las opciones largas: `--ext` es `--ext-diff`, `--open` es
     // `--open-files-in-pager`, `--text` es `--textconv`. Por eso cualquier `--e*`, `--o*` o `--t*` puede
     // ejecutar código. Falla cerrado: `--oneline` solo se admite escrito entero, y `--topo-order` o
@@ -285,6 +308,9 @@ fn git(args: &[&str]) -> Risk {
             || low.starts_with("--show-sig")
             || (["--e", "--o", "--t"].iter().any(|p| low.starts_with(p)) && low != "--oneline")
     });
+    if matches!(sub.as_str(), "diff" | "log" | "show") && git_diff_log_show_unv(rest) {
+        return UNV;
+    }
     match sub.as_str() {
         "status" | "log" | "diff" | "show" | "blame" | "describe" | "rev-parse" | "ls-files"
         | "ls-tree" | "shortlog" | "version"
@@ -530,6 +556,8 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
     // Con recorrido, tanto los operandos como los valores de `--x=v` se miran como búsqueda.
     let walks = search_all && eff != "where";
     let walk_access = if walks { Access::Search } else { Access::Read };
+    // Fuera de un repositorio, `git diff a b` recorre árboles enteros como `diff -r` (SEC A1).
+    let git_access = |base: Access| if eff == "git" { Access::Search } else { base };
     // `findstr /c:texto` y `/g:archivo` dan el patrón: entonces todos los operandos son archivos.
     let mut pattern_next = match eff {
         "where" => true,
@@ -568,10 +596,22 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
                             findstr_d_root = Some(dir.clone());
                             add(dir, Access::Search, !is_strict_path(v));
                         }
-                        Some(_) => add(absolute(v, profile), walk_access, !is_strict_path(v)),
-                        None => add(absolute(v, profile), walk_access, !is_strict_path(v)),
+                        Some(_) => add(
+                            absolute(v, profile),
+                            git_access(walk_access),
+                            !is_strict_path(v),
+                        ),
+                        None => add(
+                            absolute(v, profile),
+                            git_access(walk_access),
+                            !is_strict_path(v),
+                        ),
                     },
-                    _ => add(absolute(v, profile), walk_access, !is_strict_path(v)),
+                    _ => add(
+                        absolute(v, profile),
+                        git_access(walk_access),
+                        !is_strict_path(v),
+                    ),
                 }
             }
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
@@ -581,7 +621,11 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
                 .strip_prefix('-')
                 .is_some_and(|r| r.contains(['\\', '/']))
             {
-                add(absolute(a, profile), walk_access, !is_strict_path(a));
+                add(
+                    absolute(a, profile),
+                    git_access(walk_access),
+                    !is_strict_path(a),
+                );
             }
             continue;
         }
@@ -596,7 +640,7 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         let access = if root_next {
             Access::Search
         } else {
-            walk_access
+            git_access(walk_access)
         };
         root_next = false;
         let full = absolute(
@@ -879,6 +923,10 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     // Ya pide aprobación por otra razón más grave: la ruta no cambia el motivo.
     if protected && risk == Risk::Allow {
         risk = Risk::Confirm(Reason::ProtectedPath);
+    }
+    // #141: `git diff --no-index` devuelve UNV, pero una ruta sensible sigue siendo ProtectedPath.
+    if protected && eff == "git" {
+        risk = risk.worst(Risk::Confirm(Reason::ProtectedPath));
     }
     if eff.eq_ignore_ascii_case("findstr") && findstr_reads_pattern_file(&args) {
         risk = risk.worst(UNV);
@@ -2745,6 +2793,43 @@ mod tests {
             UNV,
         );
         assert_eq!(risk("git log --oneline"), Risk::Allow);
+    }
+
+    /// #141: fuera de un repo, `git diff` con dos carpetas recorre el perfil; `--no-index` y `-a` también.
+    #[test]
+    fn git_diff_log_show_no_recorren_el_perfil_sin_aprobacion() {
+        for line in [
+            "git diff Music .",
+            "git diff --no-index a b",
+            "git diff --no-index Music .",
+            "git diff -a",
+            "git diff --no-index -a Music .",
+            "git diff Music AppData\\Roaming",
+            "git diff --no-index Music AppData\\Roaming",
+            "git diff -- .",
+            "git log -p -- .",
+            "GIT DIFF Music .",
+        ] {
+            let got = risk(line);
+            assert!(
+                matches!(got, Risk::Confirm(_)),
+                "{line}: se esperaba confirmación y salió {got:?}"
+            );
+            assert_ne!(got, Risk::Allow, "{line}");
+        }
+        all(
+            &[
+                "git status",
+                "git diff --stat",
+                "git log --oneline -5",
+                r"git diff Documents\proy\a Documents\proy\b",
+                r"git diff Documents\proy",
+            ],
+            Risk::Allow,
+        );
+        let ops = super::path_args("git", &["diff", "Music", "."], r"C:\Users\x", false);
+        assert!(!ops.is_empty());
+        assert!(ops.iter().all(|o| o.access == Access::Search));
     }
 
     #[test]
