@@ -229,6 +229,9 @@ pub struct Executor<R: CommandRunner> {
     /// `NotExecuted`: ninguna prueba toca el sistema real.
     #[cfg(windows)]
     os: Option<Arc<dyn Os>>,
+    /// La pausa de la música al oír «Dayana» sobre `os` (MA-06).
+    #[cfg(windows)]
+    pauser: Option<Arc<media::Pauser>>,
     /// El hijo que manda a la papelera y abre (W-08a). Sin él, esas acciones dan `NotExecuted`.
     #[cfg(windows)]
     shell_op: Option<Arc<dyn ShellOpRunner>>,
@@ -296,6 +299,8 @@ impl<R: CommandRunner> Executor<R> {
             drive: None,
             #[cfg(windows)]
             os: None,
+            #[cfg(windows)]
+            pauser: None,
             #[cfg(windows)]
             shell_op: None,
             #[cfg(target_os = "linux")]
@@ -416,6 +421,7 @@ impl<R: CommandRunner> Executor<R> {
     #[must_use]
     pub fn with_os(self, os: Arc<dyn Os>) -> Executor<R> {
         Executor {
+            pauser: Some(Arc::new(media::Pauser::new(Arc::clone(&os)))),
             os: Some(os),
             ..self
         }
@@ -438,6 +444,15 @@ impl<R: CommandRunner> Executor<R> {
         self.session
             .clone()
             .map(|s| s as Arc<dyn crate::voice::MediaPauser>)
+    }
+
+    /// La música de SMTC, para que la voz la pause al oír «Dayana» (MA-06): el mismo `Pauser` que
+    /// olvida la pausa con una orden `media_*` del usuario.
+    #[cfg(windows)]
+    pub fn media_pauser(&self) -> Option<Arc<dyn crate::voice::MediaPauser>> {
+        self.pauser
+            .clone()
+            .map(|p| p as Arc<dyn crate::voice::MediaPauser>)
     }
 
     /// Solo pruebas: la `Session` MPRIS, para mirar lo pausado al oír «Dayana» (MA-06).
@@ -545,7 +560,10 @@ impl<R: CommandRunner> Executor<R> {
     pub async fn run(&self, a: Authorized, cancel: &CancellationToken) -> ToolOutput {
         // MA-06: si el usuario pide música, manda él; Dayana no reanuda lo que pausó al oírla.
         #[cfg(target_os = "linux")]
-        if let Some(session) = &self.session
+        let music = &self.session;
+        #[cfg(windows)]
+        let music = &self.pauser;
+        if let Some(music) = music
             && matches!(
                 a.action(),
                 Action::Desktop(
@@ -558,7 +576,7 @@ impl<R: CommandRunner> Executor<R> {
             )
         {
             // shortcut: el orden (antes del match) no lo fija ninguna prueba; si se moviera detrás, una orden lenta como Youtube dejaría un hueco en el que un ResumeMedia reanudaría lo que el usuario acaba de cambiar. Probarlo con un brazo que bloquee si se toca este orden.
-            session.forget_paused();
+            music.forget_paused();
         }
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: `Command`, `Fs`, `Notes` y `ClaudeCode` van con `(_)` y los reparte su módulo; una

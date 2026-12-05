@@ -49,6 +49,7 @@ use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Denied, authorize};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::{Action, DesktopAction, SystemAction};
+use dayana::voice::MediaPauser;
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::{Db, Outcome};
 use dayana_win32::audio::VolumeStep;
@@ -78,6 +79,8 @@ struct FakeOs {
     unit: Result<(), ErrorKind>,
     sessions: Result<Vec<MediaSession>, ErrorKind>,
     send: Result<bool, ErrorKind>,
+    /// Lo que cambiaron las órdenes `Play` y `Pause` que llegaron (también las sin confirmar).
+    applied: Mutex<Vec<(String, MediaStatus)>>,
     wifi: Result<Vec<WifiNetwork>, ErrorKind>,
     /// Desde la lectura `n` de `wifi_list` (la primera es la 1), la red `ssid` figura conectada.
     connected_from: Option<(usize, &'static str)>,
@@ -102,6 +105,7 @@ impl FakeOs {
             unit: Ok(()),
             sessions: Ok(Vec::new()),
             send: Ok(true),
+            applied: Mutex::new(Vec::new()),
             wifi: Ok(Vec::new()),
             connected_from: None,
             radio: Ok(true),
@@ -190,11 +194,28 @@ impl Os for FakeOs {
     }
     fn media_sessions(&self) -> io::Result<Vec<MediaSession>> {
         self.note("media_sessions");
-        lift(&self.sessions)
+        let mut sessions = lift(&self.sessions)?;
+        for (app_id, status) in self.applied.lock().expect("aplicadas").iter() {
+            for s in sessions.iter_mut().filter(|s| s.app_id == *app_id) {
+                s.status = *status;
+            }
+        }
+        Ok(sessions)
     }
     fn media_send(&self, app_id: &str, order: MediaOrder) -> io::Result<bool> {
         self.note(format!("media_send({app_id}, {order:?})"));
         self.hold();
+        let status = match order {
+            MediaOrder::Play => Some(MediaStatus::Playing),
+            MediaOrder::Pause => Some(MediaStatus::Paused),
+            MediaOrder::Next | MediaOrder::Prev => None,
+        };
+        if let Some(status) = status
+            && matches!(self.send, Ok(true) | Err(ErrorKind::TimedOut))
+        {
+            let mut applied = self.applied.lock().expect("aplicadas");
+            applied.push((app_id.to_owned(), status));
+        }
         lift(&self.send)
     }
     fn wifi_list(&self) -> io::Result<Vec<WifiNetwork>> {
@@ -1734,6 +1755,144 @@ async fn wifi_list_wifi_on_and_bt_list_reach_the_os_even_with_foreign_content() 
         );
         assert_eq!(rows.len(), 2, "{action}: {rows:?}");
         assert_eq!(rows[1].1, "Allow", "{action}");
+    }
+}
+
+// ---- 6c. La música que se pausa al oír «Dayana» (MA-06, RF-08.14; W-09c) ----
+
+fn pauser(ex: &Executor<FakeRunner>) -> Arc<dyn MediaPauser> {
+    ex.media_pauser().expect("con `Os` hay pausa de música")
+}
+
+fn sessions_of(list: &[(&str, &str, MediaStatus)]) -> Arc<FakeOs> {
+    Arc::new(FakeOs {
+        sessions: Ok(list
+            .iter()
+            .map(|(id, title, status)| session(id, title, "x", *status))
+            .collect()),
+        ..FakeOs::new()
+    })
+}
+
+#[tokio::test]
+async fn hearing_dayana_pauses_what_plays_and_resumes_only_that() {
+    let os = sessions_of(&[
+        ("Spotify.exe", "a", MediaStatus::Playing),
+        ("vlc.exe", "b", MediaStatus::Paused),
+        ("mpd.exe", "c", MediaStatus::Stopped),
+    ]);
+    let pauser = pauser(&executor(&os));
+    pauser.pause_playing(false).await;
+    assert_eq!(playing_order(&os), ["media_send(Spotify.exe, Pause)"]);
+    pauser.resume_paused().await;
+    assert_eq!(
+        playing_order(&os),
+        [
+            "media_send(Spotify.exe, Pause)",
+            "media_send(Spotify.exe, Play)"
+        ]
+    );
+}
+
+/// D-33 en Windows: Edge sigue sonando con reunión, con «Meet» en el título o sin título.
+#[tokio::test]
+async fn edge_keeps_playing_when_it_may_be_a_meeting() {
+    for (id, title, meet) in [
+        ("MSEdge", "canción", true),
+        ("MSEdge", "Meet - abc-defg", false),
+        ("MSEdge", "", false),
+        (
+            "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App",
+            "canción",
+            true,
+        ),
+    ] {
+        let os = sessions_of(&[(id, title, MediaStatus::Playing)]);
+        pauser(&executor(&os)).pause_playing(meet).await;
+        assert!(playing_order(&os).is_empty(), "{id} «{title}» meet={meet}");
+    }
+    let os = sessions_of(&[("MSEdge", "canción", MediaStatus::Playing)]);
+    pauser(&executor(&os)).pause_playing(false).await;
+    assert_eq!(playing_order(&os), ["media_send(MSEdge, Pause)"]);
+}
+
+/// `media_send` va a la primera sesión con ese id: con dos no se sabe a cuál llegaría.
+#[tokio::test]
+async fn two_sessions_with_the_same_id_are_left_alone() {
+    let os = sessions_of(&[
+        ("chrome.exe", "a", MediaStatus::Playing),
+        ("chrome.exe", "b", MediaStatus::Playing),
+        ("Spotify.exe", "c", MediaStatus::Playing),
+    ]);
+    pauser(&executor(&os)).pause_playing(false).await;
+    assert_eq!(playing_order(&os), ["media_send(Spotify.exe, Pause)"]);
+}
+
+#[tokio::test]
+async fn a_rejected_or_broken_pause_is_not_resumed_and_an_unconfirmed_one_is() {
+    for (send, orders) in [
+        (Ok(false), 1),
+        (Err(ErrorKind::Other), 1),
+        (Err(ErrorKind::TimedOut), 2),
+    ] {
+        let os = Arc::new(FakeOs {
+            sessions: Ok(vec![session("Spotify.exe", "a", "x", MediaStatus::Playing)]),
+            send,
+            ..FakeOs::new()
+        });
+        let pauser = pauser(&executor(&os));
+        pauser.pause_playing(false).await;
+        // El usuario lo deja en pausa por su cuenta: solo se reanuda lo que pausó Dayana.
+        os.applied
+            .lock()
+            .expect("aplicadas")
+            .push(("Spotify.exe".to_owned(), MediaStatus::Paused));
+        pauser.resume_paused().await;
+        assert_eq!(playing_order(&os).len(), orders, "{send:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_broken_smtc_sends_nothing() {
+    let os = Arc::new(FakeOs {
+        sessions: Err(ErrorKind::Other),
+        ..FakeOs::new()
+    });
+    let pauser = pauser(&executor(&os));
+    pauser.pause_playing(false).await;
+    pauser.resume_paused().await;
+    assert_eq!(os.calls(), ["media_sessions"]);
+}
+
+/// Una app que no contesta no deja la voz esperando (tiempo real: tarda el plazo, unos segundos).
+#[tokio::test]
+async fn a_hung_player_does_not_block_the_voice() {
+    let (os, release) = FakeOs::gated();
+    let os = Arc::new(FakeOs {
+        sessions: Ok(vec![session("Spotify.exe", "a", "x", MediaStatus::Playing)]),
+        ..os
+    });
+    let pauser = pauser(&executor(&os));
+    let done = tokio::time::timeout(Duration::from_secs(10), pauser.pause_playing(false)).await;
+    drop(release);
+    assert!(done.is_ok(), "la pausa se quedó colgada");
+}
+
+#[tokio::test]
+async fn a_music_order_from_the_user_forgets_the_pause_but_status_does_not() {
+    for (action, resumed) in [
+        (DesktopAction::MediaPause, false),
+        (DesktopAction::MediaStatus, true),
+    ] {
+        let os = sessions_of(&[("Spotify.exe", "a", MediaStatus::Playing)]);
+        let ex = executor(&os);
+        let pauser = pauser(&ex);
+        pauser.pause_playing(false).await;
+        run_free(&ex, music(action.clone())).await;
+        let before = playing_order(&os).len();
+        pauser.resume_paused().await;
+        let after = playing_order(&os);
+        assert_eq!(after.len() > before, resumed, "{action:?}: {after:?}");
     }
 }
 

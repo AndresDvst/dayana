@@ -385,11 +385,16 @@ impl Speaker for FakeSpeaker {
 // ====================================================================================
 
 use std::io::{self, Read};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
 
-use dayana::voice::capture::{AudioConfig, FRAME_BYTES, Launcher, Source, WatchdogTiming, poll_fd};
+#[cfg(target_os = "linux")]
+use dayana::voice::capture::poll_fd;
+use dayana::voice::capture::{AudioConfig, FRAME_BYTES, Launcher, Source, WatchdogTiming};
 use dayana_voice::wake::FRAME_SAMPLES;
 
 fn ms(n: u64) -> Duration {
@@ -410,27 +415,32 @@ pub fn frame_bytes(index: usize) -> Vec<u8> {
     frame_of(index as f32)
 }
 
+#[cfg(target_os = "linux")]
 /// Un extremo de socket como `Source` (sin proceso detrás).
 pub struct Sock(pub UnixStream);
 
+#[cfg(target_os = "linux")]
 impl Read for Sock {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl AsFd for Sock {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Source for Sock {
     fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
         poll_fd(&self.0, timeout)
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Fuente cuyo `poll` dice «hay datos» (el otro extremo está cerrado) pero `read` falla con `kind`.
 /// Apunta en `dropped` cuando el hilo la suelta.
 pub struct FailingRead {
@@ -440,30 +450,35 @@ pub struct FailingRead {
     dropped: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
 impl Read for FailingRead {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::new(self.kind, self.msg))
     }
 }
 
+#[cfg(target_os = "linux")]
 impl AsFd for FailingRead {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.sock.as_fd()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Source for FailingRead {
     fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
         poll_fd(&self.sock, timeout)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for FailingRead {
     fn drop(&mut self) {
         self.dropped.store(true, Ordering::SeqCst);
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn failing_read(kind: io::ErrorKind, msg: &'static str) -> (Box<dyn Source>, Arc<AtomicBool>) {
     let (sock, peer) = UnixStream::pair().expect("par de sockets");
     drop(peer);

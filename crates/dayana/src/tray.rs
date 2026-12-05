@@ -25,7 +25,7 @@ const MUTE_ID: &str = "toggle_mute";
 /// Lo que se dice con la sesión bloqueada: nada del aviso.
 const LOCKED_TEXT: &str = "Dayana tiene un aviso";
 
-/// El menú de la bandeja, en orden. El segundo texto depende de si los avisos están en silencio.
+/// El menú de la bandeja, en orden. El último texto depende de si Dayana está silenciada (voz y avisos).
 #[must_use]
 pub fn menu(muted: bool) -> [(TrayAction, &'static str); 3] {
     [
@@ -34,9 +34,9 @@ pub fn menu(muted: bool) -> [(TrayAction, &'static str); 3] {
         (
             TrayAction::ToggleMute,
             if muted {
-                "Activar avisos"
+                "Activar escucha"
             } else {
-                "Silenciar avisos"
+                "Silenciar"
             },
         ),
     ]
@@ -139,8 +139,8 @@ mod tests {
         assert_eq!(menu(true)[0].1, OPEN);
         assert_eq!(menu(false)[1].1, "Abrir isla");
         assert_eq!(menu(true)[1].1, "Abrir isla");
-        assert_eq!(menu(false)[2].1, "Silenciar avisos");
-        assert_eq!(menu(true)[2].1, "Activar avisos");
+        assert_eq!(menu(false)[2].1, "Silenciar");
+        assert_eq!(menu(true)[2].1, "Activar escucha");
     }
 
     /// RF-05: si alguien añade una acción (Meet, aprobar…), este `match` deja de compilar y obliga a

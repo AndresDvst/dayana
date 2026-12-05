@@ -1,20 +1,22 @@
 //! Demonio de Windows (W-04c y W-05). `dayana --text` lee líneas de la consola y contesta por ella; lo
 //! crítico se deniega siempre, porque no hay canal de aprobación. `dayana --pipe` atiende la tubería con
-//! nombre (ADR-65), con aprobaciones de verdad, y la bandeja (W-08b). Sin D-Bus, voz ni Meet; nada produce
-//! avisos todavía. Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede comprobar, no
+//! nombre (ADR-65), con aprobaciones de verdad, la bandeja (W-08b) y la voz (W-09c). Sin D-Bus ni Meet.
+//! Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede comprobar, no
 //! arranca y sale con `START_FAILED`.
 
+use std::convert::Infallible;
 use std::ffi::OsString;
+use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use dayana::agent::{Conversation, ToolCtx};
-use dayana::alerts::AlertStore;
+use dayana::alerts::{AlertStore, announcing_store_if};
 use dayana::daemon::{
     self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, State, TurnSlot,
-    TurnState, VoiceState, combined,
+    TurnState, VoiceLink, VoiceState, combined,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::island::{self, IslandCommand};
@@ -29,6 +31,7 @@ use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
 use dayana::policy::windows::paths::KnownFolders;
 use dayana::policy::windows::wiring::{self, WinPolicy};
+use dayana::voice;
 use dayana_common::accent::Accent;
 use dayana_common::db::Db;
 use dayana_common::island::IslandPosition;
@@ -40,6 +43,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "main_windows_tray.rs"]
 mod tray_ui;
+#[path = "main_windows_voice.rs"]
+mod voice_ui;
 
 const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe`.";
 
@@ -243,9 +248,11 @@ async fn serve(
         _ => Approvals::rejecting(),
     };
     let sudo = SudoSlot::new(Arc::clone(&approvals));
-    // shortcut: solo el supervisor de la isla produce avisos en Windows; W-09 y W-10 usarán este almacén.
-    let alerts = AlertStore::new();
-    let muted: tray_ui::Muted = Arc::new(watch::Sender::new(false));
+    let pipe_mode = matches!(mode, DaemonMode::Pipe);
+    // La voz es solo del demonio (`--pipe`): sin ella los avisos se ven y no se dicen.
+    let (alerts, announce) = announcing_store_if(pipe_mode && loaded.alerts().speak, |_| {});
+    // El mismo enlace para la voz, la isla, la ventana y la bandeja.
+    let voice_link = VoiceLink::new();
     let executor = Executor::new(RealRunner)
         .with_os(Arc::new(RealOs))
         .with_shell_op(Arc::new(ShellOpSpawner::new(ui_exe)));
@@ -254,10 +261,12 @@ async fn serve(
     let shutdown = CancellationToken::new();
     tokio::spawn(tray_ui::run_toasts(
         Arc::clone(&alerts),
-        Arc::clone(&muted),
+        Arc::clone(&voice_link),
         shutdown.clone(),
     ));
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    // Solo en `--pipe`: en `--text`, otro emisor dejaría al trabajador esperando tras el EOF.
+    let voice_queue = pipe_mode.then(|| tx.clone());
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,
@@ -274,6 +283,24 @@ async fn serve(
     };
     // Sin nadie que lea las emociones: `send_mood` las descarta con un aviso de DEBUG.
     let (mood, _) = mpsc::channel(daemon::MOOD_CAP);
+    let voice_setup = voice_queue.map(|queue| voice_ui::VoiceSetup {
+        paths,
+        config: loaded.voice(),
+        secrets: loaded.secrets(),
+        exe,
+        link: Arc::clone(&voice_link),
+        approvals: Arc::clone(&approvals),
+        queue,
+        slot: Arc::clone(&slot),
+        shutdown: shutdown.clone(),
+        announce,
+        // El mismo `Pauser` que usan las órdenes `media_*`: una orden del usuario olvida la pausa.
+        media: executor.media_pauser(),
+        mood: mood.clone(),
+    });
+    // Fuera del `select!`, como `worker`: el cierre la sigue moviendo hasta que la voz para.
+    let voice_stopped = CancellationToken::new();
+    let mut voice_branch = pin!(run_voice(voice_setup, &alerts, voice_stopped.clone()));
     let mut worker = pin!(daemon::run_worker(
         rx,
         &db,
@@ -290,7 +317,7 @@ async fn serve(
                 approvals: &approvals,
                 slot: &slot,
                 shutdown: &shutdown,
-                muted: &muted,
+                voice: &voice_link,
                 alerts: &alerts,
                 turn: state.subscribe(),
                 accent: loaded.accent(),
@@ -305,15 +332,51 @@ async fn serve(
         drop(tx);
         served.map_err(console)
     };
-    let work = async { tokio::join!(worker.as_mut(), serving).1 };
-    tokio::select! {
-        served = work => served,
-        signal = tokio::signal::ctrl_c() => {
-            // Como SIGTERM en Linux: el turno en curso acaba cancelado, con su marcador.
-            if !daemon::drain_worker(&shutdown, worker.as_mut(), SHUTDOWN_GRACE).await {
-                tracing::warn!(plazo_s = SHUTDOWN_GRACE.as_secs(), "el turno no se cerró a tiempo");
-            }
-            signal.map_err(StartError::Signals)
+    let (served, worker_done) = {
+        let work = async { tokio::join!(worker.as_mut(), serving).1 };
+        tokio::select! {
+            served = work => (served, true),
+            // Si la voz no arranca o se cae, esta rama queda inerte y el resto sigue (F3.6).
+            never = voice_branch.as_mut() => match never {},
+            signal = tokio::signal::ctrl_c() => (signal.map_err(StartError::Signals), false),
+        }
+    };
+    // Con cualquier salida, como en Linux: el turno acaba con su marcador y la voz suelta el
+    // micrófono y sus hijos.
+    shutdown.cancel();
+    let (drained, voice_closed) = tokio::join!(
+        async {
+            worker_done || daemon::drain_worker(&shutdown, worker.as_mut(), SHUTDOWN_GRACE).await
+        },
+        voice::wait_stopped(voice_branch.as_mut(), &voice_stopped, SHUTDOWN_GRACE),
+    );
+    if !voice_closed {
+        // Al soltarla, el `Drop` del controlador para el hilo de audio.
+        tracing::warn!(
+            plazo_s = SHUTDOWN_GRACE.as_secs(),
+            "la voz no se cerró a tiempo: se para al soltarla"
+        );
+    }
+    if !drained {
+        tracing::warn!(
+            plazo_s = SHUTDOWN_GRACE.as_secs(),
+            "el turno no se cerró a tiempo"
+        );
+    }
+    served
+}
+
+/// La rama de la voz; sin `setup` (modo `--text`) no hay voz y se da por parada.
+async fn run_voice(
+    setup: Option<voice_ui::VoiceSetup<'_>>,
+    alerts: &Arc<AlertStore>,
+    stopped: CancellationToken,
+) -> Infallible {
+    match setup {
+        Some(setup) => voice_ui::run_branch(setup, Arc::clone(alerts), stopped).await,
+        None => {
+            stopped.cancel();
+            pending().await
         }
     }
 }
@@ -360,7 +423,7 @@ struct PipeParts<'a> {
     approvals: &'a Arc<Approvals>,
     slot: &'a Arc<TurnSlot>,
     shutdown: &'a CancellationToken,
-    muted: &'a tray_ui::Muted,
+    voice: &'a Arc<VoiceLink>,
     alerts: &'a Arc<AlertStore>,
     turn: watch::Receiver<TurnState>,
     /// `[ui] accent`; sin él, el de la plataforma (en Windows, `system`, ADR-74).
@@ -372,25 +435,20 @@ struct PipeParts<'a> {
 /// Cuántas órdenes de «Abrir isla» caben sin atender.
 const ISLAND_COMMANDS: usize = 4;
 
-/// Publica `combined(turno, voz)` cada vez que cambia el turno o el silencio.
-// shortcut: sin voz en Windows hasta W-09b, la voz es Idle o Muted; W-09b enlaza VoiceLink
+/// Publica `combined(turno, voz)` cada vez que cambia uno de los dos, como `publish_changes` en Linux.
 async fn publish_state(
     mut turn: watch::Receiver<TurnState>,
-    mut muted: watch::Receiver<bool>,
+    mut voice: watch::Receiver<VoiceState>,
     out: watch::Sender<State>,
     shutdown: CancellationToken,
 ) {
     loop {
-        let voice = if *muted.borrow_and_update() {
-            VoiceState::Muted
-        } else {
-            VoiceState::Idle
-        };
-        out.send_replace(combined(*turn.borrow_and_update(), voice));
+        let now = combined(*turn.borrow_and_update(), *voice.borrow_and_update());
+        out.send_replace(now);
         tokio::select! {
             () = shutdown.cancelled() => return,
             changed = turn.changed() => if changed.is_err() { return },
-            changed = muted.changed() => if changed.is_err() { return },
+            changed = voice.changed() => if changed.is_err() { return },
         }
     }
 }
@@ -406,19 +464,15 @@ async fn serve_pipe(
         approvals,
         slot,
         shutdown,
-        muted,
+        voice,
         alerts,
         turn,
         accent,
         island_position,
     } = parts;
-    let (state_tx, state) = watch::channel(combined(*turn.borrow(), VoiceState::Idle));
-    tokio::spawn(publish_state(
-        turn,
-        muted.subscribe(),
-        state_tx,
-        shutdown.clone(),
-    ));
+    let voice_state = voice.state();
+    let (state_tx, state) = watch::channel(combined(*turn.borrow(), *voice_state.borrow()));
+    tokio::spawn(publish_state(turn, voice_state, state_tx, shutdown.clone()));
     let nonces = Arc::new(Mutex::new(NonceTable::new(
         dayana_win32::random_bytes::<32>,
     )));
@@ -437,13 +491,14 @@ async fn serve_pipe(
         requests,
         shutdown: shutdown.clone(),
         slot: Arc::clone(slot),
+        voice: Arc::clone(voice),
         launcher: WindowLauncher::new(setup.ui_exe),
         state,
         accent,
         island_position,
     });
     // Se para al soltarla, también si el demonio sale por Ctrl+C.
-    let _tray = tray_ui::start(Arc::clone(&shared), Arc::clone(muted), island_tx);
+    let _tray = tray_ui::start(Arc::clone(&shared), island_tx);
     let accepted = serve_connections(setup.pool, shared).await;
     // Sin aceptar no hay demonio: que el trabajador termine y `serve` salga con el error.
     shutdown.cancel();
@@ -458,6 +513,40 @@ async fn serve_pipe(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// W-09c (#108): el estado de la tubería (`Prop::State`) sale del turno y de la voz, como en Linux.
+    #[tokio::test]
+    async fn the_published_state_combines_the_turn_and_the_voice() {
+        let turn = watch::Sender::new(TurnState::Idle);
+        let link = VoiceLink::new();
+        let (out, mut seen) = watch::channel(State::Idle);
+        let shutdown = CancellationToken::new();
+        let publishing = tokio::spawn(publish_state(
+            turn.subscribe(),
+            link.state(),
+            out,
+            shutdown.clone(),
+        ));
+        let mut until = async |want: State| {
+            tokio::time::timeout(Duration::from_secs(5), seen.wait_for(|s| *s == want))
+                .await
+                .expect("a tiempo")
+                .expect("publicando");
+        };
+        link.set_state_for_test(VoiceState::Listening);
+        until(State::Listening).await;
+        turn.send_replace(TurnState::Approval);
+        until(State::Approval).await;
+        turn.send_replace(TurnState::Idle);
+        link.set_state_for_test(VoiceState::Off);
+        until(State::VoiceOff).await;
+        shutdown.cancel();
+        publishing.await.expect("termina");
+    }
+
     /// W-10d (RF-06.12): sin esta línea la isla iría siempre arriba, aunque `[ui] island_position` diga
     /// otra cosa.
     #[test]
