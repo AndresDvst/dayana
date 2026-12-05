@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::capture::RecordCommand;
 use super::super::stt::local::{capture_stderr, stderr_text};
 use super::config::{PiperConfig, pw_play};
-use super::{LINE_TIMEOUT, MAX_LINE, PLAY_STDERR_CAP, SpeakEvent};
+use super::{LINE_TIMEOUT, MAX_LINE, PLAY_STDERR_CAP, SpeakEvent, send};
 use crate::reaper;
 
 pub(super) type Out = BufReader<ChildStdout>;
@@ -118,20 +118,6 @@ pub(super) async fn play(
     }
 }
 
-/// Envía `event` salvo que se haya cortado; `false` si se cortó.
-async fn send(ctx: &Ctx, event: SpeakEvent) -> bool {
-    tokio::select! {
-        biased;
-        () = ctx.cancel.cancelled() => false,
-        sent = ctx.events.send(event) => {
-            if sent.is_err() {
-                tracing::debug!("voz: nadie escucha los eventos del hablante");
-            }
-            true
-        }
-    }
-}
-
 /// La tanda: por cada frase de `wanted`, la ruta que da Piper, comprobada, a `pw-play` y borrada.
 pub(super) async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option<Out> {
     let mut out = match feed {
@@ -188,7 +174,7 @@ pub(super) async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option
             all_played = false;
             continue;
         };
-        if !send(&ctx, SpeakEvent::SentenceStarted(i)).await {
+        if !send(&ctx.events, &ctx.cancel, SpeakEvent::SentenceStarted(i)).await {
             return None;
         }
         match pw_play(
@@ -229,7 +215,7 @@ pub(super) async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option
     } else {
         SpeakEvent::Failed
     };
-    send(&ctx, end).await;
+    send(&ctx.events, &ctx.cancel, end).await;
     out
 }
 

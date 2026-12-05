@@ -1048,6 +1048,7 @@ dependencies = [
 name = "dayana-stt"
 version = "0.1.0"
 dependencies = [
+ "dayana-common",
  "dayana-voice",
  "rustix 1.1.6",
  "whisper-rs",

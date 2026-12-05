@@ -1,18 +1,27 @@
 //! Remoto con respaldo local y enfriamientos (RF-02.1a, ADR-23).
 
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
 use dayana_common::config::{ProviderKind, SttChoice, VoiceConfig};
+#[cfg(target_os = "linux")]
 use dayana_common::secrets::{ApiKey, Secrets};
 use dayana_voice::stt_wire::MAX_SAMPLES;
+#[cfg(target_os = "linux")]
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
 use super::local::LocalTranscriber;
+#[cfg(target_os = "linux")]
 use super::openai::OpenAiTranscriber;
+#[cfg(target_os = "linux")]
 use super::riva::RivaTranscriber;
 use super::{Heard, SttError, Transcriber, understood};
 use crate::providers::ProviderError;
@@ -62,7 +71,7 @@ impl Fallback {
     }
 
     /// Nombre del remoto, para comprobar qué monta `from_config`.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn remote_name(&self) -> Option<&'static str> {
         self.remote.as_ref().map(|r| r.name())
     }
@@ -187,6 +196,7 @@ fn cooldown(e: &SttError) -> Duration {
 /// y detrás de él el Whisper de `groq`, `openrouter` o `nvidia` (Riva) si su clave está en
 /// `secrets`. Sin clave, sin remoto y con un `warn!` que nombra el proveedor. `local_slot` es la
 /// ranura del Whisper local que comparten todos los `Fallback` del demonio (ADR-37).
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn from_config(
     voice: &VoiceConfig,
@@ -235,6 +245,7 @@ pub fn from_config(
 }
 
 /// NVIDIA va por gRPC (Riva); Groq y OpenRouter, por el formato de OpenAI.
+#[cfg(target_os = "linux")]
 fn remote_for(kind: ProviderKind, key: ApiKey) -> Result<Box<dyn Transcriber>, SttError> {
     Ok(match kind {
         ProviderKind::Nvidia => Box::new(RivaTranscriber::for_production(key)?),
@@ -242,7 +253,7 @@ fn remote_for(kind: ProviderKind, key: ApiKey) -> Result<Box<dyn Transcriber>, S
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     // En pruebas, un fallo de preparación debe abortar con mensaje.
     #![allow(clippy::expect_used)]
