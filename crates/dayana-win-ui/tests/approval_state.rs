@@ -195,6 +195,51 @@ fn a_rejected_approve_shows_the_approval_again() {
     assert_eq!(state.current().map(|w| w.id), Some(1));
 }
 
+/// El error llega tarde: la aprobación ya se resolvió y no reaparece.
+#[test]
+fn a_late_error_does_not_resurrect_a_resolved_approval() {
+    let mut state = ApprovalState::new();
+    let _ = state.on_approval(Some(normal(1, "a")), showable);
+    state.note_approve_sent(10, 1);
+    assert_eq!(state.on_approval(None, showable), ApprovalAction::Hide);
+    assert_eq!(
+        state.on_reply(10, false, Some("nope".to_owned())),
+        ApprovalAction::Error("nope".to_owned())
+    );
+    assert_eq!(state.current(), None);
+}
+
+/// El error llega tarde: una tarjeta más nueva no queda tapada por la anterior.
+#[test]
+fn a_late_error_does_not_cover_a_newer_approval() {
+    let mut state = ApprovalState::new();
+    let _ = state.on_approval(Some(normal(1, "a")), showable);
+    state.note_approve_sent(10, 1);
+    let _ = state.on_approval(Some(normal(2, "b")), showable);
+    assert_eq!(
+        state.on_reply(10, false, Some("nope".to_owned())),
+        ApprovalAction::Error("nope".to_owned())
+    );
+    assert_eq!(state.current(), Some(&normal(2, "b")));
+}
+
+/// El mismo id con otro detalle es otra tarjeta: se muestra, y el error de la vieja no la pisa.
+#[test]
+fn the_same_id_with_another_detail_is_a_new_card() {
+    let mut state = ApprovalState::new();
+    let _ = state.on_approval(Some(normal(1, "a")), showable);
+    state.note_approve_sent(10, 1);
+    assert_eq!(
+        state.on_approval(Some(normal(1, "otro")), showable),
+        ApprovalAction::Show(normal(1, "otro"))
+    );
+    assert_eq!(
+        state.on_reply(10, false, Some("nope".to_owned())),
+        ApprovalAction::Error("nope".to_owned())
+    );
+    assert_eq!(state.current(), Some(&normal(1, "otro")));
+}
+
 /// Un `Reply` `ok` no vuelve a mostrar nada.
 #[test]
 fn an_accepted_approve_does_not_resurface() {

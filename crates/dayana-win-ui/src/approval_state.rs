@@ -4,7 +4,7 @@
 //! La `Session` de la ventana de Windows (`ui.rs`) delega aquí su estado: cuál es la aprobación que
 //! se ve y cuáles son los `approve` pedidos y sin contestar. La conducta es la misma de antes:
 //! la misma tarjeta repetida no reinicia nada, un `Reply` con error de un `approve` la vuelve a
-//! mostrar (con retardo nuevo) y sin aprobación se oculta.
+//! mostrar (con retardo nuevo) si sigue siendo la actual, y sin aprobación se oculta.
 
 use std::collections::HashMap;
 
@@ -22,8 +22,8 @@ pub enum ApprovalAction {
     Ignore,
     /// Volver a mostrar esta tarjeta porque el servidor rechazó su `approve`, con el error a la vista.
     ShowAgain(ApprovalWire, String),
-    /// Mostrar el error del servidor tal cual: un `Reply` con error que NO era de un `approve`
-    /// nuestro (p. ej. un `send_text` rechazado). Se muestra como error suelto.
+    /// Mostrar el error del servidor tal cual, como error suelto: un `Reply` con error que no era de
+    /// un `approve` nuestro (p. ej. un `send_text` rechazado), o cuya tarjeta ya no es la actual.
     Error(String),
 }
 
@@ -82,13 +82,10 @@ impl ApprovalState {
             return ApprovalAction::Ignore;
         }
         let error = error.unwrap_or_else(|| "Dayana no aceptó la petición.".to_owned());
-        // Un `approve` rechazado deja la aprobación pendiente: la tarjeta vuelve con el error.
-        match again {
-            Some(wire) => {
-                self.current = Some(wire.clone());
-                ApprovalAction::ShowAgain(wire, error)
-            }
-            // No era de un `approve` nuestro: se muestra el error suelto (p. ej. un `send_text`).
+        // Un `approve` rechazado deja la aprobación pendiente: la tarjeta vuelve con el error. Pero si
+        // entretanto llegó otra o ninguna, volver a mostrarla resucitaría una resuelta o taparía la nueva.
+        match again.filter(|wire| self.current.as_ref() == Some(wire)) {
+            Some(wire) => ApprovalAction::ShowAgain(wire, error),
             None => ApprovalAction::Error(error),
         }
     }

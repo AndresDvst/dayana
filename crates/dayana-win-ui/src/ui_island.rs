@@ -322,9 +322,13 @@ impl Panel {
     }
 
     fn approve(&self, geometry: (f32, f32, f32, f32), focused: bool) {
-        let Some((id, digest, _activation)) = self.card.try_approve(geometry, focused) else {
-            return;
-        };
+        if let Some((id, digest, _activation)) = self.card.try_approve(geometry, focused) {
+            self.send_approval(id, digest);
+        }
+    }
+
+    /// Lo que sigue a un «Aprobar» ya decidido por `CardHost::try_approve`.
+    fn send_approval(&self, id: u64, digest: [u8; 32]) {
         self.dismiss();
         let sent = self.link.borrow_mut().approve(id, digest);
         match sent {
@@ -713,12 +717,17 @@ fn dock(hwnd: NonZeroIsize, activatable: bool) -> io::Result<()> {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent as Input};
     use slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformError, Rgb8Pixel};
 
-    use super::IslandWindow;
+    use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
+
+    use super::{IslandWindow, Panel, shape_of};
+    use crate::approval_state::ISLAND_DETAIL_MAX;
+    use crate::{Connector, Event, Launch, Link, LinkError};
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -764,6 +773,15 @@ mod tests {
             w.dispatch_event(Input::KeyPressed { text: text.clone() });
             w.dispatch_event(Input::KeyReleased { text });
         };
+        // Dónde pulsa `tests/island_real.rs` en el PC: si la tarjeta cambia de sitio, falla aquí.
+        let click_at = |(x, y): (f32, f32)| {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            let w = window.window();
+            w.dispatch_event(Input::PointerMoved { position });
+            w.dispatch_event(Input::PointerPressed { position, button });
+            w.dispatch_event(Input::PointerReleased { position, button });
+        };
         // Arriba a la izquierda: en la píldora es el cuerpo; con tarjeta, el borde que la rodea.
         let click_body = || {
             let position = LogicalPosition::new(4.0, 4.0);
@@ -779,7 +797,9 @@ mod tests {
         click_body();
         assert_eq!(log.take(), ["body"], "sin tarjeta el cuerpo responde");
 
-        // Tarjeta que se contesta aquí.
+        // Tarjeta que se contesta aquí, con el tamaño que le da `island_shape`.
+        window.set_frame_width(440.0);
+        window.set_frame_height(400.0);
         window.set_card_visible(true);
         window.set_card_serial(1);
         frame();
@@ -796,6 +816,15 @@ mod tests {
         press(Key::Return);
         frame();
         assert_eq!(log.take(), ["approve"]);
+        click_at((60.0, 42.0)); // el título
+        frame();
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        click_at((388.0, 352.0));
+        frame();
+        assert_eq!(log.take(), ["approve"], "ahí está «Aprobar»");
+        click_at((284.0, 352.0));
+        frame();
+        assert_eq!(log.take(), ["reject"], "ahí está «Cancelar»");
 
         // «Ver en la ventana» y «Cancelar», sin «Aprobar»: ningún recorrido con Tab llega a aprobar.
         window.set_card_visible(false);
@@ -839,6 +868,147 @@ mod tests {
         frame();
         click_body();
         assert_eq!(log.take(), ["body"]);
+        Ok(())
+    }
+
+    /// El demonio doble de [`Panel`]: apunta lo que se le pide. Un `approve` de `id` da la llamada `100 + id`.
+    struct Double(Rc<RefCell<Vec<String>>>);
+
+    impl Link for Double {
+        fn approve(&mut self, id: u64, _digest: [u8; 32]) -> Result<u64, LinkError> {
+            self.0.borrow_mut().push(format!("approve {id}"));
+            Ok(100 + id)
+        }
+        fn reject(&mut self, id: u64) -> Result<u64, LinkError> {
+            self.0.borrow_mut().push(format!("reject {id}"));
+            Ok(200 + id)
+        }
+        fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn next_event(&mut self) -> Result<Event, LinkError> {
+            Err(LinkError::Closed)
+        }
+    }
+
+    struct NoConnector;
+
+    impl Connector for NoConnector {
+        fn connect(&self, _launch: &Launch) -> Result<Box<dyn Link>, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn open_window(&self) -> Result<(), LinkError> {
+            Err(LinkError::Closed)
+        }
+    }
+
+    fn wire(id: u64, kind: &str, detail: &str) -> ApprovalWire {
+        ApprovalWire {
+            id,
+            kind: kind.to_owned(),
+            title: "Borrar archivo".to_owned(),
+            detail: detail.to_owned(),
+            expires_at: 0,
+            voice_ok: true,
+        }
+    }
+
+    fn assert_pill(panel: &Panel, window: &IslandWindow, step: &str) {
+        assert!(
+            !window.get_card_visible() && !window.get_notice_visible(),
+            "{step}: queda una tarjeta"
+        );
+        assert_eq!(panel.card.card_id(), None, "{step}");
+        assert_eq!(panel.notice_reject.get(), None, "{step}");
+        assert!(shape_of(window).body_responds, "{step}");
+        assert_eq!(window.get_frame_width(), 240.0, "{step}");
+    }
+
+    /// RF-05.4, RF-05.11, CC-03.3 (#43): lo que `Panel` hace con cada aprobación y respuesta, sin
+    /// pantalla. Aquí no hay HWND ni guardián: que «Aprobar» exija entrada real se mira en el PC.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn island_panel_answers_only_what_it_shows() -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
+        let window = IslandWindow::new()?;
+        let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+        let panel = Panel::attach(
+            &window,
+            Box::new(Double(calls.clone())),
+            Arc::new(NoConnector),
+        );
+        let normal = wire(7, KIND_NORMAL, "Se va a borrar un archivo.");
+        let other = wire(8, KIND_NORMAL, "Otra cosa.");
+
+        panel.on_approval(Some(normal.clone()));
+        assert!(window.get_card_visible() && !window.get_notice_visible());
+        assert_eq!(panel.card.card_id(), Some(7));
+        assert_eq!(window.get_frame_width(), 440.0);
+
+        // Los avisos, el primero encima de la tarjeta normal: sin «Aprobar» ni nada que aprobar.
+        let long = "a".repeat(ISLAND_DETAIL_MAX + 1);
+        for (notice, reject) in [
+            (wire(1, KIND_NORMAL, ""), Some(1)),
+            (wire(2, KIND_NORMAL, &long), Some(2)),
+            (wire(3, KIND_SUDO, "corto"), None),
+            (wire(4, "loquesea", "corto"), None),
+        ] {
+            let id = notice.id;
+            panel.on_approval(Some(notice));
+            assert!(
+                !window.get_card_visible() && window.get_notice_visible(),
+                "{id}: solo aviso"
+            );
+            assert_eq!(panel.card.card_id(), None, "{id}");
+            assert_eq!(window.get_notice_can_reject(), reject.is_some(), "{id}");
+            window.invoke_approve_clicked(1.0, 1.0, 1.0, 1.0, true);
+            assert!(calls.borrow().is_empty(), "{id}: {:?}", calls.borrow());
+            window.invoke_reject_clicked();
+            let expected: Vec<String> = reject.iter().map(|id| format!("reject {id}")).collect();
+            assert_eq!(calls.take(), expected, "{id}");
+            assert_pill(&panel, &window, "tras cancelar un aviso");
+        }
+
+        panel.on_approval(Some(normal.clone()));
+        window.invoke_reject_clicked();
+        assert_eq!(calls.take(), ["reject 7"]);
+        assert_pill(&panel, &window, "tras cancelar");
+
+        // El `approve` rechazado repinta su tarjeta, con el error.
+        panel.on_approval(Some(normal.clone()));
+        panel.send_approval(7, [0; 32]);
+        assert_eq!(calls.take(), ["approve 7"]);
+        assert_pill(&panel, &window, "tras aprobar");
+        panel.on_reply(107, false, Some("nope".to_owned()));
+        assert!(window.get_card_visible());
+        assert_eq!(panel.card.card_id(), Some(7));
+        // El aviso lo pone el *tick* de la tarjeta (cada 100 ms).
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(window.get_card_note(), "nope");
+
+        // El error tarde ni resucita una resuelta ni tapa la nueva.
+        panel.send_approval(7, [0; 32]);
+        panel.on_approval(None);
+        panel.on_reply(107, false, Some("nope".to_owned()));
+        assert_pill(&panel, &window, "error tras resolverse");
+        panel.on_approval(Some(normal.clone()));
+        panel.send_approval(7, [0; 32]);
+        panel.on_approval(Some(other));
+        panel.on_reply(107, false, Some("nope".to_owned()));
+        assert_eq!(panel.card.card_id(), Some(8), "la nueva sigue a la vista");
+        calls.borrow_mut().clear();
+
+        for last in [normal, wire(3, KIND_SUDO, "corto")] {
+            panel.on_approval(Some(last.clone()));
+            panel.on_approval(None);
+            assert_pill(&panel, &window, "Approval(None)");
+            panel.on_approval(Some(last));
+            panel.on_closed();
+            assert_pill(&panel, &window, "on_closed");
+        }
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
         Ok(())
     }
 }

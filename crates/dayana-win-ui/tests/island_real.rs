@@ -4,11 +4,12 @@
 //! **hay que tener el demonio parado** antes de pasar esta prueba o su instancia ocupará el nombre.
 //!
 //! Solo en el PC (`--include-ignored`), en la sesión interactiva y desbloqueada, sin tocar ratón ni
-//! teclado mientras corre. Lanza `dayana-win-ui.exe --island` y comprueba la ventana real (estilos,
+//! teclado mientras corre (al final la prueba mueve el cursor y pulsa sola; después lo devuelve). Lanza `dayana-win-ui.exe --island` y comprueba la ventana real (estilos,
 //! primer plano y posición) con todos los estados y dos acentos, y que al cerrar la tubería el proceso
-//! sale en menos de dos segundos. Después envía una aprobación normal y una `sudo` (W-10a C4): la isla
-//! crece sin tomar el primer plano, se puede activar, no manda nada sin entrada real y vuelve a la
-//! píldora. Para hacer capturas desde fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la prueba ese tiempo tras
+//! sale en menos de dos segundos. Arranca con una tarjeta ya pendiente. Después envía una aprobación
+//! normal y una `sudo` (W-10a C4): la isla crece sin tomar el primer plano, se puede activar, no manda
+//! nada sin entrada real y vuelve a la píldora. Al final inyecta clics y teclas con `SendInput`: ninguno
+//! aprueba, y «Cancelar» sí rechaza. Para hacer capturas desde fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la prueba ese tiempo tras
 //! cada estado, acento y tarjeta e imprime su nombre (con `--nocapture`).
 //!
 //! Compilada en otro equipo, la ruta de `CARGO_BIN_EXE_dayana-win-ui` no existe en el PC: se pone
@@ -26,8 +27,13 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 use dayana_common::island::{IslandPosition, Size, island_origin};
-use dayana_common::pipe::{Opening, Prop, ServerMsg, encode_line, parse_opening, pipe_name};
+use dayana_common::pipe::{
+    CallKind, Opening, Prop, ServerMsg, encode_line, parse_call, parse_opening, pipe_name,
+};
 use dayana_win_ui::{island_shape, work_area_rect};
+use dayana_win32::synthetic_input::{
+    VK_RETURN, VK_TAB, cursor_position, inject_click, inject_key, move_cursor,
+};
 use dayana_win32::window_list::visible_windows;
 use dayana_win32::window_style::{
     self, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -65,6 +71,12 @@ const STATES: [&str; 10] = [
 ];
 /// Uno claro y uno oscuro, que la isla tiene que aclarar.
 const ACCENTS: [&str; 2] = ["#38BDF8", "#123456"];
+/// El título y los botones dentro de la tarjeta, en píxeles lógicos. La prueba de cableado de
+/// `ui_island.rs` comprueba sin pantalla que ahí están.
+const TITLE: (f64, f64) = (60.0, 42.0);
+const APPROVE: (f64, f64) = (388.0, 352.0);
+const CANCEL: (f64, f64) = (284.0, 352.0);
+const ONE_LINE: &str = "Se va a borrar un archivo de prueba.";
 
 type Rect = (i32, i32, i32, i32);
 
@@ -190,9 +202,14 @@ fn docked(hwnd: NonZeroIsize, card: bool) -> Result<Rect, String> {
 }
 
 fn wait_docked(hwnd: NonZeroIsize, card: bool, step: &str) -> Rect {
+    wait_shape(hwnd, card, step, || assert_never_steals(hwnd, step))
+}
+
+/// Espera a la forma pedida; `watch` se comprueba en cada vuelta.
+fn wait_shape(hwnd: NonZeroIsize, card: bool, step: &str, watch: impl Fn()) -> Rect {
     let deadline = Instant::now() + READY_WITHIN;
     loop {
-        assert_never_steals(hwnd, step);
+        watch();
         match docked(hwnd, card) {
             Ok(rect) => return rect,
             Err(seen) => assert!(
@@ -228,6 +245,135 @@ fn assert_silent(
     );
 }
 
+fn approval(id: u64, kind: &str, detail: String) -> Prop {
+    Prop::Approval(Some(ApprovalWire {
+        id,
+        kind: kind.to_owned(),
+        title: "Borrar archivo".to_owned(),
+        detail,
+        expires_at: 0,
+        voice_ok: true,
+    }))
+}
+
+/// Devuelve el cursor a donde estaba, también si la prueba falla.
+struct CursorRestore((i32, i32));
+
+impl Drop for CursorRestore {
+    fn drop(&mut self) {
+        if let Err(e) = move_cursor((self.0).0, (self.0).1) {
+            eprintln!("no se pudo devolver el cursor: {e}");
+        }
+    }
+}
+
+/// Un clic inyectado en un punto lógico de la tarjeta.
+fn click(hwnd: NonZeroIsize, (x, y): (f64, f64), what: &str) {
+    let rect = window_style::window_rect(hwnd).expect("rect de la isla");
+    let origin = window_style::client_to_screen(hwnd, 0, 0).expect("origen de la isla");
+    let scale = f64::from(rect.2 - rect.0) / f64::from(island_shape(true).size.w);
+    let at = (
+        origin.0 + (x * scale).round() as i32,
+        origin.1 + (y * scale).round() as i32,
+    );
+    println!("clic en {what}: pantalla {at:?} (lógico {x}, {y}; escala {scale}; rect {rect:?})");
+    inject_click(at.0, at.1).expect("inyectar el clic");
+    sleep(SETTLED);
+}
+
+/// Una tecla inyectada, solo con la isla delante: si no, iría a otra aplicación.
+fn press(hwnd: NonZeroIsize, vk: u16, what: &str) {
+    assert!(
+        window_style::is_foreground(hwnd),
+        "{what}: la isla no está delante"
+    );
+    println!("tecla {what}");
+    inject_key(vk).expect("inyectar la tecla");
+    sleep(SETTLED);
+}
+
+/// Enseña una tarjeta y la activa con un clic en su título.
+fn show_and_activate(
+    runtime: &Runtime,
+    pipe: &mut BufReader<NamedPipeServer>,
+    hwnd: NonZeroIsize,
+    (id, kind): (u64, &str),
+) {
+    send(runtime, pipe, approval(id, kind, ONE_LINE.to_owned()));
+    // Sin mirar el primer plano: tras el primer clic la isla ya puede tenerlo.
+    wait_shape(hwnd, true, kind, || {});
+    sleep(SETTLED);
+    click(hwnd, TITLE, "el título");
+    assert!(
+        window_style::is_foreground(hwnd),
+        "{kind}: el clic en el título no activó la isla (primer plano {:?}, isla {hwnd})",
+        window_style::foreground_window()
+    );
+}
+
+fn resolve(runtime: &Runtime, pipe: &mut BufReader<NamedPipeServer>, hwnd: NonZeroIsize) {
+    send(runtime, pipe, Prop::Approval(None));
+    wait_shape(hwnd, false, "tras resolverse", || {});
+}
+
+fn expect_reject(
+    runtime: &Runtime,
+    pipe: &mut BufReader<NamedPipeServer>,
+    approval: u64,
+    step: &str,
+) {
+    let mut line = Vec::new();
+    runtime
+        .block_on(async {
+            tokio::time::timeout(EXIT_WITHIN, pipe.read_until(b'\n', &mut line)).await
+        })
+        .unwrap_or_else(|e| panic!("{step}: no llegó el rechazo ({e})"))
+        .expect("leer de la tubería");
+    let line = line.strip_suffix(b"\n").expect("una línea entera");
+    let call = parse_call(line).expect("una llamada");
+    assert_eq!(call.call, CallKind::Reject { approval }, "{step}");
+}
+
+/// RF-05.11: con la isla activada y el retardo cumplido, la entrada inyectada no aprueba. Los controles
+/// con «Cancelar» e Intro demuestran que los clics y las teclas inyectados sí llegan.
+fn injected_input(
+    runtime: &Runtime,
+    pipe: &mut BufReader<NamedPipeServer>,
+    hwnd: NonZeroIsize,
+    pause: Option<Duration>,
+) {
+    let _cursor = CursorRestore(cursor_position().expect("posición del cursor"));
+    let after_delay = Duration::from_millis(2500);
+    let quiet = Duration::from_secs(1);
+
+    show_and_activate(runtime, pipe, hwnd, (7, KIND_NORMAL));
+    assert_silent(runtime, pipe, after_delay, "normal activada");
+    // El foco empieza en «Cancelar»: Tab lo lleva a «Aprobar».
+    press(hwnd, VK_TAB, "Tab");
+    press(hwnd, VK_RETURN, "Intro en «Aprobar»");
+    click(hwnd, APPROVE, "«Aprobar»");
+    // La captura tiene que enseñar el aviso de pulsación: así se ve que el clic llegó al botón.
+    pause_for_capture(pause, "tras pulsar «Aprobar»");
+    assert_silent(runtime, pipe, quiet, "entrada inyectada en «Aprobar»");
+    click(hwnd, CANCEL, "«Cancelar»");
+    expect_reject(runtime, pipe, 7, "clic en «Cancelar»");
+    resolve(runtime, pipe, hwnd);
+
+    show_and_activate(runtime, pipe, hwnd, (8, KIND_NORMAL));
+    press(hwnd, VK_RETURN, "Intro en «Cancelar»");
+    expect_reject(runtime, pipe, 8, "Intro en «Cancelar»");
+    resolve(runtime, pipe, hwnd);
+
+    show_and_activate(runtime, pipe, hwnd, (2, KIND_SUDO));
+    assert_silent(runtime, pipe, after_delay, "sudo activada");
+    press(hwnd, VK_TAB, "Tab");
+    press(hwnd, VK_RETURN, "Intro");
+    click(hwnd, APPROVE, "donde iría «Aprobar»");
+    click(hwnd, CANCEL, "donde iría «Cancelar»");
+    assert_silent(runtime, pipe, quiet, "entrada inyectada en sudo");
+    resolve(runtime, pipe, hwnd);
+}
+
 /// Una aprobación en la isla de principio a fin: crece, no roba el foco, aguanta un `State` sin volver
 /// a ser `NOACTIVATE`, calla y, al resolverse, vuelve a la píldora.
 fn show_card(
@@ -237,15 +383,11 @@ fn show_card(
     (id, kind): (u64, &str),
     pause: Option<Duration>,
 ) {
-    let wire = ApprovalWire {
-        id,
-        kind: kind.to_owned(),
-        title: "Borrar archivo".to_owned(),
-        detail: "Se va a borrar un archivo de prueba.\n".repeat(40),
-        expires_at: 0,
-        voice_ok: true,
-    };
-    send(runtime, pipe, Prop::Approval(Some(wire)));
+    send(
+        runtime,
+        pipe,
+        approval(id, kind, format!("{ONE_LINE}\n").repeat(40)),
+    );
     wait_docked(hwnd, true, kind);
     send(runtime, pipe, Prop::State("approval".to_owned()));
     still_docked(hwnd, true, kind);
@@ -309,11 +451,24 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
         parse_opening(hello).expect("Hello"),
         Opening::Hello { nonce: NONCE }
     );
-    send(&runtime, &mut pipe, Prop::Approval(None));
+    // La primera `Prop` ya trae una pendiente: la isla arranca con la tarjeta puesta.
+    send(
+        &runtime,
+        &mut pipe,
+        approval(9, KIND_NORMAL, ONE_LINE.to_owned()),
+    );
 
     let hwnd = wait_for_window(&island);
-    wait_docked(hwnd, false, "al arrancar");
+    wait_docked(hwnd, true, "al arrancar con una pendiente");
     assert!(window_style::is_shown(hwnd), "la isla no se ve");
+    assert_silent(
+        &runtime,
+        &mut pipe,
+        SETTLED,
+        "al arrancar con una pendiente",
+    );
+    send(&runtime, &mut pipe, Prop::Approval(None));
+    wait_docked(hwnd, false, "al resolverse la inicial");
 
     let pause = capture_pause();
     for state in STATES {
@@ -359,6 +514,9 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
         "isla en {rect:?}; primer plano antes {before}, ahora {:?}, isla {hwnd}",
         window_style::foreground_window()
     );
+
+    // Al final: tras los clics la isla se queda con el primer plano.
+    injected_input(&runtime, &mut pipe, hwnd, pause);
 
     assert_alive(&island, "antes de cerrar la tubería");
     let closed = Instant::now();
