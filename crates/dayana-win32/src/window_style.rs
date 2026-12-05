@@ -24,9 +24,22 @@ pub use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
-/// Los estilos de la isla (W-10a, ADR-64): siempre encima, sin foco y fuera de Alt+Tab y de la barra
-/// de tareas.
-const ISLAND_BITS: u32 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+/// Los estilos de la isla (W-10a, ADR-64): siempre encima y fuera de Alt+Tab y de la barra de tareas.
+const ISLAND_BITS: u32 = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+
+/// Los estilos extendidos que debe tener la isla partiendo de `current` (W-10a C3, RF-05).
+///
+/// Siempre `TOPMOST | TOOLWINDOW` y sin `APPWINDOW` (winit la fuerza a la barra de tareas). Con
+/// `activatable` en falso se pone `NOACTIVATE`; en verdadero se quita, para que mientras la isla
+/// muestre una tarjeta de aprobación se pueda activar. Función pura para probarla en Wine.
+pub fn island_ex_style(current: u32, activatable: bool) -> u32 {
+    let wanted = (current | ISLAND_BITS) & !WS_EX_APPWINDOW;
+    if activatable {
+        wanted & !WS_EX_NOACTIVATE
+    } else {
+        wanted | WS_EX_NOACTIVATE
+    }
+}
 
 /// Comprueba que el HWND existe antes de pasárselo a DWM (que con uno inválido solo da un código).
 fn ensure_window(hwnd: NonZeroIsize) -> io::Result<HWND> {
@@ -209,15 +222,16 @@ pub fn window_ex_style(hwnd: NonZeroIsize) -> io::Result<u32> {
     Ok((current as u64 & 0xFFFF_FFFF) as u32)
 }
 
-/// Estilos de la isla (W-10a, ADR-64): siempre encima, sin tomar el foco y fuera de Alt+Tab y de la barra
-/// de tareas (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), y la coloca en la capa de las
-/// ventanas superiores (`HWND_TOPMOST`) sin activarla. Quita `WS_EX_APPWINDOW`, que winit pone a las
-/// ventanas sin dueño y las fuerza a la barra de tareas. Un HWND inválido da `Err`.
-pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
-    let current = window_ex_style(hwnd)? as isize;
+/// Estilos de la isla (W-10a, ADR-64): siempre encima y fuera de Alt+Tab y de la barra de tareas
+/// (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`), y la coloca en la capa de las ventanas superiores
+/// (`HWND_TOPMOST`) sin activarla. Quita `WS_EX_APPWINDOW`, que winit pone a las ventanas sin dueño y
+/// las fuerza a la barra de tareas. Con `activatable` en falso añade `WS_EX_NOACTIVATE` (la isla no
+/// roba el foco); con `true` lo quita, para poder activarla (W-10a C3, RF-05). Un HWND inválido da `Err`.
+pub fn apply_island_styles(hwnd: NonZeroIsize, activatable: bool) -> io::Result<()> {
+    let current = window_ex_style(hwnd)?;
     let hwnd = ensure_window(hwnd)?;
     // `WS_EX_TOPMOST` solo se pone con `SetWindowPos` (documentación de «Extended Window Styles»).
-    let wanted = (current & !(WS_EX_APPWINDOW as isize)) | (ISLAND_BITS & !WS_EX_TOPMOST) as isize;
+    let wanted = (island_ex_style(current, activatable) & !WS_EX_TOPMOST) as isize;
     // SAFETY: `SetLastError` no tiene precondiciones.
     unsafe { SetLastError(0) };
     // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` admite el nuevo valor.
@@ -357,6 +371,44 @@ mod tests {
         assert!(e.to_string().contains("0x88980001"), "{e}");
     }
 
+    // ---- W-10a C3: el cálculo de bits de la isla (puro, corre en Wine) ----
+
+    /// Sin activación la isla lleva `TOPMOST | TOOLWINDOW | NOACTIVATE` y nunca `APPWINDOW`, y respeta
+    /// los estilos que ya tuviera (W-10a C3, ADR-64).
+    #[test]
+    fn island_ex_style_pins_the_fixed_bits_and_no_appwindow() {
+        for activatable in [false, true] {
+            let got = island_ex_style(0, activatable);
+            assert_eq!(got & ISLAND_BITS, ISLAND_BITS, "{activatable}");
+            assert_eq!(got & WS_EX_APPWINDOW, 0, "{activatable}");
+        }
+        assert_ne!(island_ex_style(0, false) & WS_EX_NOACTIVATE, 0);
+        assert_eq!(island_ex_style(0, true) & WS_EX_NOACTIVATE, 0);
+    }
+
+    /// `NOACTIVATE` se pone con la isla no activable y se quita con la activable; el resto de bits no
+    /// cambia entre ambos (W-10a C3, RF-05).
+    #[test]
+    fn island_ex_style_toggles_only_noactivate() {
+        let other = 0x0010_0000; // WS_EX_CONTEXTHELP: ajeno a la isla y no lo quita</｜DSML｜ parameter>
+        for current in [0, other, WS_EX_APPWINDOW, WS_EX_NOACTIVATE | other] {
+            let off = island_ex_style(current, true);
+            let on = island_ex_style(current, false);
+            assert_eq!(off & WS_EX_NOACTIVATE, 0, "{current:#x}");
+            assert_ne!(on & WS_EX_NOACTIVATE, 0, "{current:#x}");
+            assert_eq!(
+                off & !WS_EX_NOACTIVATE,
+                on & !WS_EX_NOACTIVATE,
+                "solo cambia NOACTIVATE: {current:#x}"
+            );
+            assert_eq!(
+                off & other,
+                current & other,
+                "conserva los ajenos: {current:#x}"
+            );
+        }
+    }
+
     #[test]
     fn client_to_screen_with_invalid_hwnd_is_err() {
         assert!(client_to_screen(FAKE, 10, 20).is_err());
@@ -437,11 +489,27 @@ mod tests {
     fn apply_island_styles_sets_topmost_noactivate_and_toolwindow() {
         let window = TestWindow::new();
         assert_eq!(
-            window.ex_style() & ISLAND_BITS,
+            window.ex_style() & (ISLAND_BITS | WS_EX_NOACTIVATE),
             0,
             "la ventana de prueba parte sin ellos"
         );
-        apply_island_styles(window.0).expect("estilos de la isla");
+        apply_island_styles(window.0, false).expect("estilos de la isla");
+        assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
+        assert_ne!(window.ex_style() & WS_EX_NOACTIVATE, 0);
+    }
+
+    /// PC: con una tarjeta de aprobación la isla se puede activar; después vuelve a no activarse
+    /// (W-10a C3, RF-05).
+    #[test]
+    #[ignore = "PC: abre y cierra una ventana de prueba y mira sus estilos extendidos"]
+    fn apply_island_styles_toggles_noactivate() {
+        let window = TestWindow::new();
+        apply_island_styles(window.0, true).expect("activatable");
+        assert_eq!(window.ex_style() & WS_EX_NOACTIVATE, 0, "se puede activar");
+        assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
+        // Reponerlo (sin tarjeta): vuelve a no activarse.
+        apply_island_styles(window.0, false).expect("no activatable");
+        assert_ne!(window.ex_style() & WS_EX_NOACTIVATE, 0);
         assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
     }
 
@@ -449,13 +517,14 @@ mod tests {
     #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
     fn apply_island_styles_keeps_the_other_styles_and_can_repeat() {
         let window = TestWindow::new();
-        let others = window.ex_style() & !ISLAND_BITS;
-        apply_island_styles(window.0).expect("1.ª vez");
+        let alone = ISLAND_BITS | WS_EX_NOACTIVATE;
+        let others = window.ex_style() & !alone;
+        apply_island_styles(window.0, false).expect("1.ª vez");
         let once = window.ex_style();
-        assert_eq!(once & !ISLAND_BITS, others, "no toca los demás estilos");
-        apply_island_styles(window.0).expect("2.ª vez");
+        assert_eq!(once & !alone, others, "no toca los demás estilos");
+        apply_island_styles(window.0, false).expect("2.ª vez");
         assert_eq!(window.ex_style(), once, "repetirlo no cambia nada");
-        assert_eq!(once & ISLAND_BITS, ISLAND_BITS);
+        assert_eq!(once & alone, alone);
     }
 
     #[test]
@@ -464,14 +533,15 @@ mod tests {
         let window = TestWindow::new();
         window.add_ex_style(WS_EX_APPWINDOW);
         assert_ne!(window.ex_style() & WS_EX_APPWINDOW, 0, "preparación");
-        apply_island_styles(window.0).expect("estilos de la isla");
+        apply_island_styles(window.0, false).expect("estilos de la isla");
         assert_eq!(window.ex_style() & WS_EX_APPWINDOW, 0);
         assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
     }
 
     #[test]
     fn apply_island_styles_with_invalid_hwnd_is_err() {
-        assert!(apply_island_styles(FAKE).is_err());
+        assert!(apply_island_styles(FAKE, false).is_err());
+        assert!(apply_island_styles(FAKE, true).is_err());
     }
 
     #[test]
@@ -519,7 +589,7 @@ mod tests {
         // SAFETY: `GetForegroundWindow` no tiene precondiciones.
         let foreground = || unsafe { GetForegroundWindow() } as isize;
         let window = TestWindow::new();
-        apply_island_styles(window.0).expect("estilos de la isla");
+        apply_island_styles(window.0, false).expect("estilos de la isla");
         assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
         let before = foreground();
         for round in 0..5 {

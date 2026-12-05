@@ -9,8 +9,9 @@ use dayana_common::island::Rect;
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
 /// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`), más el
-/// estado cuando es conocido (`None` si no llegó ninguno o no es de esta versión: nunca lleva texto
-/// de fuera). Así la isla sabe qué postura del personaje pintar.
+/// estado cuando es conocido (`None` si no llegó ninguno: nunca lleva texto de fuera). Un estado
+/// recibido pero desconocido se pinta como el reposo y se guarda como `"idle"`. Así la isla sabe qué
+/// postura del personaje pintar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IslandView {
     pub label: String,
@@ -42,15 +43,23 @@ fn resting_label() -> String {
 }
 
 /// Lo que se pinta con el último `State` recibido (`None` si todavía no llegó ninguno). Un valor que no
-/// es de esta versión se pinta como el reposo: nunca lleva texto de fuera. El `state` solo se guarda si
-/// es conocido.
+/// es de esta versión se pinta como el reposo: la etiqueta y el estado son los de `idle`, y nunca lleva
+/// texto de fuera.
 pub fn island_view(state: Option<&str>) -> IslandView {
     let known = state.map(state_view).filter(|view| !view.unknown);
     let label = known.map(|view| view.label).unwrap_or_else(resting_label);
     IslandView {
         accessible_name: format!("{label}. {OPEN_WINDOW_HINT}"),
         label,
-        state: state.filter(|s| !state_view(s).unknown).map(str::to_owned),
+        // Un estado recibido pero desconocido se pinta como el reposo (`idle`); sin ningún estado
+        // sigue `None`.
+        state: state.map(|s| {
+            if state_view(s).unknown {
+                "idle".to_owned()
+            } else {
+                s.to_owned()
+            }
+        }),
     }
 }
 

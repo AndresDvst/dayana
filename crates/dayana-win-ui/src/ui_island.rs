@@ -430,7 +430,7 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
 
 /// Los estilos de la isla y arriba al centro del monitor principal (la posición elegible es de W-10d).
 fn dock(hwnd: NonZeroIsize) -> io::Result<()> {
-    window_style::apply_island_styles(hwnd)?;
+    window_style::apply_island_styles(hwnd, false)?;
     let (left, top, right, bottom) = window_style::primary_work_area()?;
     let work_area = work_area_rect(left, top, right, bottom);
     let (left, top, right, bottom) = window_style::window_rect(hwnd)?;

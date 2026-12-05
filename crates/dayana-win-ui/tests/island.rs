@@ -76,7 +76,7 @@ fn an_unknown_state_is_painted_as_rest_without_outside_text() {
         "日本語🗑",
     ] {
         let got = island_view(Some(state));
-        assert_eq!(got, view("Dayana"), "{state:?}");
+        assert_eq!(got, from_state(Some("idle"), "Dayana"), "{state:?}");
         assert!(!got.label.contains("desconocido"), "{state:?}: {got:?}");
         if !state.is_empty() {
             assert!(
@@ -87,13 +87,35 @@ fn an_unknown_state_is_painted_as_rest_without_outside_text() {
     }
 }
 
+/// El personaje está casi invisible con un estado desconocido: debe verse como en reposo («idle»),
+/// con las mismas capas que `idle`. Sin ningún estado sigue `None`.
 #[test]
-fn a_known_state_is_kept_and_an_unknown_one_is_not() {
+fn an_unknown_state_shows_the_rest_layers() {
+    use dayana_win_ui::character::layers;
+    let rest = layers(Some("idle"));
+    assert!(!rest.is_empty(), "idle tiene capas");
+    for state in ["levitating", "IDLE", "<b>hola</b>"] {
+        let got = island_view(Some(state));
+        assert_eq!(
+            layers(got.state.as_deref()),
+            rest,
+            "{state:?} debía verse como el reposo"
+        );
+    }
+    assert_eq!(island_view(None).state, None);
+}
+
+#[test]
+fn a_known_state_is_kept_and_an_unknown_one_falls_to_idle() {
     for state in ["idle", "thinking", "paused_locked"] {
         assert_eq!(island_view(Some(state)).state.as_deref(), Some(state));
     }
     for state in ["levitating", "", "IDLE", "<b>hola</b>"] {
-        assert_eq!(island_view(Some(state)).state, None, "{state:?}");
+        assert_eq!(
+            island_view(Some(state)).state.as_deref(),
+            Some("idle"),
+            "{state:?}"
+        );
     }
     assert_eq!(island_view(None).state, None);
 }
@@ -175,8 +197,8 @@ fn state_and_accent_become_updates_in_order_and_eof_ends_the_loop() {
         [
             IslandUpdate::State(from_state(Some("thinking"), "Pensando")),
             IslandUpdate::Accent("#A78BFA".to_owned()),
-            // Un estado desconocido llega pintado como el reposo.
-            IslandUpdate::State(view("Dayana")),
+            // Un estado desconocido llega pintado como el reposo, con el estado `idle`.
+            IslandUpdate::State(from_state(Some("idle"), "Dayana")),
             // `idle` sí es conocido: misma etiqueta, pero conserva el estado.
             IslandUpdate::State(from_state(Some("idle"), "Dayana")),
         ]
