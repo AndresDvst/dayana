@@ -55,6 +55,9 @@ const BAD_WORD: &str =
 const HIDDEN_PATH: &str = "la ruta del programa lleva caracteres que la ventana de administrador no puede mostrar tal cual";
 const NO_SYSTEM_PATH: &str = "no se pudo leer el PATH del sistema";
 const NO_WINGET: &str = "no se pudo buscar el paquete de winget";
+/// #107: un manifiesto local no se enseña bien en la ventana; se rechaza.
+const NO_MANIFEST: &str =
+    "winget con --manifest o -m no está permitido; usa el id del paquete (p. ej. Git.Git)";
 const NOT_APPROVED: &str = "no lo aprobó la ventana de administrador; no se ejecutó";
 const SHOWN_DIFFERS: &str =
     "el comando no es el que mostró la ventana de administrador; no se ejecutó";
@@ -126,9 +129,22 @@ fn parse(line: &str) -> Result<(Target<'_>, Vec<String>), &'static str> {
             }
             Ok((Target::Program(program), owned(args)))
         }
-        [first, verb, ..]
+        [first, verb, rest @ ..]
             if is(first, &["winget"]) && is(verb, &["install", "upgrade", "uninstall"]) =>
         {
+            // También `--manifest=ruta` y `-m=ruta` (token único).
+            let manifest = |w: &str| {
+                is(w, &["--manifest", "-m", "/manifest", "/m"])
+                    || w.get(..11)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("--manifest="))
+                    || w.get(..10)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("/manifest="))
+                    || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("-m="))
+                    || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("/m="))
+            };
+            if rest.iter().copied().any(manifest) {
+                return Err(NO_MANIFEST);
+            }
             Ok((Target::Winget, owned(&words[1..])))
         }
         _ => Err(BAD_FORM),
@@ -579,6 +595,18 @@ mod tests {
                 rejected(&el, line).contains("«sudo programa argumentos»"),
                 "{line:?}"
             );
+        }
+        for line in [
+            "winget install --manifest C:\\x.yaml",
+            "winget install -m C:\\x.yaml",
+            "winget upgrade /manifest C:\\x.yaml",
+            "winget uninstall /m C:\\x.yaml",
+            "winget INSTALL --MANIFEST C:\\x.yaml",
+            "winget install --manifest=C:\\x.yaml",
+            "winget install -m=C:\\x.yaml",
+            "winget install /manifest=C:\\x.yaml",
+        ] {
+            assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
         }
         for line in [
             "sudo reg \"a b\"",
