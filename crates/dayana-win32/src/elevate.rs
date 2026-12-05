@@ -42,11 +42,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
+    ERROR_SUCCESS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, GetDriveTypeW,
+    CreateFileW, DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, GetDriveTypeW, OPEN_EXISTING,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
@@ -73,8 +76,9 @@ use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 use crate::AceInfo;
 use crate::com::{ComGuard, com_err};
 use crate::{
-    adopt_handle, check_input_path, open_read_control, owner_and_aces, read_wide_nul, system_dir,
-    terminate_process, to_u32, to_wide, wait_process,
+    KnownFolder, adopt_handle, check_input_path, known_folder, open_read_control, owned_handle,
+    owner_and_aces, read_wide_nul, same_image, system_dir, terminate_process, to_u32, to_wide,
+    wait_process,
 };
 
 /// Un error de Win32 con su código de SO conservado en `raw_os_error`.
@@ -225,7 +229,8 @@ pub fn ancestor_replaceable_check(owner: &str, aces: Option<&[AceInfo]>) -> Resu
 
 /// `true` solo si el `.exe` de `path` solo lo pueden cambiar o sustituir los administradores: regla
 /// estricta para él y su carpeta, y [`ancestor_replaceable_check`] para el resto hasta la raíz. UNC y
-/// puntos de reanálisis dan `false`; cualquier fallo de lectura, `Err`.
+/// puntos de reanálisis dan `false`; cualquier fallo de lectura, `Err`, salvo la única excepción de
+/// `%ProgramFiles%\WindowsApps` como antepasado (ver [`walk_admin_only`]).
 pub fn admin_only_exe(path: &Path) -> io::Result<bool> {
     check_input_path(path)?;
     if path.to_string_lossy().replace('/', "\\").starts_with(r"\\") {
@@ -235,18 +240,81 @@ pub fn admin_only_exe(path: &Path) -> io::Result<bool> {
     if path.file_name().is_none() {
         return Ok(false);
     }
-    walk_admin_only(path, is_reparse, |level| {
-        let file = open_read_control(level)?;
-        owner_and_aces(file.as_raw_handle())
+    let windows_apps = known_folder(KnownFolder::ProgramFiles)?.join("WindowsApps");
+    walk_admin_only(
+        path,
+        is_reparse,
+        |level| {
+            let file = open_read_control(level)?;
+            owner_and_aces(file.as_raw_handle())
+        },
+        &windows_apps,
+        token_can_change,
+    )
+}
+
+/// ¿Consigue el token actual abrir la carpeta `dir` con algún derecho que permita cambiarla o sustituir
+/// lo que tiene? Se abre y se cierra: no cambia nada.
+// shortcut: `CreateFileW` añade `SYNCHRONIZE | FILE_READ_ATTRIBUTES` a cada petición, así que una ACE que
+// diera uno de estos derechos sin ellos no se vería (solo un administrador puede ponerla en
+// `WindowsApps`); si hiciera falta, sondear con `NtCreateFile`.
+fn token_can_change(dir: &Path) -> io::Result<bool> {
+    let wide = to_wide(dir.as_os_str())?;
+    any_right_opens(|right| {
+        // SAFETY: `wide` termina en NUL y vive durante la llamada; sin atributos de seguridad ni
+        // plantilla. `OPEN_EXISTING` no crea ni trunca; `BACKUP_SEMANTICS` permite abrir carpetas y
+        // `OPEN_REPARSE_POINT` no sigue enlaces.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                right,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        owned_handle(raw)
     })
+}
+
+/// Pide cada derecho por separado: `true` si alguno abre, `false` solo si todos dan «acceso denegado».
+fn any_right_opens<T>(open: impl Fn(u32) -> io::Result<T>) -> io::Result<bool> {
+    const RIGHTS: [u32; 6] = [
+        DELETE,
+        WRITE_DAC,
+        WRITE_OWNER,
+        FILE_DELETE_CHILD,
+        FILE_ADD_FILE,
+        FILE_WRITE_ATTRIBUTES,
+    ];
+    for right in RIGHTS {
+        match open(right) {
+            Ok(_) => return Ok(true),
+            Err(e) if is_access_denied(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+fn is_access_denied(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed())
 }
 
 /// El recorrido de [`admin_only_exe`], del `.exe` a la raíz, con los lectores inyectados: ¿es un punto
 /// de reanálisis? y (dueño, ACE).
+///
+/// Sin elevar, la ACL de `windows_apps` no se deja leer (a los usuarios solo les da una ACE condicional)
+/// y bajo ella está `winget.exe`. Solo ese antepasado, y solo con «acceso denegado», se acepta si
+/// `can_change` dice que el token actual no puede cambiarlo.
 fn walk_admin_only(
     path: &Path,
     reparse: impl Fn(&Path) -> io::Result<bool>,
     acl: impl Fn(&Path) -> io::Result<(String, Option<Vec<AceInfo>>)>,
+    windows_apps: &Path,
+    can_change: impl Fn(&Path) -> io::Result<bool>,
 ) -> io::Result<bool> {
     // Primero los enlaces de toda la ruta: abrir para leer una ACL los sigue.
     for level in path.ancestors() {
@@ -255,7 +323,16 @@ fn walk_admin_only(
         }
     }
     for (depth, level) in path.ancestors().enumerate() {
-        let (owner, aces) = acl(level)?;
+        let (owner, aces) = match acl(level) {
+            Ok(read) => read,
+            Err(e) if depth >= 2 && is_access_denied(&e) && same_image(level, windows_apps) => {
+                if can_change(level)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         // 0 es el `.exe` y 1 su carpeta: regla estricta.
         let check = if depth < 2 {
             grants_write_to_non_admins(&owner, aces.as_deref())
@@ -1296,6 +1373,7 @@ mod tests {
         let levels: Vec<&Path> = exe.ancestors().collect();
         assert_eq!(levels.len(), 4, "exe, carpeta, antepasado y raíz");
         // Un recorrido sano salvo en `bad`, donde se lee `owner` con `aces` o un enlace.
+        let none = Path::new("");
         let walk = |bad: &Path, link: bool, owner: &str, aces: Vec<AceInfo>| {
             walk_admin_only(
                 exe,
@@ -1307,10 +1385,11 @@ mod tests {
                         (TRUSTED_INSTALLER.to_owned(), Some(program_files_aces()))
                     })
                 },
+                none,
+                no_probe,
             )
             .expect("se lee")
         };
-        let none = Path::new("");
         assert!(walk(none, false, ME, Vec::new()), "todo bien");
         for (depth, level) in levels.iter().enumerate() {
             assert!(
@@ -1335,10 +1414,195 @@ mod tests {
                 }
             };
             let good = || (TRUSTED_INSTALLER.to_owned(), Some(program_files_aces()));
-            walk_admin_only(exe, |at| broken(at).map(|()| false), |_| Ok(good()))
-                .expect_err("no se pudo mirar el enlace");
-            walk_admin_only(exe, |_| Ok(false), |at| broken(at).map(|()| good()))
-                .expect_err("no se pudo leer la ACL");
+            walk_admin_only(
+                exe,
+                |at| broken(at).map(|()| false),
+                |_| Ok(good()),
+                none,
+                no_probe,
+            )
+            .expect_err("no se pudo mirar el enlace");
+            walk_admin_only(
+                exe,
+                |_| Ok(false),
+                |at| broken(at).map(|()| good()),
+                none,
+                no_probe,
+            )
+            .expect_err("no se pudo leer la ACL");
+        }
+    }
+
+    /// Para los recorridos en los que la sonda no se tiene que llamar.
+    fn no_probe(dir: &Path) -> io::Result<bool> {
+        panic!("la sonda no se tenía que llamar: {dir:?}")
+    }
+
+    const WINGET_EXE: &str = r"C:\Program Files\WindowsApps\pkg\winget.exe";
+    const WINDOWS_APPS: &str = r"C:\Program Files\WindowsApps";
+
+    /// Recorre `exe` con todo sano salvo `denied`, cuya ACL no se puede leer (el error `code`).
+    fn walk_denied(
+        exe: &str,
+        denied: &str,
+        code: i32,
+        windows_apps: &str,
+        probe: impl Fn(&Path) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        walk_admin_only(
+            Path::new(exe),
+            |_| Ok(false),
+            |level| {
+                if level == Path::new(denied) {
+                    Err(io::Error::from_raw_os_error(code))
+                } else {
+                    Ok((TRUSTED_INSTALLER.to_owned(), Some(program_files_aces())))
+                }
+            },
+            Path::new(windows_apps),
+            probe,
+        )
+    }
+
+    #[test]
+    fn walk_accepts_unreadable_windows_apps_only_if_the_token_cannot_change_it() {
+        let probed = std::cell::RefCell::new(Vec::new());
+        let ok = walk_denied(WINGET_EXE, WINDOWS_APPS, 5, WINDOWS_APPS, |dir| {
+            probed.borrow_mut().push(dir.to_path_buf());
+            Ok(false)
+        })
+        .expect("se acepta");
+        assert!(ok);
+        assert_eq!(*probed.borrow(), [Path::new(WINDOWS_APPS)]);
+        let ok = walk_denied(WINGET_EXE, WINDOWS_APPS, 5, WINDOWS_APPS, |_| Ok(true))
+            .expect("se decide");
+        assert!(!ok, "si el token puede cambiarla, no vale");
+        let err = walk_denied(WINGET_EXE, WINDOWS_APPS, 5, WINDOWS_APPS, |_| {
+            Err(io::Error::from_raw_os_error(32))
+        })
+        .expect_err("la sonda falla: no se decide");
+        assert_eq!(err.raw_os_error(), Some(32));
+    }
+
+    #[test]
+    fn walk_compares_windows_apps_ignoring_case() {
+        let known = r"c:\PROGRAM FILES\windowsapps";
+        assert!(
+            walk_denied(WINGET_EXE, WINDOWS_APPS, 5, known, |_| Ok(false)).expect("es la misma")
+        );
+    }
+
+    #[test]
+    fn walk_keeps_checking_the_levels_above_windows_apps() {
+        for bad in [r"C:\Program Files", r"C:\"] {
+            let ok = walk_admin_only(
+                Path::new(WINGET_EXE),
+                |_| Ok(false),
+                |level| {
+                    if level == Path::new(WINDOWS_APPS) {
+                        return Err(io::Error::from_raw_os_error(5));
+                    }
+                    let owner = if level == Path::new(bad) {
+                        ME
+                    } else {
+                        TRUSTED_INSTALLER
+                    };
+                    Ok((owner.to_owned(), Some(program_files_aces())))
+                },
+                Path::new(WINDOWS_APPS),
+                |_| Ok(false),
+            )
+            .expect("se decide");
+            assert!(!ok, "{bad}");
+        }
+    }
+
+    #[test]
+    fn walk_any_other_unreadable_level_is_still_an_error() {
+        let other = r"D:\x\WindowsApps\pkg\winget.exe";
+        for (exe, denied, code, known) in [
+            // Otro antepasado, la raíz, la carpeta del exe y el exe.
+            (WINGET_EXE, r"C:\Program Files", 5, WINDOWS_APPS),
+            (WINGET_EXE, r"C:\", 5, WINDOWS_APPS),
+            (
+                WINGET_EXE,
+                r"C:\Program Files\WindowsApps\pkg",
+                5,
+                WINDOWS_APPS,
+            ),
+            (WINGET_EXE, WINGET_EXE, 5, WINDOWS_APPS),
+            // La propia WindowsApps como carpeta del exe o como exe: profundidad < 2.
+            (
+                r"C:\Program Files\WindowsApps\winget.exe",
+                WINDOWS_APPS,
+                5,
+                WINDOWS_APPS,
+            ),
+            (WINDOWS_APPS, WINDOWS_APPS, 5, WINDOWS_APPS),
+            // Otro error en WindowsApps.
+            (WINGET_EXE, WINDOWS_APPS, 32, WINDOWS_APPS),
+            // Una carpeta `WindowsApps` que no es la de Program Files.
+            (other, r"D:\x\WindowsApps", 5, WINDOWS_APPS),
+        ] {
+            let err = walk_denied(exe, denied, code, known, no_probe).expect_err(denied);
+            assert_eq!(err.raw_os_error(), Some(code), "{exe} / {denied}");
+        }
+    }
+
+    #[test]
+    fn any_right_opens_asks_each_right_alone_and_fails_closed() {
+        // DELETE, WRITE_DAC, WRITE_OWNER, FILE_DELETE_CHILD, FILE_ADD_FILE y FILE_WRITE_ATTRIBUTES.
+        const RIGHTS: [u32; 6] = [0x1_0000, 0x4_0000, 0x8_0000, 0x40, 0x2, 0x100];
+        let denied = || -> io::Result<()> { Err(io::Error::from_raw_os_error(5)) };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let got = any_right_opens(|right| {
+            asked.borrow_mut().push(right);
+            denied()
+        })
+        .expect("todo denegado");
+        assert!(!got);
+        assert_eq!(*asked.borrow(), RIGHTS);
+        for granted in RIGHTS {
+            let got = any_right_opens(|right| if right == granted { Ok(()) } else { denied() })
+                .expect("se decide");
+            assert!(got, "{granted:#x}");
+            let err = any_right_opens(|right| {
+                if right == granted {
+                    Err(io::Error::from_raw_os_error(32))
+                } else {
+                    denied()
+                }
+            })
+            .expect_err("otro error no se toma por un no");
+            assert_eq!(err.raw_os_error(), Some(32), "{granted:#x}");
+        }
+    }
+
+    #[test]
+    fn token_can_change_its_own_folder_and_a_missing_one_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for _ in 0..3 {
+            assert!(token_can_change(dir.path()).expect("se sondea"));
+        }
+        let err = token_can_change(&dir.path().join("no-existe")).expect_err("no existe");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    #[ignore = "PC real: la ACL condicional de `WindowsApps`, sin elevar"]
+    fn token_cannot_change_the_real_windows_apps() {
+        assert!(
+            !crate::is_elevated().expect("TokenElevation"),
+            "se ejecuta sin elevar"
+        );
+        let apps = known_folder(KnownFolder::ProgramFiles)
+            .expect("ProgramFiles")
+            .join("WindowsApps");
+        for _ in 0..3 {
+            // La premisa de la excepción: sin elevar, la ACL no se deja leer.
+            let err = open_read_control(&apps).expect_err("READ_CONTROL denegado");
+            assert_eq!(err.raw_os_error(), Some(5), "{err}");
+            assert!(!token_can_change(&apps).expect("se sondea"));
         }
     }
 
