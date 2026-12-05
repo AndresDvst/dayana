@@ -300,6 +300,39 @@ fn a_protected_path_asks_even_to_read_it() {
     }
 }
 
+/// El tipo de acceso llega de la acción a la política: buscar en un antepasado de lo protegido, escribir
+/// donde solo escribir pregunta y la papelera (que es escribir) no valen lo mismo que leer.
+#[test]
+fn the_access_of_each_action_reaches_the_policy() {
+    let env = env();
+    let fs = |a| classify(&Action::Fs(a), &env);
+    let profile = || PathBuf::from(r"C:\Users\x");
+    let search = FsAction::Search {
+        path: profile(),
+        query: "q".into(),
+    };
+    assert_eq!(fs(search), PROTECTED);
+    assert_eq!(fs(FsAction::List { path: profile() }), Risk::Allow);
+
+    let startup = || {
+        PathBuf::from(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup")
+    };
+    assert_eq!(fs(FsAction::Mkdir { path: startup() }), PROTECTED);
+    let copy = FsAction::Copy {
+        path: FREE.into(),
+        dest: startup(),
+    };
+    assert_eq!(fs(copy), PROTECTED);
+    assert_eq!(fs(FsAction::Read { path: startup() }), Risk::Allow);
+
+    // `Delete` pesa más que `ProtectedPath`: que la papelera escribe solo se ve donde escribir es `Deny`.
+    let inside = PathBuf::from(r"C:\Users\x\AppData\Roaming\Dayana\otro.txt");
+    assert_eq!(
+        fs(FsAction::Trash { path: inside }),
+        Risk::Deny("ruta prohibida")
+    );
+}
+
 /// ADR-43: la configuración de Dayana se lee con confirmación y no se cambia ni con ella.
 #[test]
 fn dayana_config_asks_to_read_and_is_never_changed() {

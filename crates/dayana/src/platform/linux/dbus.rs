@@ -42,7 +42,7 @@ use crate::daemon::{
 };
 // Vive en `daemon` porque Windows también lo usa; aquí se reexporta para no cambiar a los llamantes.
 pub use crate::daemon::state_str;
-use crate::meet::{self, MeetLink, MeetState, MeetView};
+use crate::meet::{self, MeetLink, MeetView};
 use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
 #[cfg(test)]
 use crate::policy::caller::SudoSlot;
@@ -1676,13 +1676,8 @@ pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receive
 /// La vista de Meet en el cable `(sxu)`. El inicio satura en `i64::MAX` (solo se muestra).
 #[must_use]
 pub fn meet_wire(view: MeetView) -> (String, i64, u32) {
-    let state = match view.state {
-        MeetState::Off => MeetWire::Off,
-        MeetState::Recording => MeetWire::Recording,
-        MeetState::Finishing => MeetWire::Finishing,
-    };
     (
-        state.as_str().to_owned(),
+        view.state.wire().as_str().to_owned(),
         i64::try_from(view.started_at).unwrap_or(i64::MAX),
         view.pending,
     )

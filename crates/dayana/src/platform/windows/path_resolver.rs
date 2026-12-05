@@ -15,21 +15,29 @@ impl PathResolver for RealResolver {
     /// cual (`NotFound` sigue siendo `NotFound`: la política mira entonces la carpeta padre); un
     /// `final_path` que no sea UTF-8 da `InvalidData`.
     fn resolve(&self, input: &str) -> io::Result<Resolved> {
-        // `CreateFileW` sigue los enlaces: se miran antes.
-        check_links(input, &link_target)?;
-        let (file, path, links) = dayana_win32::open_final(Path::new(input))?;
-        let final_path = path.into_os_string().into_string().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "la ruta final no es UTF-8; no se puede clasificar",
-            )
-        })?;
-        Ok(Resolved {
-            final_path,
-            links,
-            handle: Some(file),
-        })
+        resolve_with(input, &link_target)
     }
+}
+
+/// El interior de [`RealResolver`], con el lector de enlaces aparte para probar el orden sin crear enlaces.
+fn resolve_with(
+    input: &str,
+    link: &dyn Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<Resolved> {
+    // `CreateFileW` sigue los enlaces: se miran antes.
+    check_links(input, link)?;
+    let (file, path, links) = dayana_win32::open_final(Path::new(input))?;
+    let final_path = path.into_os_string().into_string().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "la ruta final no es UTF-8; no se puede clasificar",
+        )
+    })?;
+    Ok(Resolved {
+        final_path,
+        links,
+        handle: Some(file),
+    })
 }
 
 /// El destino de `level` si es un enlace simbólico o una unión, sin seguirlo. Sus antepasados ya se
@@ -132,6 +140,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("{input:?} no debía resolverse"));
             assert!(is_off_disk(&err), "{input:?}: {err}");
         }
+    }
+
+    /// Los enlaces se miran ANTES de abrir (#115): la ruta no existe, así que si `check_links` faltara o
+    /// fuera detrás de `open_final` el error sería `NotFound`.
+    #[test]
+    fn a_link_to_the_network_is_refused_before_opening() {
+        let link = |level: &str| {
+            Ok(level
+                .ends_with("dayana-115-no-existe")
+                .then(|| r"\\srv\x".to_owned()))
+        };
+        let err = resolve_with(r"C:\dayana-115-no-existe\a.txt", &link)
+            .err()
+            .unwrap_or_else(|| panic!("no debía resolverse"));
+        assert!(is_off_disk(&err), "{err}");
     }
 
     /// Lo que no existe sigue siendo `NotFound`: la política mira la carpeta padre (un archivo nuevo).

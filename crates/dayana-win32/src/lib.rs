@@ -1546,6 +1546,12 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
         ));
     }
 
+    let image = process_image(&process)?;
+    Ok((process, image))
+}
+
+/// La ruta Win32 del exe de un proceso abierto con `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; MAX_WIDE_PATH];
     let mut size = to_u32(buf.len())?;
     // SAFETY: `buf` tiene `size` elementos `u16` escribibles; `size` es de entrada y salida.
@@ -1566,7 +1572,7 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
         ));
     }
     buf.truncate(size as usize);
-    Ok((process, PathBuf::from(OsString::from_wide(&buf))))
+    Ok(PathBuf::from(OsString::from_wide(&buf)))
 }
 
 // --- Barrera de `run_command` (W-07s, ADR-67): token restringido + job, con fallo cerrado ---
