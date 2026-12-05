@@ -1535,12 +1535,14 @@ async fn wifi_connect_cancelled_during_confirmation_read_says_it_may_have_landed
     let cancel = CancellationToken::new();
     let auth = authorize(sys(connect("Casa")), &env_for(&ex), None).expect("Allow");
     let (out, ()) = tokio::join!(ex.run(auth, &cancel), async {
-        // Avanza el plazo entre lecturas hasta que la 2.ª confirmación queda en `hold_wifi_list_read`.
-        for _ in 0..500 {
+        // La 2.ª confirmación corre en `spawn_blocking`: hace falta espera real (como `cancelled_in_flight`)
+        // y avanzar el reloj pausado entre lecturas de `CONFIRM_EVERY`.
+        for _ in 0..5000 {
             let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
             if reads >= 2 {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(1));
             tokio::time::advance(Duration::from_millis(100)).await;
             tokio::task::yield_now().await;
         }
