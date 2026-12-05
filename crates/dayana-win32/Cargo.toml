@@ -73,6 +73,9 @@ windows-sys = { version = "0.61", default-features = false, features = [
     # `%ProgramFiles%\WindowsApps` (`elevate`, W-08a). ShellExecuteExW, SHQueryRecycleBinW y SEE_MASK_*
     # ya salen de `Win32_UI_Shell`.
     "Win32_Storage_Packaging_Appx",
+    # Las constantes `DRIVE_*` que clasifica `drive_type_has_recycle_bin` (`elevate`, W-08a): en
+    # windows-sys 0.61 viven aquí, no en `Win32_Storage_FileSystem`, donde está `GetDriveTypeW`.
+    "Win32_System_WindowsProgramming",
 ] }
 
 # COM y WinRT (W-10b: `IAudioEndpointVolume` y SMTC; W-12b: `Windows.Devices.Radios`): nada de eso existe en
