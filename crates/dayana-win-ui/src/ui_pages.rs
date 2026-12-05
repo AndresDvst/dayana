@@ -420,6 +420,74 @@ mod tests {
         }
         assert_eq!(window.get_note_title(), "z");
 
+        // Guardar, con los cuatro campos distintos: cada uno llega a su columna y vuelve a su campo.
+        let wrote: (SharedString, SharedString, SharedString, bool) = (
+            "Compra".into(),
+            "leche y azúcar\nmañana, ñandú".into(),
+            "2099-03-04 05:06".into(),
+            true,
+        );
+        let fields = || {
+            (
+                window.get_note_title(),
+                window.get_note_body(),
+                window.get_note_remind(),
+                window.get_note_about(),
+            )
+        };
+        window.set_note_title(wrote.0.clone());
+        window.set_note_body(wrote.1.clone());
+        window.set_note_remind(wrote.2.clone());
+        window.set_note_about(wrote.3);
+        window.invoke_note_save();
+        let rows = db.window_notes()?.rows;
+        assert_eq!(rows.len(), 1, "{}", window.get_notes_status());
+        assert_eq!(rows[0].title, wrote.0.as_str());
+        assert_eq!(rows[0].body, wrote.1.as_str());
+        assert_eq!(rows[0].remind_local.as_deref(), Some(wrote.2.as_str()));
+        assert_eq!(rows[0].about_user, wrote.3);
+        window.invoke_note_new();
+        assert_eq!(fields(), Default::default());
+        window.invoke_note_picked(0);
+        assert_eq!(fields(), wrote);
+
+        // El botón «Guardar», abajo a la derecha, también está cableado.
+        window.set_note_title("Compra 2".into());
+        frame();
+        let position = LogicalPosition::new(405.0, 615.0);
+        let button = PointerEventButton::Left;
+        let w = window.window();
+        w.dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.dispatch_event(WindowEvent::PointerReleased { position, button });
+        frame();
+        assert_eq!(db.window_notes()?.rows[0].title, "Compra 2");
+
+        // Para la tarjeta: se edita una nota guardada con cambios sin guardar y hay otra en la fila 0,
+        // así elegir, nueva, guardar y borrar tendrían efecto sin su guardia.
+        db.insert_note(&NewNote {
+            created_at: "2026-11-18 09:00",
+            title: "otra",
+            body: "",
+            remind_local: None,
+            source: NoteSource::Window,
+            about_user: false,
+        })?;
+        window.set_page(0);
+        frame();
+        window.set_page(NOTES_PAGE);
+        frame();
+        window.set_note_title("z".into());
+        assert!(window.get_can_delete());
+        assert!(
+            !window
+                .get_note_rows()
+                .row_data(0)
+                .ok_or("sin filas")?
+                .selected
+        );
+        let kept = db.window_notes()?.rows;
+        assert_eq!(kept.len(), 2);
+
         // Con una tarjeta, en cada pestaña: ni teclado, ni ratón, ni UIA tocan las páginas.
         window.set_card_text("corto".into());
         window.set_card_serial(window.get_card_serial() + 1);
@@ -451,7 +519,7 @@ mod tests {
             frame();
             assert_eq!(window.get_page(), page, "las pestañas no se alcanzan");
             assert_eq!(seen(&window), before, "pestaña {page}");
-            assert_eq!(db.window_notes()?.rows.len(), 0);
+            assert_eq!(db.window_notes()?.rows, kept);
         }
         // Tarjeta nueva: el foco, en «Cancelar».
         window.set_approve_enabled(false);
@@ -470,6 +538,9 @@ mod tests {
         frame();
         assert_eq!(rejected.get(), 2, "el foco sigue en la tarjeta");
         assert_ne!(window.get_ask_title(), "", "la pregunta espera");
+        window.invoke_ask_answered(true);
+        assert!(window.window().is_visible(), "con tarjeta no se acepta");
+        assert_ne!(window.get_ask_title(), "");
 
         // Sin tarjeta sale la pregunta, con el foco en «Cancelar».
         window.set_card_visible(false);
