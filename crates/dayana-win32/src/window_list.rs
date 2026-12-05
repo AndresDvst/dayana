@@ -4,6 +4,7 @@
 use std::io;
 use std::num::NonZeroIsize;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT,
@@ -12,10 +13,11 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible,
 };
 
-use crate::{last_error, owned_handle, with_api};
+use crate::{last_error, owned_handle, process_image, with_api};
 
 /// Una ventana visible con título.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +77,39 @@ pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
         return Err(last_error("EnumWindows"));
     }
     Ok(out)
+}
+
+/// Si `pid` es el proceso del escritorio (`GetShellWindow`) o un `explorer.exe`: las carpetas abiertas
+/// son de ese proceso. Si no se puede saber, error (quien llama falla cerrado).
+pub fn is_shell_process(pid: u32) -> io::Result<bool> {
+    // SAFETY: sin precondiciones; solo lee. Sin escritorio devuelve nulo.
+    let hwnd = unsafe { GetShellWindow() };
+    let mut shell = 0u32;
+    // SAFETY: `shell` es un `u32` válido para escribir; con un HWND nulo o destruido queda en 0.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut shell) };
+    // SAFETY: sin precondiciones de memoria; el handle devuelto se comprueba en `owned_handle`.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let image = owned_handle(raw).and_then(|process| process_image(&process));
+    shell_verdict(pid, shell, image)
+}
+
+/// La decisión de [`is_shell_process`]; `shell` es 0 si no hay ventana del escritorio.
+fn shell_verdict(pid: u32, shell: u32, image: io::Result<PathBuf>) -> io::Result<bool> {
+    if shell != 0 && pid == shell {
+        return Ok(true);
+    }
+    if image?
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    {
+        return Ok(true);
+    }
+    if shell == 0 {
+        return Err(io::Error::other(
+            "no se puede saber cuál es el proceso del escritorio",
+        ));
+    }
+    Ok(false)
 }
 
 /// Si el proceso sigue vivo (`OpenProcess` + `WaitForSingleObject(0)`). Un PID que no existe da
@@ -198,6 +233,50 @@ mod tests {
     fn visible_windows_does_not_fail() {
         // En Wine puede venir vacía.
         assert!(visible_windows().is_ok());
+    }
+
+    #[test]
+    fn the_shell_pid_and_any_explorer_are_the_shell() {
+        let image = |p: &str| Ok(PathBuf::from(p));
+        assert!(shell_verdict(8, 8, image(r"C:\x\otro.exe")).unwrap());
+        assert!(shell_verdict(9, 8, image(r"C:\Windows\Explorer.EXE")).unwrap());
+        assert!(shell_verdict(9, 0, image(r"C:\Windows\explorer.exe")).unwrap());
+        assert!(!shell_verdict(9, 8, image(r"C:\x\msedge.exe")).unwrap());
+        // El PID del escritorio basta aunque no se pueda leer su imagen.
+        assert!(shell_verdict(8, 8, Err(io::ErrorKind::PermissionDenied.into())).unwrap());
+    }
+
+    /// Fallo cerrado: sin imagen o sin ventana del escritorio no se afirma que no lo sea.
+    #[test]
+    fn not_knowing_is_an_error() {
+        assert!(shell_verdict(9, 8, Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(shell_verdict(9, 0, Ok(PathBuf::from(r"C:\x\msedge.exe"))).is_err());
+    }
+
+    /// 3 veces en el mismo hilo y 2 en hilos nuevos (lección de W-12b). No abre audio.
+    #[test]
+    #[ignore = "PC real: lee el PID del escritorio y las imágenes de los procesos"]
+    fn the_real_shell_is_recognised_and_this_process_is_not() {
+        fn once() {
+            // SAFETY: sin precondiciones; solo lee.
+            let hwnd = unsafe { GetShellWindow() };
+            let mut shell = 0u32;
+            // SAFETY: `shell` es un `u32` válido para escribir; un HWND nulo solo da 0.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut shell) };
+            assert!(shell != 0, "sin ventana del escritorio");
+            assert!(is_shell_process(shell).unwrap());
+            assert!(!is_shell_process(std::process::id()).unwrap());
+            for window in visible_windows().unwrap() {
+                let verdict = is_shell_process(window.pid);
+                println!("pid {} -> {verdict:?}", window.pid);
+            }
+        }
+        for _ in 0..3 {
+            once();
+        }
+        for _ in 0..2 {
+            std::thread::spawn(once).join().unwrap();
+        }
     }
 
     #[test]

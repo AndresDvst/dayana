@@ -17,7 +17,7 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_voice::audio::capture::WasapiSource;
 use dayana_voice::vad::{SILERO_MODEL, SpeechDetector, Vad, ort_lib_path};
-use dayana_win32::window_list::{ProcessWatch, visible_windows};
+use dayana_win32::window_list::{ProcessWatch, is_shell_process, visible_windows};
 use dayana_win32::{KnownFolder, known_folder};
 use tokio::sync::{Semaphore, watch};
 
@@ -31,6 +31,10 @@ impl Desktop for RealDesktop {
     fn watch(&self, pid: u32) -> io::Result<AliveFn> {
         let watch = ProcessWatch::open(pid)?;
         Ok(Arc::new(move || watch.alive()))
+    }
+
+    fn is_shell(&self, pid: u32) -> io::Result<bool> {
+        is_shell_process(pid)
     }
 
     fn visible_pids(&self) -> io::Result<Vec<u32>> {

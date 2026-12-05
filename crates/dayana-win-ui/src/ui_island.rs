@@ -30,7 +30,9 @@ use crate::card_host::{CardHost, impl_card_window};
 use crate::character::{
     Layer, blink_delay_ms, blink_random, layers, restarts, rotated_svg, sprite, timers,
 };
-use crate::meet::{MEET_MESSAGE_FOR, MEET_REPLY_WITHIN, MeetButton, MeetUi, Press, wide_pill};
+use crate::meet::{
+    MEET_MESSAGE_FOR, MEET_REPLY_WITHIN, MeetButton, MeetUi, Press, wide_pill, without_shell,
+};
 use crate::ui::{UiError, hwnd_of};
 use crate::{
     ApprovalAction, ApprovalState, Connector, IslandApproval, IslandShape, IslandUpdate,
@@ -328,10 +330,11 @@ type WindowLister = fn() -> io::Result<Vec<(u32, String)>>;
 
 /// Las ventanas visibles ahora. Los títulos son de terceros: `meet` los sanea y no van al registro.
 fn open_windows() -> io::Result<Vec<(u32, String)>> {
-    Ok(window_list::visible_windows()?
+    let windows = window_list::visible_windows()?
         .into_iter()
         .map(|w| (w.pid, w.title))
-        .collect())
+        .collect();
+    Ok(without_shell(windows, window_list::is_shell_process))
 }
 
 /// Segundos desde 1970.
@@ -1322,8 +1325,6 @@ mod tests {
         assert_eq!(window.get_frame_width(), 240.0, "{step}");
     }
 
-    /// RF-05.4, RF-05.11, CC-03.3 (#43): lo que `Panel` hace con cada aprobación y respuesta, sin
-    /// pantalla. Aquí no hay HWND ni guardián: que «Aprobar» exija entrada real se mira en el PC.
     fn meet_prop(state: &str, notice: Option<&str>) -> MeetProp {
         MeetProp {
             state: state.to_owned(),
@@ -1408,6 +1409,8 @@ mod tests {
         Ok(())
     }
 
+    /// RF-05.4, RF-05.11, CC-03.3 (#43): lo que `Panel` hace con cada aprobación y respuesta, sin
+    /// pantalla. Aquí no hay HWND ni guardián: que «Aprobar» exija entrada real se mira en el PC.
     #[test]
     #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
     fn island_panel_answers_only_what_it_shows() -> Result<(), Box<dyn std::error::Error>> {

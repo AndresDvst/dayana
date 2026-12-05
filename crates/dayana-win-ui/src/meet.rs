@@ -106,6 +106,27 @@ pub struct MeetApp {
     pub title: String,
 }
 
+/// Quita las ventanas del escritorio y del Explorador (su audio sería casi todo el sistema, RF-07.13);
+/// las que no se pueden comprobar tampoco se ofrecen.
+#[must_use]
+pub fn without_shell(
+    mut windows: Vec<(u32, String)>,
+    is_shell: impl Fn(u32) -> io::Result<bool>,
+) -> Vec<(u32, String)> {
+    let mut failed = None;
+    windows.retain(|(pid, _)| match is_shell(*pid) {
+        Ok(shell) => !shell,
+        Err(e) => {
+            failed = Some(e.kind());
+            false
+        }
+    });
+    if let Some(kind) = failed {
+        crate::diag!("dayana-win-ui: hay ventanas sin comprobar, no se ofrecen ({kind:?})");
+    }
+    windows
+}
+
 /// Las ventanas que se ofrecen, en el orden de Windows (la de delante primero): sin las de este
 /// proceso, las de Dayana ni el escritorio.
 #[must_use]

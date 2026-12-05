@@ -79,6 +79,9 @@ pub enum MeetError {
     /// El PID pedido por la tubería no es una app con ventana (W-12a).
     #[error("el proceso pedido no es una app con ventana")]
     BadApp,
+    /// El PID pedido es el del escritorio o el Explorador: su loopback grabaría casi todo (RF-07.13).
+    #[error("el proceso pedido es el escritorio o el Explorador")]
+    Shell,
     #[error("no se pudo consultar el audio del sistema: {0}")]
     Dump(String),
     #[error("ya hay {MAX_NAMES} reuniones con el nombre de este minuto")]

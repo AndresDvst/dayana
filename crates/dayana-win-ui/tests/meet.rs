@@ -7,7 +7,7 @@ use dayana_common::pipe::MeetProp;
 use dayana_win_ui::LinkError;
 use dayana_win_ui::meet::{
     MEET_LIST_FAILED, MEET_NO_REPLY, MEET_NO_WINDOWS, MEET_REFUSED, MEET_SEND_FAILED, MEET_SETTLE,
-    MEET_TOO_SOON, MeetButton, MeetUi, Press, meet_apps,
+    MEET_TOO_SOON, MeetButton, MeetUi, Press, meet_apps, without_shell,
 };
 
 const NOTICE: &str = "No grabo solo la reunión: grabo todo el sonido del equipo";
@@ -120,6 +120,22 @@ fn the_window_list_leaves_dayana_out_and_cleans_titles() {
     assert_eq!(seen[2].0, 5);
     assert_eq!(seen[2].1.chars().count(), 80);
     assert_eq!(seen.len(), 3);
+}
+
+/// El Explorador (y el escritorio) no se ofrece; si no se puede saber, tampoco.
+#[test]
+fn the_shell_and_the_unknown_are_not_offered() {
+    let listed = vec![
+        (1, "Descargas".to_owned()),
+        (2, "Meet - Edge".to_owned()),
+        (3, "?".to_owned()),
+    ];
+    let kept = without_shell(listed, |pid| match pid {
+        1 => Ok(true),
+        2 => Ok(false),
+        _ => Err(io::ErrorKind::PermissionDenied.into()),
+    });
+    assert_eq!(kept, [(2, "Meet - Edge".to_owned())]);
 }
 
 #[test]

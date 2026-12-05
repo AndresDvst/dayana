@@ -42,6 +42,7 @@ fn a_valid_pid_opens_the_app_and_never_the_system() {
             assert_eq!(pid, 4242, "se abre justo el PID dado");
             Ok(Fake::App)
         },
+        || panic!("con la app abierta no se vuelve a mirar"),
         |_| panic!("con la app abierta no hay aviso"),
         || {
             system_calls.set(system_calls.get() + 1);
@@ -70,6 +71,7 @@ fn the_whole_system_is_only_opened_after_its_notice_was_emitted() {
                 steps.borrow_mut().push("app");
                 Err(io::Error::other("build anterior a 20348"))
             },
+            || Ok(()),
             |text| {
                 assert_eq!(text, WHOLE_SYSTEM_TEXT);
                 steps.borrow_mut().push("aviso");
@@ -97,6 +99,7 @@ fn if_both_fail_the_system_error_comes_out() {
     let err = open_others::<Fake>(
         Some(4242),
         |_| Err(io::Error::other("fallo de la app")),
+        || Ok(()),
         |_| {},
         || {
             Err(io::Error::new(
@@ -244,6 +247,11 @@ struct Desk {
     alive: Arc<AtomicBool>,
     visible: Vec<u32>,
     app_fails: bool,
+    /// La app se cierra justo cuando falla su loopback.
+    dies_on_open: bool,
+    /// El PID del escritorio.
+    shell: Option<u32>,
+    shell_unknown: bool,
     dir: PathBuf,
     alerts: Arc<AlertStore>,
     opened: Mutex<Vec<String>>,
@@ -278,12 +286,21 @@ impl Desktop for Desk {
     fn visible_pids(&self) -> io::Result<Vec<u32>> {
         Ok(self.visible.clone())
     }
+    fn is_shell(&self, pid: u32) -> io::Result<bool> {
+        if self.shell_unknown {
+            return Err(io::Error::other("sin escritorio"));
+        }
+        Ok(self.shell == Some(pid))
+    }
     fn open_mic(&self) -> io::Result<Box<dyn Source>> {
         self.log("micro");
         Ok(Box::new(Silent))
     }
     fn open_app(&self, pid: u32) -> io::Result<Box<dyn Source>> {
         self.log(&format!("app {pid}"));
+        if self.dies_on_open {
+            self.alive.store(false, Ordering::SeqCst);
+        }
         if self.app_fails {
             return Err(io::Error::other("sin loopback por proceso"));
         }
@@ -326,6 +343,9 @@ impl Rig {
             alive: Arc::new(AtomicBool::new(true)),
             visible: vec![7, APP],
             app_fails,
+            dies_on_open: false,
+            shell: None,
+            shell_unknown: false,
             dir: self.tmp.path().join("Reuniones"),
             alerts: Arc::clone(&self.alerts),
             opened: Mutex::new(Vec::new()),
@@ -373,6 +393,56 @@ fn only_a_pid_with_a_visible_window_right_now_is_accepted() {
     }
     assert!(factory.deps(wires(Some(APP))).is_ok());
     assert_eq!(desk.opened(), Vec::<String>::new(), "deps no abre audio");
+}
+
+/// La ventana de una carpeta es de `explorer.exe`, el mismo proceso que el escritorio: su loopback
+/// por árbol grabaría casi todo el sistema sin aviso (RF-07.13).
+#[test]
+fn the_shell_is_rejected_and_so_is_not_knowing() {
+    let rig = Rig::new();
+    let mut desk = rig.desk(false);
+    desk.shell = Some(APP);
+    let desk = Arc::new(desk);
+    assert!(matches!(
+        rig.factory(&desk).deps(wires(Some(APP))),
+        Err(MeetError::Shell)
+    ));
+    let mut desk = rig.desk(false);
+    desk.shell_unknown = true;
+    let desk = Arc::new(desk);
+    assert!(matches!(
+        rig.factory(&desk).deps(wires(Some(APP))),
+        Err(MeetError::BadApp)
+    ));
+    assert_eq!(desk.opened(), Vec::<String>::new());
+}
+
+/// La app que se cierra mientras se abre su loopback no cae a todo el sistema.
+#[test]
+fn an_app_that_dies_while_opening_never_falls_back_to_the_system() {
+    let rig = Rig::new();
+    let mut desk = rig.desk(true);
+    desk.dies_on_open = true;
+    let desk = Arc::new(desk);
+    let factory = rig.factory(&desk);
+    let mut deps = factory.deps(wires(Some(APP))).expect("deps");
+    assert!((deps.launch_others)(u64::from(APP)).is_err());
+    assert_eq!(desk.opened(), ["app 4242"]);
+    assert_eq!(desk.said(WHOLE_SYSTEM_TEXT), 0);
+    assert!(!*factory.whole_system.borrow());
+}
+
+#[test]
+fn the_factory_announces_onedrive_once_across_meetings() {
+    let rig = Rig::new();
+    let mut desk = rig.desk(false);
+    desk.dir = rig.tmp.path().join("OneDrive").join("Reuniones");
+    let desk = Arc::new(desk);
+    let factory = rig.factory(&desk);
+    factory.deps(wires(Some(APP))).expect("primera");
+    factory.deps(wires(Some(APP))).expect("segunda");
+    assert_eq!(desk.said(ONEDRIVE_TEXT), 1);
+    assert!(factory.onedrive_marker.is_file());
 }
 
 #[test]

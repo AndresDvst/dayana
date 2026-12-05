@@ -45,12 +45,13 @@ pub const ONEDRIVE_TEXT: &str =
 pub const APP_GONE_TEXT: &str =
     "La app de la reunión se ha cerrado: termino la transcripción en un minuto";
 
-/// Con un PID válido (> 0) intenta `open_app`; si falla, o no hay PID, `notify` con
+/// Con un PID válido (> 0) intenta `open_app`; si falla, y `may_fall_back` aún lo permite, o no hay PID, `notify` con
 /// [`WHOLE_SYSTEM_TEXT`] y solo DESPUÉS `open_system`: nunca se graba todo el sistema sin avisar
 /// (RF-07.13). El error de `open_app` no se traga: se registra, sin el PID ni títulos.
 pub fn open_others<S>(
     pid: Option<u32>,
     open_app: impl FnOnce(u32) -> io::Result<S>,
+    may_fall_back: impl FnOnce() -> io::Result<()>,
     notify: impl FnOnce(&'static str),
     open_system: impl FnOnce() -> io::Result<S>,
 ) -> io::Result<OpenedOthers<S>> {
@@ -63,7 +64,8 @@ pub fn open_others<S>(
                 });
             }
             Err(e) => {
-                tracing::warn!("Meet: no se pudo capturar solo la app, se usa todo el sistema: {e}")
+                tracing::warn!("Meet: no se pudo capturar solo la app: {e}");
+                may_fall_back()?;
             }
         }
     }
@@ -127,6 +129,8 @@ pub type MakeVad = Arc<dyn Fn() -> io::Result<Box<dyn SpeechDetector>> + Send + 
 pub trait Desktop: Send + Sync {
     /// Vigila `pid` con su proceso abierto: mientras viva el [`AliveFn`], ese PID no se reutiliza.
     fn watch(&self, pid: u32) -> io::Result<AliveFn>;
+    /// ¿Es `pid` el proceso del escritorio o un `explorer.exe`? Sin poder saberlo, error.
+    fn is_shell(&self, pid: u32) -> io::Result<bool>;
     /// Los PID con una ventana visible, leídos ahora.
     fn visible_pids(&self) -> io::Result<Vec<u32>>;
     fn open_mic(&self) -> io::Result<Box<dyn Source>>;
@@ -182,7 +186,8 @@ pub struct WinMeet<'a> {
 
 impl<'a> WinMeet<'a> {
     /// Lo de UNA reunión. El PID llega de la tubería: se rechazan el 0 y el propio, se abre su proceso
-    /// (así no se reutiliza) y después tiene que tener una ventana visible en una lista recién leída.
+    /// (así no se reutiliza), no puede ser el escritorio ni el Explorador y después tiene que tener una
+    /// ventana visible en una lista recién leída.
     /// El audio se abre en `Session::start`.
     pub fn deps(&self, wires: Wires) -> Result<SessionDeps<'a, AppPresence>, MeetError> {
         self.whole_system.send_replace(false);
@@ -194,6 +199,15 @@ impl<'a> WinMeet<'a> {
             tracing::warn!("meet: no se pudo abrir el proceso de la app pedida: {e}");
             MeetError::BadApp
         })?;
+        match self.desktop.is_shell(pid) {
+            Ok(false) => {}
+            Ok(true) => return Err(MeetError::Shell),
+            // Fallo cerrado: sin saberlo no se graba.
+            Err(e) => {
+                tracing::warn!("meet: no se pudo saber si la app pedida es el escritorio: {e}");
+                return Err(MeetError::BadApp);
+            }
+        }
         let visible = self
             .desktop
             .visible_pids()
@@ -227,16 +241,19 @@ impl<'a> WinMeet<'a> {
             // shortcut: con todo el sistema, un cambio de la salida por defecto deja «Otros» en la
             // salida vieja sin avisar; reabrir o avisar cuando la isla enseñe la salud (tanda B2).
             launch_others: Box::new(move |_| {
-                // Justo antes de abrir: una app cerrada no cae a «todo el sistema».
-                if !alive()? {
-                    return Err(io::Error::new(
+                // Antes de abrir y antes de caer a «todo el sistema»: una app cerrada no cae.
+                let still_there = || match alive()? {
+                    true => Ok(()),
+                    false => Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         "la app de la reunión se ha cerrado",
-                    ));
-                }
+                    )),
+                };
+                still_there()?;
                 let opened = open_others(
                     Some(pid),
                     |pid| desktop.open_app(pid),
+                    still_there,
                     |text| {
                         alerts.push(Level::Warn, text);
                         whole_system.send_replace(true);

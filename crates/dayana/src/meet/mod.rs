@@ -187,6 +187,9 @@ pub const NO_EDGE: &str = if cfg!(windows) {
 };
 /// El PID pedido no vale (Windows): no es una app con ventana ahora mismo.
 pub const BAD_APP: &str = "No puedo grabar esa app: elige una que tenga una ventana abierta";
+/// El escritorio y el Explorador no se graban (W-12a).
+const SHELL_APP: &str =
+    "No grabo el escritorio ni el Explorador: sonaría casi todo el equipo. Elige la reunión";
 /// De qué es el audio que se pierde con `EndReason::NoEdge`.
 const AUDIO_OF: &str = if cfg!(windows) {
     "de la app de la reunión"
@@ -607,6 +610,7 @@ fn start_error_text(e: &MeetError) -> &'static str {
     match e {
         MeetError::NoEdge => NO_EDGE,
         MeetError::BadApp => BAD_APP,
+        MeetError::Shell => SHELL_APP,
         MeetError::Dump(_) => "No puedo consultar el audio del sistema: inténtalo otra vez",
         MeetError::TooManyFiles => {
             "Ya hay demasiadas reuniones de este minuto en Documentos/Reuniones"
