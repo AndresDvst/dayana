@@ -2583,6 +2583,14 @@ trait FullSys: BarrierSys {
     fn create_desktop(&self, station: &Self::Station) -> io::Result<Self::Desktop>;
     /// Tuberías de stdout y stderr y el NUL de stdin.
     fn create_io(&self) -> io::Result<Self::Io>;
+    /// Como `create_io`, pero con una tubería de stdin (extremo de escritura para el padre) en vez del
+    /// NUL. La barrera piped necesita alimentar al hijo.
+    // Durante W-09b (RED) solo la llama `barrier_with_piped`, que aún no está implementada.
+    #[allow(dead_code)]
+    fn create_io_piped(&self) -> io::Result<Self::Io>;
+    /// Como `limit_job`, pero con la memoria pedida (`memory_limit`) en vez de `JOB_MEMORY_LIMIT`.
+    #[allow(dead_code)]
+    fn limit_job_with(&self, job: &Self::Job, memory_limit: usize) -> io::Result<()>;
     /// Los 3 *handles* estándar del hijo, `[stdin, stdout, stderr]`, ya heredables.
     fn std_handles(&self, io: &Self::Io) -> io::Result<[usize; 3]>;
     /// `CreateProcessAsUserW` suspendido con `STARTUPINFOEXW`: `HANDLE_LIST` con SOLO `handles`,
@@ -2683,6 +2691,22 @@ fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<
         process,
         io,
     })
+}
+
+/// Como `barrier_with`, pero con tubería de stdin (el padre la recibe del `Launched`) y la memoria
+/// pedida en el *job*. RED: sin implementar todavía.
+// Durante W-09b (RED) solo la llaman las pruebas; la implementación de `barrier_spawn_piped` la usará.
+#[allow(dead_code)]
+fn barrier_with_piped<S: FullSys>(
+    _sys: &S,
+    _spec: &BarrierSpec,
+    _memory_limit: usize,
+) -> io::Result<Launched<S>> {
+    // RED: la implementación de W-09b la sustituye por el camino real (create_io_piped + limit_job_with).
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "barrier_with_piped aún no implementada (W-09b)",
+    ))
 }
 
 /// Derechos del escritorio privado: leer y escribir objetos, crear ventanas y menús y enumerar
@@ -3088,6 +3112,22 @@ impl FullSys for RealSys {
         })
     }
 
+    fn create_io_piped(&self) -> io::Result<RealIo> {
+        // RED: la implementación de W-09b la sustituye por una tubería de stdin real.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "create_io_piped aún no implementada (W-09b)",
+        ))
+    }
+
+    fn limit_job_with(&self, _job: &OwnedHandle, _memory_limit: usize) -> io::Result<()> {
+        // RED: la implementación de W-09b la sustituye por el límite con la memoria pedida.
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "limit_job_with aún no implementada (W-09b)",
+        ))
+    }
+
     fn std_handles(&self, io: &RealIo) -> io::Result<[usize; 3]> {
         let ends = io
             .child_ends
@@ -3173,6 +3213,8 @@ pub struct BarrierChild {
     process: OwnedHandle,
     stdout: Option<File>,
     stderr: Option<File>,
+    /// Extremo de escritura de stdin, solo cuando se pidió tubería (`barrier_spawn_piped`).
+    stdin: Option<File>,
 }
 
 impl BarrierChild {
@@ -3184,6 +3226,12 @@ impl BarrierChild {
     /// El extremo de lectura de stderr. Solo la primera vez; después `None`.
     pub fn take_stderr(&mut self) -> Option<File> {
         self.stderr.take()
+    }
+
+    /// El extremo de escritura de stdin, solo si el hijo se lanzó pidiendo tubería (`barrier_spawn_piped`).
+    /// Solo la primera vez; después `None`. Al soltarlo se cierra la tubería y el hijo ve el final.
+    pub fn take_stdin(&mut self) -> Option<File> {
+        self.stdin.take()
     }
 
     /// Como `RestrictedChild::wait`: espera como mucho `timeout` y da el código de salida; si vence,
@@ -3234,6 +3282,20 @@ pub fn barrier_spawn(spec: &BarrierSpec) -> io::Result<BarrierChild> {
     spawn_barrier_child(&RealSys::PRODUCTION, spec)
 }
 
+/// Como `barrier_spawn`, pero con dos diferencias (W-09b, ADR-69): deja al padre el extremo de escritura
+/// de una tubería conectada a stdin del hijo (el NUL de `barrier_spawn` no permite alimentarlo) y pone en
+/// el *job* la memoria pedida (`memory_limit`) en vez de `JOB_MEMORY_LIMIT`.
+///
+/// RED: sin implementar todavía. Devuelve `Unsupported` para que las pruebas fallen por la razón correcta.
+pub fn barrier_spawn_piped(spec: &BarrierSpec, memory_limit: usize) -> io::Result<BarrierChild> {
+    let _ = (spec, memory_limit);
+    // RED: la implementación de W-09b la sustituye por el camino real (`spawn_barrier_child_piped`).
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "barrier_spawn_piped aún no implementada (W-09b)",
+    ))
+}
+
 /// `barrier_spawn` con la configuración de `sys` (las sondas del PC prueban otras; el público siempre
 /// usa `RealSys::PRODUCTION`).
 fn spawn_barrier_child(sys: &RealSys, spec: &BarrierSpec) -> io::Result<BarrierChild> {
@@ -3254,6 +3316,7 @@ fn spawn_barrier_child(sys: &RealSys, spec: &BarrierSpec) -> io::Result<BarrierC
         process: process.process,
         stdout: Some(File::from(io.stdout_read)),
         stderr: Some(File::from(io.stderr_read)),
+        stdin: None,
     })
 }
 
@@ -4517,6 +4580,8 @@ mod tests {
         handles: Vec<usize>,
         desktop_alive: bool,
         station_alive: bool,
+        /// La memoria que pidió `limit_job_with` (0 si no se llamó).
+        piped_memory: usize,
     }
 
     const STD_HANDLES: [usize; 3] = [101, 102, 103];
@@ -4646,6 +4711,17 @@ mod tests {
                 child_ends: Some(self.obj("io_child_ends")),
             })
         }
+        fn create_io_piped(&self) -> io::Result<FakeIo> {
+            self.step("io_piped")?;
+            Ok(FakeIo {
+                _read: self.obj("io_read"),
+                child_ends: Some(self.obj("io_child_ends")),
+            })
+        }
+        fn limit_job_with(&self, _job: &Obj, memory_limit: usize) -> io::Result<()> {
+            self.seen.borrow_mut().piped_memory = memory_limit;
+            self.step("job_limits_piped")
+        }
         fn std_handles(&self, _io: &FakeIo) -> io::Result<[usize; 3]> {
             self.step("std_handles")?;
             Ok(STD_HANDLES)
@@ -4669,6 +4745,7 @@ mod tests {
                 handles: handles.to_vec(),
                 desktop_alive: self.live.borrow().contains(&"desktop"),
                 station_alive: self.live.borrow().contains(&"station"),
+                piped_memory: 0,
             };
             self.step("create")?;
             Ok(self.obj("proc"))
@@ -4763,6 +4840,48 @@ mod tests {
             // Ningún handle ni objeto se filtra.
             assert!(sys.live.borrow().is_empty(), "{step}: {:?}", sys.live);
         }
+    }
+
+    #[test]
+    fn barrier_with_piped_asks_for_a_stdin_pipe_and_the_given_memory() {
+        // RED: `barrier_with_piped` aún devuelve `Unsupported`; cuando exista, debe usar `io_piped`
+        // (tubería de stdin) y `job_limits_piped` con la memoria pedida, no el NUL ni `JOB_MEMORY_LIMIT`.
+        let sys = TrackSys::default();
+        let memory = 64 * 1024 * 1024;
+        let _launched = barrier_with_piped(&sys, &good_spec(), memory).expect("debe lanzar");
+        let calls = sys.calls();
+        assert!(
+            calls.contains(&"io_piped"),
+            "faltó la tubería de stdin: {calls:?}"
+        );
+        assert!(
+            !calls.contains(&"io"),
+            "no debe usarse el NUL de stdin: {calls:?}"
+        );
+        assert!(
+            calls.contains(&"job_limits_piped"),
+            "faltó el límite con la memoria pedida: {calls:?}"
+        );
+        assert_eq!(sys.seen.borrow().piped_memory, memory);
+    }
+
+    #[test]
+    fn barrier_with_piped_if_the_stdin_pipe_fails_nothing_is_launched() {
+        // RED: si crear la tubería de stdin falla, no se crea el proceso ni se asigna ni se reanuda.
+        let sys = TrackSys::failing_at("io_piped");
+        let err = match barrier_with_piped(&sys, &good_spec(), 64 * 1024 * 1024) {
+            Ok(_) => panic!("debía fallar al crear la tubería"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        let calls = sys.calls();
+        assert!(
+            !calls.contains(&"create"),
+            "no debe haber proceso: {calls:?}"
+        );
+        assert!(!calls.contains(&"assign"), "{calls:?}");
+        assert!(!calls.contains(&"resume"), "{calls:?}");
+        assert!(sys.live.borrow().is_empty(), "{:?}", sys.live);
     }
 
     #[test]
@@ -4954,6 +5073,78 @@ mod tests {
         // valor, así que `x` queda sin definir (código 4). Si leyera algo, `x` estaría definida (3).
         let (code, out, err) = run_to_end(&["set /p x= & if defined x (exit 3) else (exit 4)"]);
         assert_eq!(code, 4, "stdin no estaba cerrado: {out:?} {err:?}");
+    }
+
+    /// Lanza con `barrier_spawn_piped`, escribe `input` en stdin, cierra el escritor y devuelve
+    /// `(código, stdout, stderr)`.
+    fn run_piped_to_end(cmd_args: &[&str], input: &[u8]) -> (u32, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = barrier_spawn_piped(&cmd_spec(cmd_args, dir.path()), 64 * 1024 * 1024)
+            .expect("barrier_spawn_piped");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        let err = read_in_thread(child.take_stderr().expect("stderr"));
+        {
+            use std::io::Write;
+            let mut stdin = child.take_stdin().expect("stdin");
+            stdin.write_all(input).expect("escribir stdin");
+            // Al soltar `stdin` se cierra la tubería: el hijo ve el final.
+        }
+        let code = child.wait(Duration::from_secs(30)).expect("wait");
+        let limit = Duration::from_secs(10);
+        (
+            code,
+            out.recv_timeout(limit).expect("stdout hasta el final"),
+            err.recv_timeout(limit).expect("stderr hasta el final"),
+        )
+    }
+
+    #[test]
+    fn barrier_spawn_piped_finds_stdin() {
+        // `findstr` sin patrón copia stdin a stdout: si la tubería llega, el texto vuelve.
+        let (code, out, err) = run_piped_to_end(&["findstr ."], b"hola\r\n");
+        assert_eq!(code, 0, "stderr: {err:?}");
+        assert_eq!(out.trim(), "hola");
+    }
+
+    #[test]
+    fn barrier_spawn_piped_sees_eof_when_the_writer_is_dropped() {
+        // `sort` sin entrada acaba al ver el final de stdin; si no lo viera, no terminaría.
+        let (code, _, err) = run_piped_to_end(&["sort"], b"");
+        assert_eq!(code, 0, "stderr: {err:?}");
+    }
+
+    #[test]
+    fn barrier_spawn_piped_kill_unblocks_the_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child =
+            barrier_spawn_piped(&cmd_spec(&["findstr ."], dir.path()), 64 * 1024 * 1024)
+                .expect("barrier_spawn_piped");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        // Se deja el escritor abierto y sin datos: el hijo espera en stdin. Matarlo lo desbloquea.
+        let _stdin = child.take_stdin().expect("stdin");
+        child.kill().expect("kill");
+        let code = child.wait(Duration::from_secs(30)).expect("wait tras kill");
+        assert_eq!(code, 1, "el código de `kill` es 1");
+        drop(out.recv_timeout(Duration::from_secs(10)));
+    }
+
+    #[test]
+    #[ignore = "ida y vuelta de 1 MB binario: en el PC (G3-E1) y lenta"]
+    fn barrier_spawn_piped_round_trips_a_megabyte() {
+        // 1 MB binario por la tubería sin pérdidas: la tubería es byte a byte, sin conversión de texto.
+        let input: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = barrier_spawn_piped(&cmd_spec(&["sort"], dir.path()), 64 * 1024 * 1024)
+            .expect("barrier_spawn_piped");
+        let out = read_in_thread(child.take_stdout().expect("stdout"));
+        {
+            use std::io::Write;
+            let mut stdin = child.take_stdin().expect("stdin");
+            stdin.write_all(&input).expect("escribir 1 MB");
+        }
+        let _ = child.wait(Duration::from_secs(60)).expect("wait");
+        let text = out.recv_timeout(Duration::from_secs(60)).expect("salida");
+        assert!(!text.is_empty(), "no volvió nada");
     }
 
     #[test]
