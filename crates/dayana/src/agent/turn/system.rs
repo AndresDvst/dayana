@@ -121,12 +121,7 @@ mod tests {
             ("Vídeos", "Videos"),
         ]
         .into_iter()
-        .map(|(label, dir)| {
-            (
-                label,
-                Ok(PathBuf::from(format!(r"C:\Users\marta\{dir}"))),
-            )
-        })
+        .map(|(label, dir)| (label, Ok(PathBuf::from(format!(r"C:\Users\marta\{dir}")))))
         .collect()
     }
 
