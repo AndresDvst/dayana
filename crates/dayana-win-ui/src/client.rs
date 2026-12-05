@@ -98,6 +98,11 @@ pub trait Transport {
     {
         None
     }
+    /// Cede al servidor el permiso de poner una ventana en primer plano. Por defecto no hace nada; el
+    /// transporte real lo implementa con `AllowSetForegroundWindow`.
+    fn allow_foreground(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Cómo se abre la tubería: una vez por intento.
@@ -185,9 +190,17 @@ impl<O: Opener> Connector for PipeConnector<O> {
         }))
     }
 
-    /// Sin rol: abre, escribe solo `"open_window"` y no lee nada (D-92, D5).
+    /// Sin rol: abre, cede al servidor el permiso de primer plano y escribe solo `"open_window"`
+    /// (D-92, D5). El permiso es un extra: si falla, se avisa y se sigue, porque abrir la ventana
+    /// importa más.
     fn open_window(&self) -> Result<(), LinkError> {
         let mut transport = self.open()?;
+        if let Err(e) = transport.allow_foreground() {
+            eprintln!(
+                "dayana-win-ui: no se pudo ceder el primer plano ({:?})",
+                e.kind()
+            );
+        }
         let line = encode_line(&Opening::OpenWindow).map_err(|_| LinkError::Protocol)?;
         transport.write_line(&line).map_err(|_| LinkError::Closed)
     }

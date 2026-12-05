@@ -147,6 +147,12 @@ impl Transport for NamedPipeTransport {
             inner: Arc::clone(&self.inner),
         })
     }
+
+    /// Cede al proceso servidor el permiso de poner una ventana en primer plano
+    /// (`AllowSetForegroundWindow`), leyendo su PID del propio transporte.
+    fn allow_foreground(&self) -> io::Result<()> {
+        dayana_win32::window_style::allow_set_foreground(self.server_pid()?)
+    }
 }
 
 /// El hilo de E/S: abre, cuenta el resultado y atiende lecturas y escrituras hasta que se suelta el
