@@ -7,23 +7,16 @@
 //! Nunca se lanza `pdftotext` sin comprobar antes los topes (P2): el tamaño por `fstat` (20 MiB) y,
 //! luego, el volumen de la salida (32 KiB, G0-7 = B).
 
-use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
+use crate::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner};
 use crate::policy::blacklist::{SYSTEM_PATH, find_in_dirs};
-use dayana_common::is_unsafe_char;
+use crate::tools::fs::pdf::{PDF_CAP, PDF_MAX_BYTES, PDF_TIMEOUT, outcome, pdf_argv};
 use rustix::fs::{FileType, Stat, fstat};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Lo más que puede medir el PDF (20 MiB): se mira por `fstat` antes de lanzar nada.
-const PDF_MAX_BYTES: u64 = 20 * 1024 * 1024;
-/// Páginas que se leen como mucho (`-l 20`).
-const PDF_PAGES: usize = 20;
-/// Lo que espera `pdftotext` a terminar.
-const PDF_TIMEOUT: Duration = Duration::from_secs(15);
-/// Lo más que se lee de la salida del PDF (G0-7 = B, §7 del plan): 32 KiB por canal.
-const PDF_CAP: usize = 32 * 1024;
+pub(crate) use crate::tools::fs::pdf::PdfError;
+
 /// La barrera del hijo (C2): solo lectura en `/`, o sea, sin escritura en ninguna parte. Va aquí
 /// para que la prueba de la barrera use exactamente el mismo valor que `pdf_spec`.
 ///
@@ -34,42 +27,6 @@ const PDF_READ_ONLY: &str = "/";
 
 /// El nombre del programa, en un solo sitio (así la búsqueda literal del plan da una línea).
 const PDF_PROGRAM: &str = "pdftotext";
-
-/// Por qué no se pudo devolver el texto de un PDF.
-///
-/// El turno lo traduce a `TurnError::AttachRefused`/`AttachFailed` (`agent/turn/attach.rs`). La
-/// separación importa por dos lados: si `pdftotext` **llegó a lanzarse** (todo salvo `Refused`), el
-/// turno deja su fila en `actions` (RF-08.3); y `Refused`/`Unusable` son casos que el modelo puede
-/// explicar y el usuario corregir, mientras que `Failed` son fallos de la extracción.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PdfError {
-    /// Antes de lanzar nada: sin `pdftotext`, no es un archivo normal, pasa de 20 MiB o la ruta no
-    /// es texto. No se ejecutó nada.
-    Refused(&'static str),
-    /// `pdftotext` se lanzó y no dio texto útil: códigos 1 y 3, salida vacía o no UTF-8.
-    Unusable {
-        msg: &'static str,
-        exit_code: Option<i32>,
-    },
-    /// `pdftotext` se lanzó (o se intentó) y no llegó a buen término: no arrancó, plazo agotado,
-    /// señal u otro código.
-    Failed { msg: String, exit_code: Option<i32> },
-    /// El usuario pidió parar mientras corría `pdftotext`.
-    Cancelled,
-}
-
-impl PdfError {
-    /// El texto que ve el modelo, sin depender del tipo que lo envuelva al final. Solo lo usan las
-    /// pruebas: el demonio traduce el `PdfError` a `TurnError` y de ahí sale el mensaje.
-    #[cfg(test)]
-    pub(crate) fn message(&self) -> &str {
-        match self {
-            PdfError::Refused(msg) | PdfError::Unusable { msg, .. } => msg,
-            PdfError::Failed { msg, .. } => msg,
-            PdfError::Cancelled => crate::tools::CANCELLED,
-        }
-    }
-}
 
 /// El texto de `fd`, un PDF ya abierto y comprobado con `open_checked` (P1), lanzando `pdftotext`
 /// (ADR-61, P1-P10). `real` es la ruta real de ese descriptor.
@@ -167,19 +124,8 @@ fn pdf_spec(real: &Path, dirs: &[PathBuf]) -> Result<CmdSpec, PdfError> {
         ("LANG".to_owned(), "C.UTF-8".to_owned()),
     ];
     Ok(CmdSpec {
-        argv: vec![
-            prog,
-            "-q".to_owned(),
-            "-enc".to_owned(),
-            "UTF-8".to_owned(),
-            "-nopgbrk".to_owned(),
-            "-l".to_owned(),
-            PDF_PAGES.to_string(),
-            "--".to_owned(),
-            // shortcut: pdftotext abre por ruta (R-129); pasar el descriptor por stdin si SEC lo pide
-            path.to_owned(),
-            "-".to_owned(),
-        ],
+        // shortcut: pdftotext abre por ruta (R-129); pasar el descriptor por stdin si SEC lo pide
+        argv: pdf_argv(prog, path.to_owned()),
         arg0: None,
         pipe: Vec::new(),
         env: CmdEnv::Clean(env),
@@ -197,124 +143,12 @@ fn no_pdftotext() -> PdfError {
     )
 }
 
-/// Mapea el [`CmdOutput`] en el orden de P5 y limpia el texto (P6).
-fn outcome(out: &CmdOutput) -> Result<String, PdfError> {
-    // El stderr nunca llega al texto ni a los mensajes: solo su tamaño, al registro.
-    if !out.stderr.is_empty() {
-        tracing::warn!(
-            bytes = out.stderr.len(),
-            "fs.pdf: pdftotext escribió en stderr"
-        );
-    }
-    if let Some(e) = &out.launch_error {
-        return Err(PdfError::Failed {
-            msg: format!("no se pudo lanzar `pdftotext`: {e}"),
-            exit_code: None,
-        });
-    }
-    if out.left_running {
-        return Err(PdfError::Failed {
-            msg: "`pdftotext` no terminó y no se pudo parar; no se leyó el PDF".to_owned(),
-            exit_code: out.exit_code,
-        });
-    }
-    if out.cancelled {
-        return Err(PdfError::Cancelled);
-    }
-    if out.timed_out {
-        return Err(PdfError::Failed {
-            msg: "`pdftotext` tardó más de 15 s; no se leyó el PDF".to_owned(),
-            exit_code: out.exit_code,
-        });
-    }
-    if out.signal.is_some() {
-        return Err(PdfError::Failed {
-            msg: "`pdftotext` terminó por una señal; no se leyó el PDF".to_owned(),
-            exit_code: out.exit_code,
-        });
-    }
-    match out.exit_code {
-        // 1: no se pudo abrir o leer el PDF.
-        Some(1) => Err(PdfError::Unusable {
-            msg: "`pdftotext` no pudo leer el PDF; puede estar dañado o protegido",
-            exit_code: Some(1),
-        }),
-        // 3: el PDF no permite copiar el texto (permisos).
-        Some(3) => Err(PdfError::Unusable {
-            msg: "El PDF no permite copiar su texto",
-            exit_code: Some(3),
-        }),
-        // Otro código distinto de 0.
-        Some(code) if code != 0 => Err(PdfError::Failed {
-            msg: format!("`pdftotext` falló (código {code}); no se leyó el PDF"),
-            exit_code: Some(code),
-        }),
-        None => Err(PdfError::Failed {
-            msg: "`pdftotext` no terminó bien; no se leyó el PDF".to_owned(),
-            exit_code: None,
-        }),
-        Some(_) => text(out),
-    }
-}
-
-/// El texto ya limpio (P6), o el rechazo si no queda nada legible o no es UTF-8.
-fn text(out: &CmdOutput) -> Result<String, PdfError> {
-    // Solo se considera recortado si el tope llenó el stdout **y** quedaban datos: un stderr
-    // descartado con un stdout corto no es un recorte del texto.
-    let raw = &out.stdout;
-    let more = raw.len() == PDF_CAP && out.discarded_bytes > 0;
-    let len = match std::str::from_utf8(raw) {
-        Ok(_) => raw.len(),
-        Err(e) if more && e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => {
-            return Err(PdfError::Unusable {
-                msg: "El texto del PDF no es UTF-8 válido; no se leyó",
-                exit_code: Some(0),
-            });
-        }
-    };
-    let slice = raw.get(..len).unwrap_or(raw);
-    let clean = clean_text(slice);
-    if clean.trim().is_empty() {
-        return Err(PdfError::Unusable {
-            msg: "Ese PDF no tiene texto que pueda leer; puede ser escaneado",
-            exit_code: Some(0),
-        });
-    }
-    if !more {
-        return Ok(clean);
-    }
-    let total = raw.len().saturating_add(out.discarded_bytes);
-    Ok(format!(
-        "{clean}\n(recortado: {} KiB de unos {} KiB)",
-        PDF_CAP / 1024,
-        total.div_ceil(1024)
-    ))
-}
-
-/// P6: lo que no debe esconderse en el texto (control, bidi y ancho cero) pasa a espacio, salvo
-/// `\n` y `\t`, que se conservan.
-fn clean_text(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c == '\n' || c == '\t' {
-            out.push(c);
-        } else if is_unsafe_char(c) {
-            out.push(' ');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
     use super::*;
-    use crate::exec::RealRunner;
+    use crate::exec::{CmdOutput, RealRunner};
     use rustix::fs::{CWD, Mode, OFlags, openat};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
