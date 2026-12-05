@@ -431,10 +431,9 @@ async fn once_the_pool_is_full_no_third_instance_fits() {
         .max_instances(2)
         .create(&name)
         .expect_err("una tercera instancia con el conjunto lleno");
-    // Wine distingue el tope del sistema; en el PC la DACL cerrada puede dar 5.
-    assert_eq!(
-        err.raw_os_error(),
-        Some(231),
+    // Comprobado: Wine da 231 (tope) y en el PC con Windows real da 5 (la DACL cerrada corta antes).
+    assert!(
+        matches!(err.raw_os_error(), Some(231 | 5)),
         "max_instances(2) con el conjunto lleno: {err}"
     );
     let err254 = ServerOptions::new()
