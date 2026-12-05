@@ -1,9 +1,10 @@
 //! Lectura: `read`, `list` y `search` (solo lectura, sin aprobación).
 
 use super::guard::*;
-use super::{Ctx, MAX_VISITED, NOT_TEXT, SEARCH_DEPTH, SEARCH_HITS, SUBDIR};
+use super::{Ctx, NOT_TEXT, SUBDIR};
 use crate::exec::ToolOutput;
 use crate::policy::paths::{Access, Protection, protection};
+use crate::tools::fs::search::{Search, Stop};
 use crate::tools::fs::text::{Listing, TextError, read_text};
 use crate::tools::{CANCELLED, done};
 use dayana_common::db::Outcome;
@@ -68,55 +69,16 @@ pub(super) fn search(path: &Path, query: &str, ctx: &Ctx) -> Result<String, Tool
     let (fd, _, root) = open_checked(path, Access::Search, &[FileType::Directory], ctx)?;
     let dir = Dir::new(fd).map_err(io_fail(path, "no se pudo leer la carpeta"))?;
     let mut walk = Walk {
-        query: query.to_lowercase(),
         ctx,
-        hits: Vec::new(),
-        visited: 0,
-        deep: false,
-        unreadable: 0,
+        found: Search::new(query),
     };
-    let notice = match walk.dir(dir, &root, 1) {
-        Ok(()) if walk.deep => Some(format!("(no se bajó de {SEARCH_DEPTH} niveles)")),
-        Ok(()) => None,
-        Err(Stop::Hits) => Some(format!(
-            "(hay más de {SEARCH_HITS} resultados; afina la búsqueda)"
-        )),
-        Err(Stop::Visited) => Some(format!(
-            "(se paró tras mirar {MAX_VISITED} entradas; busca en una carpeta más concreta)"
-        )),
-        Err(Stop::Cancelled) => return Err(done(Outcome::Cancelled, CANCELLED)),
-    };
-    let mut lines = walk.hits;
-    if lines.is_empty() {
-        lines.push("no hay resultados".to_owned());
-    }
-    // Antes del aviso de tope, que va siempre el último.
-    let unreadable = match walk.unreadable {
-        0 => None,
-        1 => Some("1 carpeta no se pudo leer".to_owned()),
-        n => Some(format!("{n} carpetas no se pudieron leer")),
-    };
-    lines.extend(unreadable.map(|t| format!("{t}; el resultado puede estar incompleto")));
-    lines.extend(notice);
-    Ok(lines.join("\n"))
-}
-
-/// Por qué un recorrido de `search` acabó antes de tiempo.
-enum Stop {
-    Hits,
-    Visited,
-    Cancelled,
+    let end = walk.dir(dir, &root, 1);
+    walk.found.finish(end)
 }
 
 struct Walk<'a> {
-    query: String,
     ctx: &'a Ctx,
-    hits: Vec<String>,
-    visited: usize,
-    /// Quedó alguna carpeta sin recorrer por el tope de niveles.
-    deep: bool,
-    /// Carpetas que no se pudieron abrir o leer enteras.
-    unreadable: usize,
+    found: Search,
 }
 
 impl Walk<'_> {
@@ -131,7 +93,7 @@ impl Walk<'_> {
                 // Se sigue con lo demás, como `find`, y se avisa al final.
                 Err(e) => {
                     tracing::warn!(?path, error = %e, "fs.search: no se pudo leer la carpeta");
-                    self.unreadable += 1;
+                    self.found.unreadable += 1;
                     return Ok(());
                 }
             };
@@ -139,17 +101,13 @@ impl Walk<'_> {
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            if self.visited == MAX_VISITED {
-                return Err(Stop::Visited);
-            }
-            self.visited += 1;
-            let hit = String::from_utf8_lossy(name.to_bytes())
-                .to_lowercase()
-                .contains(&self.query);
+            self.found.visit()?;
+            let hit = self
+                .found
+                .matches(&String::from_utf8_lossy(name.to_bytes()));
             // Un tipo desconocido se prueba como carpeta: `openat` con `DIRECTORY` decide.
             let is_dir = matches!(entry.file_type(), FileType::Directory | FileType::Unknown);
-            self.deep |= is_dir && depth == SEARCH_DEPTH;
-            let enter = is_dir && depth < SEARCH_DEPTH;
+            let enter = self.found.enter(is_dir, depth);
             let child = path.join(OsStr::from_bytes(name.to_bytes()));
             // Lo que ni sale ni se recorre no hace falta clasificarlo. `protection` resuelve los
             // enlaces: uno hacia lo protegido tampoco sale.
@@ -159,10 +117,7 @@ impl Walk<'_> {
                 continue;
             }
             if hit {
-                if self.hits.len() == SEARCH_HITS {
-                    return Err(Stop::Hits);
-                }
-                self.hits.push(clean(&child.to_string_lossy()));
+                self.found.hit(&child.to_string_lossy())?;
             }
             if enter {
                 // Sobre el descriptor del padre y sin seguir enlaces: se entra en lo clasificado.
@@ -179,7 +134,7 @@ impl Walk<'_> {
                     }
                     Err(e) => {
                         tracing::warn!(path = ?child, error = %e, "fs.search: no se pudo abrir la carpeta");
-                        self.unreadable += 1;
+                        self.found.unreadable += 1;
                     }
                 }
             }

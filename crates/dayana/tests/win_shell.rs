@@ -239,3 +239,31 @@ async fn a_free_read_that_became_protected_does_not_run_without_approval() {
     assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
     assert!(!out.content.contains("SECRETO"), "{out:?}");
 }
+
+/// #131: `fs.search` llega al disco por `Executor::run` y no nombra lo protegido.
+#[tokio::test]
+async fn fs_search_runs_through_the_executor() {
+    let (dir, env) = setup();
+    let root = dayana_win32::final_path(dir.path()).expect("final_path");
+    std::fs::create_dir(root.join("sub")).expect("carpeta");
+    std::fs::write(root.join("sub").join("informe.txt"), "x").expect("archivo");
+    std::fs::write(root.join("sub").join(".env.informe"), "CLAVE=falsa").expect("archivo");
+    let search = Action::Fs(FsAction::Search {
+        path: root.clone(),
+        query: "INFORME".to_owned(),
+    });
+    let rec = Arc::new(Rec::default());
+    let out = run(
+        &rec,
+        authorize(search, &env, None).expect("buscar es libre"),
+    )
+    .await;
+    assert_eq!(
+        (out.outcome, out.content.as_str()),
+        (
+            Outcome::Ok,
+            text(&root.join("sub").join("informe.txt")).as_str()
+        )
+    );
+    assert!(rec.ops().is_empty(), "buscar no lanza ningún hijo");
+}
