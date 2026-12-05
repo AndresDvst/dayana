@@ -4,6 +4,7 @@
 //! `paths::protection`), así que la misma `Action` puede dar otro riesgo si cambian las carpetas o
 //! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
 
+#[cfg(not(windows))]
 use super::opens::opens_as;
 use super::paths::{self, Access, Protection};
 use crate::tools::{
@@ -159,6 +160,10 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Risk::Allow
     };
     match a {
+        // En Windows manda la política de `policy::windows` (W-07b T3); sin instalar, `Deny` (fallo cerrado).
+        #[cfg(windows)]
+        Action::Command(c) => super::windows::wiring::command_risk(&c.command, env.apps_off),
+        #[cfg(not(windows))]
         Action::Command(c) => super::blacklist::classify_command(&c.command, env),
         Action::Fs(f) => match f {
             FsAction::Search { path, .. } => on_path(path, Access::Search, env),
@@ -181,9 +186,15 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             FsAction::Trash { path } => Risk::Confirm(Reason::Delete).worst(on_target(path, env)),
         },
         Action::Desktop(d) => match d {
+            // En Windows, además, `open` solo abre sin preguntar una URL http(s) válida (A6, W-08a).
+            #[cfg(windows)]
+            DesktopAction::OpenUrl { url } => {
+                external.worst(super::windows::elevate::open_url_risk(url))
+            }
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
-            DesktopAction::OpenUrl { .. }
-            | DesktopAction::WebSearch { .. }
+            #[cfg(not(windows))]
+            DesktopAction::OpenUrl { .. } => external,
+            DesktopAction::WebSearch { .. }
             | DesktopAction::Youtube { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
@@ -195,6 +206,12 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // reproductor o el cliente por defecto (AR-11b no lo mira); cerrarlo cuando la G3 lo pida,
             // negando por extensión o por el `.desktop` que resuelva `opens_as`.
             DesktopAction::OpenPath { path } => {
+                #[cfg(windows)]
+                let opens =
+                    super::windows::elevate::open_path_risk(&path.to_string_lossy(), &|| {
+                        path.is_dir()
+                    });
+                #[cfg(not(windows))]
                 let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)
             }
@@ -439,6 +456,69 @@ mod tests {
         assert_eq!(
             classify(&open("thunderbird"), &env(App::Gmail)),
             Risk::Deny(APP_OFF)
+        );
+    }
+
+    /// A6 (W-08a): en Windows, `open` no abre cualquier cosa sin preguntar. Solo corre en Windows (Wine):
+    /// el brazo de `classify` es `cfg(windows)`; las decisiones puras están en `windows::elevate`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_open_solo_abre_sin_preguntar_una_url_http() {
+        let dir = tempfile::tempdir().expect("tempdir de pruebas");
+        let env = PolicyEnv::for_tests(dir.path(), 4242);
+        let url = |u: &str| Action::Desktop(DesktopAction::OpenUrl { url: u.into() });
+        let path = |p: std::path::PathBuf| Action::Desktop(DesktopAction::OpenPath { path: p });
+        assert_eq!(classify(&url("https://example.com/a"), &env), Risk::Allow);
+        for bad in [
+            "file:///C:/x",
+            "ms-settings:",
+            "search-ms:query=x",
+            r"\\srv\x",
+        ] {
+            assert!(matches!(classify(&url(bad), &env), Risk::Deny(_)), "{bad}");
+        }
+        let long = format!("https://a.example/{}", "x".repeat(300));
+        assert!(matches!(classify(&url(&long), &env), Risk::Deny(_)));
+        // Una orden suelta no tiene esquema `http(s)`: se niega (no se abre `calc` sin preguntar).
+        assert!(matches!(classify(&url("calc"), &env), Risk::Deny(_)));
+        // Con texto ajeno en la conversación, una URL válida sigue pidiendo aprobación (ADR-18).
+        let tainted = PolicyEnv {
+            tainted: true,
+            ..PolicyEnv::for_tests(dir.path(), 4242)
+        };
+        assert_eq!(
+            classify(&url("https://example.com/a"), &tainted),
+            Risk::Confirm(Reason::External)
+        );
+        // Una ruta local: un `.wsf` pide aprobación; una foto, no.
+        assert_eq!(
+            classify(&path(dir.path().join("x.wsf")), &env),
+            Risk::Confirm(Reason::Execute)
+        );
+        assert_eq!(
+            classify(&path(dir.path().join("x.EXE")), &env),
+            Risk::Confirm(Reason::Execute)
+        );
+        assert_eq!(
+            classify(&path(dir.path().join("foto.png")), &env),
+            Risk::Allow
+        );
+    }
+
+    /// A6 (W-08a): abrir una carpeta NO suma `Execute`. `classify` pasa `path.is_dir()`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_open_de_una_carpeta_no_suma_execute() {
+        let dir = tempfile::tempdir().expect("tempdir de pruebas");
+        let env = PolicyEnv::for_tests(dir.path(), 4242);
+        let carpeta = dir.path().join("carpeta");
+        std::fs::create_dir(&carpeta).expect("crear carpeta de pruebas");
+        assert_eq!(
+            classify(
+                &Action::Desktop(DesktopAction::OpenPath { path: carpeta }),
+                &env
+            ),
+            Risk::Allow
         );
     }
 

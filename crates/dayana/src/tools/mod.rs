@@ -14,6 +14,7 @@ mod tests;
 pub(crate) mod validate;
 
 pub mod command;
+mod command_windows;
 pub mod drive;
 pub mod fs;
 pub mod mail;

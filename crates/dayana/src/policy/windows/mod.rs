@@ -5,12 +5,15 @@
 //! `Path::new(r"C:\Users\x")` es un solo componente.
 //!
 //! - [`command`]: la clasificación de una línea de órdenes de Windows y el plan de ejecución.
+//! - [`elevate`]: `sudo` con UAC, `open` y la papelera: las decisiones puras de W-08a.
 //! - [`paths`]: las rutas protegidas y la normalización detrás de [`paths::PathResolver`].
-//!
-//! Todavía no está conectada a `risk::classify` ni a `paths::protection` (la conexión es de W-07b).
+//! - [`wiring`]: la conexión con `risk::classify` y con `run_command` (W-07b T3): la política instalada
+//!   una vez, el plan de ejecución y el `CmdSpec` que se lanza con la barrera.
 
 pub mod command;
+pub mod elevate;
 pub mod paths;
+pub mod wiring;
 
 /// Los componentes no vacíos de `path`, partido por `\` y por `/` (en Windows valen las dos).
 pub(crate) fn components(path: &str) -> Vec<&str> {
@@ -22,9 +25,9 @@ pub(crate) fn components(path: &str) -> Vec<&str> {
 pub(crate) mod fakes {
     use super::paths::{KnownFolders, PathResolver, Resolved};
     use dayana_common::paths::Paths;
-    use std::cell::Cell;
     use std::io;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     pub(crate) fn kf() -> KnownFolders {
         KnownFolders::new(
@@ -55,7 +58,7 @@ pub(crate) mod fakes {
         map: Vec<(String, (String, u32))>,
         fail: Vec<String>,
         missing: Vec<String>,
-        calls: Cell<u32>,
+        calls: AtomicU32,
     }
 
     impl FakeResolver {
@@ -82,13 +85,13 @@ pub(crate) mod fakes {
         }
 
         pub(crate) fn calls(&self) -> u32 {
-            self.calls.get()
+            self.calls.load(Ordering::Relaxed)
         }
     }
 
     impl PathResolver for FakeResolver {
         fn resolve(&self, input: &str) -> io::Result<Resolved> {
-            self.calls.set(self.calls.get() + 1);
+            self.calls.fetch_add(1, Ordering::Relaxed);
             let key = input.to_lowercase();
             if self.fail.contains(&key) {
                 return Err(io::Error::other("el doble falla a propósito"));

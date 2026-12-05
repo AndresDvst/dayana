@@ -7,7 +7,9 @@
 //!   `--window --nonce-handle <n> --server-pid <p>` (lo que lanza el demonio, D3).
 //! - `enum Mode { Window, Sudo { id: NonZeroU64 }, Island, ShellOp }` con `Debug + Clone + PartialEq`.
 //! - `UsageError` con `Debug`.
-//! - `supported(&Mode) -> Result<(), UsageError>`: en W-06b solo `Window` (falla cerrado).
+//! - `supported(&Mode) -> Result<(), UsageError>`: `Window` e `Island` (W-10a); el resto falla cerrado.
+//! - W-10a: `--island --nonce-handle <n> --server-pid <p>` es `Mode::Island` con `launch`; `--island` a
+//!   secas es un error de uso, porque a la isla solo la lanza el demonio.
 
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
@@ -48,7 +50,10 @@ fn assert_usage_error(args: &[&str]) {
 #[test]
 fn each_mode_parses() {
     assert_parses(&["--window"], Mode::Window);
-    assert_parses(&["--island"], Mode::Island);
+    assert_parses(
+        &["--island", "--nonce-handle", "1234", "--server-pid", "4242"],
+        Mode::Island,
+    );
     assert_parses(&["--shell-op"], Mode::ShellOp);
 }
 
@@ -144,11 +149,14 @@ fn a_non_utf8_argument_is_an_error() {
 }
 
 #[test]
-fn only_window_is_supported_in_w06b() {
+fn only_window_and_island_are_supported_in_w10a() {
     assert!(supported(&Mode::Window).is_ok());
+    assert!(
+        supported(&Mode::Island).is_ok(),
+        "la isla ya arranca (W-10a)"
+    );
     // Falla cerrado: estos modos nunca arrancan la ventana normal.
     assert!(supported(&sudo(1)).is_err());
-    assert!(supported(&Mode::Island).is_err());
     assert!(supported(&Mode::ShellOp).is_err());
 }
 
@@ -188,10 +196,8 @@ fn a_bare_window_is_still_the_start_menu_launch_without_a_launch() {
     assert_eq!(args.mode, Mode::Window);
     assert_eq!(args.launch, None);
     // Los demás modos tampoco llevan `launch`.
-    for (flag, mode) in [("--island", Mode::Island), ("--shell-op", Mode::ShellOp)] {
-        let args = parse_full(&[flag]).expect(flag);
-        assert_eq!((args.mode, args.launch), (mode, None));
-    }
+    let args = parse_full(&["--shell-op"]).expect("--shell-op");
+    assert_eq!((args.mode, args.launch), (Mode::ShellOp, None));
     let args = parse_full(&["--sudo", "5"]).expect("--sudo 5");
     assert_eq!((args.mode, args.launch), (sudo(5), None));
 }
@@ -292,7 +298,23 @@ fn a_launch_cannot_be_mixed_with_another_mode() {
             "--sudo",
             "5",
         ],
-        &["--island", "--nonce-handle", "1234", "--server-pid", "4242"],
+        &[
+            "--island",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+            "--window",
+        ],
+        &[
+            "--island",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+            "--sudo",
+            "5",
+        ],
         &[
             "--shell-op",
             "--nonce-handle",
@@ -308,6 +330,68 @@ fn a_launch_cannot_be_mixed_with_another_mode() {
             "--server-pid",
             "4242",
         ],
+    ];
+    for args in bad {
+        assert_usage_error(args);
+    }
+}
+
+// ---- W-10a: `--island --nonce-handle <n> --server-pid <p>` ----
+
+#[test]
+fn island_launched_by_the_daemon_carries_the_handle_and_the_server_pid() {
+    let args = parse_full(&["--island", "--nonce-handle", "1234", "--server-pid", "4242"])
+        .expect("lo que lanza el demonio");
+    assert_eq!(args.mode, Mode::Island);
+    assert_eq!(args.launch, launch(1234, 4242));
+
+    // Los límites: el mayor handle y el mayor PID.
+    let args = parse_full(&[
+        "--island",
+        "--nonce-handle",
+        "18446744073709551615",
+        "--server-pid",
+        "4294967295",
+    ])
+    .expect("los máximos");
+    assert_eq!(args.launch, launch(u64::MAX, u32::MAX));
+}
+
+#[test]
+fn a_bare_island_is_a_usage_error_because_only_the_daemon_launches_it() {
+    assert_usage_error(&["--island"]);
+}
+
+#[test]
+fn a_bad_island_launch_is_an_error() {
+    let bad: &[&[&str]] = &[
+        // Cero, negativos, con signo, vacíos, de más o fuera de rango.
+        &["--island", "--nonce-handle", "0", "--server-pid", "4242"],
+        &["--island", "--nonce-handle", "1234", "--server-pid", "0"],
+        &["--island", "--nonce-handle", "-1", "--server-pid", "4242"],
+        &["--island", "--nonce-handle", "+1", "--server-pid", "4242"],
+        &["--island", "--nonce-handle", "", "--server-pid", "4242"],
+        &[
+            "--island",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4294967296",
+        ],
+        // Incompleto, en otro orden, repetido o pegado con `=`.
+        &["--island", "--nonce-handle", "1234"],
+        &["--island", "--server-pid", "4242"],
+        &["--island", "--server-pid", "4242", "--nonce-handle", "1234"],
+        &[
+            "--island",
+            "--nonce-handle",
+            "1",
+            "--nonce-handle",
+            "2",
+            "--server-pid",
+            "4242",
+        ],
+        &["--island", "--nonce-handle=1234", "--server-pid=4242"],
     ];
     for args in bad {
         assert_usage_error(args);

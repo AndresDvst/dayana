@@ -24,7 +24,8 @@
 //! - Del servidor al cliente (`Debug`, `Clone`, `PartialEq`, `Serialize`, `Deserialize`):
 //!   - `enum ServerMsg { Reply { id: u64, ok: bool, error: Option<String> }, Prop(Prop),
 //!     Message { role: String, text: String } }`; `error` se omite del JSON si es `None`.
-//!   - `enum Prop { Approval(Option<ApprovalWire>) }` (`None`: no hay aprobación pendiente).
+//!   - `enum Prop { Approval(Option<ApprovalWire>), State(String), Accent(String) }` (`None`: no hay
+//!     aprobación pendiente; `State` lleva el texto de `WireState` y `Accent`, el de `Accent::as_config_str`).
 //! - `pub fn parse_opening(line: &[u8]) -> Result<Opening, PipeError>`, `parse_call(&[u8]) ->
 //!   Result<Call, PipeError>` y `parse_server_msg(&[u8]) -> Result<ServerMsg, PipeError>`: la línea
 //!   SIN el `\n`. Nunca hacen pánico.
@@ -41,13 +42,14 @@
 //!              `{"id":9,"call":{"reject":{"approval":3}}}` | `{"id":10,"call":"cancel"}`
 //!   ServerMsg: `{"reply":{"id":7,"ok":true}}` | `{"reply":{"id":7,"ok":false,"error":"…"}}` |
 //!              `{"prop":{"approval":null}}` | `{"prop":{"approval":{<ApprovalWire>}}}` |
+//!              `{"prop":{"state":"thinking"}}` | `{"prop":{"accent":"#A78BFA"}}` |
 //!              `{"message":{"role":"assistant","text":"…"}}`
 
 use std::io::{self, BufRead, Cursor, Read};
 
 use dayana_common::callers::{ApprovalId, CallerClass, approver};
 use dayana_common::db::ApprovedBy;
-use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::dbus_api::{ApprovalWire, WireState};
 use dayana_common::pipe::{
     Access, Call, CallKind, MAX_LINE, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening, parse_server_msg, read_bounded_line,
@@ -268,6 +270,11 @@ fn every_server_message_roundtrips() {
     });
     assert_roundtrip_server(&ServerMsg::Prop(Prop::Approval(None)));
     assert_roundtrip_server(&ServerMsg::Prop(Prop::Approval(Some(wire()))));
+    for state in WireState::ALL {
+        assert_roundtrip_server(&ServerMsg::Prop(Prop::State(state.as_str().to_owned())));
+    }
+    assert_roundtrip_server(&ServerMsg::Prop(Prop::Accent("system".to_owned())));
+    assert_roundtrip_server(&ServerMsg::Prop(Prop::Accent("#A78BFA".to_owned())));
     assert_roundtrip_server(&ServerMsg::Message {
         role: "assistant".to_owned(),
         text: "línea 1\nlínea 2 😀".to_owned(),
@@ -349,6 +356,14 @@ fn the_wire_format_is_the_documented_one() {
         ServerMsg::Prop(Prop::Approval(Some(wire())))
     );
     assert_eq!(
+        parse_server_msg(br#"{"prop":{"state":"thinking"}}"#).expect("estado"),
+        ServerMsg::Prop(Prop::State("thinking".to_owned()))
+    );
+    assert_eq!(
+        parse_server_msg(br##"{"prop":{"accent":"#A78BFA"}}"##).expect("acento"),
+        ServerMsg::Prop(Prop::Accent("#A78BFA".to_owned()))
+    );
+    assert_eq!(
         parse_server_msg(br#"{"message":{"role":"assistant","text":"hola"}}"#).expect("mensaje"),
         ServerMsg::Message {
             role: "assistant".to_owned(),
@@ -367,6 +382,35 @@ fn the_wire_format_is_the_documented_one() {
     let line = encode_line(&Opening::Hello { nonce: NONCE }).expect("codificar");
     let value: Value = serde_json::from_slice(&line).expect("JSON");
     assert_eq!(value, json!({"hello": {"nonce": nonce_hex()}}));
+    for (prop, want) in [
+        (
+            Prop::State("thinking".to_owned()),
+            json!({"state": "thinking"}),
+        ),
+        (
+            Prop::Accent("system".to_owned()),
+            json!({"accent": "system"}),
+        ),
+    ] {
+        let line = encode_line(&ServerMsg::Prop(prop)).expect("codificar");
+        let value: Value = serde_json::from_slice(&line).expect("JSON");
+        assert_eq!(value, json!({"prop": want}));
+    }
+}
+
+/// Un estado que no es de esta versión llega como texto: el cliente decide qué hace (la tabla de
+/// `ui_text::state_view` lo llama «Estado desconocido»), pero el análisis no se rompe.
+#[test]
+fn an_unknown_state_or_accent_text_arrives_as_text_and_does_not_break_the_parse() {
+    for text in ["", "levitating", "Idle", "estado raro 😀", "#zzzzzz"] {
+        assert_roundtrip_server(&ServerMsg::Prop(Prop::State(text.to_owned())));
+        assert_roundtrip_server(&ServerMsg::Prop(Prop::Accent(text.to_owned())));
+    }
+    let line = br#"{"prop":{"state":"levitating"}}"#;
+    assert_eq!(
+        parse_server_msg(line).expect("estado desconocido"),
+        ServerMsg::Prop(Prop::State("levitating".to_owned()))
+    );
 }
 
 // ---- error sin pánico ----
@@ -421,6 +465,14 @@ fn unknown_fields_are_an_error_in_every_message_type() {
         ),
         (
             json!({"prop": {"approval": null}}),
+            vec![vec![], vec!["prop"]],
+        ),
+        (
+            json!({"prop": {"state": "idle"}}),
+            vec![vec![], vec!["prop"]],
+        ),
+        (
+            json!({"prop": {"accent": "system"}}),
             vec![vec![], vec!["prop"]],
         ),
         (

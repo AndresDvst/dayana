@@ -244,6 +244,7 @@ pub trait Dayana {
     /// - `Disconnected`: algo cortó el dictado (`Cancel`, «Dayana», bloqueo, Meet, silencio, una
     ///   aprobación, el micrófono);
     /// - `NotSupported`: la voz no está disponible (no arrancó o se paró);
+    /// - `NoMemory`: no hay memoria para el Whisper local (ADR-73, #77); el audio no va a ningún remoto;
     /// - `Failed`: el Whisper falló o no respondió (o no se pudo comprobar quién llama:
     ///   [`UNVERIFIED_CALLER`]).
     ///

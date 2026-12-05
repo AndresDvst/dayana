@@ -35,9 +35,9 @@ use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Threading::GetProcessId;
 
 use crate::{
-    MARKER_SID, create_pipe_pool, current_user_sid, inherited_pipe, nonce_pipe, open_pipe_client,
-    pipe_client_exe, pipe_dacl_sddl, pipe_server_pid, pipe_server_sddl, process_creation_time,
-    process_id, random_bytes, same_image, spawn_child,
+    MARKER_SID, create_pipe_pool, current_user_sid, disconnect_pipe, inherited_pipe, nonce_pipe,
+    open_pipe_client, pipe_client_exe, pipe_dacl_sddl, pipe_server_pid, pipe_server_sddl,
+    process_creation_time, process_id, random_bytes, same_image, spawn_child,
 };
 
 /// Un conjunto de una sola instancia.
@@ -414,6 +414,79 @@ fn process_id_is_the_one_of_the_handle_and_matches_what_spawn_child_reports() {
     let child = spawn_child(&exe, &args, &[]).expect("spawn_child");
     assert_eq!(process_id(&child.handle).expect("GetProcessId"), child.pid);
     assert_eq!(child.wait(Duration::from_secs(60)).expect("termina"), 0);
+}
+
+// ---- #84: tope de instancias y desconexión ----
+
+/// #84: `.max_instances(count)` cierra la ventana del arranque. Con el conjunto de 2 hecho, ninguna
+/// instancia más cabe, tenga la DACL que tenga. (Wine no mira la DACL, así que aquí solo habla el tope;
+/// en el PC la DACL cerrada ya da 5 antes, y el tope vale para la ventana del arranque.)
+#[tokio::test]
+async fn once_the_pool_is_full_no_third_instance_fits() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let name = pipe_name("tope");
+    let _pool = create_pipe_pool(&name, 2).expect("conjunto de 2");
+    for max in [2, 254] {
+        let err = ServerOptions::new()
+            .first_pipe_instance(false)
+            .max_instances(max)
+            .create(&name)
+            .expect_err("una tercera instancia con el conjunto lleno");
+        // ERROR_PIPE_BUSY (231); en el PC también puede ser 5 por la DACL cerrada.
+        assert!(
+            matches!(err.raw_os_error(), Some(231 | 5)),
+            "max_instances({max}): {err}"
+        );
+    }
+}
+
+/// `tokio` entra en pánico con más de 254 instancias: un conjunto así es un error, no un pánico.
+#[tokio::test]
+async fn a_pool_over_the_system_limit_is_refused_instead_of_panicking() {
+    // (Sin `expect_err`: si saliera `Ok`, imprimiría 255 instancias.)
+    let Err(err) = create_pipe_pool(&pipe_name("grande"), 255) else {
+        panic!("255 instancias: tokio solo admite 254 y entra en pánico");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// #84: una instancia en escucha, sin cliente, se desconecta sin error (233 = éxito). Una instancia
+/// recién creada ya escucha, sin `connect`.
+#[tokio::test]
+async fn disconnecting_a_listening_instance_without_a_client_is_ok() {
+    let name = pipe_name("sin-cliente");
+    let pool = create_pipe_pool(&name, 1).expect("conjunto");
+    disconnect_pipe(&pool[0]).expect("sin cliente no es un error");
+}
+
+/// Con cliente, `disconnect_pipe` hace lo de siempre y la instancia se puede volver a conectar.
+#[tokio::test]
+async fn disconnecting_a_connected_instance_lets_it_accept_again() {
+    let name = pipe_name("con-cliente");
+    let pool = create_pipe_pool(&name, 1).expect("conjunto");
+    let first = open_client(&name).expect("cliente 1");
+    pool[0].connect().await.expect("connect");
+    disconnect_pipe(&pool[0]).expect("desconectar");
+    drop(first);
+    // Una desconexión repetida sobre la misma instancia ya sin cliente tampoco falla.
+    disconnect_pipe(&pool[0]).expect("sin cliente no es un error");
+}
+
+/// `disconnect` crudo sobre una instancia en escucha, sin cliente: en Windows real da éxito (visto en el
+/// PC); Wine da 536 (`ERROR_PIPE_LISTENING`) y una segunda desconexión da 233. Cualquiera de los tres
+/// vale en crudo, y `disconnect_pipe` tiene que dar siempre `Ok`.
+#[tokio::test]
+async fn a_listening_instance_disconnects_ok_raw_or_wrapped() {
+    let name = pipe_name("raw-escucha");
+    let pool = create_pipe_pool(&name, 1).expect("conjunto");
+    match pool[0].disconnect() {
+        Ok(()) => {}
+        Err(e) => assert!(
+            matches!(e.raw_os_error(), Some(233 | 536)),
+            "en crudo: éxito, 233 o 536; salió {e}"
+        ),
+    }
+    disconnect_pipe(&pool[0]).expect("el envoltorio da Ok");
 }
 
 // ---- W-06b C (#34): pipe_server_pid y inherited_pipe ----

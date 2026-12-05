@@ -39,7 +39,7 @@ static MTA_KEPT_ALIVE: OnceLock<Result<(), String>> = OnceLock::new();
 /// Mantiene el MTA vivo todo el proceso. `windows-core` guarda en un `static` las fábricas ágiles de WinRT
 /// (p. ej. la de `Radio`); si el último hilo del MTA llama a `CoUninitialize`, COM descarga las DLL y ese
 /// puntero queda colgando (0xC0000005 en la segunda llamada). La cookie no se suelta nunca, a propósito.
-fn keep_mta_alive() -> io::Result<()> {
+pub fn keep_mta_alive() -> io::Result<()> {
     let done = MTA_KEPT_ALIVE.get_or_init(|| {
         // SAFETY: no recibe punteros; la cookie devuelta se descarta a propósito (ver arriba).
         unsafe { CoIncrementMTAUsage() }

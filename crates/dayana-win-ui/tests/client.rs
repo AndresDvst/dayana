@@ -252,6 +252,7 @@ fn any_other_error_is_not_retried() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
     ServerPid,
+    AllowForeground,
     Write(Vec<u8>),
     Read(Option<Duration>),
 }
@@ -265,12 +266,21 @@ struct Fake {
     ops: Ops,
     pid: Option<u32>,
     incoming: Incoming,
+    allow_fails: bool,
 }
 
 impl Transport for Fake {
     fn server_pid(&self) -> io::Result<u32> {
         lock(&self.ops).push(Op::ServerPid);
         self.pid.ok_or_else(|| io::Error::other("sin PID"))
+    }
+
+    fn allow_foreground(&self) -> io::Result<()> {
+        lock(&self.ops).push(Op::AllowForeground);
+        if self.allow_fails {
+            return Err(io::Error::other("primer plano denegado"));
+        }
+        Ok(())
     }
 
     fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
@@ -312,6 +322,15 @@ struct Rig {
 
 /// `attempts`: lo que devuelve cada apertura; `Ok(())` es «el transporte de este escenario».
 fn rig_with(pid: Option<u32>, attempts: Vec<Result<(), io::Error>>) -> Rig {
+    rig_with_allow(pid, attempts, false)
+}
+
+/// Igual que [`rig_with`] pero el transporte puede negar el permiso de primer plano.
+fn rig_with_allow(
+    pid: Option<u32>,
+    attempts: Vec<Result<(), io::Error>>,
+    allow_fails: bool,
+) -> Rig {
     let ops: Ops = Arc::default();
     let incoming: Incoming = Arc::default();
     let opens = Arc::new(AtomicUsize::new(0));
@@ -322,6 +341,7 @@ fn rig_with(pid: Option<u32>, attempts: Vec<Result<(), io::Error>>) -> Rig {
                 ops: Arc::clone(&ops),
                 pid,
                 incoming: Arc::clone(&incoming),
+                allow_fails,
             })
         })
         .collect();
@@ -507,6 +527,52 @@ fn the_first_message_has_to_be_a_prop() {
             got.err()
         );
     }
+}
+
+/// W-10a: el demonio manda también el estado y el acento (son para la isla). Llegan como eventos, tal como
+/// vienen y sin validar, y NO son un error de protocolo (D7): el enlace sigue vivo, lo que llega después se
+/// entrega y se puede seguir escribiendo. Así la ventana, que los ignora, no se cierra.
+#[test]
+fn state_and_accent_props_are_events_and_the_link_stays_alive() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    rig.say(&ServerMsg::Prop(Prop::State("thinking".to_owned())));
+    rig.say(&ServerMsg::Prop(Prop::Accent("#A78BFA".to_owned())));
+    // Un estado que no es de esta versión tampoco rompe nada: llega tal cual.
+    rig.say(&ServerMsg::Prop(Prop::State("levitating".to_owned())));
+    rig.say(&ServerMsg::Prop(Prop::Approval(Some(wire()))));
+    assert_eq!(
+        link.next_event().expect("el State"),
+        Event::State("thinking".to_owned())
+    );
+    assert_eq!(
+        link.next_event().expect("el Accent"),
+        Event::Accent("#A78BFA".to_owned())
+    );
+    assert_eq!(
+        link.next_event().expect("el State desconocido"),
+        Event::State("levitating".to_owned())
+    );
+    assert_eq!(
+        link.next_event().expect("la Approval que llega después"),
+        Event::Approval(Some(wire())),
+        "State y Accent no son un error y no se comen lo que llega después"
+    );
+    // Sigue vivo: se puede escribir y contestan.
+    let id = link.send_text("hola").expect("el enlace no se cerró");
+    rig.say(&ServerMsg::Reply {
+        id,
+        ok: true,
+        error: None,
+    });
+    assert_eq!(
+        link.next_event().expect("Reply"),
+        Event::Reply {
+            id,
+            ok: true,
+            error: None
+        }
+    );
 }
 
 fn wire() -> ApprovalWire {
@@ -769,7 +835,39 @@ fn open_window_writes_only_open_window_and_reads_nothing() {
     rig.connector.open_window().expect("open_window");
     let want = encode_line(&Opening::OpenWindow).expect("codificar");
     assert_eq!(want, b"\"open_window\"\n");
-    assert_eq!(rig.ops(), [Op::Write(want)]);
+    // Primero cede el primer plano al servidor, luego escribe la línea.
+    assert_eq!(rig.ops(), [Op::AllowForeground, Op::Write(want)]);
+}
+
+#[test]
+fn open_window_asks_for_the_foreground_before_writing() {
+    let rig = rig_with(Some(SERVER_PID), vec![Ok(())]);
+    rig.connector.open_window().expect("open_window");
+    let ops = rig.ops();
+    let [first, ..] = &ops[..] else {
+        panic!("open_window no hizo nada: {ops:?}");
+    };
+    assert_eq!(
+        *first,
+        Op::AllowForeground,
+        "el permiso va antes de escribir"
+    );
+}
+
+#[test]
+fn open_window_still_writes_if_the_foreground_permission_fails() {
+    let rig = rig_with_allow(Some(SERVER_PID), vec![Ok(())], true);
+    rig.connector
+        .open_window()
+        .expect("open_window escribe igual");
+    // Aun negado el permiso, la línea sale.
+    assert_eq!(
+        rig.ops(),
+        [
+            Op::AllowForeground,
+            Op::Write(encode_line(&Opening::OpenWindow).expect("codificar"))
+        ]
+    );
 }
 
 #[test]

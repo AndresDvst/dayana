@@ -476,9 +476,8 @@ impl DayanaWindow {
 }
 
 /// El HWND de la ventana nativa; `None` mientras winit no la haya creado.
-fn hwnd_of(window: &MainWindow) -> Option<NonZeroIsize> {
+pub(crate) fn hwnd_of(window: &slint::Window) -> Option<NonZeroIsize> {
     window
-        .window()
         .window_handle()
         .window_handle()
         .ok()
@@ -525,7 +524,7 @@ fn tick(window: &MainWindow, shared: &Shared) {
         return;
     };
     let now = Instant::now();
-    let hwnd = hwnd_of(window);
+    let hwnd = hwnd_of(window.window());
 
     // Guardián nuevo con cada tarjeta y con cada HWND (si la ventana se recrea): se suelta el
     // anterior, se instala y se descarta la marca que hubiera.
@@ -690,7 +689,7 @@ fn apply_backdrop_when_ready(window: Weak<MainWindow>, tries_left: u32) {
     let Some(strong) = window.upgrade() else {
         return;
     };
-    match hwnd_of(&strong) {
+    match hwnd_of(strong.window()) {
         Some(hwnd) => match window_style::set_backdrop(hwnd, strong.get_dark()) {
             Ok(()) => strong.set_backdrop_active(true),
             Err(error) => eprintln!("dayana-win-ui: sin Mica, queda el color sólido ({error})"),
@@ -764,6 +763,8 @@ impl Session {
                     _ => self.error(&error),
                 }
             }
+            // El estado y el acento son de la isla (W-10a): la ventana no los pinta y sigue abierta.
+            Event::State(_) | Event::Accent(_) => {}
         }
     }
 

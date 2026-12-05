@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compila Dayana para Windows desde Linux y deja el paquete de instalación (W-08c, CC-05, ADR-68).
 # Uso: scripts/build-windows.sh            (sin argumentos)
-# Paquete: target/dist/windows/ con install.ps1, dayana.exe, dayana-win-ui.exe y SHA256SUMS.
+# Paquete: target/dist/windows/ con install.ps1, dayana.exe, dayana-win-ui.exe, dayana.ico y SHA256SUMS.
 # Los exe van sin símbolos (la subida al PC es lenta) y sin DLL de MinGW que Windows no tiene.
 # Respeta las variables CARGO_* del entorno (CARGO_BUILD_JOBS, CARGO_INCREMENTAL, ...).
 set -Eeuo pipefail
@@ -25,16 +25,28 @@ release_dir="target/win/$target/release"
 dist="target/dist/windows"
 exes=(dayana.exe dayana-win-ui.exe)
 
+# El icono lo genera W-08b desde el SVG; si no coincide con su sha256, alguien lo tocó sin regenerarlo.
+icon_sha="$(awk '$1 == "ico" { print $2 }' data/icons/dayana.ico.sha256)"
+if [[ ! "$icon_sha" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Error: data/icons/dayana.ico.sha256 no trae una línea 'ico' válida." >&2
+  exit 1
+fi
+if [[ "$(sha256sum -- data/icons/dayana.ico | cut -d' ' -f1)" != "$icon_sha" ]]; then
+  echo "Error: data/icons/dayana.ico no coincide con su línea 'ico' de dayana.ico.sha256." >&2
+  exit 1
+fi
+
 cargo build --release --target "$target" --target-dir target/win -p dayana -p dayana-win-ui
 
 mkdir -p -- "$dist"
-# Solo se borran los 4 archivos del paquete, nunca la carpeta entera.
-rm -f -- "$dist/dayana.exe" "$dist/dayana-win-ui.exe" "$dist/install.ps1" "$dist/SHA256SUMS"
+# Solo se borran los 5 archivos del paquete, nunca la carpeta entera.
+rm -f -- "$dist/dayana.exe" "$dist/dayana-win-ui.exe" "$dist/dayana.ico" "$dist/install.ps1" "$dist/SHA256SUMS"
 
 for exe in "${exes[@]}"; do
   x86_64-w64-mingw32-strip -o "$dist/$exe" "$release_dir/$exe"
 done
 cp -- install.ps1 "$dist/install.ps1"
+cp -- data/icons/dayana.ico "$dist/dayana.ico"
 
 # En el PC no existen estas DLL: un exe que las importe no arranca.
 for exe in "${exes[@]}"; do
@@ -53,7 +65,7 @@ done
 
 (
   cd -- "$dist"
-  sha256sum -- "${exes[@]}" >SHA256SUMS
+  sha256sum -- "${exes[@]}" dayana.ico >SHA256SUMS
   sha256sum -c SHA256SUMS
 )
 

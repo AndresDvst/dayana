@@ -1482,6 +1482,7 @@ fn draft_none(path: &Path) -> Result<Written, dayana_common::config::SaveConfigE
         apps_off: None,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
 }
@@ -1657,6 +1658,7 @@ fn draft_ui(path: &Path, ui: Option<dayana_common::island::IslandPosition>) {
         apps_off: None,
         island_position: ui,
         accent: None,
+        ram_total_mb: None,
     }
     .save(path)
     .expect("guardar");
@@ -1796,6 +1798,7 @@ fn draft_accent(
         apps_off: None,
         island_position: ui,
         accent,
+        ram_total_mb: None,
     }
     .save(path)
     .expect("guardar");

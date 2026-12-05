@@ -1,0 +1,887 @@
+//! La conexión de la política de Windows con `risk::classify` y con `run_command` (W-07b, tanda 3;
+//! RF-05, ADR-67, ADR-68 y ADR-70). Sin `cfg`: todo se prueba en Linux con dobles.
+//!
+//! - [`WinPolicy`]: las carpetas conocidas, las rutas de Dayana y el resolutor de rutas, instalados UNA
+//!   vez por el arranque ([`install`]) y leídos por [`get`]. Sin instalar, [`command_risk`] niega
+//!   (falla cerrado).
+//! - [`plan_for`] da el MISMO plan al clasificar y al ejecutar; [`classify_action`] es `plan_for` más
+//!   `classify_line` más las apps apagadas (ADR-43).
+//! - [`command_spec`] es el `CmdSpec` que lanza la barrera: `cmd.exe /d /c` de System32 para las órdenes
+//!   internas, la ruta absoluta del PATH del sistema para un `.exe`, `git` endurecido y el entorno vacío
+//!   (el mínimo lo pone la propia barrera). Una ruta fuera de [`system_path_dirs`] no se ejecuta.
+//!
+//! No hay `winget_source_note`: `winget` da `NotFound` (vive en `WindowsApps`, una carpeta que escribe el
+//! usuario) hasta W-08a, así que esa nota no se podría dar nunca. Se añade junto con W-08a.
+
+use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
+use super::paths::{KnownFolders, PathResolver};
+use crate::exec::{CmdEnv, CmdMode, CmdSpec};
+use crate::policy::blacklist::word_off;
+use crate::policy::risk::{APP_OFF, Risk};
+use dayana_common::config::AppsOff;
+use dayana_common::paths::Paths;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Lo que dice el riesgo `Deny` cuando la política de Windows no se instaló (fallo cerrado).
+pub const NO_POLICY: &str = "la política de Windows no está cargada; el comando no se ejecuta";
+
+/// Lo que recibe el modelo si el riesgo cambió entre autorizar y ejecutar (el mismo texto que en Linux).
+pub const RISK_CHANGED: &str = "el riesgo del comando cambió desde que se autorizó (algo cambió en el \
+     disco); no se ejecutó. Vuelve a pedirlo.";
+
+/// Lo que recibe el modelo con `winget`: no se ejecuta desde `WindowsApps` (la escribe el usuario).
+pub const WINGET_NOT_RUN: &str = "winget se resuelve en W-08a (no se ejecuta desde una carpeta \
+     escribible por el usuario)";
+
+/// Con qué se clasifica y se ejecuta en Windows. Se construye con [`WinPolicy::new`]: el PATH del sistema
+/// sale de las carpetas conocidas, nunca del entorno.
+pub struct WinPolicy {
+    kf: KnownFolders,
+    paths: Paths,
+    resolver: Box<dyn PathResolver + Send + Sync>,
+    system_path_dirs: Vec<String>,
+}
+
+impl WinPolicy {
+    pub fn new(
+        kf: KnownFolders,
+        paths: Paths,
+        resolver: Box<dyn PathResolver + Send + Sync>,
+    ) -> Self {
+        let system_path_dirs = system_path_dirs(&kf);
+        Self {
+            kf,
+            paths,
+            resolver,
+            system_path_dirs,
+        }
+    }
+
+    pub fn kf(&self) -> &KnownFolders {
+        &self.kf
+    }
+
+    /// Las rutas de Dayana (`secrets.bin`, la configuración…): lo que la política nunca deja leer.
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// Quien abre las rutas una vez y da su forma final (ADR-68).
+    pub fn resolver(&self) -> &(dyn PathResolver + Send + Sync) {
+        &*self.resolver
+    }
+
+    /// Las carpetas donde se busca un programa y fuera de las cuales nada se ejecuta.
+    pub fn system_path_dirs(&self) -> &[String] {
+        &self.system_path_dirs
+    }
+}
+
+/// El PATH del sistema, FIJO y en este orden: `System32`, `Windows` (el padre de `System32`),
+/// `System32\Wbem`, `System32\WindowsPowerShell\v1.0` y `<ProgramFiles>\Git\cmd`. Nada del usuario.
+pub fn system_path_dirs(kf: &KnownFolders) -> Vec<String> {
+    let system32 = kf.system32();
+    // `KnownFolders::new` ya exige unidad y sin barra final: siempre hay un padre; si no, se repite
+    // `System32` y no se añade nada nuevo.
+    let windows = system32
+        .rsplit_once(['\\', '/'])
+        .map_or(system32, |(parent, _)| parent);
+    vec![
+        system32.to_owned(),
+        windows.to_owned(),
+        format!(r"{system32}\Wbem"),
+        format!(r"{system32}\WindowsPowerShell\v1.0"),
+        format!(r"{}\Git\cmd", kf.program_files()),
+    ]
+}
+
+/// Las palabras de `line`, partida por ` ` y por tab como lo hace `cmd` (sin vacías).
+fn words(line: &str) -> impl Iterator<Item = &str> {
+    line.split([' ', '\t']).filter(|w| !w.is_empty())
+}
+
+/// El plan de ejecución y los argumentos de `line`, partida por ` ` y por tab (como `classify_line`).
+/// Se usa al clasificar y al ejecutar: así se lanza lo mismo que se clasificó.
+pub fn plan_for(
+    line: &str,
+    wp: &WinPolicy,
+    exists: &dyn Fn(&str) -> bool,
+) -> (RunPlan, Vec<String>) {
+    let mut words = words(line);
+    let Some(argv0) = words.next() else {
+        return (RunPlan::NotFound, Vec::new());
+    };
+    let dirs: Vec<&str> = wp.system_path_dirs().iter().map(String::as_str).collect();
+    (
+        run_plan(argv0, &dirs, exists),
+        words.map(str::to_owned).collect(),
+    )
+}
+
+/// Riesgo de `line` en Windows: `plan_for` + `classify_line` con el resolutor y las rutas de `wp`, y las
+/// apps apagadas (ADR-43): si el programa (sin extensión ni mayúsculas, el escrito o la imagen) es de una
+/// app apagada en `apps_off`, `Deny(APP_OFF)`, igual que en Linux.
+pub fn classify_action(
+    line: &str,
+    wp: &WinPolicy,
+    apps_off: AppsOff,
+    exists: &dyn Fn(&str) -> bool,
+) -> Risk {
+    let (plan, _) = plan_for(line, wp, exists);
+    let typed = words(line).next().map(program_name);
+    let image = match &plan {
+        RunPlan::External { abs } => Some(program_name(abs)),
+        _ => None,
+    };
+    if typed
+        .iter()
+        .chain(image.iter())
+        .any(|n| word_off(n, apps_off))
+    {
+        return Risk::Deny(APP_OFF);
+    }
+    let ctx = CommandCtx {
+        kf: wp.kf(),
+        paths: wp.paths(),
+        resolver: wp.resolver(),
+    };
+    classify_line(line, &plan, &ctx)
+}
+
+/// Como [`classify_action`] pero con la política que haya (`None` = no instalada, `Deny(NO_POLICY)`).
+pub fn command_risk_with(
+    wp: Option<&WinPolicy>,
+    line: &str,
+    apps_off: AppsOff,
+    exists: &dyn Fn(&str) -> bool,
+) -> Risk {
+    match wp {
+        Some(wp) => classify_action(line, wp, apps_off, exists),
+        // Una app apagada se niega igual que en Linux aunque no haya política (ADR-43): solo hace falta
+        // el nombre escrito. La imagen resuelta sí necesita el plan, y este, la política.
+        None if words(line)
+            .next()
+            .is_some_and(|w| word_off(&program_name(w), apps_off)) =>
+        {
+            Risk::Deny(APP_OFF)
+        }
+        None => Risk::Deny(NO_POLICY),
+    }
+}
+
+/// El riesgo de un `run_command` en Windows con la política instalada y el disco de verdad.
+pub fn command_risk(line: &str, apps_off: AppsOff) -> Risk {
+    command_risk_with(get(), line, apps_off, &disk_exists)
+}
+
+/// ¿Existe `path` como archivo? El `exists` de producción de [`plan_for`].
+pub fn disk_exists(path: &str) -> bool {
+    std::path::Path::new(path).is_file()
+}
+
+/// El `CmdSpec` de una línea ya clasificada y autorizada.
+/// - `External{abs}` → `[abs, args…]`, solo si la carpeta de `abs` es EXACTAMENTE una de
+///   [`system_path_dirs`] (sin distinguir mayúsculas; ni subcarpetas ni nombres que solo empiezan igual).
+/// - `Internal(n)` → `[<system32>\cmd.exe, "/d", "/c", n, args…]`.
+/// - `NotFound`, o una ruta fuera de esas carpetas → `Err` con un texto claro para el modelo; con
+///   `program` = `winget`, [`WINGET_NOT_RUN`].
+/// - `git` (por el nombre o por la imagen, sin extensión ni mayúsculas): delante de todo,
+///   `-c core.fsmonitor=false -c core.hooksPath=NUL`, y `GIT_CONFIG_NOSYSTEM=1` en el entorno;
+///   `--no-ext-diff --no-textconv` justo después de `diff`, `log`, `show` o `blame`.
+/// - `workdir` = el perfil, `env` = `Clean` vacío (salvo `git`), sin tubería ni `arg0` ni `read_only`.
+pub fn command_spec(
+    program: &str,
+    plan: &RunPlan,
+    args: &[String],
+    wp: &WinPolicy,
+    mode: CmdMode,
+    timeout: Duration,
+) -> Result<CmdSpec, String> {
+    let not_run = |why: &str| {
+        if program_name(program) == "winget" {
+            WINGET_NOT_RUN.to_owned()
+        } else {
+            let shown: String = program.chars().take(64).collect();
+            format!("{shown:?}: {why}; no se ejecutó")
+        }
+    };
+    let mut env = Vec::new();
+    let argv: Vec<String> = match plan {
+        RunPlan::NotFound => return Err(not_run("no se encontró en el PATH del sistema")),
+        RunPlan::Internal(name) => {
+            let cmd = system_cmd(wp);
+            [cmd, "/d".to_owned(), "/c".to_owned(), (*name).to_owned()]
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect()
+        }
+        RunPlan::External { abs } => {
+            let in_system = abs.rsplit_once('\\').is_some_and(|(dir, _)| {
+                wp.system_path_dirs()
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(dir))
+            });
+            if !in_system {
+                return Err(not_run("no está en una carpeta del sistema"));
+            }
+            if program_name(abs) == "git" || program_name(program) == "git" {
+                env.push(("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()));
+                harden_git(abs, args)
+            } else {
+                std::iter::once(abs.clone())
+                    .chain(args.iter().cloned())
+                    .collect()
+            }
+        }
+    };
+    Ok(CmdSpec {
+        argv,
+        arg0: None,
+        pipe: Vec::new(),
+        env: CmdEnv::Clean(env),
+        workdir: PathBuf::from(wp.kf().profile()),
+        timeout,
+        mode,
+        read_only: Vec::new(),
+    })
+}
+
+/// El `cmd.exe` de `System32` (nunca `%COMSPEC%`).
+fn system_cmd(wp: &WinPolicy) -> String {
+    format!(r"{}\cmd.exe", wp.kf().system32())
+}
+
+/// `git` sin lo que ejecuta código del repositorio (ADR-70): sin `fsmonitor` ni hooks, y sin diff
+/// externo ni `textconv` justo tras `diff`, `log`, `show` o `blame`.
+// shortcut: solo se saltan `-C <dir>` y `-c <k=v>` para hallar el subcomando; otra opción global con
+// valor (`--git-dir x`) lo confundiría, y la clasificación ya la deja en aprobación, mejorar si estorba.
+fn harden_git(abs: &str, args: &[String]) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        abs,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=NUL",
+    ]
+    .map(str::to_owned)
+    .into();
+    let mut i = 0;
+    let sub = loop {
+        match args.get(i).map(String::as_str) {
+            Some("-C" | "-c") => i += 2,
+            Some(a) if a.starts_with('-') => i += 1,
+            Some(a) => break Some(a),
+            None => break None,
+        }
+    };
+    let at = sub.map(|_| i);
+    for (j, a) in args.iter().enumerate() {
+        argv.push(a.clone());
+        if at == Some(j) && ["diff", "log", "show", "blame"].contains(&a.to_lowercase().as_str()) {
+            argv.extend(["--no-ext-diff".to_owned(), "--no-textconv".to_owned()]);
+        }
+    }
+    argv
+}
+
+/// Entre autorizar y ejecutar el riesgo no puede haber cambiado (TOCTOU): `Ok` solo si es el mismo.
+pub fn recheck(authorized: Risk, now: Risk) -> Result<(), &'static str> {
+    if authorized == now {
+        Ok(())
+    } else {
+        Err(RISK_CHANGED)
+    }
+}
+
+static WIN: OnceLock<WinPolicy> = OnceLock::new();
+
+/// La política ya estaba instalada: solo se instala una vez por proceso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlreadyInstalled;
+
+/// La instala el arranque (`main_windows::prepare`), una sola vez.
+pub fn install(wp: WinPolicy) -> Result<(), AlreadyInstalled> {
+    WIN.set(wp).map_err(|_| AlreadyInstalled)
+}
+
+/// La política instalada; `None` si el arranque no la instaló.
+pub fn get() -> Option<&'static WinPolicy> {
+    WIN.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::command::RunPlan;
+    use super::super::fakes::{FakeResolver, kf, paths};
+    use super::*;
+    use crate::policy::risk::{APP_OFF, Reason};
+    use dayana_common::config::App;
+    use std::path::PathBuf;
+
+    const UNV: Risk = Risk::Confirm(Reason::UnverifiedCommand);
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+    const GIT: &str = r"C:\Program Files\Git\cmd\git.exe";
+    const SECONDS: Duration = Duration::from_secs(30);
+
+    fn wp() -> WinPolicy {
+        WinPolicy::new(kf(), paths(), Box::new(FakeResolver::identity()))
+    }
+
+    fn wp_with(resolver: FakeResolver) -> WinPolicy {
+        WinPolicy::new(kf(), paths(), Box::new(resolver))
+    }
+
+    /// Un doble de `exists`: solo existe lo que se dice (sin distinguir mayúsculas).
+    fn only(files: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |p| files.iter().any(|f| f.eq_ignore_ascii_case(p))
+    }
+
+    fn none(_: &str) -> bool {
+        false
+    }
+
+    fn off(app: App) -> AppsOff {
+        AppsOff::default().with(app)
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// `plan_for` + `command_spec` de una línea, como lo hace la ejecución.
+    fn spec_of(
+        line: &str,
+        wp: &WinPolicy,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> Result<CmdSpec, String> {
+        let (plan, args) = plan_for(line, wp, exists);
+        let program = line
+            .split([' ', '\t'])
+            .find(|w| !w.is_empty())
+            .unwrap_or("");
+        command_spec(program, &plan, &args, wp, CmdMode::Capture, SECONDS)
+    }
+
+    // ---- system_path_dirs ----
+
+    #[test]
+    fn el_path_del_sistema_es_la_lista_fija_y_en_su_orden() {
+        assert_eq!(
+            system_path_dirs(&kf()),
+            strings(&[
+                r"C:\Windows\System32",
+                r"C:\Windows",
+                r"C:\Windows\System32\Wbem",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0",
+                r"C:\Program Files\Git\cmd",
+            ])
+        );
+    }
+
+    #[test]
+    fn el_path_del_sistema_no_lleva_nada_del_usuario() {
+        for dir in system_path_dirs(&kf()) {
+            let d = dir.to_lowercase();
+            for user in [r"c:\users", "appdata", "programdata", "windowsapps", ".."] {
+                assert!(!d.contains(user), "{dir} lleva {user}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_path_del_sistema_sigue_a_las_carpetas_conocidas() {
+        let other = KnownFolders::new(
+            r"D:\Users\x",
+            r"D:\Users\x\AppData\Roaming",
+            r"D:\Users\x\AppData\Local",
+            r"D:\ProgramData",
+            r"D:\Archivos",
+            r"D:\WIN\System32",
+        )
+        .expect("carpetas válidas");
+        assert_eq!(
+            system_path_dirs(&other),
+            strings(&[
+                r"D:\WIN\System32",
+                r"D:\WIN",
+                r"D:\WIN\System32\Wbem",
+                r"D:\WIN\System32\WindowsPowerShell\v1.0",
+                r"D:\Archivos\Git\cmd",
+            ])
+        );
+    }
+
+    #[test]
+    fn la_politica_guarda_su_path_y_sus_carpetas() {
+        let p = wp();
+        assert_eq!(p.system_path_dirs(), system_path_dirs(&kf()).as_slice());
+        assert_eq!(p.kf(), &kf());
+    }
+
+    // ---- plan_for ----
+
+    #[test]
+    fn una_orden_interna_es_su_plan_con_sus_argumentos() {
+        assert_eq!(
+            plan_for("dir x", &wp(), &none),
+            (RunPlan::Internal("dir"), strings(&["x"]))
+        );
+        // Se parte por ` ` y tab, y los separadores seguidos no dejan argumentos vacíos.
+        assert_eq!(
+            plan_for("DIR\tx   y", &wp(), &none),
+            (RunPlan::Internal("dir"), strings(&["x", "y"]))
+        );
+    }
+
+    #[test]
+    fn un_exe_se_busca_en_el_path_del_sistema() {
+        let (plan, args) = plan_for("git status", &wp(), &only(&[GIT]));
+        assert_eq!(
+            plan,
+            RunPlan::External {
+                abs: GIT.to_owned()
+            }
+        );
+        assert_eq!(args, strings(&["status"]));
+        // Gana la primera carpeta del PATH en la que existe.
+        let both = only(&[r"C:\Windows\System32\ping.exe", r"C:\Windows\ping.exe"]);
+        assert_eq!(
+            plan_for("ping x", &wp(), &both).0,
+            RunPlan::External {
+                abs: r"C:\Windows\System32\ping.exe".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn lo_que_solo_esta_en_una_carpeta_del_usuario_no_se_encuentra() {
+        let user = only(&[
+            r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\winget.exe",
+            r"C:\Users\x\AppData\Local\Tools\tool.exe",
+        ]);
+        assert_eq!(plan_for("winget list", &wp(), &user).0, RunPlan::NotFound);
+        assert_eq!(plan_for("tool", &wp(), &user).0, RunPlan::NotFound);
+    }
+
+    #[test]
+    fn una_linea_vacia_no_tiene_plan_ni_argumentos() {
+        assert_eq!(plan_for("", &wp(), &none), (RunPlan::NotFound, Vec::new()));
+        assert_eq!(
+            plan_for(" \t ", &wp(), &none),
+            (RunPlan::NotFound, Vec::new())
+        );
+    }
+
+    // ---- classify_action ----
+
+    #[test]
+    fn classify_action_es_plan_for_mas_classify_line() {
+        let git = only(&[GIT]);
+        assert_eq!(
+            classify_action("git status", &wp(), AppsOff::default(), &git),
+            Risk::Allow
+        );
+        // El mismo texto sin el programa en el PATH del sistema no se fía.
+        assert_eq!(
+            classify_action("git status", &wp(), AppsOff::default(), &none),
+            UNV
+        );
+        assert_eq!(
+            classify_action("dir x", &wp(), AppsOff::default(), &none),
+            Risk::Allow
+        );
+    }
+
+    #[test]
+    fn classify_action_pasa_las_rutas_de_dayana_a_la_politica() {
+        assert_eq!(
+            classify_action("type secrets.bin", &wp(), AppsOff::default(), &none),
+            Risk::Deny("ruta prohibida")
+        );
+    }
+
+    #[test]
+    fn classify_action_usa_el_resolutor_de_la_politica() {
+        let secret = paths().secrets_file.to_string_lossy().into_owned();
+        let linked = wp_with(FakeResolver::identity().map(r"C:\Users\x\enlace", &secret, 1));
+        assert_eq!(
+            classify_action(
+                r"type C:\Users\x\enlace",
+                &linked,
+                AppsOff::default(),
+                &none
+            ),
+            Risk::Deny("ruta prohibida"),
+            "un enlace a lo de «nunca» se mira por su destino"
+        );
+        assert_eq!(
+            classify_action(r"type C:\Users\x\enlace", &wp(), AppsOff::default(), &none),
+            Risk::Allow,
+            "sin el enlace, es una ruta libre"
+        );
+    }
+
+    #[test]
+    fn dir_de_un_archivo_de_system32_con_enlaces_duros_pide_confirmacion_y_la_carpeta_no() {
+        // En Windows real, System32 son enlaces duros con WinSxS: se confirma (ADR-68). La carpeta no.
+        let file = format!(r"{}\cmd.exe", kf().system32());
+        let line = format!("dir {file}");
+        let with_links = |links| wp_with(FakeResolver::identity().map(&file, &file, links));
+        assert!(
+            matches!(
+                classify_action(&line, &with_links(2), AppsOff::default(), &none),
+                Risk::Confirm(_)
+            ),
+            "links 2 pide confirmación"
+        );
+        assert_eq!(
+            classify_action(&line, &with_links(1), AppsOff::default(), &none),
+            Risk::Allow,
+            "links 1 se permite"
+        );
+        let folder = format!("dir {}", kf().system32());
+        assert_eq!(
+            classify_action(&folder, &wp(), AppsOff::default(), &none),
+            Risk::Allow,
+            "la carpeta se permite"
+        );
+    }
+
+    #[test]
+    fn un_programa_de_una_app_apagada_se_niega_con_cualquier_extension_y_mayuscula() {
+        for (app, line) in [
+            (App::Github, "gh auth status"),
+            (App::Github, "GH.EXE auth status"),
+            (App::Github, "Gh.Exe"),
+            (App::Music, "spotify"),
+            (App::Music, "SPOTIFY.EXE"),
+        ] {
+            assert_eq!(
+                classify_action(line, &wp(), off(app), &none),
+                Risk::Deny(APP_OFF),
+                "{} · {line}",
+                app.name()
+            );
+        }
+    }
+
+    #[test]
+    fn la_app_apagada_se_niega_tambien_con_la_imagen_encontrada() {
+        let gh = only(&[r"C:\Windows\System32\gh.exe"]);
+        assert_eq!(
+            classify_action("gh auth status", &wp(), off(App::Github), &gh),
+            Risk::Deny(APP_OFF)
+        );
+    }
+
+    #[test]
+    fn sin_apagar_la_app_no_se_niega_y_otra_app_apagada_no_afecta() {
+        assert_ne!(
+            classify_action("gh auth status", &wp(), AppsOff::default(), &none),
+            Risk::Deny(APP_OFF)
+        );
+        assert_ne!(
+            classify_action("gh auth status", &wp(), off(App::Music), &none),
+            Risk::Deny(APP_OFF)
+        );
+        assert_eq!(
+            classify_action("dir x", &wp(), off(App::Github), &none),
+            Risk::Allow
+        );
+    }
+
+    // ---- command_risk_with ----
+
+    #[test]
+    fn sin_politica_instalada_el_riesgo_es_denegar() {
+        for line in ["dir x", "git status", "", "gh auth status"] {
+            assert_eq!(
+                command_risk_with(None, line, AppsOff::default(), &only(&[GIT])),
+                Risk::Deny(NO_POLICY),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn con_politica_el_riesgo_es_el_de_classify_action() {
+        let p = wp();
+        let git = only(&[GIT]);
+        for line in [
+            "dir x",
+            "git status",
+            "del x",
+            "gh auth status",
+            "type secrets.bin",
+        ] {
+            for off in [AppsOff::default(), off(App::Github)] {
+                assert_eq!(
+                    command_risk_with(Some(&p), line, off, &git),
+                    classify_action(line, &p, off, &git),
+                    "{line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sin_politica_una_app_apagada_se_niega_con_el_texto_de_app_apagada() {
+        let github = off(App::Github);
+        for line in ["gh auth status", "GH.exe auth status"] {
+            assert_eq!(
+                command_risk_with(None, line, github, &none),
+                Risk::Deny(APP_OFF),
+                "{line:?}"
+            );
+        }
+        // Otra app apagada o ninguna: sigue siendo la política que falta.
+        assert_eq!(
+            command_risk_with(None, "gh auth status", off(App::Music), &none),
+            Risk::Deny(NO_POLICY)
+        );
+    }
+
+    // ---- recheck (TOCTOU) ----
+
+    #[test]
+    fn el_mismo_riesgo_pasa_y_cualquier_cambio_se_rechaza() {
+        let confirm = Risk::Confirm(Reason::WriteFile);
+        assert_eq!(recheck(Risk::Allow, Risk::Allow), Ok(()));
+        assert_eq!(recheck(confirm, confirm), Ok(()));
+        for (authorized, now) in [
+            (Risk::Allow, UNV),
+            (Risk::Allow, Risk::Deny("ruta prohibida")),
+            (confirm, Risk::Allow),
+            (confirm, Risk::Confirm(Reason::Delete)),
+            (UNV, Risk::Deny(NO_POLICY)),
+        ] {
+            assert_eq!(
+                recheck(authorized, now),
+                Err(RISK_CHANGED),
+                "{authorized:?} → {now:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn el_texto_del_cambio_de_riesgo_dice_que_no_se_ejecuto() {
+        assert!(RISK_CHANGED.contains("cambió desde que se autorizó"));
+        assert!(RISK_CHANGED.contains("no se ejecutó"));
+    }
+
+    // ---- command_spec ----
+
+    #[test]
+    fn una_orden_interna_va_por_el_cmd_de_system32() {
+        let s = spec_of("dir x", &wp(), &none).expect("dir x");
+        assert_eq!(s.argv, strings(&[CMD, "/d", "/c", "dir", "x"]));
+        // En minúsculas, como la orden interna del plan, aunque se escribiera otra cosa.
+        let s = spec_of("DIR x y", &wp(), &none).expect("DIR x y");
+        assert_eq!(s.argv, strings(&[CMD, "/d", "/c", "dir", "x", "y"]));
+        let s = spec_of("echo hola", &wp(), &none).expect("echo");
+        assert_eq!(s.argv, strings(&[CMD, "/d", "/c", "echo", "hola"]));
+    }
+
+    #[test]
+    fn el_comando_se_lanza_en_el_perfil_con_el_entorno_vacio_y_sin_tuberia() {
+        let s = spec_of("dir x", &wp(), &none).expect("dir x");
+        assert_eq!(s.workdir, PathBuf::from(r"C:\Users\x"));
+        assert_eq!(s.env, crate::exec::CmdEnv::Clean(Vec::new()));
+        assert!(s.pipe.is_empty());
+        assert_eq!(s.arg0, None);
+        assert!(s.read_only.is_empty());
+        assert_eq!((s.mode, s.timeout), (CmdMode::Capture, SECONDS));
+    }
+
+    #[test]
+    fn el_modo_y_el_plazo_son_los_que_se_piden() {
+        let (plan, args) = plan_for("dir x", &wp(), &none);
+        let long = Duration::from_secs(900);
+        let s = command_spec("dir", &plan, &args, &wp(), CmdMode::Approved, long).expect("spec");
+        assert_eq!((s.mode, s.timeout), (CmdMode::Approved, long));
+    }
+
+    #[test]
+    fn un_exe_del_sistema_se_lanza_por_su_ruta_absoluta_con_sus_argumentos() {
+        let ping = only(&[r"C:\Windows\System32\ping.exe"]);
+        let s = spec_of("ping -n 1 x", &wp(), &ping).expect("ping");
+        assert_eq!(
+            s.argv,
+            strings(&[r"C:\Windows\System32\ping.exe", "-n", "1", "x"])
+        );
+        assert_eq!(s.env, crate::exec::CmdEnv::Clean(Vec::new()));
+    }
+
+    #[test]
+    fn git_va_endurecido_delante_del_subcomando() {
+        let git = only(&[GIT]);
+        let s = spec_of("git status", &wp(), &git).expect("git status");
+        assert_eq!(
+            s.argv,
+            strings(&[
+                GIT,
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=NUL",
+                "status"
+            ])
+        );
+        assert_eq!(
+            s.env,
+            crate::exec::CmdEnv::Clean(vec![("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())])
+        );
+    }
+
+    #[test]
+    fn git_sin_extension_ni_mayusculas_tambien_va_endurecido() {
+        let git = only(&[GIT]);
+        for line in ["GIT status", "Git.EXE status"] {
+            let s = spec_of(line, &wp(), &git).expect(line);
+            // `run_plan` conserva el nombre escrito (Windows no distingue mayúsculas).
+            assert!(s.argv[0].eq_ignore_ascii_case(GIT), "{line}: {:?}", s.argv);
+            assert_eq!(
+                s.argv[1..5],
+                strings(&["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL"]),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_log_show_y_blame_llevan_ademas_sin_diff_externo_ni_textconv() {
+        let git = only(&[GIT]);
+        for sub in ["diff", "log", "show", "blame"] {
+            let s = spec_of(&format!("git {sub} a.txt"), &wp(), &git).expect(sub);
+            assert_eq!(
+                s.argv,
+                strings(&[
+                    GIT,
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=NUL",
+                    sub,
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "a.txt"
+                ]),
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn el_subcomando_tras_dash_c_de_git_tambien_se_endurece() {
+        let git = only(&[GIT]);
+        let s = spec_of("git -C repo diff", &wp(), &git).expect("git -C repo diff");
+        let at = |flag: &str| s.argv.iter().position(|a| a == flag);
+        let diff = at("diff").expect("lleva diff");
+        assert_eq!(at("--no-ext-diff"), Some(diff + 1), "{:?}", s.argv);
+        assert_eq!(at("--no-textconv"), Some(diff + 2), "{:?}", s.argv);
+        assert_eq!(at("core.hooksPath=NUL").map(|i| i < diff), Some(true));
+    }
+
+    #[test]
+    fn los_demas_subcomandos_de_git_no_llevan_las_opciones_de_diff() {
+        let git = only(&[GIT]);
+        for sub in ["status", "branch", "commit", "rev-parse"] {
+            let s = spec_of(&format!("git {sub}"), &wp(), &git).expect(sub);
+            assert!(!s.argv.iter().any(|a| a == "--no-ext-diff"), "{sub}");
+            assert!(!s.argv.iter().any(|a| a == "--no-textconv"), "{sub}");
+        }
+    }
+
+    #[test]
+    fn lo_que_no_es_git_no_lleva_nada_de_git() {
+        let ping = only(&[r"C:\Windows\System32\ping.exe"]);
+        let s = spec_of("ping x", &wp(), &ping).expect("ping");
+        assert!(!s.argv.iter().any(|a| a.contains("core.")), "{:?}", s.argv);
+        let s = spec_of("dir x", &wp(), &none).expect("dir");
+        assert_eq!(s.env, crate::exec::CmdEnv::Clean(Vec::new()));
+    }
+
+    #[test]
+    fn winget_no_se_ejecuta_ni_desde_windowsapps() {
+        // El doble de `exists` lo «halla» en la carpeta del alias, pero `plan_for` no la mira.
+        let alias = only(&[r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\winget.exe"]);
+        for line in ["winget list", "WINGET.EXE search x", "winget install x"] {
+            let why = spec_of(line, &wp(), &alias).expect_err(line);
+            assert!(
+                why.contains("winget") && why.contains("W-08a"),
+                "{line}: {why}"
+            );
+        }
+        // Un plan `External` a mano en esa carpeta tampoco se ejecuta.
+        let plan = RunPlan::External {
+            abs: r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\winget.exe".to_owned(),
+        };
+        let why = command_spec(
+            "winget",
+            &plan,
+            &strings(&["list"]),
+            &wp(),
+            CmdMode::Capture,
+            SECONDS,
+        )
+        .expect_err("alias de WindowsApps");
+        assert!(why.contains("winget") && why.contains("W-08a"), "{why}");
+    }
+
+    #[test]
+    fn un_programa_fuera_de_las_carpetas_del_sistema_no_se_ejecuta() {
+        for abs in [
+            r"C:\Users\x\AppData\Local\Tools\tool.exe",
+            r"C:\Users\x\Downloads\tool.exe",
+            r"C:\ProgramData\tool.exe",
+            r"C:\Windows\System32x\tool.exe",
+            r"C:\Windows\System32\drivers\tool.exe",
+            r"C:\Windows\Temp\tool.exe",
+            r"D:\Windows\System32\tool.exe",
+            r"C:\Program Files\Git\cmd2\tool.exe",
+            r"C:\Program Files\Git\tool.exe",
+        ] {
+            let plan = RunPlan::External {
+                abs: abs.to_owned(),
+            };
+            let r = command_spec("tool", &plan, &[], &wp(), CmdMode::Capture, SECONDS);
+            assert!(r.is_err(), "{abs} no debería ejecutarse: {r:?}");
+        }
+    }
+
+    #[test]
+    fn un_programa_en_las_carpetas_del_sistema_se_ejecuta_sin_distinguir_mayusculas() {
+        for abs in [
+            r"C:\Windows\System32\tool.exe",
+            r"c:\windows\system32\TOOL.EXE",
+            r"C:\Windows\tool.exe",
+            r"C:\Windows\System32\Wbem\tool.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\tool.exe",
+            r"C:\Program Files\Git\cmd\tool.exe",
+        ] {
+            let plan = RunPlan::External {
+                abs: abs.to_owned(),
+            };
+            let s = command_spec("tool", &plan, &[], &wp(), CmdMode::Capture, SECONDS)
+                .unwrap_or_else(|e| panic!("{abs}: {e}"));
+            assert_eq!(s.argv, vec![abs.to_owned()]);
+        }
+    }
+
+    #[test]
+    fn lo_que_no_se_encuentra_no_se_ejecuta_y_dice_cual_era() {
+        let why = spec_of("noexiste x", &wp(), &none).expect_err("no se halla");
+        assert!(why.contains("noexiste"), "{why}");
+        assert!(!why.contains("winget"), "{why}");
+    }
+
+    #[test]
+    fn una_interna_de_cmd_fuera_de_las_cuatro_no_se_ejecuta() {
+        for line in ["del x", "copy a b", "mklink a b", "rd x", "ren a b"] {
+            let r = spec_of(line, &wp(), &none);
+            assert!(r.is_err(), "{line}: {r:?}");
+        }
+    }
+}
