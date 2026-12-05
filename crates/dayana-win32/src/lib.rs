@@ -3174,8 +3174,9 @@ impl Drop for RealDesktop {
         // falla, solo queda registrarlo: en `Drop` no hay a quién devolver un error.
         let ok = unsafe { CloseDesktop(self.raw as HANDLE) };
         if ok == 0 {
+            let os_err = io::Error::last_os_error();
             tracing::warn!(
-                error = %io::Error::last_os_error(),
+                error = %os_err,
                 "no se pudo cerrar el escritorio privado"
             );
         }

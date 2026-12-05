@@ -259,6 +259,7 @@ mod tests {
         let out = RealRunner.run(s, &CancellationToken::new()).await;
         assert!(out.timed_out, "{out:?}");
         assert_eq!(out.exit_code, None);
+        assert!(!out.left_running, "{out:?}");
         assert!(started.elapsed() < Duration::from_secs(15));
 
         let size = || std::fs::metadata(dir.path().join("grandchild.txt")).map(|m| m.len());
