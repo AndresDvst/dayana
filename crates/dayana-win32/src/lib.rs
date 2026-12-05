@@ -10,6 +10,7 @@
 
 pub mod audio;
 mod com;
+pub mod elevate;
 pub mod input_guard;
 pub mod media;
 pub mod notify;
