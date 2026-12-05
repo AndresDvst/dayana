@@ -57,6 +57,31 @@ struct Flood {
     kill_failed: AtomicBool,
 }
 
+/// Mata el árbol si la supervisión se suelta antes del `kill()` habitual (`disarm` lo desactiva).
+struct TreeGuard<C: WinChild> {
+    child: Option<Arc<C>>,
+}
+
+impl<C: WinChild> TreeGuard<C> {
+    fn new(child: Arc<C>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl<C: WinChild> Drop for TreeGuard<C> {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take()
+            && let Err(e) = child.kill()
+        {
+            tracing::warn!("ejecutor: kill al soltar la supervisión sin terminar: {e}");
+        }
+    }
+}
+
 /// Guarda hasta `cap` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
 /// tubería llena. Pasados `limit` descartados mata el árbol y deja de leer.
 fn read_capped<C: WinChild>(
@@ -133,6 +158,7 @@ pub(super) async fn supervise_with<C: WinChild>(
         ("stderr", child.take_stderr()),
     ];
     let child = Arc::new(child);
+    let mut tree_guard = TreeGuard::new(Arc::clone(&child));
     let flood = Arc::new(Flood::default());
     let mut chans = Vec::new();
     let mut readers: Vec<(&str, JoinHandle<io::Result<()>>)> = Vec::new();
@@ -161,6 +187,7 @@ pub(super) async fn supervise_with<C: WinChild>(
         r = waiter => Some(r.unwrap_or_else(|e| Err(io::Error::other(e)))),
     };
     // Con o sin plazo, siempre se mata el árbol: un nieto puede seguir vivo con las tuberías abiertas.
+    tree_guard.disarm();
     let killed = child.kill();
     let mut clean_exit = false;
     match waited {
@@ -172,10 +199,13 @@ pub(super) async fn supervise_with<C: WinChild>(
             }
         }
         Some(Err(e)) if e.kind() == io::ErrorKind::TimedOut => out.timed_out = true,
-        Some(Err(e)) => note(
-            &mut out.stderr,
-            format!("error al esperar al proceso: {}", cause(&e)),
-        ),
+        Some(Err(e)) => {
+            tracing::warn!("ejecutor: error al esperar al proceso: {e}");
+            note(
+                &mut out.stderr,
+                format!("error al esperar al proceso: {}", cause(&e)),
+            );
+        }
         None => {}
     }
     // `TerminateJobObject` es asíncrono: sin código de salida (plazo, cancelación o fallo de `wait`)
@@ -194,12 +224,13 @@ pub(super) async fn supervise_with<C: WinChild>(
         }
     }
     if let Err(e) = &killed {
+        tracing::warn!("ejecutor: no se pudo matar el árbol de procesos: {e}");
         note(
             &mut out.stderr,
             format!("no se pudo matar el árbol de procesos: {}", cause(e)),
         );
-        // Sin saber si sigue vivo, no se da por terminado salvo que `wait` diera su código.
-        out.left_running |= !clean_exit;
+        // Puede quedar un nieto vivo aunque `wait` diera su código.
+        out.left_running = true;
     }
 
     // Muerto el árbol, los lectores llegan al EOF; si algo los mantiene abiertos, se sueltan.
@@ -208,8 +239,14 @@ pub(super) async fn supervise_with<C: WinChild>(
         for (name, reader) in &mut readers {
             match reader.await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => failures.push(format!("error al leer {name}: {}", cause(&e))),
-                Err(e) => failures.push(format!("error al leer {name}: {e}")),
+                Ok(Err(e)) => {
+                    tracing::warn!("ejecutor: error al leer {name}: {e}");
+                    failures.push(format!("error al leer {name}: {}", cause(&e)));
+                }
+                Err(e) => {
+                    tracing::warn!("ejecutor: error al leer {name}: {e}");
+                    failures.push(format!("error al leer {name}: {e}"));
+                }
             }
         }
         failures
@@ -261,7 +298,7 @@ fn cause(e: &io::Error) -> &'static str {
         io::ErrorKind::PermissionDenied => "sin permiso",
         io::ErrorKind::ArgumentListTooLong => "argumentos demasiado largos",
         io::ErrorKind::InvalidInput => "argumento no válido",
-        // `ErrorKind` no es exhaustivo; el detalle queda en el registro.
+        // `ErrorKind` no es exhaustivo; el detalle crudo va a `tracing` en quien llama.
         _ => "fallo del sistema",
     }
 }
@@ -777,7 +814,50 @@ mod tests {
             "{}",
             stderr_text(&out)
         );
+        assert!(out.left_running);
         assert_eq!(out.launch_error, None);
+    }
+
+    /// Si alguien suelta la supervisión sin cancelar, el árbol se mata una sola vez (guarda `Drop`).
+    #[tokio::test]
+    async fn dropping_the_future_before_kill_calls_kill_once() {
+        let (fake, shared) = Fake::new(Wait::Hang);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(async move { supervise(fake.out(1), LONG, CAP, &cancel).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        task.abort();
+        match task.await {
+            Err(e) if e.is_cancelled() => {}
+            Ok(_) => panic!("la supervisión abortada no debería terminar bien"),
+            Err(e) => panic!("join inesperado al abortar: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.kills.load(Ordering::SeqCst), 1);
+    }
+
+    /// En plazo y cancelación el árbol se mata las mismas veces que antes (una por vía normal).
+    #[tokio::test]
+    async fn timeout_and_cancel_still_kill_the_tree_once_each() {
+        for by_cancel in [false, true] {
+            let (fake, shared) = Fake::new(Wait::Hang);
+            let cancel = CancellationToken::new();
+            let timeout = if by_cancel {
+                let later = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    later.cancel();
+                });
+                LONG
+            } else {
+                Duration::from_millis(100)
+            };
+            let (out, _) = run(fake.out(1), timeout, &cancel).await;
+            assert_eq!(
+                shared.kills.load(Ordering::SeqCst),
+                1,
+                "cancelado: {by_cancel}, salida: {out:?}"
+            );
+        }
     }
 
     #[tokio::test]
