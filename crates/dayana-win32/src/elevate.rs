@@ -1,5 +1,5 @@
 //! W-08a, parte 2 (#38, RF-05, ADR-66 y ADR-72): los envoltorios de Win32 que necesita `sudo` con UAC,
-//! `open` y la papelera. A medias: `recycle*` sigue como esqueleto; `shell_*` y `wait_or_kill` ya están.
+//! `open` y la papelera. Completo: `recycle_flags` y `recycle` ya están.
 //!
 //! Las decisiones (qué es crítico, qué se rechaza, A4 y A6) son de la parte pura del crate `dayana`;
 //! aquí solo se leen hechos del sistema y se llama a Win32. Todo falla cerrado: ante la duda, `Err` o
@@ -51,16 +51,19 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::UI::Shell::{
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
+    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+};
+use windows::core::HSTRING;
+
 use crate::AceInfo;
-use crate::com::ComGuard;
+use crate::com::{ComGuard, com_err};
 use crate::{
     adopt_handle, check_input_path, open_read_control, owner_and_aces, read_wide_nul, system_dir,
     terminate_process, to_u32, to_wide, wait_process,
 };
-
-fn unsupported<T>() -> io::Result<T> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
-}
 
 /// Un error de Win32 con su código de SO conservado en `raw_os_error`.
 fn with_code(code: u32) -> io::Error {
@@ -451,13 +454,66 @@ pub fn shell_open(url: &str) -> io::Result<()> {
 }
 
 /// Las banderas de `IFileOperation::SetOperationFlags` para la papelera.
+///
+/// `FOFX_RECYCLEONDELETE` manda a la papelera; `FOF_ALLOWUNDO` lo exige el shell para poder deshacer;
+/// `FOF_WANTNUKEWARNING` avisa (aun sin interfaz) si el elemento no cabe en la papelera y se borraría
+/// de verdad; `FOF_NOERRORUI` evita que el shell muestre diálogos. Nunca se pone `FOF_NOCONFIRMATION`:
+/// sin él, el shell no borra definitivamente en silencio.
 pub(crate) fn recycle_flags() -> u32 {
-    0
+    (FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOERRORUI).0
 }
 
 /// Manda `path` a la papelera con `IFileOperation`, en un hilo STA propio. Nunca borra de forma definitiva.
-pub fn recycle(_path: &Path) -> io::Result<()> {
-    unsupported()
+pub fn recycle(path: &Path) -> io::Result<()> {
+    // Frontera de confianza: ruta absoluta, sin prefijos de dispositivo ni NUL (falla cerrado).
+    check_input_path(path)?;
+    // Un destino o un antepasado que sea un punto de reanálisis (enlace o unión) se rechaza: seguir
+    // la unión sacaría el borrado de la carpeta que el usuario cree estar tocando.
+    if has_reparse_in_path(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "la ruta o un antepasado es un punto de reanálisis; no se sigue a la papelera",
+        ));
+    }
+    // Sin papelera en el volumen (unidad de red, extraíble, CD…), el shell borraría de verdad: Err.
+    if !volume_has_recycle_bin(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "el volumen no tiene papelera; no se borra de forma definitiva",
+        ));
+    }
+
+    // `IFileOperation` quiere COM en el hilo que llama; en STA para que la operación sea síncrona y
+    // `GetAnyOperationsAborted` diga algo. Los objetos COM se declaran después del guardián.
+    let _com = ComGuard::init_sta()?;
+
+    // SAFETY: COM está iniciado en este hilo y el CLSID es el de la implementación del shell.
+    let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
+        .map_err(|e| com_err("CoCreateInstance(FileOperation)", e))?;
+    // SAFETY: `op` es un objeto COM vivo; las banderas salen de `recycle_flags`.
+    unsafe { op.SetOperationFlags(FILEOPERATION_FLAGS(recycle_flags())) }
+        .map_err(|e| com_err("IFileOperation::SetOperationFlags", e))?;
+
+    let full = path.to_string_lossy();
+    // SAFETY: `op` está vivo; la ruta va como cadena UTF-16 terminada en NUL (HSTRING) y sin `bind_ctx`.
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(full.as_ref()), None) }
+            .map_err(|e| com_err("SHCreateItemFromParsingName", e))?;
+    // SAFETY: `op` y `item` son objetos COM vivos; sin `sink` de progreso (nulo).
+    unsafe { op.DeleteItem(&item, None) }.map_err(|e| com_err("IFileOperation::DeleteItem", e))?;
+    // SAFETY: `op` está vivo y ya tiene el elemento en su cola.
+    unsafe { op.PerformOperations() }
+        .map_err(|e| com_err("IFileOperation::PerformOperations", e))?;
+    // SAFETY: `op` está vivo; se pregunta justo después de ejecutar.
+    let aborted = unsafe { op.GetAnyOperationsAborted() }
+        .map_err(|e| com_err("IFileOperation::GetAnyOperationsAborted", e))?;
+    // El usuario (o el shell) abortó: pudo no moverse nada o quedar a medias. Falla cerrado.
+    if aborted.as_bool() {
+        return Err(io::Error::other(
+            "IFileOperation abortó la operación; el elemento puede seguir donde estaba",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

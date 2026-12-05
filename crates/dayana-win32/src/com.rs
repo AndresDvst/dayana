@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx,
+    CoUninitialize,
 };
 use windows::core::RuntimeType;
 use windows_future::{AsyncStatus, IAsyncOperation};
@@ -54,11 +55,24 @@ impl ComGuard {
         keep_mta_alive()?;
         // SAFETY: no hay puntero reservado (`None`) y `COINIT_MULTITHREADED` es un modo válido.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self::from_hr(hr, "CoInitializeEx")
+    }
+
+    /// COM en un apartamento de un solo hilo (STA) en el hilo que llama. Lo quiere `IFileOperation`
+    /// (`recycle`): en STA la operación del shell es síncrona y `GetAnyOperationsAborted` es fiable.
+    /// No llama a `keep_mta_alive`: eso metería este hilo en el MTA y el STA daría `RPC_E_CHANGED_MODE`.
+    pub(crate) fn init_sta() -> io::Result<Self> {
+        // SAFETY: no hay puntero reservado (`None`) y `COINIT_APARTMENTTHREADED` es un modo válido.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self::from_hr(hr, "CoInitializeEx(STA)")
+    }
+
+    fn from_hr(hr: windows::core::HRESULT, api: &str) -> io::Result<Self> {
         // `S_OK` y `S_FALSE` (ya iniciado con el mismo modo) suman una cuenta que hay que deshacer.
         let owned = if hr == RPC_E_CHANGED_MODE {
             false
         } else {
-            hr.ok().map_err(|e| com_err("CoInitializeEx", e))?;
+            hr.ok().map_err(|e| com_err(api, e))?;
             true
         };
         Ok(Self {
