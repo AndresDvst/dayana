@@ -8,7 +8,7 @@ use crate::policy::risk::PolicyEnv;
 use crate::tools::{Action, DriveAction, FsAction};
 use dayana_common::db::Outcome;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -38,32 +38,44 @@ pub fn prepare(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError>
     }
 }
 
-/// Un adjunto ya comprobado. En Windows no se produce ninguno.
-// shortcut: solo se construye en Linux, sin uso en Windows; quitar el `allow` cuando haya adjuntos.
+/// Un adjunto ya comprobado. En Windows solo se producirán PDF (`pdf_windows`, W-12c).
+// shortcut: texto e imagen solo se construyen en Linux; quitar el `allow` cuando haya adjuntos.
 #[allow(dead_code)]
 pub(crate) enum Attached {
     Text(String),
-    Image { mime: &'static str, data: Arc<[u8]> },
+    Image {
+        mime: &'static str,
+        data: Arc<[u8]>,
+    },
     Protected,
+    /// El *handle* abierto con las reglas de ADR-68 (nunca se reabre por la ruta) y su ruta final.
+    Pdf {
+        fd: File,
+        real: PathBuf,
+    },
 }
 
-/// Por qué no se puede adjuntar: en Windows, siempre este.
+/// Por qué no se puede adjuntar. Los mensajes son fijos y nunca llevan la ruta real.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Refusal;
+pub(crate) enum Refusal {
+    /// No es un PDF (o no hay política): los demás adjuntos aún no existen en Windows.
+    Unsupported,
+    /// Prohibida, no absoluta, UNC, no existe o no se pudo abrir.
+    Unreadable,
+    /// Un PDF en una ruta `Confirm`.
+    PdfProtected,
+}
 
 impl Refusal {
     pub(crate) fn message(&self) -> &'static str {
-        "Los adjuntos aún no están disponibles en Windows"
+        match self {
+            Refusal::Unsupported => "Los adjuntos aún no están disponibles en Windows",
+            Refusal::Unreadable => "Ese archivo no se puede leer",
+            Refusal::PdfProtected => {
+                "Ese PDF está en una carpeta protegida; cópialo a otra para adjuntarlo"
+            }
+        }
     }
-}
-
-/// Nunca lee nada.
-pub(crate) fn read_attachment(
-    _path: &Path,
-    _env: &PolicyEnv,
-    _cancel: &CancellationToken,
-) -> Result<Attached, Refusal> {
-    Err(Refusal)
 }
 
 /// Nunca lee nada.

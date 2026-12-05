@@ -18,9 +18,9 @@
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ Esta noche (E6), en paralelo con W-10a |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
 | #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); la tanda B, tras W-09b y W-10a |
-| #50 W-12c | pdftotext en Windows con barrera | baja | — | 🔄 Esta noche (E8), tras W-09b. Análisis hecho |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | — | ⬜ Decidido (Piper fijada de rhasspy si hace falta, ORT la de `ort`, reintentar y parar limpio). E8, tras W-09b y W-12c |
 | #110 | #104: hallazgos MEDIO y BAJO de la G2 | media | `--text` en una terminal: ¿lanzador `dayana.com`? | ⬜ |
+| #109 | W-12c: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #107 | W-08a parte 1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ |
 | #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |
