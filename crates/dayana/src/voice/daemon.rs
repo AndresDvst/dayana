@@ -51,6 +51,12 @@ pub enum VoiceError {
     /// ([`VerifyError::Unknown`]); el texto lleva el nombre del archivo, nunca la ruta.
     #[error("la voz no arrancó: {0}")]
     Unpinned(#[source] VerifyError),
+    /// Windows (RF-05): sin el vigilante del bloqueo (no arrancó o murió) no se escucha. El texto es
+    /// el aviso tal cual lo ve el usuario.
+    #[error(
+        "No puedo saber si la sesión está bloqueada; la voz queda parada hasta reiniciar Dayana"
+    )]
+    NoLockWatch,
     /// El detector de «Dayana» no carga (referencias o umbral); `WakeError` no lleva rutas.
     #[error("la voz no arrancó: detector: {0}")]
     Detector(#[source] WakeError),

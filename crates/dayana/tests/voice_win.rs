@@ -375,7 +375,7 @@ async fn al_bloquear_suelta_la_fuente_y_al_desbloquear_la_reabre() {
     rig.stop().await;
 }
 
-/// 5b. W-09c T4 (RF-05): arrancando ya bloqueada (lo que da `lock_watch` si WTS falla o no sabe),
+/// 5b. W-09c T4 (RF-05): arrancando ya bloqueada (lo que da `lock_watch` si WTS no sabe el estado),
 /// el micrófono se cierra enseguida, nada se escucha ni se dice, y sigue así aunque el vigilante muera.
 #[tokio::test]
 async fn si_arranca_bloqueada_suelta_el_microfono_y_no_escucha() {

@@ -143,11 +143,11 @@ pub fn speaker(
 }
 
 /// El bloqueo de la sesión para `Controller::lock`. El vigilante se guarda mientras viva la voz:
-/// soltarlo la deja como bloqueada. En Windows falla cerrado (RF-05): si no arranca, muere o no se
-/// sabe el estado (también con la sesión desconectada), la voz lo trata como bloqueada y suelta el
-/// micrófono.
-// shortcut: si WTS no arranca no se reintenta y la voz queda sin micrófono hasta reiniciar el demonio;
-// reintentar como en Linux si se ve en el PC.
+/// soltarlo la deja como bloqueada. En Windows falla cerrado (RF-05): si muere o no se sabe el estado
+/// (también con la sesión desconectada), la voz lo trata como bloqueada y suelta el micrófono; sin
+/// vigilante (`None`) la voz no arranca. El demonio avisa de las dos cosas.
+// shortcut: si WTS no arranca o muere no se reintenta y la voz queda parada hasta reiniciar el
+// demonio; reintentar como en Linux si se ve en el PC.
 pub fn lock_watch() -> (Option<LockWatcher>, watch::Receiver<LockState>) {
     lock_watch_from(LockWatcher::start)
 }
