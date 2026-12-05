@@ -2,6 +2,7 @@
 //! para probarlo en Linux. La ventana Slint (`ui_island`) solo pinta lo que sale de aquí.
 
 use crate::{Connector, Event, Link, LinkError};
+use dayana_common::island::Rect;
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
 /// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`).
@@ -34,6 +35,17 @@ pub fn island_view(state: Option<&str>) -> IslandView {
     IslandView {
         accessible_name: format!("{label}. {OPEN_WINDOW_HINT}"),
         label,
+    }
+}
+
+/// El área de trabajo del monitor principal como `Rect` de `dayana_common`. Puro para poder probarlo sin
+/// Windows: `(left, top, right, bottom)` son las cuatro esquinas tal como las da Win32.
+pub fn work_area_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
     }
 }
 

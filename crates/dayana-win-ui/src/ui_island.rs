@@ -8,14 +8,17 @@ use std::num::NonZeroIsize;
 use std::rc::Rc;
 use std::time::Duration;
 
-use dayana_common::island::{IslandPosition, Rect, Size, island_origin};
+use dayana_common::island::{IslandPosition, Size, island_origin};
 use dayana_win32::window_style;
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use slint::{ComponentHandle, PlatformError, Timer, Weak};
 
 use crate::ui::{UiError, hwnd_of};
-use crate::{Connector, IslandUpdate, IslandView, Link, island_view, open_main_window, run_events};
+use crate::{
+    Connector, IslandUpdate, IslandView, Link, island_view, open_main_window, run_events,
+    work_area_rect,
+};
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
 mod view {
@@ -124,8 +127,16 @@ fn spawn_reader(
                 IslandUpdate::Accent(_) => {}
             });
             eprintln!("dayana-win-ui: {error}; la isla se cierra");
-            if let Err(e) = slint::quit_event_loop() {
+            // El bucle de la interfaz aún no arranca cuando este hilo empieza, y `quit_event_loop`
+            // desde fuera ignora un Exit de una generación anterior: hay que pedirlo DENTRO del bucle
+            // o la isla quedaría viva y muda. Si ni eso se puede, no se deja viva.
+            if let Err(e) = slint::invoke_from_event_loop(move || {
+                if let Err(e) = slint::quit_event_loop() {
+                    eprintln!("dayana-win-ui: no se pudo cerrar la isla ({e})");
+                }
+            }) {
                 eprintln!("dayana-win-ui: no se pudo cerrar la isla ({e})");
+                std::process::exit(1);
             }
         })
         .map(drop)
@@ -165,12 +176,7 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
 fn dock(hwnd: NonZeroIsize) -> io::Result<()> {
     window_style::apply_island_styles(hwnd)?;
     let (left, top, right, bottom) = window_style::primary_work_area()?;
-    let work_area = Rect {
-        x: left,
-        y: top,
-        w: right - left,
-        h: bottom - top,
-    };
+    let work_area = work_area_rect(left, top, right, bottom);
     let (left, top, right, bottom) = window_style::window_rect(hwnd)?;
     let size = Size {
         w: right - left,

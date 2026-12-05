@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use dayana_win_ui::{
     Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
-    open_main_window, run_events,
+    open_main_window, run_events, work_area_rect,
 };
 
 const OPEN_HINT: &str = "Abrir la ventana de Dayana";
@@ -181,6 +181,19 @@ fn what_is_not_for_the_island_is_skipped_without_ending_it() {
     let (seen, ended) = updates_until_the_end(&mut link);
     assert_eq!(seen, [IslandUpdate::State(view("Silenciada"))]);
     assert_eq!(ended, LinkError::Closed);
+}
+
+// ---- el área de trabajo ----
+
+/// El área de trabajo se pasa a `Rect` restando el origen: un monitor que no empiece en (0,0) no puede
+/// dar un origen negativo ni un tamaño distinto al real.
+#[test]
+fn a_work_area_off_the_origin_becomes_its_rect() {
+    let rect = work_area_rect(1920, 200, 2560, 1240);
+    assert_eq!(rect.x, 1920);
+    assert_eq!(rect.y, 200);
+    assert_eq!(rect.w, 640);
+    assert_eq!(rect.h, 1040);
 }
 
 // ---- pulsar la isla ----
