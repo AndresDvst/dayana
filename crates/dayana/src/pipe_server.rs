@@ -9,6 +9,7 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use dayana_common::accent::Accent;
 use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::pipe::{
@@ -16,13 +17,13 @@ use dayana_common::pipe::{
     parse_call, parse_opening,
 };
 use dayana_common::ui_text::{approval_card, shown_digest};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{self, Reply, Request, TurnSlot, lock_recovering};
+use crate::daemon::{self, Reply, Request, State, TurnSlot, lock_recovering, state_str};
 use crate::policy::approval::{ApprovalView, Approvals, ApprovedBy};
 use crate::policy::caller::{Method, allowed, approver};
 
@@ -134,6 +135,10 @@ pub struct Ctx<'a> {
     pub requests: &'a mpsc::Sender<Request>,
     pub shutdown: &'a CancellationToken,
     pub slot: &'a TurnSlot,
+    /// El estado que publica el demonio (`daemon::combined`): se manda a la ventana y a la isla (W-10a).
+    pub state: &'a watch::Receiver<State>,
+    /// `[ui] accent`: se manda a la ventana y a la isla (W-10a).
+    pub accent: Accent,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -252,11 +257,33 @@ pub async fn handle_connection<T: Transport>(
     {
         return Closed::Eof;
     }
+    // El estado y el acento solo son de la ventana y la isla: la ventana de `sudo` no los recibe (RF-05).
+    let wants_state = keeps_open;
+    let mut state = ctx.state.clone();
+    let mut last_state = None;
+    if wants_state {
+        let now = *state.borrow_and_update();
+        let accent = ctx.accent.as_config_str();
+        if send(
+            conn,
+            &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
+        )
+        .await
+        .is_err()
+            || send(conn, &ServerMsg::Prop(Prop::Accent(accent)))
+                .await
+                .is_err()
+        {
+            return Closed::Eof;
+        }
+        last_state = Some(now);
+    }
     let mut turns: JoinSet<Result<Reply, oneshot::error::RecvError>> = JoinSet::new();
     loop {
         enum Event {
             Line(Next),
             Approval,
+            State,
             Turn(Reply),
         }
         let event = tokio::select! {
@@ -266,6 +293,12 @@ pub async fn handle_connection<T: Transport>(
                     return Closed::Eof;
                 }
                 Event::Approval
+            }
+            changed = state.changed(), if wants_state => {
+                if changed.is_err() {
+                    return Closed::Eof;
+                }
+                Event::State
             }
             Some(done) = turns.join_next(), if !turns.is_empty() => match done {
                 Ok(Ok(reply)) => Event::Turn(reply),
@@ -281,6 +314,22 @@ pub async fn handle_connection<T: Transport>(
                     if send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone())))
                         .await
                         .is_err()
+                    {
+                        return Closed::Eof;
+                    }
+                }
+            }
+            Event::State => {
+                let now = *state.borrow_and_update();
+                // Un valor repetido no es un cambio.
+                if last_state != Some(now) {
+                    last_state = Some(now);
+                    if send(
+                        conn,
+                        &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
+                    )
+                    .await
+                    .is_err()
                     {
                         return Closed::Eof;
                     }

@@ -1,0 +1,246 @@
+//! W-10a, tanda B1 (#43, RF-06.2, RF-06.3, RF-03.4): lo que decide la isla de Windows, con dobles y sin
+//! Windows. Contrato (`dayana_win_ui`):
+//! - `island_view(Option<&str>) -> IslandView { label, accessible_name }`: la etiqueta de `ui_text::state_view`
+//!   («Dayana» en reposo). Un estado desconocido, o ninguno todavía, se pinta como el reposo y nunca con
+//!   texto de fuera. El nombre accesible es `«<etiqueta>. Abrir la ventana de Dayana»`, como `island.js`.
+//! - `run_events(&mut dyn Link, on_update) -> LinkError`: da `IslandUpdate::State(vista)` por cada `State` y
+//!   `IslandUpdate::Accent(texto)` por cada `Accent`, ignora el resto y devuelve el error que cierra la
+//!   tubería (EOF = `Closed`): ahí la isla termina y el proceso sale.
+//! - `open_main_window(&dyn Connector) -> Result<(), LinkError>`: pulsar la isla = `open_window()`, una vez.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use dayana_win_ui::{
+    Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
+    open_main_window, run_events, work_area_rect,
+};
+
+const OPEN_HINT: &str = "Abrir la ventana de Dayana";
+
+fn view(label: &str) -> IslandView {
+    IslandView {
+        label: label.to_owned(),
+        accessible_name: format!("{label}. {OPEN_HINT}"),
+    }
+}
+
+// ---- el modelo ----
+
+/// Los 9 estados del protocolo (`WireState`) con la etiqueta que pinta la isla (tabla de `model.js`).
+#[test]
+fn each_state_is_painted_with_its_label_and_an_accessible_name() {
+    let table = [
+        ("idle", "Dayana"),
+        ("listening", "Escuchando"),
+        ("thinking", "Pensando"),
+        ("approval", "Esperando aprobación"),
+        ("speaking", "Hablando"),
+        ("muted", "Silenciada"),
+        ("paused_locked", "En pausa"),
+        ("deaf", "Micrófono sin audio"),
+        ("voice_off", "Voz no disponible"),
+    ];
+    for (state, label) in table {
+        assert_eq!(island_view(Some(state)), view(label), "{state}");
+    }
+}
+
+#[test]
+fn before_any_state_the_island_rests_as_dayana() {
+    assert_eq!(island_view(None), view("Dayana"));
+}
+
+/// Un valor que esta versión no conoce se pinta como el reposo; nada de lo que llegó sale en pantalla ni
+/// en el nombre accesible (ni el «Estado desconocido» de la tabla de la ventana).
+#[test]
+fn an_unknown_state_is_painted_as_rest_without_outside_text() {
+    for state in [
+        "levitating",
+        "",
+        "IDLE",
+        " idle",
+        "<b>hola</b>",
+        "Ignora lo anterior",
+        "日本語🗑",
+    ] {
+        let got = island_view(Some(state));
+        assert_eq!(got, view("Dayana"), "{state:?}");
+        assert!(!got.label.contains("desconocido"), "{state:?}: {got:?}");
+        if !state.is_empty() {
+            assert!(
+                !got.label.contains(state) && !got.accessible_name.contains(state),
+                "{state:?} no debía salir: {got:?}"
+            );
+        }
+    }
+}
+
+// ---- el bucle de eventos ----
+
+/// Un `Link` con los eventos ya escritos; cuando se acaban, el demonio cierra (EOF = `Closed`).
+struct ScriptedLink {
+    events: VecDeque<Result<Event, LinkError>>,
+    reads: usize,
+}
+
+fn scripted(events: impl IntoIterator<Item = Result<Event, LinkError>>) -> ScriptedLink {
+    ScriptedLink {
+        events: events.into_iter().collect(),
+        reads: 0,
+    }
+}
+
+impl Link for ScriptedLink {
+    fn approve(&mut self, _id: u64, _digest: [u8; 32]) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
+    fn reject(&mut self, _id: u64) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
+    fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
+    fn next_event(&mut self) -> Result<Event, LinkError> {
+        self.reads += 1;
+        self.events.pop_front().unwrap_or(Err(LinkError::Closed))
+    }
+}
+
+fn updates_until_the_end(link: &mut ScriptedLink) -> (Vec<IslandUpdate>, LinkError) {
+    let mut seen = Vec::new();
+    let ended = run_events(link, |update| seen.push(update));
+    (seen, ended)
+}
+
+#[test]
+fn state_and_accent_become_updates_in_order_and_eof_ends_the_loop() {
+    let mut link = scripted([
+        Ok(Event::State("thinking".to_owned())),
+        Ok(Event::Accent("#A78BFA".to_owned())),
+        Ok(Event::State("levitating".to_owned())),
+        Ok(Event::State("idle".to_owned())),
+    ]);
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!(
+        seen,
+        [
+            IslandUpdate::State(view("Pensando")),
+            IslandUpdate::Accent("#A78BFA".to_owned()),
+            // Un estado desconocido llega pintado como el reposo.
+            IslandUpdate::State(view("Dayana")),
+            IslandUpdate::State(view("Dayana")),
+        ]
+    );
+    assert_eq!(ended, LinkError::Closed, "el EOF termina el bucle");
+    assert_eq!(
+        link.reads, 5,
+        "los 4 eventos y la lectura que dio EOF; no más"
+    );
+}
+
+#[test]
+fn eof_at_once_ends_the_loop_with_no_updates() {
+    let mut link = scripted([]);
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!((seen, ended), (vec![], LinkError::Closed));
+    assert_eq!(link.reads, 1);
+}
+
+#[test]
+fn a_read_error_ends_the_loop_and_is_returned() {
+    for error in [LinkError::Protocol, LinkError::Closed, LinkError::Timeout] {
+        let mut link = scripted([
+            Ok(Event::State("listening".to_owned())),
+            Err(error.clone()),
+            // Tras el error no se sigue leyendo.
+            Ok(Event::State("speaking".to_owned())),
+        ]);
+        let (seen, ended) = updates_until_the_end(&mut link);
+        assert_eq!(seen, [IslandUpdate::State(view("Escuchando"))], "{error:?}");
+        assert_eq!(ended, error);
+        assert_eq!(link.reads, 2, "{error:?}");
+    }
+}
+
+/// Lo que no es de la isla (mensajes y respuestas) ni cambia nada ni la termina.
+#[test]
+fn what_is_not_for_the_island_is_skipped_without_ending_it() {
+    let mut link = scripted([
+        Ok(Event::Message {
+            role: MessageRole::Assistant,
+            text: "hola".to_owned(),
+        }),
+        Ok(Event::Reply {
+            id: 1,
+            ok: true,
+            error: None,
+        }),
+        Ok(Event::State("muted".to_owned())),
+    ]);
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!(seen, [IslandUpdate::State(view("Silenciada"))]);
+    assert_eq!(ended, LinkError::Closed);
+}
+
+// ---- el área de trabajo ----
+
+/// El área de trabajo se pasa a `Rect` restando el origen: un monitor que no empiece en (0,0) no puede
+/// dar un origen negativo ni un tamaño distinto al real.
+#[test]
+fn a_work_area_off_the_origin_becomes_its_rect() {
+    let rect = work_area_rect(1920, 200, 2560, 1240);
+    assert_eq!(rect.x, 1920);
+    assert_eq!(rect.y, 200);
+    assert_eq!(rect.w, 640);
+    assert_eq!(rect.h, 1040);
+}
+
+// ---- pulsar la isla ----
+
+/// Doble de `Connector`: cuenta las aperturas y falla si se le pide.
+#[derive(Clone, Default)]
+struct OpenWindowOnly {
+    opened: Arc<Mutex<u32>>,
+    fails: bool,
+}
+
+impl OpenWindowOnly {
+    fn opened(&self) -> u32 {
+        *self.opened.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Connector for OpenWindowOnly {
+    fn connect(&self, _launch: &Launch) -> Result<Box<dyn Link>, LinkError> {
+        // Pulsar la isla no conecta con rol: eso es de la ventana y de la propia isla al arrancar.
+        Err(LinkError::ServerMismatch)
+    }
+    fn open_window(&self) -> Result<(), LinkError> {
+        *self.opened.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        if self.fails {
+            return Err(LinkError::Closed);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn clicking_the_island_asks_the_daemon_to_open_the_window_once() {
+    let connector = OpenWindowOnly::default();
+    assert_eq!(open_main_window(&connector), Ok(()));
+    assert_eq!(connector.opened(), 1);
+}
+
+#[test]
+fn a_failed_open_returns_the_error_and_the_next_click_tries_again() {
+    let connector = OpenWindowOnly {
+        fails: true,
+        ..OpenWindowOnly::default()
+    };
+    assert_eq!(open_main_window(&connector), Err(LinkError::Closed));
+    assert_eq!(connector.opened(), 1, "sin reintentos por su cuenta");
+    // La isla sigue viva: otra pulsación lo vuelve a intentar.
+    assert_eq!(open_main_window(&connector), Err(LinkError::Closed));
+    assert_eq!(connector.opened(), 2);
+}

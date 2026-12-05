@@ -274,6 +274,12 @@ impl Child {
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
         wait_process(&self.handle, timeout)
     }
+
+    /// Mata el proceso con `TerminateProcess(handle, 1)`, sin esperar. Lo usa la prueba real de la isla
+    /// para no dejar `dayana-win-ui.exe` vivo si no salió solo.
+    pub fn terminate(&self) -> io::Result<()> {
+        terminate_process(&self.handle)
+    }
 }
 
 /// Lista de atributos de `CreateProcessW` con su `DeleteProcThreadAttributeList` al soltarla.

@@ -26,7 +26,7 @@ use dayana_common::config::{
     App, AppsOff, LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, is_voice_name,
 };
 use dayana_common::dbus_api::{
-    ApprovalWire, MeetWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
+    ApprovalWire, MeetWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood,
 };
 use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
@@ -37,9 +37,11 @@ use crate::agent::TurnError;
 use crate::agent::{SessionId, TurnChannel};
 use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
-    self, EnqueueError, PreviewBusy, Request, StartError, State, TurnSlot, TurnState, VoiceLink,
+    self, EnqueueError, PreviewBusy, Request, StartError, TurnSlot, TurnState, VoiceLink,
     VoiceSample, VoiceState,
 };
+// Vive en `daemon` porque Windows también lo usa; aquí se reexporta para no cambiar a los llamantes.
+pub use crate::daemon::state_str;
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
 #[cfg(test)]
@@ -1709,23 +1711,6 @@ fn reply_destination(hdr: &Header<'_>) -> Option<BusName<'static>> {
     // Sin emisor (solo en las pruebas sobre un par de sockets) la señal queda sin destino.
     hdr.sender()
         .map(|sender| BusName::Unique(sender.to_owned()))
-}
-
-/// El valor de la propiedad `State` para `state`: el texto de [`WireState`], el mismo tipo que
-/// leen la ventana y la isla.
-pub fn state_str(state: State) -> &'static str {
-    let wire = match state {
-        State::Idle => WireState::Idle,
-        State::Thinking => WireState::Thinking,
-        State::Approval => WireState::Approval,
-        State::Listening => WireState::Listening,
-        State::Speaking => WireState::Speaking,
-        State::Muted => WireState::Muted,
-        State::PausedLocked => WireState::PausedLocked,
-        State::Deaf => WireState::Deaf,
-        State::VoiceOff => WireState::VoiceOff,
-    };
-    wire.as_str()
 }
 
 /// `(proveedor, modelo, estado legible)` por posición.

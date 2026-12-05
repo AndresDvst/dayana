@@ -100,6 +100,7 @@
   - hay que portar las vistas a `.slint`;
   - los textos y las tablas se comparten en `dayana-common::ui_text` (lección de AR-21);
   - RAM en reposo: 0 MB.
+- **Nota (W-10a, 2026-12-05):** `slint` va fijado en `=1.19.1` porque la isla usa la *feature* `unstable-winit-030` (para crearse sin robar el foco), que está fuera de semver: una versión menor podría romperla. Subir de versión exige repetir las pruebas de la isla en el PC.
 
 ### ADR-64 · La isla: un hijo del demonio, siempre encima y sin foco
 

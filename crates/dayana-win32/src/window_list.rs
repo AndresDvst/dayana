@@ -2,6 +2,7 @@
 //! de la reunión para el loopback por proceso. Solo lee; no toca ninguna ventana ni proceso.
 
 use std::io;
+use std::num::NonZeroIsize;
 use std::os::windows::io::AsRawHandle;
 
 use windows_sys::Win32::Foundation::{
@@ -22,6 +23,8 @@ pub struct WindowInfo {
     pub pid: u32,
     /// Es de terceros: quien lo muestre lo sanea.
     pub title: String,
+    /// El asa de la ventana (p. ej. para mirar sus estilos con `window_style`).
+    pub hwnd: NonZeroIsize,
 }
 
 /// Lo que se sabe de `hwnd` si es visible, tiene título y pertenece a un proceso.
@@ -46,7 +49,8 @@ fn window_info(hwnd: HWND) -> Option<WindowInfo> {
     let mut pid = 0u32;
     // SAFETY: `pid` es un `u32` válido para escribir durante la llamada.
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    (pid != 0).then_some(WindowInfo { pid, title })
+    let hwnd = NonZeroIsize::new(hwnd as isize)?;
+    (pid != 0).then_some(WindowInfo { pid, title, hwnd })
 }
 
 /// Callback de `EnumWindows`: `lparam` es el `&mut Vec<WindowInfo>` de `visible_windows`. Sin pánicos:

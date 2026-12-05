@@ -119,7 +119,7 @@ fn the_daemon_names_the_pipe_with_the_shared_function_and_hands_its_pid_to_the_c
     assert_eq!(
         os.matches(concat!("window_args", "(")).count(),
         2,
-        "`window_args` se define y se usa en `open`"
+        "`window_args` se define y se usa en `spawn_ui`, el paso común de la ventana y de la isla"
     );
     assert_eq!(
         os.matches(concat!("\"--server-", "pid\"")).count(),

@@ -4,16 +4,28 @@
 
 use std::io;
 use std::num::NonZeroIsize;
+use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SetLastError};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetProcessDPIAware, SetWindowLongPtrW,
+    SetWindowPos, SystemParametersInfoW,
 };
+/// Los bits de [`window_ex_style`] que mira la isla.
+pub use windows_sys::Win32::UI::WindowsAndMessaging::{
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
+
+/// Los estilos de la isla (W-10a, ADR-64): siempre encima, sin foco y fuera de Alt+Tab y de la barra
+/// de tareas.
+const ISLAND_BITS: u32 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
 /// Comprueba que el HWND existe antes de pasárselo a DWM (que con uno inválido solo da un código).
 fn ensure_window(hwnd: NonZeroIsize) -> io::Result<HWND> {
@@ -124,14 +136,127 @@ pub fn window_rect(hwnd: NonZeroIsize) -> io::Result<(i32, i32, i32, i32)> {
     Ok((rect.left, rect.top, rect.right, rect.bottom))
 }
 
+/// La ventana en primer plano; `None` si ahora no hay ninguna (sesión bloqueada o sin escritorio).
+pub fn foreground_window() -> Option<NonZeroIsize> {
+    // SAFETY: `GetForegroundWindow` no tiene precondiciones.
+    NonZeroIsize::new(unsafe { GetForegroundWindow() } as isize)
+}
+
 /// ¿Es la ventana en primer plano? Un HWND inválido da `false`.
 pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
-    // SAFETY: `GetForegroundWindow` no tiene precondiciones.
-    let foreground = unsafe { GetForegroundWindow() };
-    foreground as isize == hwnd.get()
+    foreground_window() == Some(hwnd)
+}
+
+/// Declara el proceso consciente del DPI del sistema: sin ello Windows le escala las coordenadas y no
+/// coinciden con las que usa la isla. Lo usa su prueba real.
+// shortcut: DPI del sistema, no por monitor; si cambia la escala sin cerrar sesión, pasar a `Win32_UI_HiDpi`
+pub fn set_process_dpi_aware() -> io::Result<()> {
+    // SAFETY: `SetProcessDPIAware` no tiene precondiciones.
+    if unsafe { SetProcessDPIAware() } == 0 {
+        return Err(io::Error::other("SetProcessDPIAware falló"));
+    }
+    Ok(())
+}
+
+/// Los estilos extendidos (`GWL_EXSTYLE`) de la ventana, para comprobarlos (W-10a). Un HWND inválido,
+/// o una lectura que falla, da `Err`.
+pub fn window_ex_style(hwnd: NonZeroIsize) -> io::Result<u32> {
+    let hwnd = ensure_window(hwnd)?;
+    // `GetWindowLongPtrW` puede devolver 0 por un estilo nulo o por un fallo; se limpia el error antes
+    // para distinguirlos (documentación de Microsoft).
+    // SAFETY: `SetLastError` no tiene precondiciones.
+    unsafe { SetLastError(0) };
+    // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` no tiene más precondiciones.
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if current == 0 {
+        // SAFETY: `GetLastError` no tiene precondiciones.
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    Ok((current as u64 & 0xFFFF_FFFF) as u32)
+}
+
+/// Estilos de la isla (W-10a, ADR-64): siempre encima, sin tomar el foco y fuera de Alt+Tab y de la barra
+/// de tareas (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), y la coloca en la capa de las
+/// ventanas superiores (`HWND_TOPMOST`) sin activarla. Quita `WS_EX_APPWINDOW`, que winit pone a las
+/// ventanas sin dueño y las fuerza a la barra de tareas. Un HWND inválido da `Err`.
+pub fn apply_island_styles(hwnd: NonZeroIsize) -> io::Result<()> {
+    let current = window_ex_style(hwnd)? as isize;
+    let hwnd = ensure_window(hwnd)?;
+    // `WS_EX_TOPMOST` solo se pone con `SetWindowPos` (documentación de «Extended Window Styles»).
+    let wanted = (current & !(WS_EX_APPWINDOW as isize)) | (ISLAND_BITS & !WS_EX_TOPMOST) as isize;
+    // SAFETY: `SetLastError` no tiene precondiciones.
+    unsafe { SetLastError(0) };
+    // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` admite el nuevo valor.
+    let previous = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted) };
+    if previous == 0 {
+        // SAFETY: `GetLastError` no tiene precondiciones.
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    // `SWP_FRAMECHANGED`: los estilos están en caché hasta el siguiente `SetWindowPos`.
+    set_window_pos(
+        hwnd,
+        HWND_TOPMOST,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        0,
+        0,
+    )
+}
+
+/// El área de trabajo del monitor principal (la pantalla sin la barra de tareas), en píxeles físicos:
+/// `(left, top, right, bottom)`, como [`window_rect`]. Es de `dayana-win32` y no de `dayana-common`
+/// porque ese crate depende de este.
+pub fn primary_work_area() -> io::Result<(i32, i32, i32, i32)> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `rect` es un `RECT` válido y exclusivo durante la llamada; `SPI_GETWORKAREA` lo rellena.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+/// Mueve la esquina superior izquierda de la ventana a `(x, y)` (pantalla) sin cambiar su tamaño, su
+/// orden ni el foco (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`). Un HWND inválido da `Err`.
+pub fn move_window(hwnd: NonZeroIsize, x: i32, y: i32) -> io::Result<()> {
+    let hwnd = ensure_window(hwnd)?;
+    set_window_pos(
+        hwnd,
+        ptr::null_mut(),
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        x,
+        y,
+    )
+}
+
+/// `SetWindowPos` sin tamaño (los `flags` deben llevar `SWP_NOSIZE`). La usan [`apply_island_styles`] y [`move_window`].
+fn set_window_pos(
+    hwnd: HWND,
+    insert_after: HWND,
+    flags: SET_WINDOW_POS_FLAGS,
+    x: i32,
+    y: i32,
+) -> io::Result<()> {
+    // SAFETY: `hwnd` ya está validado e `insert_after` es nulo o `HWND_TOPMOST`; no recibe punteros a memoria.
+    let ok = unsafe { SetWindowPos(hwnd, insert_after, x, y, 0, 0, flags) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 mod tests {
     use super::*;
 
@@ -172,5 +297,172 @@ mod tests {
     #[test]
     fn client_to_screen_with_invalid_hwnd_is_err() {
         assert!(client_to_screen(FAKE, 10, 20).is_err());
+    }
+
+    // ---- W-10a B1: la isla. Wine sin pantalla no crea ventanas: las pruebas con `TestWindow` son `#[ignore]`
+    // y van en el PC con `--include-ignored`; en Wine corren las de HWND inválido y la del área de trabajo. ----
+
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WS_POPUP,
+    };
+
+    /// Una ventana `STATIC` invisible de 200×40 en (10, 20); se destruye al soltarla.
+    struct TestWindow(NonZeroIsize);
+
+    impl TestWindow {
+        fn new() -> Self {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: `class` es una cadena ancha terminada en NUL que vive durante la llamada; el resto de
+            // punteros son nulos (sin padre, menú, instancia ni datos), que `CreateWindowExW` admite.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    ptr::null(),
+                    WS_POPUP,
+                    10,
+                    20,
+                    200,
+                    40,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            Self(NonZeroIsize::new(hwnd as isize).expect("CreateWindowExW dio un HWND nulo"))
+        }
+
+        fn ex_style(&self) -> u32 {
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { GetWindowLongPtrW(self.0.get() as HWND, GWL_EXSTYLE) as u32 }
+        }
+
+        fn add_ex_style(&self, bits: u32) {
+            let wanted = (self.ex_style() | bits) as isize;
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { SetWindowLongPtrW(self.0.get() as HWND, GWL_EXSTYLE, wanted) };
+        }
+
+        fn show_without_activating(&self) {
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { ShowWindow(self.0.get() as HWND, SW_SHOWNOACTIVATE) };
+        }
+
+        fn hide(&self) {
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { ShowWindow(self.0.get() as HWND, SW_HIDE) };
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: la ventana es nuestra, se crea y se destruye en el mismo hilo.
+            unsafe { DestroyWindow(self.0.get() as HWND) };
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn apply_island_styles_sets_topmost_noactivate_and_toolwindow() {
+        let window = TestWindow::new();
+        assert_eq!(
+            window.ex_style() & ISLAND_BITS,
+            0,
+            "la ventana de prueba parte sin ellos"
+        );
+        apply_island_styles(window.0).expect("estilos de la isla");
+        assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
+    }
+
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn apply_island_styles_keeps_the_other_styles_and_can_repeat() {
+        let window = TestWindow::new();
+        let others = window.ex_style() & !ISLAND_BITS;
+        apply_island_styles(window.0).expect("1.ª vez");
+        let once = window.ex_style();
+        assert_eq!(once & !ISLAND_BITS, others, "no toca los demás estilos");
+        apply_island_styles(window.0).expect("2.ª vez");
+        assert_eq!(window.ex_style(), once, "repetirlo no cambia nada");
+        assert_eq!(once & ISLAND_BITS, ISLAND_BITS);
+    }
+
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn apply_island_styles_removes_appwindow() {
+        let window = TestWindow::new();
+        window.add_ex_style(WS_EX_APPWINDOW);
+        assert_ne!(window.ex_style() & WS_EX_APPWINDOW, 0, "preparación");
+        apply_island_styles(window.0).expect("estilos de la isla");
+        assert_eq!(window.ex_style() & WS_EX_APPWINDOW, 0);
+        assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
+    }
+
+    #[test]
+    fn apply_island_styles_with_invalid_hwnd_is_err() {
+        assert!(apply_island_styles(FAKE).is_err());
+    }
+
+    #[test]
+    fn primary_work_area_has_a_positive_size() {
+        let (left, top, right, bottom) = primary_work_area().expect("área de trabajo");
+        assert!(
+            right > left && bottom > top,
+            "{left},{top},{right},{bottom}"
+        );
+    }
+
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn move_window_puts_the_origin_where_asked_and_keeps_the_size() {
+        let window = TestWindow::new();
+        let (l, t, r, b) = window_rect(window.0).expect("rect inicial");
+        move_window(window.0, 300, 400).expect("mover");
+        let (l2, t2, r2, b2) = window_rect(window.0).expect("rect final");
+        assert_eq!((l2, t2), (300, 400));
+        assert_eq!((r2 - l2, b2 - t2), (r - l, b - t), "no cambia el tamaño");
+        // Coordenadas negativas (un monitor a la izquierda del principal) también valen.
+        move_window(window.0, -50, -60).expect("mover a negativas");
+        let (l3, t3, _, _) = window_rect(window.0).expect("rect negativo");
+        assert_eq!((l3, t3), (-50, -60));
+    }
+
+    #[test]
+    fn move_window_with_invalid_hwnd_is_err() {
+        assert!(move_window(FAKE, 1, 2).is_err());
+    }
+
+    /// PC: la isla nunca roba el foco al mostrarse (RF-06.2, ADR-64). Mostrar, ocultar y mostrar 5 veces
+    /// con los estilos de la isla: la ventana en primer plano es la misma antes y después de cada paso.
+    #[test]
+    #[ignore = "PC: abre y cierra una ventana de prueba y mira el primer plano real"]
+    fn showing_the_island_never_takes_the_foreground() {
+        // SAFETY: `GetForegroundWindow` no tiene precondiciones.
+        let foreground = || unsafe { GetForegroundWindow() } as isize;
+        let window = TestWindow::new();
+        apply_island_styles(window.0).expect("estilos de la isla");
+        assert_eq!(window.ex_style() & ISLAND_BITS, ISLAND_BITS);
+        let before = foreground();
+        for round in 0..5 {
+            window.show_without_activating();
+            assert!(is_shown(window.0), "ronda {round}: la isla debía verse");
+            assert!(
+                !is_foreground(window.0),
+                "ronda {round}: la isla tomó el foco"
+            );
+            assert_eq!(
+                foreground(),
+                before,
+                "ronda {round}: cambió el primer plano al mostrar"
+            );
+            window.hide();
+            assert_eq!(
+                foreground(),
+                before,
+                "ronda {round}: cambió el primer plano al ocultar"
+            );
+        }
     }
 }
