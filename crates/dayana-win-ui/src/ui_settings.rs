@@ -23,8 +23,8 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use crate::LinkError;
 use crate::settings::{
     ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, STT_OPTIONS, Screen, SettingsModel, Shown,
-    VOICE_IDLE_NOTE, WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index,
-    kind_index, row_config,
+    WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index, kind_index,
+    row_config,
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
@@ -78,7 +78,6 @@ pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsVi
         ProviderKind::ALL.map(|k| provider_label(k.name()).to_owned()),
     ));
     form.set_vertex_kind(kind_index(ProviderKind::Vertex));
-    form.set_voice_idle_note(VOICE_IDLE_NOTE.into());
     form.set_alerts_idle_note(ALERTS_IDLE_NOTE.into());
     form.set_repos_idle_note(REPOS_IDLE_NOTE.into());
     form.set_stt_options(texts(STT_OPTIONS.map(|(_, label)| label.to_owned())));
@@ -440,7 +439,7 @@ mod tests {
 
     use crate::settings::{
         ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, REPOS_IDLE_NOTE,
-        SAVED_NOTE, VOICE_IDLE_NOTE,
+        SAVED_NOTE,
     };
     use crate::ui::{MainWindow, SettingsForm};
 
@@ -767,12 +766,10 @@ accent = "#112233"
             window.set_card_visible(true);
         };
         // Las notas de lo que Windows todavía no aplica están puestas y se pintan en su parte.
-        assert_eq!(form.get_voice_idle_note(), VOICE_IDLE_NOTE);
         assert_eq!(form.get_alerts_idle_note(), ALERTS_IDLE_NOTE);
         assert_eq!(form.get_repos_idle_note(), REPOS_IDLE_NOTE);
         type Note = fn(&SettingsForm<'_>, SharedString);
-        let notes: [(i32, Note, &str); 3] = [
-            (1, |f, t| f.set_voice_idle_note(t), VOICE_IDLE_NOTE),
+        let notes: [(i32, Note, &str); 2] = [
             (3, |f, t| f.set_alerts_idle_note(t), ALERTS_IDLE_NOTE),
             (3, |f, t| f.set_repos_idle_note(t), REPOS_IDLE_NOTE),
         ];
@@ -797,7 +794,7 @@ accent = "#112233"
             1,
             "al irse la tarjeta, sigue en su parte"
         );
-        click(220.0, 146.0); // Abre el desplegable de Whisper, bajo la nota.
+        click(220.0, 104.0); // Abre el desplegable de Whisper.
         assert!(picture() != page, "el desplegable no se abrió");
         show_card();
         assert!(

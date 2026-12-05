@@ -120,6 +120,14 @@ pub fn request_timeout(samples: usize) -> Duration {
         .clamp(REQUEST_TIMEOUT_MIN, REQUEST_TIMEOUT_MAX)
 }
 
+/// Hilos del Whisper local: los núcleos, hasta 4. Sin saber cuántos hay, 1: más lento, pero
+/// transcribe.
+// shortcut: hilos según los núcleos (tope 4); fijarlo como constante si la medida en el PC de la G3 muestra que otro número transcribe más rápido.
+#[must_use]
+pub fn local_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
+}
+
 /// `NoMemory` si no alcanza la RAM para cargar Whisper (W-13a). Si no se puede leer, se sigue:
 /// no saber la RAM no impide transcribir.
 fn check_ram(ram: fn() -> io::Result<RamInfo>) -> Result<(), SttError> {

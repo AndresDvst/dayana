@@ -34,6 +34,7 @@ use crate::policy::Authorized;
 use crate::policy::risk::{KILL_WINDOW, POWER_REPEAT, Recent};
 use crate::tools::command::SudoRequest;
 use crate::tools::fs::PrepareError;
+use crate::tools::sudo_windows::{self, Elevation, Elevator};
 use crate::tools::{Action, CalendarAction, GmailAction, SystemAction, command};
 use dayana_common::db::Outcome;
 use dayana_common::localtime;
@@ -229,9 +230,14 @@ pub struct Executor<R: CommandRunner> {
     /// `NotExecuted`: ninguna prueba toca el sistema real.
     #[cfg(windows)]
     os: Option<Arc<dyn Os>>,
+    /// La pausa de la música al oír «Dayana» sobre `os` (MA-06).
+    #[cfg(windows)]
+    pauser: Option<Arc<media::Pauser>>,
     /// El hijo que manda a la papelera y abre (W-08a). Sin él, esas acciones dan `NotExecuted`.
     #[cfg(windows)]
     shell_op: Option<Arc<dyn ShellOpRunner>>,
+    /// Quien eleva un `sudo` en Windows (W-08a, UAC). Sin él, `sudo` no se pide ni se ejecuta.
+    elevator: Option<Arc<dyn Elevator>>,
     /// Cierres y `lock`/`suspend` que salieron con `Ok` (CC-12.4). Uno solo para voz y texto: el
     /// demonio tiene un único `Executor`. Solo en memoria: un reinicio lo vacía.
     // shortcut: dos turnos a la vez (voz y texto) leen `recent` antes de que se anote el otro y
@@ -297,7 +303,10 @@ impl<R: CommandRunner> Executor<R> {
             #[cfg(windows)]
             os: None,
             #[cfg(windows)]
+            pauser: None,
+            #[cfg(windows)]
             shell_op: None,
+            elevator: None,
             #[cfg(target_os = "linux")]
             screenshot: None,
             #[cfg(target_os = "linux")]
@@ -416,6 +425,7 @@ impl<R: CommandRunner> Executor<R> {
     #[must_use]
     pub fn with_os(self, os: Arc<dyn Os>) -> Executor<R> {
         Executor {
+            pauser: Some(Arc::new(media::Pauser::new(Arc::clone(&os)))),
             os: Some(os),
             ..self
         }
@@ -431,6 +441,19 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
+    /// Conecta quien eleva un `sudo` en Windows (W-08a, ADR-66). En Linux no se usa: es `pkexec`.
+    #[must_use]
+    pub fn with_elevator(self, elevator: Arc<dyn Elevator>) -> Executor<R> {
+        Executor {
+            elevator: Some(elevator),
+            ..self
+        }
+    }
+
+    pub(crate) fn elevator(&self) -> Option<Arc<dyn Elevator>> {
+        self.elevator.clone()
+    }
+
     /// La música del bus de sesión, para que la voz la pause al oír «Dayana» (MA-06): la misma
     /// `Session` que usan las acciones `media_*`, para que una orden del usuario olvide la pausa.
     #[cfg(target_os = "linux")]
@@ -438,6 +461,15 @@ impl<R: CommandRunner> Executor<R> {
         self.session
             .clone()
             .map(|s| s as Arc<dyn crate::voice::MediaPauser>)
+    }
+
+    /// La música de SMTC, para que la voz la pause al oír «Dayana» (MA-06): el mismo `Pauser` que
+    /// olvida la pausa con una orden `media_*` del usuario.
+    #[cfg(windows)]
+    pub fn media_pauser(&self) -> Option<Arc<dyn crate::voice::MediaPauser>> {
+        self.pauser
+            .clone()
+            .map(|p| p as Arc<dyn crate::voice::MediaPauser>)
     }
 
     /// Solo pruebas: la `Session` MPRIS, para mirar lo pausado al oír «Dayana» (MA-06).
@@ -545,7 +577,10 @@ impl<R: CommandRunner> Executor<R> {
     pub async fn run(&self, a: Authorized, cancel: &CancellationToken) -> ToolOutput {
         // MA-06: si el usuario pide música, manda él; Dayana no reanuda lo que pausó al oírla.
         #[cfg(target_os = "linux")]
-        if let Some(session) = &self.session
+        let music = &self.session;
+        #[cfg(windows)]
+        let music = &self.pauser;
+        if let Some(music) = music
             && matches!(
                 a.action(),
                 Action::Desktop(
@@ -558,7 +593,7 @@ impl<R: CommandRunner> Executor<R> {
             )
         {
             // shortcut: el orden (antes del match) no lo fija ninguna prueba; si se moviera detrás, una orden lenta como Youtube dejaría un hueco en el que un ResumeMedia reanudaría lo que el usuario acaba de cambiar. Probarlo con un brazo que bloquee si se toca este orden.
-            session.forget_paused();
+            music.forget_paused();
         }
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: `Command`, `Fs`, `Notes` y `ClaudeCode` van con `(_)` y los reparte su módulo; una
@@ -712,14 +747,19 @@ impl<R: CommandRunner> Executor<R> {
     }
 
     /// Un `Confirm(Sudo)` aprobado por su ventana, con `shown`, la copia de lo que mostró que tomó
-    /// el turno al abrirla (F2-U11): solo se ejecuta si coincide con ella.
+    /// el turno al abrirla (F2-U11): solo se ejecuta si coincide con ella. En Windows va por UAC y,
+    /// además, da lo que se apunta de la elevación (RF-08.3).
     pub async fn run_sudo(
         &self,
         a: Authorized,
         shown: &SudoRequest,
         cancel: &CancellationToken,
-    ) -> ToolOutput {
-        command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await
+    ) -> (ToolOutput, Option<Elevation>) {
+        if cfg!(windows) {
+            return sudo_windows::run(self.elevator(), &a, cancel, shown).await;
+        }
+        let out = command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await;
+        (out, None)
     }
 
     /// `screenshot` (F5-U06): el PNG para el turno siguiente, o lo que recibe el modelo si no se

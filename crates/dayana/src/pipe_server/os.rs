@@ -27,7 +27,7 @@ use super::{
     ClientInfo, Ctx, NonceTable, Transport, UiSource, handle_connection, log_closed, next_backoff,
     should_log_failure,
 };
-use crate::daemon::{Request, State, TurnSlot, lock_recovering};
+use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
 use crate::policy::approval::Approvals;
 use crate::tools::shell_windows::ShellOpRunner;
@@ -333,6 +333,8 @@ pub struct Shared {
     pub requests: mpsc::Sender<Request>,
     pub shutdown: CancellationToken,
     pub slot: Arc<TurnSlot>,
+    /// La voz: `Cancel` la corta y la bandeja la silencia (W-09c).
+    pub voice: Arc<VoiceLink>,
     pub launcher: WindowLauncher,
     /// El estado que se manda a la ventana y a la isla (W-10a).
     pub state: watch::Receiver<State>,
@@ -405,6 +407,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             requests: &shared.requests,
             shutdown: &shared.shutdown,
             slot: &shared.slot,
+            voice: &shared.voice,
             state: &shared.state,
             ui: &shared.ui,
             open_window: &open,
@@ -557,6 +560,7 @@ mod tests {
             requests,
             shutdown: shutdown.clone(),
             slot: Arc::new(TurnSlot::default()),
+            voice: VoiceLink::new(),
             launcher: WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
             state,
             ui: UiSource::new(

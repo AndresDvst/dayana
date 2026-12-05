@@ -51,6 +51,7 @@ pub(super) async fn gate<R: CommandRunner>(
     env: PolicyEnv,
     untyped: UnverifiedRecipients,
 ) -> Gate {
+    let elevator = ctx.tools.executor.elevator();
     let check = move || {
         // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
         // (F2-U17, D1).
@@ -71,10 +72,13 @@ pub(super) async fn gate<R: CommandRunner>(
         let checked = match risk {
             // Se valida antes de preguntar: lo que no se podría ejecutar no se le enseña al usuario.
             Risk::Confirm(Reason::Sudo) => match &action {
-                Action::Command(c) => match command::sudo_request(&c.command, &c.why, &env) {
-                    Ok(request) => Checked::Ask(action, env, Some(Box::new(request)), untyped),
-                    Err(text) => Checked::BadSudo(text),
-                },
+                Action::Command(c) => {
+                    match command::sudo_request_with(&c.command, &c.why, &env, elevator.as_deref())
+                    {
+                        Ok(request) => Checked::Ask(action, env, Some(Box::new(request)), untyped),
+                        Err(text) => Checked::BadSudo(text),
+                    }
+                }
                 _ => Checked::BadSudo("solo un comando puede pedir sudo; no se ejecutó".into()),
             },
             Risk::Confirm(_) => Checked::Ask(action, env, None, untyped),
@@ -94,6 +98,7 @@ pub(super) async fn gate<R: CommandRunner>(
                 approval: Approval::NotRequired,
                 motive: Some("no_preguntada_tras_caducar"),
                 duration_ms: None,
+                elevation: None,
             };
             Gate::Stop(
                 tools::done(Outcome::NotExecuted, NOT_ASKED_AFTER_EXPIRY),
@@ -127,6 +132,7 @@ pub(super) async fn gate<R: CommandRunner>(
                 approval: Approval::NotRequired,
                 motive: Some("sudo_no_valido"),
                 duration_ms: None,
+                elevation: None,
             };
             Gate::Stop(tools::done(Outcome::NotExecuted, &text), entry)
         }
@@ -168,6 +174,7 @@ pub(super) fn cancelled_unchecked() -> Gate {
         approval: Approval::NotRequired,
         motive: Some("cancelada_al_comprobar"),
         duration_ms: None,
+        elevation: None,
     };
     Gate::Stop(tools::done(Outcome::Cancelled, CANCELLED_RESULT), entry)
 }
@@ -187,6 +194,7 @@ pub(super) fn cancelled_after_answer(
         approval: answer,
         motive: Some("cancelada_antes_de_ejecutar"),
         duration_ms: None,
+        elevation: None,
     };
     Gate::Stop(tools::done(Outcome::Cancelled, CANCELLED_RESULT), entry)
 }
@@ -206,6 +214,7 @@ fn unprepared(e: PrepareError, risk: Risk) -> Gate {
         approval: Approval::NotRequired,
         motive: Some("no_se_pudo_preparar"),
         duration_ms: None,
+        elevation: None,
     };
     Gate::Stop(tools::done(outcome, &text), entry)
 }
@@ -240,6 +249,7 @@ async fn approve<R: CommandRunner>(
                 approval: Approval::NotRequired,
                 motive: Some("no_cabe_en_la_ventana"),
                 duration_ms: None,
+                elevation: None,
             };
             return Gate::Stop(out, entry);
         }
@@ -289,6 +299,7 @@ async fn approve<R: CommandRunner>(
             approval: Approval::NotRequired,
             motive: Some(motive),
             duration_ms: None,
+            elevation: None,
         };
         return Gate::Stop(tools::done(Outcome::NotExecuted, text), entry);
     }
@@ -304,6 +315,7 @@ async fn approve<R: CommandRunner>(
             approval: Approval::Rejected,
             motive: Some("ventana_cerrada_sin_contestar"),
             duration_ms: None,
+            elevation: None,
         };
         return Gate::Stop(tools::done(Outcome::NotExecuted, SUDO_WINDOW_CLOSED), entry);
     }
@@ -329,6 +341,7 @@ async fn approve<R: CommandRunner>(
                 approval: answer,
                 motive: Some("riesgo_cambiado"),
                 duration_ms: None,
+                elevation: None,
             };
             Gate::Stop(tools::done(Outcome::NotExecuted, RISK_CHANGED), entry)
         }
@@ -348,6 +361,12 @@ fn open_sudo_window<R: CommandRunner>(
     id: ApprovalId,
     request: SudoRequest,
 ) -> Result<SudoWindowGuard, (&'static str, &'static str)> {
+    // El demonio de Windows todavía no sabe lanzar su ventana `--sudo` (W-08a, tanda C): sin ella
+    // nadie puede aprobar, así que se deja de preguntar.
+    if cfg!(windows) {
+        tracing::warn!("sudo: la ventana --sudo de Windows todavía no existe");
+        return Err(SUDO_WINDOW_FAILED);
+    }
     let Some(launch) = sudo_window_launch(tools.daemon_exe, id, |name| std::env::var_os(name))
     else {
         tracing::error!(exe = ?tools.daemon_exe, "el demonio no tiene carpeta: no hay ventana sudo");
@@ -404,6 +423,7 @@ pub(super) fn denied(d: Denied, answer: Approval, risk: Risk) -> Gate {
         approval,
         motive,
         duration_ms: None,
+        elevation: None,
     };
     Gate::Stop(tools::done(outcome, denied_text(d)), entry)
 }

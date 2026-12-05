@@ -40,7 +40,6 @@ export global SettingsForm {
     callback add-row();
 
     // Lo que Windows todavía no aplica (los textos, en `settings.rs`); vacío si ya lo aplica.
-    in property <string> voice-idle-note;
     in property <string> alerts-idle-note;
     in property <string> repos-idle-note;
 
@@ -238,7 +237,6 @@ export component SettingsPage inherits VerticalLayout {
         Tab {
             title: "Voz";
             Section {
-                if SettingsForm.voice-idle-note != "" : Wrapped { text: SettingsForm.voice-idle-note; }
                 Choice {
                     label: "Whisper (qué transcribe lo que dices)";
                     options: SettingsForm.stt-options;

@@ -77,17 +77,20 @@ impl<F: Fn(LockState) + Send + Sync> LockFeed<F> {
 }
 
 /// Vigilante del bloqueo: `start` registra el aviso de WTS, consulta el estado y emite primero el
-/// inicial y luego cada cambio. Si no puede arrancar, o el hilo muere, emite `Unknown`.
-/// `Drop` lo para. Se queda en `dayana-voice`; W-09b lo conecta con `dayana::voice`.
+/// inicial y luego cada cambio. Si no puede arrancar (también `Err`), o el hilo muere, emite
+/// `Unknown`. `Drop` lo para. `dayana::platform::windows::voice::lock_watch` lo conecta con la voz.
 #[cfg(windows)]
 pub struct LockWatcher {
-    _watcher: Option<dayana_win32::session_lock::SessionLockWatcher>,
+    _watcher: dayana_win32::session_lock::SessionLockWatcher,
 }
 
 #[cfg(windows)]
 impl LockWatcher {
     /// `emit` corre en el hilo del vigilante (y el inicial, en el de quien llama).
-    pub fn start(emit: impl Fn(LockState) + Send + Sync + 'static) -> LockWatcher {
+    ///
+    /// # Errors
+    /// Si el vigilante de WTS no arranca; `emit` ya recibió `Unknown`.
+    pub fn start(emit: impl Fn(LockState) + Send + Sync + 'static) -> io::Result<LockWatcher> {
         use dayana_win32::session_lock::{SessionLockWatcher, current_session_lock};
 
         let feed = std::sync::Arc::new(LockFeed::new(emit));
@@ -96,12 +99,8 @@ impl LockWatcher {
         let watcher = SessionLockWatcher::start(move |s| on_change.change(s.into()));
         let query = current_session_lock().map(LockState::from);
         feed.initial(resolve_initial(watcher.is_ok(), query));
-        // shortcut: sin reintentos si WTS no arranca (Linux usa 2/5/15/30 s); W-09b decide al conectarlo al bucle de voz
-        match watcher {
-            Ok(w) => LockWatcher { _watcher: Some(w) },
-            // El fallo ya salió como `Unknown`; este crate no registra (sin `tracing`).
-            Err(_) => LockWatcher { _watcher: None },
-        }
+        // Este crate no registra (sin `tracing`): el error sale a quien llama.
+        watcher.map(|w| LockWatcher { _watcher: w })
     }
 }
 
@@ -191,7 +190,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let w = LockWatcher::start(move |s| {
             tx.send(s).ok();
-        });
+        })
+        .expect("el vigilante arranca");
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             Unlocked

@@ -24,7 +24,7 @@ use super::{
 };
 use crate::daemon::VoiceSample;
 use crate::voice::helper::{HelperChild, KillGuard, Launcher, Request, drain};
-use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, verify};
+use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, check_bin_dir, verify};
 
 /// El ejecutable de Piper.
 pub const PIPER_EXE: &str = "piper.exe";
@@ -532,6 +532,7 @@ impl<L: Launcher, O: AudioOutput> WinSpeaker<L, O> {
         let launcher = Arc::clone(&self.launcher);
         // Verificar y lanzar bloquean. Si este futuro se suelta, el hijo muere al soltarse.
         let (mut child, held) = tokio::task::spawn_blocking(move || {
+            check_bin_dir(&files.bin_dir).map_err(helper)?;
             let held = files
                 .binaries
                 .iter()

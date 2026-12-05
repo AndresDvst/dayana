@@ -1,5 +1,5 @@
-//! Controlador de voz, supervisión y cierre del demonio (fases 3 y 4). Solo de Linux: depende del
-//! hilo de audio (PipeWire), del Whisper local y de la voz de Piper.
+//! Controlador de voz, supervisión y cierre del demonio (fases 3 y 4). Portable (W-09c): el audio, el
+//! transcriptor y la voz van inyectados.
 
 use std::convert::Infallible;
 use std::future::{Future, pending};
@@ -14,12 +14,16 @@ use tokio_util::sync::CancellationToken;
 use super::capture::{AudioConfig, Launcher, Pieces};
 use super::stt::fallback::Fallback;
 use super::tts::{SpeakEvent, Speaker, TtsError};
+use super::verified::VerifyError;
 use super::voice_loop::{LockState, Phase};
 use crate::alerts::{AlertStore, Level};
 use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
 use crate::policy::approval::Approvals;
 use dayana_common::dbus_api::WireMood;
 use dayana_voice::wake::WakeError;
+
+/// El nombre de la pieza que falta sin las referencias de «Dayana» (`start::DETECTOR`).
+pub const DETECTOR: &str = "el detector de \"Dayana\"";
 
 /// Cada `CloseMic` / `OpenMic` pide un `Launcher` nuevo a la fábrica.
 pub type LauncherFactory = Box<dyn FnMut() -> Launcher + Send>;
@@ -43,6 +47,16 @@ pub enum VoiceError {
     /// Piper no se puede preparar (p. ej. sin `XDG_RUNTIME_DIR`); el texto no lleva rutas.
     #[error("la voz no arrancó: piper: {0}")]
     Speaker(#[source] TtsError),
+    /// Windows: un binario o un modelo de voz que no está en la lista de confianza
+    /// ([`VerifyError::Unknown`]); el texto lleva el nombre del archivo, nunca la ruta.
+    #[error("la voz no arrancó: {0}")]
+    Unpinned(#[source] VerifyError),
+    /// Windows (RF-05): sin el vigilante del bloqueo (no arrancó o murió) no se escucha. El texto es
+    /// el aviso tal cual lo ve el usuario.
+    #[error(
+        "No puedo saber si la sesión está bloqueada; la voz queda parada hasta reiniciar Dayana"
+    )]
+    NoLockWatch,
     /// El detector de «Dayana» no carga (referencias o umbral); `WakeError` no lleva rutas.
     #[error("la voz no arrancó: detector: {0}")]
     Detector(#[source] WakeError),
@@ -142,7 +156,7 @@ pub async fn run_branch(
     if let Err(e) = ran {
         tracing::error!("{e}");
         link.set_state(VoiceState::Off);
-        if !matches!(e, VoiceError::Missing(piece) if piece == super::start::DETECTOR) {
+        if !matches!(e, VoiceError::Missing(DETECTOR)) {
             alerts.push(Level::Warn, &capitalized(&e.to_string()));
         }
     }

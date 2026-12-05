@@ -582,24 +582,24 @@ fn a_refused_save_asks_for_nothing() {
 
 // ---- W-11b: lo que Windows todavía no aplica ----
 
-/// La voz, los avisos y los repositorios se guardan, pero el demonio de Windows no los lee: Guardar
-/// lo dice. Lo que sí se aplica no lleva ese aviso.
+/// Los avisos de batería y de disco y los repositorios se guardan, pero el demonio de Windows no los
+/// lee: Guardar lo dice. Lo que sí se aplica (también la voz y «en voz alta») no lleva ese aviso.
 #[test]
 fn a_save_of_something_windows_does_not_read_says_so() {
-    let idle: [fn(&mut Screen); 10] = [
+    let idle: [fn(&mut Screen); 3] = [
+        |s| s.alerts.battery = true,
+        |s| s.alerts.disk = false,
+        |s| s.watch_repos.push("gitlab:g/p".to_owned()),
+    ];
+    let read: [fn(&mut Screen); 10] = [
+        |_| {},
         |s| s.stt = SttChoice::Groq,
         |s| s.piper_voice = "es_ES-otra-low".to_owned(),
         |s| s.speech.0 = 1.25,
         |s| s.speech.1 = 0.4,
         |s| s.speech.2 = 0.5,
         |s| s.sensitivity = 0.30,
-        |s| s.alerts.battery = true,
-        |s| s.alerts.disk = false,
         |s| s.alerts.speak = false,
-        |s| s.watch_repos.push("gitlab:g/p".to_owned()),
-    ];
-    let read: [fn(&mut Screen); 3] = [
-        |_| {},
         |s| s.providers[0].model = "otro".to_owned(),
         |s| s.apps_off = s.apps_off.with(App::Terminal),
     ];
@@ -637,16 +637,22 @@ fn a_save_of_something_windows_does_not_read_says_so() {
     assert!(done.contains(IDLE_SAVED_NOTE), "{done}");
 }
 
-/// Las notas «todavía no tiene efecto» dejan de ser verdad en cuanto el demonio de Windows lea la voz
-/// o los avisos (W-09c, #108): entonces esta prueba falla y hay que quitar la nota que sobre.
+/// Las notas dan por leídas la voz y «en voz alta» (W-09c, #108) y por ignorado el resto de los
+/// avisos: si `main_windows.rs` cambia en eso, esta prueba falla y hay que revisarlas.
 #[test]
 fn the_daemon_of_windows_still_ignores_what_the_notes_say() {
     let source = include_str!("../../dayana/src/main_windows.rs");
     let production = source.split("#[cfg(test)]").next().unwrap_or(source);
-    for read in ["loaded.voice()", "loaded.alerts()"] {
+    for read in ["loaded.voice()", "loaded.alerts().speak"] {
         assert!(
-            !production.contains(read),
-            "main_windows.rs ya lee {read}: revisa las notas *_IDLE_* de dayana-win-ui/src/settings.rs"
+            production.contains(read),
+            "main_windows.rs ya no lee {read}: Ajustes da por hecho que sí"
         );
     }
+    // La única lectura de `[alerts]` es la de `speak`: ni batería, ni disco, ni repositorios.
+    assert_eq!(
+        production.matches("loaded.alerts()").count(),
+        1,
+        "main_windows.rs lee más de [alerts]: revisa las notas *_IDLE_* de dayana-win-ui/src/settings.rs"
+    );
 }

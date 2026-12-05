@@ -92,7 +92,7 @@ use super::{
     next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
-use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceState, combined};
+use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
 use crate::policy::approval::{
     ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
 };
@@ -338,6 +338,7 @@ struct Env {
     rx: Mutex<mpsc::Receiver<Request>>,
     shutdown: CancellationToken,
     slot: TurnSlot,
+    voice: Arc<VoiceLink>,
     state: watch::Sender<State>,
     state_rx: watch::Receiver<State>,
     ui: UiSource,
@@ -359,6 +360,7 @@ impl Env {
             rx: Mutex::new(rx),
             shutdown: CancellationToken::new(),
             slot: TurnSlot::default(),
+            voice: VoiceLink::new(),
             state: state_tx,
             state_rx,
             ui,
@@ -458,6 +460,7 @@ impl Env {
             requests: &self.tx,
             shutdown: &self.shutdown,
             slot: &self.slot,
+            voice: &self.voice,
             state: &self.state_rx,
             ui: &self.ui,
             open_window: &open,
@@ -719,6 +722,7 @@ async fn an_oversize_line_from_the_transport_closes_with_protocol() {
         requests: &env.tx,
         shutdown: &env.shutdown,
         slot: &env.slot,
+        voice: &env.voice,
         state: &env.state_rx,
         ui: &env.ui,
         open_window: &open,
@@ -909,6 +913,8 @@ async fn an_island_cannot_send_text_but_can_cancel() {
     let nonce = env.issue(NonceRole::Island);
     let token = CancellationToken::new();
     env.slot.publish_for_test(token.clone());
+    // W-09c (#108): como `Cancel()` por D-Bus, también corta lo que la voz diga o escuche.
+    let voice = env.voice.cancelled();
     env.run(async |peer| {
         peer.send(&hello(nonce));
         assert_eq!(peer.recv().await, no_approval());
@@ -923,6 +929,10 @@ async fn an_island_cannot_send_text_but_can_cancel() {
         peer.send(&call(2, CallKind::Cancel));
         assert_eq!(peer.recv().await, ok_reply(2));
         assert!(token.is_cancelled());
+        assert!(
+            voice.has_changed().expect("la voz sigue"),
+            "Cancel no llegó a la voz"
+        );
         peer.close();
     })
     .await;
@@ -936,6 +946,7 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
     let nonce = env.issue(NonceRole::SudoWindow(id(2)));
     let token = CancellationToken::new();
     env.slot.publish_for_test(token.clone());
+    let voice = env.voice.cancelled();
     env.run(async |peer| {
         peer.send(&hello(nonce));
         // La pendiente es la 1, no la suya: no la ve.
@@ -955,6 +966,7 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
         peer.send(&call(4, CallKind::Cancel));
         assert_refused(&peer.recv().await, 4);
         assert!(!token.is_cancelled());
+        assert!(!voice.has_changed().expect("la voz sigue"));
         assert!(env.queued().is_none());
         env.assert_pending(&task).await;
         peer.close();
@@ -1549,6 +1561,7 @@ async fn serve_window(
         requests: &env.tx,
         shutdown: &env.shutdown,
         slot: &env.slot,
+        voice: &env.voice,
         state: &env.state_rx,
         ui: &env.ui,
         open_window: &open,

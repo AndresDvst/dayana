@@ -4,13 +4,15 @@
 //!
 //! - Vuelve a clasificar justo antes de ejecutar; si el riesgo cambió desde que se autorizó, no se ejecuta
 //!   (el mismo error que en Linux).
-//! - Fallo cerrado: sin política instalada, con `Deny` o con `sudo` (de W-08a), nada se lanza.
+//! - Fallo cerrado: sin política instalada, con `Deny` o con `sudo` (va por `sudo_windows`), nada se
+//!   lanza.
 //! - Lo libre va en modo `Capture` con `DIRECT_TIMEOUT`; lo aprobado, en `Approved` con `APPROVED_TIMEOUT`.
 
 use super::command::{APPROVED_TIMEOUT, DIRECT_TIMEOUT, render};
 use crate::exec::{CmdMode, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::risk::{Reason, Risk};
+use crate::policy::windows::command::program_name;
 use crate::policy::windows::wiring::{self, WinPolicy};
 use crate::tools::{CANCELLED, Halted, blocking, done};
 use dayana_common::config::AppsOff;
@@ -96,10 +98,16 @@ pub(crate) fn prepare(
     if let Risk::Deny(why) = authorized {
         return Err(done(Outcome::Error, why));
     }
-    if authorized == Risk::Confirm(Reason::Sudo) {
+    // `sudo` solo sale con lo que mostró su ventana (`Executor::run_sudo`). Y un `sudo` que no se
+    // clasificó como tal (comillas, `&`…) tampoco: `System32` trae `sudo.exe` y `runas.exe`.
+    let first = line.split([' ', '\t']).find(|w| !w.is_empty());
+    if authorized == Risk::Confirm(Reason::Sudo)
+        || first.is_some_and(|w| matches!(program_name(w).as_str(), "sudo" | "runas" | "gsudo"))
+    {
         return Err(done(
             Outcome::NotExecuted,
-            "sudo todavía no se ejecuta en Windows (W-08a); no se ejecutó",
+            "un sudo solo se ejecuta con su ventana de administrador, como «sudo programa \
+             argumentos»; no se ejecutó",
         ));
     }
     let now = wiring::classify_action(line, wp, apps_off, exists);
@@ -289,8 +297,24 @@ mod tests {
         assert_eq!(out.outcome, Outcome::Error);
     }
 
+    /// `System32` trae `sudo.exe` y `runas.exe`: aunque la línea no se clasificara como `Sudo` (lleva
+    /// comillas) y se aprobara con una ventana normal, no se lanzan.
     #[test]
-    fn el_sudo_no_se_ejecuta_en_windows_todavia() {
+    fn un_sudo_sin_analizar_tampoco_se_prepara() {
+        let all = |_: &str| true;
+        for line in [
+            r#"sudo reg "a""#,
+            r#"SUDO.EXE x "a""#,
+            r#"runas /user:x "cmd""#,
+            "gsudo x;y",
+        ] {
+            let out = refused(prepare(line, UNV, AppsOff::default(), Some(&wp()), &all));
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{line}");
+        }
+    }
+
+    #[test]
+    fn el_sudo_no_se_prepara_como_run_command() {
         let out = refused(prepare(
             "ping x",
             Risk::Confirm(Reason::Sudo),
