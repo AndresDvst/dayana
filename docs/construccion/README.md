@@ -327,3 +327,5 @@
 | I102 | 2026-12-05 | «No hay memoria para entenderte ahora» en una sola constante común (voz y ventana); hecho con Grok Build (composer-2.5); la isla sigue sin decirlo (#139) [RF-02, RF-06] ([I102](I102.md), #102) |
 | I82 | 2026-12-05 | Aviso si falla `CloseDesktop` y prueba del árbol de procesos sin carrera con la máquina cargada; hecho con Grok Build; PC: escritorio privado 8/8 y la prueba del plazo 3/3 [RF-05] ([I82](I82.md), #82) |
 | I95 | 2026-12-05 | La prueba de la RAM no da falsos rojos en Wine sin aflojar Windows real; hecho con Grok Build (composer-2.5); PC 11/11 y 1/1 [CC-01] ([I95](I95.md), #95) |
+| I87 | 2026-12-05 | En Windows, sin adaptador Wi-Fi o sin radio Bluetooth el texto dice la verdad, y cancelar durante la confirmación tiene prueba; hecho con Grok Build (composer-2.5) [RF-07] ([I87](I87.md), #87) |
+| I93 | 2026-12-05 | `--init-config` se niega con el token elevado, como `--set-key`, y la prueba de secretos corruptos usa DPAPI de verdad; hecho con Grok Build (composer-2.5) [CC-05, RF-05] ([I93](I93.md), #93) |
