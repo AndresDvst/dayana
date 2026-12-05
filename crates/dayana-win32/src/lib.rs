@@ -713,6 +713,12 @@ pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
 /// separadores, `.` ni `..`) y `dir/name` pasa por `check_input_path` (absoluta, sin flujos ni
 /// prefijos `\\?\`, ni nombres reservados). No resuelve enlaces de `dir`: eso es de `final_path`.
 pub fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+    check_file_name(name)?;
+    create_new_file(dir.join(name), &private_file_sddl(&current_user_sid()?))
+}
+
+/// `name` es un único componente normal; si no, `InvalidInput`.
+fn check_file_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.contains(['\\', '/'])
         || Path::new(name).file_name() != Some(OsStr::new(name))
@@ -722,10 +728,46 @@ pub fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, Pa
             "el nombre debe ser un único componente de archivo",
         ));
     }
-    let path = dir.join(name);
+    Ok(())
+}
+
+/// SDDL (N1, ADR-67) de la entrada temporal de un hijo con barrera: el marcador solo la lee. La
+/// denegación de escritura va primero; sin ella, el SID del usuario de la lista restringida le dejaría
+/// escribir.
+fn child_input_file_sddl(user_sid: &str) -> String {
+    format!("D:P(D;;0x000D0156;;;{MARKER_SID})(A;;FR;;;{MARKER_SID})(A;;FA;;;{user_sid})(A;;;;;OW)")
+}
+
+/// SDDL de la carpeta de esa entrada: el marcador solo la atraviesa (`0x001200A0` = `FILE_TRAVERSE`,
+/// `FILE_READ_ATTRIBUTES`, `READ_CONTROL` y `SYNCHRONIZE`); ni la lista ni escribe, borra o cambia su
+/// DACL (`0x000D0157`: la máscara de N1 más `FILE_LIST_DIRECTORY`).
+fn child_input_dir_sddl(user_sid: &str) -> String {
+    format!(
+        "D:P(D;;0x000D0157;;;{MARKER_SID})(A;;0x001200A0;;;{MARKER_SID})(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)"
+    )
+}
+
+/// Crea `<parent>\<aleatorio>` para la entrada de un hijo con barrera, con [`child_input_dir_sddl`]
+/// puesta al crear. `parent` debe existir (no se crea) y la carpeta nueva no (`AlreadyExists`).
+pub fn create_child_input_dir(parent: &Path) -> io::Result<PathBuf> {
+    check_input_path(parent)?;
+    let path = parent.join(hex(&random_bytes::<16>()?));
+    create_new_dir(&path, &child_input_dir_sddl(&current_user_sid()?))?;
+    Ok(path)
+}
+
+/// Crea `<dir>\<name>` con `CREATE_NEW` y [`child_input_file_sddl`]: la entrada que el hijo solo lee.
+/// Se abre sin compartir: hay que soltar el `File` antes de lanzar al hijo.
+pub fn create_child_input_file(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+    check_file_name(name)?;
+    create_new_file(dir.join(name), &child_input_file_sddl(&current_user_sid()?))
+}
+
+/// `CREATE_NEW` de `path` (validado aquí) con la DACL `sddl` puesta al crear.
+fn create_new_file(path: PathBuf, sddl: &str) -> io::Result<(File, PathBuf)> {
     check_input_path(&path)?;
     let wide_path = to_wide(path.as_os_str())?;
-    let sd = sddl_to_descriptor(&private_file_sddl(&current_user_sid()?))?;
+    let sd = sddl_to_descriptor(sddl)?;
     let attrs = SECURITY_ATTRIBUTES {
         nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
         lpSecurityDescriptor: sd.0,
@@ -908,20 +950,9 @@ fn private_dir_sddl(user_sid: &str) -> String {
 /// Una carpeta creada antes del #78 no se toca aquí: la corrige `install.ps1` (pone la DACL completa).
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     check_input_path(path)?;
-    let wide = to_wide(path.as_os_str())?;
-    let sd = sddl_to_descriptor(&private_dir_sddl(&current_user_sid()?))?;
-    let attrs = SECURITY_ATTRIBUTES {
-        nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    // SAFETY: `wide` termina en NUL; `attrs` y el descriptor al que apunta viven durante la llamada.
-    // La DACL se aplica al crear.
-    let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) };
-    if ok != 0 {
+    let Err(err) = create_new_dir(path, &private_dir_sddl(&current_user_sid()?)) else {
         return Ok(());
-    }
-    let err = last_error("CreateDirectoryW");
+    };
     if err.kind() != io::ErrorKind::AlreadyExists {
         return Err(err);
     }
@@ -937,6 +968,25 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         ));
     }
     check_not_writable_by_others(path)
+}
+
+/// `CreateDirectoryW` de `path` (validado aquí) con la DACL `sddl` puesta al crear.
+fn create_new_dir(path: &Path, sddl: &str) -> io::Result<()> {
+    check_input_path(path)?;
+    let wide = to_wide(path.as_os_str())?;
+    let sd = sddl_to_descriptor(sddl)?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide` termina en NUL; `attrs` y el descriptor al que apunta viven durante la llamada.
+    // La DACL se aplica al crear.
+    let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) };
+    if ok == 0 {
+        return Err(last_error("CreateDirectoryW"));
+    }
+    Ok(())
 }
 
 /// Una entrada de la DACL, ya leída (D-95).
@@ -7279,6 +7329,61 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(check_not_writable_by_others(&dir.path().join("no-existe")).is_err());
+    }
+
+    #[test]
+    fn child_input_sddls_are_exactly_the_expected_text() {
+        let user = "S-1-5-21-1-2-3-1001";
+        assert_eq!(
+            child_input_file_sddl(user),
+            format!(
+                "D:P(D;;0x000D0156;;;{MARKER_SID})(A;;FR;;;{MARKER_SID})(A;;FA;;;{user})(A;;;;;OW)"
+            )
+        );
+        assert_eq!(
+            child_input_dir_sddl(user),
+            format!(
+                "D:P(D;;0x000D0157;;;{MARKER_SID})(A;;0x001200A0;;;{MARKER_SID})(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)"
+            )
+        );
+    }
+
+    #[test]
+    fn child_input_dir_and_file_are_new_and_need_an_existing_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("no-existe");
+        assert!(create_child_input_dir(&missing).is_err());
+        assert!(!missing.exists(), "el padre no se crea");
+        let sub = create_child_input_dir(dir.path()).expect("carpeta");
+        let (file, path) = create_child_input_file(&sub, "in.pdf").expect("archivo");
+        drop(file);
+        let again = create_child_input_file(&sub, "in.pdf").expect_err("CREATE_NEW debe fallar");
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert!(create_child_input_file(&sub, r"..\fuera").is_err());
+        std::fs::remove_file(&path).expect("el demonio puede borrar la copia");
+        std::fs::remove_dir(&sub).expect("y su carpeta");
+    }
+
+    /// Lo que de verdad importa de N1: el hijo con barrera lee la entrada y no puede cambiarla.
+    #[test]
+    #[ignore = "PC real: token restringido y DACL (Wine no las aplica)"]
+    fn a_barrier_child_reads_its_input_but_cannot_change_list_or_delete_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = create_child_input_dir(dir.path()).expect("carpeta");
+        let (mut file, path) = create_child_input_file(&sub, "in.pdf").expect("archivo");
+        io::Write::write_all(&mut file, b"contenido").expect("escribir");
+        drop(file);
+        let (file_arg, sub_arg) = (path.to_str().expect("utf8"), sub.to_str().expect("utf8"));
+        let (_, read, _) = run_to_end(&["type", file_arg]);
+        assert!(read.contains("contenido"), "no pudo leer: {read:?}");
+        let (_, listed, _) = run_to_end(&["dir", "/b", sub_arg]);
+        assert!(!listed.contains("in.pdf"), "listó la carpeta: {listed:?}");
+        run_to_end(&["del", "/q", file_arg]);
+        run_to_end(&["copy", "/y", "nul", file_arg]);
+        let other = format!(r"{sub_arg}\otro.txt");
+        run_to_end(&["copy", "nul", &other]);
+        assert_eq!(std::fs::read(&path).expect("sigue"), b"contenido");
+        assert!(!Path::new(&other).exists(), "creó un archivo");
     }
 
     #[test]

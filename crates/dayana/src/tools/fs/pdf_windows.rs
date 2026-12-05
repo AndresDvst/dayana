@@ -4,13 +4,27 @@
 //! copia se borra siempre. Sin la barrera no hay otra vía.
 
 use super::PdfError;
+use super::pdf::{PDF_CAP, PDF_MAX_BYTES, PDF_TIMEOUT, outcome, pdf_argv};
 use super::unsupported::{Attached, Refusal};
-use crate::exec::CommandRunner;
+use crate::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner};
+use crate::policy::paths::{Access, Protection};
 use crate::policy::risk::PolicyEnv;
+use crate::policy::windows::paths::{protection_windows, text_check};
 use crate::policy::windows::wiring::{self, WinPolicy};
 use std::fs::File;
-use std::path::Path;
+use std::io::{self, Read, Seek};
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
+
+/// El programa, siempre con extensión y en la carpeta del demonio: ni se busca por nombre ni en el PATH.
+const PDF_EXE: &str = "pdftotext.exe";
+/// El nombre de la copia, dentro de su carpeta aleatoria.
+const COPY_NAME: &str = "in.pdf";
+const NO_PDFTOTEXT: &str =
+    "Para adjuntar PDF hace falta `pdftotext.exe` junto a Dayana; vuelve a ejecutar el instalador";
+const NOT_PREPARED: &str = "no se pudo preparar `pdftotext`";
+const NO_COPY: &str = "No se pudo copiar el PDF para leerlo";
+const TOO_BIG: &str = "El PDF pasa de 20 MiB";
 
 /// Lee el adjunto de `path` con la política instalada (bloqueante: va en `spawn_blocking`).
 pub(crate) fn read_attachment(
@@ -21,40 +35,200 @@ pub(crate) fn read_attachment(
     read_attachment_with(path, wiring::get(), cancel)
 }
 
-/// [`read_attachment`] con la política como parámetro; sin ella, falla cerrado.
-// RED (W-12c): sin implementar.
+/// [`read_attachment`] con la política como parámetro; sin ella, falla cerrado. La cancelación la
+/// mira quien llama al volver.
 fn read_attachment_with(
-    _path: &Path,
-    _wp: Option<&WinPolicy>,
+    path: &Path,
+    wp: Option<&WinPolicy>,
     _cancel: &CancellationToken,
 ) -> Result<Attached, Refusal> {
-    Err(Refusal::Unsupported)
+    let Some(wp) = wp else {
+        tracing::warn!("adjunto: la política de Windows no está cargada");
+        return Err(Refusal::Unsupported);
+    };
+    let Some(input) = path.to_str() else {
+        tracing::warn!("adjunto: la ruta no es texto");
+        return Err(Refusal::Unreadable);
+    };
+    // El texto decide antes de abrir: abrir una UNC conecta por SMB y filtra NTLM.
+    if text_check(input).is_some() {
+        tracing::warn!("adjunto: ruta no admitida");
+        return Err(Refusal::Unreadable);
+    }
+    let resolved = wp.resolver().resolve(input).map_err(|e| {
+        tracing::warn!(error = %e, "adjunto: no se pudo abrir");
+        Refusal::Unreadable
+    })?;
+    match protection_windows(input, &resolved, Access::Read, wp.kf(), wp.paths()) {
+        Protection::Never => return Err(Refusal::Unreadable),
+        // Sin leer nada de una ruta protegida: como en Linux, el PDF se reconoce por la extensión.
+        Protection::Confirm => {
+            let pdf = Path::new(&resolved.final_path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            return Err(if pdf {
+                Refusal::PdfProtected
+            } else {
+                Refusal::Unsupported
+            });
+        }
+        Protection::Free => {}
+    }
+    // Sin *handle* no se reabre por la ruta (TOCTOU).
+    let Some(mut fd) = resolved.handle else {
+        tracing::warn!("adjunto: el resolutor no dio un handle");
+        return Err(Refusal::Unreadable);
+    };
+    let mut magic = Vec::new();
+    (&mut fd).take(5).read_to_end(&mut magic).map_err(|e| {
+        tracing::warn!(error = %e, "adjunto: no se pudieron leer los primeros bytes");
+        Refusal::Unreadable
+    })?;
+    if magic != b"%PDF-" {
+        return Err(Refusal::Unsupported);
+    }
+    Ok(Attached::Pdf {
+        fd,
+        real: PathBuf::from(resolved.final_path),
+    })
 }
 
 /// El texto de `fd`, un PDF ya abierto con ADR-68. La carpeta de `pdftotext.exe` es la del demonio
 /// (`current_exe()`) y la de la copia, `Paths::tmp_dir` de la política instalada; sin una de las dos,
 /// `Refused`. `real` no se pasa al hijo: lo que lee es la copia. Misma firma que en Linux.
-// RED (W-12c): sin implementar.
 pub(crate) async fn extract<R: CommandRunner>(
     runner: &R,
     fd: File,
     _real: &Path,
     cancel: &CancellationToken,
 ) -> Result<String, PdfError> {
-    extract_in(runner, fd, Path::new(""), Path::new(""), cancel).await
+    let exe = std::env::current_exe().map_err(|e| {
+        tracing::warn!(error = %e, "fs.pdf: no se supo la ruta del demonio");
+        PdfError::Refused(NOT_PREPARED)
+    })?;
+    let Some(bin_dir) = exe.parent() else {
+        tracing::warn!("fs.pdf: el ejecutable no tiene carpeta");
+        return Err(PdfError::Refused(NOT_PREPARED));
+    };
+    let Some(tmp_dir) = wiring::get().and_then(|wp| wp.paths().tmp_dir.as_deref()) else {
+        tracing::warn!("fs.pdf: no hay política o carpeta temporal");
+        return Err(PdfError::Refused(NO_COPY));
+    };
+    extract_in(runner, fd, bin_dir, tmp_dir, cancel).await
 }
 
 /// [`extract`] con las dos carpetas como parámetro: `bin_dir` (donde está `pdftotext.exe`, también la
 /// carpeta de trabajo del hijo) y `tmp_dir` (`Dayana-tmp`, que ya existe).
-// RED (W-12c): sin implementar.
 async fn extract_in<R: CommandRunner>(
-    _runner: &R,
-    _fd: File,
-    _bin_dir: &Path,
-    _tmp_dir: &Path,
-    _cancel: &CancellationToken,
+    runner: &R,
+    fd: File,
+    bin_dir: &Path,
+    tmp_dir: &Path,
+    cancel: &CancellationToken,
 ) -> Result<String, PdfError> {
-    Err(PdfError::Refused("sin implementar (W-12c)"))
+    let exe = bin_dir.join(PDF_EXE);
+    // Falla cerrado: sin `pdftotext.exe` no hay texto, y no se inventa un respaldo.
+    match std::fs::metadata(&exe) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(PdfError::Refused(NO_PDFTOTEXT)),
+        Err(e) => {
+            tracing::warn!(error = %e, "fs.pdf: no se encontró pdftotext.exe");
+            return Err(PdfError::Refused(NO_PDFTOTEXT));
+        }
+    }
+    let exe = exe.into_os_string().into_string().map_err(|_| {
+        tracing::warn!("fs.pdf: la ruta de pdftotext.exe no es texto");
+        PdfError::Refused(NOT_PREPARED)
+    })?;
+    // Copiar hasta 20 MiB es disco: fuera del hilo del *runtime*. Si el turno suelta el futuro a
+    // media copia, la `TmpCopy` que devuelve el hilo se suelta sola y se borra.
+    let tmp_dir = tmp_dir.to_path_buf();
+    let copy = tokio::task::spawn_blocking(move || TmpCopy::new(fd, &tmp_dir))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "fs.pdf: el hilo de la copia se cayó");
+            PdfError::Refused(NO_COPY)
+        })??;
+    let Some(pdf) = copy.file.to_str() else {
+        tracing::warn!("fs.pdf: la ruta de la copia no es texto");
+        return Err(PdfError::Refused(NO_COPY));
+    };
+    let spec = CmdSpec {
+        argv: pdf_argv(exe, pdf.to_owned()),
+        arg0: None,
+        pipe: Vec::new(),
+        // El entorno mínimo y el confinamiento los pone la barrera del *runner* (ADR-67).
+        env: CmdEnv::Clean(Vec::new()),
+        workdir: bin_dir.to_path_buf(),
+        timeout: PDF_TIMEOUT,
+        mode: CmdMode::CaptureUpTo(PDF_CAP),
+        read_only: Vec::new(),
+    };
+    let out = runner.run(spec, cancel).await;
+    outcome(&out)
+}
+
+/// La copia `<Dayana-tmp>\<aleatorio>\in.pdf`, que el hijo solo puede leer. Al soltarla se borran el
+/// archivo y su carpeta, pase lo que pase.
+// shortcut: si algo aún tiene abierta la copia (un hijo que no murió), no se borra y queda hasta que
+// el demonio vacíe `Dayana-tmp` al arrancar; reintentar si en el PC se ven restos.
+struct TmpCopy {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl TmpCopy {
+    /// Copia `src` (entero, desde el principio) y cierra la copia. No crea `tmp_dir`.
+    fn new(mut src: File, tmp_dir: &Path) -> Result<TmpCopy, PdfError> {
+        let refused = |what: &'static str| {
+            move |e: io::Error| {
+                tracing::warn!(error = %e, "fs.pdf: {what}");
+                PdfError::Refused(NO_COPY)
+            }
+        };
+        let meta = src.metadata().map_err(refused("no se pudo mirar el PDF"))?;
+        if !meta.is_file() {
+            return Err(PdfError::Refused("Eso no es un archivo normal"));
+        }
+        if meta.len() > PDF_MAX_BYTES {
+            return Err(PdfError::Refused(TOO_BIG));
+        }
+        src.rewind()
+            .map_err(refused("no se pudo volver al principio del PDF"))?;
+        let dir = dayana_win32::create_child_input_dir(tmp_dir)
+            .map_err(refused("no se pudo crear la carpeta de la copia"))?;
+        // El guardián, ya: desde aquí cualquier salida borra lo creado.
+        let copy = TmpCopy {
+            file: dir.join(COPY_NAME),
+            dir,
+        };
+        let (mut dst, _) = dayana_win32::create_child_input_file(&copy.dir, COPY_NAME)
+            .map_err(refused("no se pudo crear la copia"))?;
+        // El tope vale también para lo copiado: el original puede crecer después de mirarlo.
+        let copied = io::copy(&mut src.take(PDF_MAX_BYTES + 1), &mut dst)
+            .map_err(refused("no se pudo copiar el PDF"))?;
+        if copied > PDF_MAX_BYTES {
+            return Err(PdfError::Refused(TOO_BIG));
+        }
+        // `dst` se cierra al salir: se abrió sin compartir y el hijo no podría leerlo.
+        Ok(copy)
+    }
+}
+
+impl Drop for TmpCopy {
+    fn drop(&mut self) {
+        for removed in [
+            std::fs::remove_file(&self.file),
+            std::fs::remove_dir(&self.dir),
+        ] {
+            match removed {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    tracing::warn!(error = %e, "fs.pdf: no se pudo borrar la copia temporal");
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]
