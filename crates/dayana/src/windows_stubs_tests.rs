@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
-use crate::policy::risk::PolicyEnv;
-use crate::policy::{Authorized, Denied, authorize};
+use crate::policy::risk::{PolicyEnv, Reason};
+use crate::policy::{Authorized, Clearance, Denied, authorize};
 use crate::tools::fs::{self, PrepareError};
 use crate::tools::{Action, claude_code};
 
@@ -27,11 +27,38 @@ fn parse(tool: &str, args: serde_json::Value, env: &PolicyEnv) -> Action {
     Action::parse(tool, &args, env).expect("acción válida")
 }
 
-/// Autoriza como si la ventana hubiera aprobado: lo que se prueba es lo que ocurre después.
+/// Como si la ventana hubiera aprobado: lo que se prueba es lo que ocurre después. Sin `authorize`,
+/// que sin política niega toda ruta (#115).
 fn approved(action: Action, env: &PolicyEnv) -> Authorized {
     let id = ApprovalId::new(1).expect("1 no es 0");
     let granted = Granted::for_tests(id, ApprovedBy::Window);
-    authorize(action, env, Some(Decision::Approved(granted))).expect("autorizada")
+    let clearance = Clearance::Approved(Reason::ProtectedPath, granted);
+    Authorized::for_tests(action, clearance, env.clone())
+}
+
+/// #115: sin la política instalada (aquí nadie la instala), ninguna acción con ruta se autoriza.
+#[test]
+fn a_path_action_without_the_installed_windows_policy_is_denied_even_if_approved() {
+    let (_dir, env) = env();
+    for (tool, args) in [
+        ("fs", json!({ "action": "list", "path": "~" })),
+        (
+            "desktop",
+            json!({ "action": "wallpaper", "path": "~/a.png" }),
+        ),
+        ("drive", json!({ "action": "upload", "path": "~/a.txt" })),
+    ] {
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        let granted = Granted::for_tests(id, ApprovedBy::Window);
+        let action = parse(tool, args.clone(), &env);
+        let denied = authorize(action, &env, Some(Decision::Approved(granted)))
+            .expect_err("sin política de Windows no se autoriza");
+        assert_eq!(
+            denied,
+            Denied::Forbidden(crate::policy::windows::wiring::NO_POLICY_PATH),
+            "{tool} {args}"
+        );
+    }
 }
 
 fn spec() -> CmdSpec {

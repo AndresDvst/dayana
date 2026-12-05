@@ -14,14 +14,14 @@
 //! usuario); instalar, actualizar y desinstalar van por UAC (`tools::sudo_windows`).
 
 use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
-use super::paths::{KnownFolders, PathResolver, protection_via, takes_never};
+use super::paths::{KnownFolders, PathResolver, protection_via, takes_never, text_check};
 use crate::exec::{CmdEnv, CmdMode, CmdSpec};
 use crate::policy::blacklist::word_off;
 use crate::policy::paths::{Access, Protection};
 use crate::policy::risk::{APP_OFF, Reason, Risk};
 use dayana_common::config::AppsOff;
 use dayana_common::paths::Paths;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -121,6 +121,44 @@ pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
         return Risk::Deny("ruta prohibida");
     }
     path_risk(path, Access::Write, wp)
+}
+
+/// El texto de la ruta de una acción, solo si se puede llegar a abrir: Unicode, sin caracteres de control
+/// y sin nada que [`text_check`] rechace o desvíe (UNC, dispositivo, relativa).
+fn openable(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|t| !t.chars().any(char::is_control) && text_check(t).is_none())
+}
+
+/// Riesgo de la ruta de una acción (`fs`, `open`, fondo, Drive y carpeta de Claude Code; #115): lo que
+/// [`openable`] no deja pasar se niega sin tocar el disco (en un comando, una UNC solo pregunta); lo
+/// demás, [`path_risk`].
+pub fn action_path_risk(path: &Path, access: Access, wp: Option<&WinPolicy>) -> Risk {
+    openable(path).map_or(Risk::Deny("ruta prohibida"), |t| path_risk(t, access, wp))
+}
+
+/// Como [`action_path_risk`] para lo que una acción crea, escribe, mueve o borra: [`trash_risk`].
+pub fn action_target_risk(path: &Path, wp: Option<&WinPolicy>) -> Risk {
+    openable(path).map_or(Risk::Deny("ruta prohibida"), |t| trash_risk(t, wp))
+}
+
+/// ¿Es `path` una carpeta? Lo dice el *handle* del resolutor, que no sigue enlaces hacia la red; un
+/// `stat` directo sí. Ante cualquier duda, `false`: abrirlo preguntará.
+pub fn is_dir(path: &Path, wp: Option<&WinPolicy>) -> bool {
+    let (Some(wp), Some(text)) = (wp, openable(path)) else {
+        return false;
+    };
+    let meta = wp
+        .resolver()
+        .resolve(text)
+        .and_then(|r| r.handle.map(|h| h.metadata()).transpose());
+    match meta {
+        Ok(meta) => meta.is_some_and(|m| m.is_dir()),
+        Err(e) => {
+            tracing::debug!(kind = ?e.kind(), "open: no se pudo saber si es una carpeta");
+            false
+        }
+    }
 }
 
 /// Las palabras de `line`, partida por ` ` y por tab como lo hace `cmd` (sin vacías).
@@ -983,6 +1021,61 @@ mod tests {
                 assert!(matches!(risk, Risk::Deny(_)), "{path:?}: {risk:?}");
             }
         }
+    }
+
+    /// #115: la ruta de una acción que el texto rechaza o desvía se niega sin resolver (en `path_risk`
+    /// una UNC solo pregunta).
+    #[test]
+    fn an_action_path_that_the_text_rejects_is_denied_without_resolving() {
+        let wp = WinPolicy::new(kf(), paths(), Box::new(Untouchable));
+        let deny = Risk::Deny("ruta prohibida");
+        for path in [
+            r"\\srv\x",
+            "//srv/x",
+            r"\\?\UNC\srv\x",
+            r"\??\UNC\srv\x",
+            r"\\.\pipe\x",
+            "relativa",
+            "C:\\a\u{1}",
+        ] {
+            let p = std::path::Path::new(path);
+            for access in [Access::Read, Access::Write, Access::Search] {
+                assert_eq!(action_path_risk(p, access, Some(&wp)), deny, "{path:?}");
+            }
+            assert_eq!(action_target_risk(p, Some(&wp)), deny, "{path:?}");
+            assert!(!is_dir(p, Some(&wp)), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn an_action_path_uses_the_windows_rules_and_a_target_also_the_ancestors() {
+        let wp = wp();
+        let p = std::path::Path::new;
+        let ssh = p(r"C:\Users\x\.ssh\id");
+        let protected = Risk::Confirm(Reason::ProtectedPath);
+        assert_eq!(action_path_risk(ssh, Access::Read, Some(&wp)), protected);
+        assert_eq!(action_target_risk(ssh, Some(&wp)), protected);
+        // Un antepasado de lo de Dayana se lee, pero no se escribe ni se mueve (ADR-43).
+        let above = p(r"C:\Users\x\AppData\Roaming");
+        assert_eq!(
+            action_path_risk(above, Access::Read, Some(&wp)),
+            Risk::Allow
+        );
+        assert_eq!(
+            action_target_risk(above, Some(&wp)),
+            Risk::Deny("ruta prohibida")
+        );
+        let free = p(r"C:\Users\x\a.txt");
+        for risk in [
+            action_path_risk(free, Access::Read, None),
+            action_target_risk(free, None),
+        ] {
+            assert_eq!(risk, Risk::Deny(NO_POLICY_PATH));
+        }
+        // Sin *handle* que mirar, no se da por carpeta: abrirlo preguntará.
+        let profile = p(r"C:\Users\x");
+        assert!(!is_dir(profile, Some(&wp)));
+        assert!(!is_dir(profile, None));
     }
 
     #[test]
