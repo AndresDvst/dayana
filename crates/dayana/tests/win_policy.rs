@@ -71,9 +71,44 @@ fn the_policy_is_installed_once_and_denies_until_then() {
     assert!(get().is_some());
     // Con ella, `dir x` es una orden interna de solo lectura sobre una ruta libre.
     assert_eq!(command_risk("dir x", AppsOff::default()), Risk::Allow);
+    #[cfg(windows)]
+    trash_of_an_ancestor_of_dayana_is_denied();
 
     assert_eq!(install(policy()), Err(AlreadyInstalled));
     assert!(get().is_some());
+}
+
+/// La rama Windows de `Trash` en `classify` (W-08a): un antepasado de lo de Dayana no se puede ni aprobar,
+/// se escriba como se escriba. Va dentro de la prueba que instala la política.
+#[cfg(windows)]
+fn trash_of_an_ancestor_of_dayana_is_denied() {
+    use dayana::policy::risk::{PolicyEnv, Reason, Recent, classify};
+    use dayana::tools::{Action, FsAction};
+
+    let paths = policy().paths().clone();
+    let env = PolicyEnv {
+        home: paths.home.clone(),
+        config_dir: paths.config_dir,
+        data_dir: paths.data_dir,
+        uid: 0,
+        daemon_pid: 1,
+        tainted: false,
+        apps_off: AppsOff::default(),
+        recent: Recent::default(),
+    };
+    let risk = |path: &str| classify(&Action::Fs(FsAction::Trash { path: path.into() }), &env);
+    for path in [
+        r"c:\users\x\appdata\roaming",
+        r"C:\USERS\X\APPDATA\LOCAL",
+        r"c:\users\x\appdata\local",
+        r"C:\USERS\X",
+    ] {
+        assert_eq!(risk(path), Risk::Deny("ruta prohibida"), "{path}");
+    }
+    assert_eq!(
+        risk(r"C:\Users\x\AppData\Local2"),
+        Risk::Confirm(Reason::Delete)
+    );
 }
 
 // ---- protect_process: el arranque aborta si no se puede proteger ----

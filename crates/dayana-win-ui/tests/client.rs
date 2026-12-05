@@ -30,8 +30,8 @@ use dayana_common::pipe::{
 use dayana_common::ui_text::shown_digest;
 use dayana_win_ui::{
     ApprovalView, BUSY_BUDGET, Connector, ERROR_PIPE_BUSY, Event, FIRST_PROP_TIMEOUT, Launch, Link,
-    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, Transport, read_nonce,
-    retry_busy,
+    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, SHELL_OP_TIMEOUT,
+    Transport, perform, read_nonce, read_op, retry_busy,
 };
 
 const SERVER_PID: u32 = 4242;
@@ -147,6 +147,58 @@ fn a_nonce_never_shows_in_debug() {
     let nonce = read_nonce(Cursor::new(NONCE.to_vec()), NONCE_TIMEOUT).expect("32 bytes");
     let shown = format!("{nonce:?}");
     assert_eq!(shown, "Nonce(..)");
+}
+
+// ---- la orden de un solo uso (`--shell-op`, W-08a) ----
+
+#[test]
+fn the_op_is_read_from_one_line_and_round_trips() {
+    use dayana_common::shell_op::ShellOp;
+
+    let op = ShellOp::Trash {
+        path: r"C:\Users\u\a.txt".to_owned(),
+    };
+    let line = op.to_line().expect("codificar");
+    assert_eq!(
+        read_op(Cursor::new(line.into_bytes()), SHELL_OP_TIMEOUT).expect("leer"),
+        op
+    );
+
+    let op = ShellOp::Open {
+        target: "https://example.com".to_owned(),
+    };
+    let line = op.to_line().expect("codificar");
+    assert_eq!(
+        read_op(Cursor::new(line.into_bytes()), SHELL_OP_TIMEOUT).expect("leer"),
+        op
+    );
+}
+
+#[test]
+fn a_reader_that_never_delivers_an_op_times_out() {
+    let started = Instant::now();
+    let err = read_op(Never, Duration::from_millis(50)).expect_err("sin respuesta");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "el plazo no se aplicó: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_bad_op_line_is_invalid_data() {
+    // Sin salto, vacío, dos líneas o basura: `InvalidData`, y el error no repite lo recibido.
+    for bad in [
+        &b"{\"op\":\"trash\",\"path\":\"x\"}"[..],
+        b"\n",
+        b"x\n",
+        b"{}\n",
+    ] {
+        let err =
+            read_op(Cursor::new(bad.to_vec()), SHELL_OP_TIMEOUT).expect_err("no es una orden");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+    }
 }
 
 // ---- reintento ante ERROR_PIPE_BUSY ----
@@ -936,4 +988,56 @@ fn another_open_error_is_not_retried_by_the_connector() {
         Err(LinkError::Closed)
     ));
     assert_eq!(rig.opens.load(Ordering::SeqCst), 1);
+}
+
+/// Cada orden llama SOLO a su API y con el mismo texto: cruzarlas abriría lo que se aprobó borrar.
+#[test]
+fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
+    use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
+    use std::cell::RefCell;
+
+    let text = r"C:\Users\x\a b.txt";
+    let trash = || ShellOp::Trash {
+        path: text.to_owned(),
+    };
+    let open = || ShellOp::Open {
+        target: text.to_owned(),
+    };
+    for (op, want) in [(trash(), "recycle"), (open(), "open")] {
+        for (fails, code) in [(false, EXIT_OK), (true, EXIT_FAILED)] {
+            let calls = RefCell::new(Vec::new());
+            let answer = |api: &str, got: &str| {
+                calls.borrow_mut().push(format!("{api} {got}"));
+                if fails {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            };
+            let got = perform(
+                op.clone(),
+                |p| answer("recycle", p.to_str().expect("UTF-8")),
+                |t| answer("open", t),
+            );
+            assert_eq!(got, code, "{want}");
+            assert_eq!(calls.into_inner(), [format!("{want} {text}")]);
+        }
+    }
+}
+
+/// `main.rs` solo compila su reparto en Windows: aquí se fija que pasa las dos API reales en su sitio.
+#[test]
+fn the_binary_hands_recycle_and_shell_open_to_perform_in_that_order() {
+    let main = include_str!("../src/main.rs");
+    let production: String = main
+        .split("#[cfg(test)]")
+        .next()
+        .expect("siempre hay un primer trozo")
+        .split_whitespace()
+        .collect();
+    let wired = concat!(
+        "perform(op,dayana_win32::elevate::",
+        "recycle,dayana_win32::elevate::shell_open"
+    );
+    assert!(production.contains(wired), "falta: {wired}");
 }

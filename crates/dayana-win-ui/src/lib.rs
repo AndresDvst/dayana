@@ -3,10 +3,13 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
 use dayana_common::ui_text::{Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest};
 
 /// Qué papel tiene este proceso (M1, D-92). Lo elige quien lo lanza, con un argumento.
@@ -15,7 +18,7 @@ pub enum Mode {
     Window,
     Sudo { id: NonZeroU64 },
     Island,
-    ShellOp,
+    ShellOp { op_handle: NonZeroU64 },
 }
 
 /// Lo que `dayana-win-ui` entiende de su línea de órdenes: el modo y, solo si lo lanzó el demonio con
@@ -48,7 +51,7 @@ impl fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-const USAGE: &str = "uso: dayana-win-ui --window [--nonce-handle <n> --server-pid <p>] | --sudo <id> | --island | --shell-op";
+const USAGE: &str = "uso: dayana-win-ui --window [--nonce-handle <n> --server-pid <p>] | --sudo <id> | --island | --shell-op --op-handle <n>";
 
 /// Analiza los argumentos (sin el nombre del programa). Estricto: sin nada, repetido, de más o
 /// que no sea UTF-8 es un error, para no adivinar un modo (M1).
@@ -76,7 +79,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Usag
     };
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--window"] => plain(Mode::Window),
-        ["--shell-op"] => plain(Mode::ShellOp),
+        // La orden de un solo uso: el demonio la lanza con el *handle* de la tubería por la que la manda.
+        ["--shell-op", "--op-handle", handle] => digits::<u64>(handle)
+            .and_then(NonZeroU64::new)
+            .map(|op_handle| Mode::ShellOp { op_handle })
+            .ok_or_else(bad)
+            .and_then(plain),
         ["--sudo", id] => digits::<u64>(id)
             .and_then(NonZeroU64::new)
             .map(|id| Mode::Sudo { id })
@@ -105,10 +113,30 @@ fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
 /// Arrancan la ventana normal y la isla (W-10a); el resto falla cerrado hasta su unidad.
 pub fn supported(mode: &Mode) -> Result<(), UsageError> {
     match mode {
-        Mode::Window | Mode::Island => Ok(()),
+        Mode::Window | Mode::Island | Mode::ShellOp { .. } => Ok(()),
         other => Err(UsageError(format!(
             "el modo {other:?} todavía no está disponible en esta versión"
         ))),
+    }
+}
+
+/// Ejecuta la orden de `--shell-op` con SU operación y da el código de salida. Las dos llegan por
+/// parámetro para fijar el reparto con dobles. El aviso de fallo no lleva la ruta ni el destino.
+pub fn perform(
+    op: ShellOp,
+    recycle: impl FnOnce(&Path) -> io::Result<()>,
+    open: impl FnOnce(&str) -> io::Result<()>,
+) -> u8 {
+    let done = match op {
+        ShellOp::Trash { path } => recycle(Path::new(&path)),
+        ShellOp::Open { target } => open(&target),
+    };
+    match done {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            crate::diag!("dayana-win-ui: la orden falló ({:?})", e.kind());
+            EXIT_FAILED
+        }
     }
 }
 
@@ -499,7 +527,7 @@ pub mod pages;
 pub mod settings;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
-    PipeConnector, Transport, read_nonce, retry_busy,
+    PipeConnector, SHELL_OP_TIMEOUT, Transport, read_nonce, read_op, retry_busy,
 };
 
 /// La tubería real con tokio (W-06b C): solo existe en Windows.

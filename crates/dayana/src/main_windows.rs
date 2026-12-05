@@ -20,7 +20,7 @@ use dayana::exec::{Executor, RealRunner};
 use dayana::island::{self, IslandCommand};
 use dayana::logging::{self, RedactedStderr};
 use dayana::pipe_server::os::{
-    IslandSpawner, Shared, WindowLauncher, serve_pipe as serve_connections,
+    IslandSpawner, Shared, ShellOpSpawner, WindowLauncher, serve_pipe as serve_connections,
 };
 use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
 use dayana::platform::windows::path_resolver::RealResolver;
@@ -210,11 +210,12 @@ async fn serve(
     mode: &DaemonMode,
 ) -> Result<(), StartError> {
     let db = Db::open(&paths.db_file)?;
+    let ui_exe = ui_exe_path(exe)?;
     // Antes del trabajador: si la tubería no se puede crear, no arranca nada más.
     let pipe = match mode {
         // shortcut: --text no limpia Dayana-tmp porque no tiene candado de instancia única; si algún día lo tiene, limpiar ahí también.
         DaemonMode::Pipe => Some(daemon::open_then_clear(
-            || open_pipe(exe),
+            || open_pipe(ui_exe.clone()),
             || clear_leftovers(paths.tmp_dir.as_deref()),
         )?),
         _ => None,
@@ -245,7 +246,9 @@ async fn serve(
     // shortcut: solo el supervisor de la isla produce avisos en Windows; W-09 y W-10 usarán este almacén.
     let alerts = AlertStore::new();
     let muted: tray_ui::Muted = Arc::new(watch::Sender::new(false));
-    let executor = Executor::new(RealRunner).with_os(Arc::new(RealOs));
+    let executor = Executor::new(RealRunner)
+        .with_os(Arc::new(RealOs))
+        .with_shell_op(Arc::new(ShellOpSpawner::new(ui_exe)));
     let state = watch::Sender::new(TurnState::Idle);
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
@@ -331,20 +334,24 @@ struct PipeSetup {
     ui_exe: PathBuf,
 }
 
-/// Crea las `MAX_CONNECTIONS` instancias de `\\.\pipe\dayana-<SID>` y cierra su DACL. Si otro proceso ya
-/// tiene el nombre o algún paso falla, el demonio no arranca.
-fn open_pipe(exe: &Path) -> Result<PipeSetup, StartError> {
-    let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
-    let name = dayana_common::pipe::pipe_name(&sid);
-    let pool = dayana_win32::create_pipe_pool(&name, MAX_CONNECTIONS).map_err(StartError::Pipe)?;
-    // Imagen esperada del cliente Y exe que se lanza: la interfaz, no el demonio (ADR-65). La carpeta se
-    // resuelve como la ve el sistema (ADR-68); el exe no tiene que existir para que el demonio arranque.
+/// Imagen esperada del cliente de la tubería Y exe que se lanza (ventana, isla y `--shell-op`): la
+/// interfaz, no el demonio (ADR-65). La carpeta se resuelve como la ve el sistema (ADR-68); el exe no
+/// tiene que existir para que el demonio arranque.
+fn ui_exe_path(exe: &Path) -> Result<PathBuf, StartError> {
     let dir = exe
         .parent()
         .ok_or_else(|| StartError::Exe(std::io::Error::other("el ejecutable no tiene carpeta")))?;
-    let ui_exe = dayana_win32::final_path(dir)
+    Ok(dayana_win32::final_path(dir)
         .map_err(StartError::Exe)?
-        .join("dayana-win-ui.exe");
+        .join("dayana-win-ui.exe"))
+}
+
+/// Crea las `MAX_CONNECTIONS` instancias de `\\.\pipe\dayana-<SID>` y cierra su DACL. Si otro proceso ya
+/// tiene el nombre o algún paso falla, el demonio no arranca.
+fn open_pipe(ui_exe: PathBuf) -> Result<PipeSetup, StartError> {
+    let sid = dayana_win32::current_user_sid().map_err(StartError::Pipe)?;
+    let name = dayana_common::pipe::pipe_name(&sid);
+    let pool = dayana_win32::create_pipe_pool(&name, MAX_CONNECTIONS).map_err(StartError::Pipe)?;
     Ok(PipeSetup { pool, ui_exe })
 }
 

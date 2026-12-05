@@ -33,7 +33,8 @@ pub fn prepare(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError>
         Action::Drive(DriveAction::Upload { .. }) => {
             Err(PrepareError::Refused(format!("{NO_FILES}; no se subió")))
         }
-        // Igual que `linux/prepare.rs`: el resto lo paran `Executor::run` (`unavailable`) y los stubs de lectura/bajada.
+        // Igual que `linux/prepare.rs`. La papelera pasa: `Executor::run` la manda al hijo, solo aprobada
+        // (`shell_windows`). El resto lo paran `Executor::run` (`unavailable`) y los stubs de lectura/bajada.
         other => Ok(other),
     }
 }
