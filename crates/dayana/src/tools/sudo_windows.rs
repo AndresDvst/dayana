@@ -52,6 +52,7 @@ const BAD_FORM: &str = "en Windows manda «sudo programa argumentos» (o runas o
      suyas, o «winget install|upgrade|uninstall …»";
 const BAD_WORD: &str =
     "un sudo no puede llevar comillas, %, caracteres de control ni espacios que no se vean";
+const HIDDEN_PATH: &str = "la ruta del programa lleva caracteres que la ventana de administrador no puede mostrar tal cual";
 const NO_SYSTEM_PATH: &str = "no se pudo leer el PATH del sistema";
 const NO_WINGET: &str = "no se pudo buscar el paquete de winget";
 const NOT_APPROVED: &str = "no lo aprobó la ventana de administrador; no se ejecutó";
@@ -166,8 +167,12 @@ fn prepare(line: &str, why: &str, el: &dyn Elevator) -> Result<Prepared, &'stati
             return Err(SUDO_NOT_ADMIN_DIR);
         }
     }
+    // RF-05: la ventana quitaría o reordenaría esos caracteres y mostraría otra ruta.
+    if exe.path().chars().any(is_unsafe_char) {
+        return Err(HIDDEN_PATH);
+    }
     let params = quote_args(&args)?;
-    let request = SudoRequest::elevated(&exe, &args, why);
+    let request = SudoRequest::elevated(&exe, &args, params.clone(), why);
     // El mismo tope que en Linux: la ventana lo enseña entero.
     if request.argv().join(" ").chars().count() > MAX_SUDO_SHOWN_CHARS {
         return Err(
@@ -851,5 +856,34 @@ mod tests {
         .await;
         assert_eq!(out.outcome, Outcome::Cancelled);
         assert!(el.runs().is_empty());
+    }
+
+    /// RF-05.5, ADR-66: la petición lleva la cadena EXACTA de `lpParameters`, y es la que se ejecuta.
+    #[test]
+    fn the_request_carries_the_exact_parameters_that_will_run() {
+        let el = Fake::new();
+        let request =
+            sudo_request("sudo reg query HKLM\\SOFTWARE\\", "mirar", Some(&*el)).expect("válido");
+        assert_eq!(request.lp_parameters(), Some(r"query HKLM\SOFTWARE\"));
+        assert_eq!(request.argv()[0], REG);
+        let request = sudo_request("sudo reg", "mirar", Some(&*el)).expect("válido");
+        assert_eq!(request.lp_parameters(), Some(""));
+    }
+
+    /// RF-05: una ruta con caracteres que la tarjeta quitaría o reordenaría no se pregunta: lo mostrado
+    /// no sería lo que se ejecuta.
+    #[test]
+    fn an_exe_path_that_could_not_be_shown_exactly_is_refused() {
+        for odd in ['\u{202E}', '\u{200B}', '\n', '\t'] {
+            let el = Fake::new();
+            el.set(|s| {
+                s.appx = Some(format!(
+                    r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1{odd}0_x64__8wekyb3d8bbwe"
+                ));
+            });
+            let err = sudo_request("winget install Git.Git", "x", Some(&*el))
+                .expect_err("no se puede mostrar");
+            assert!(err.contains(HIDDEN_PATH), "{odd:?}: {err}");
+        }
     }
 }

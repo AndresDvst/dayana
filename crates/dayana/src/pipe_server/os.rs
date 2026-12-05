@@ -24,12 +24,13 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Ctx, NonceTable, Transport, UiSource, handle_connection, log_closed, next_backoff,
-    should_log_failure,
+    ClientInfo, Ctx, NonceTable, SudoUiChild, SudoUiLauncher, Transport, UiSource,
+    handle_connection, log_closed, next_backoff, should_log_failure,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
-use crate::policy::approval::Approvals;
+use crate::policy::approval::{ApprovalId, Approvals};
+use crate::policy::caller::WindowChild;
 use crate::tools::shell_windows::ShellOpRunner;
 
 /// Una conexión de la tubería como líneas. Lo leído y aún no entregado vive en `buf`, así que
@@ -119,22 +120,26 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
 pub enum ChildMode {
     Window,
     Island,
+    /// La ventana de administrador de esa petición (W-08a).
+    Sudo(ApprovalId),
 }
 
-/// Los argumentos del hijo: `--window` (o `--island`) `--nonce-handle <n> --server-pid <p>` (D3,
+/// Los argumentos del hijo: `--window`, `--island` o `--sudo <id>`, y `--nonce-handle <n> --server-pid <p>` (D3,
 /// W-06b C). El PID del demonio no es secreto (un lanzador falso no tiene el *nonce*): el hijo lo
 /// compara con el del servidor de la tubería ANTES de darle el *nonce*.
 fn window_args(mode: ChildMode, read_handle: usize, server_pid: u32) -> Vec<OsString> {
-    vec![
-        OsString::from(match mode {
-            ChildMode::Window => "--window",
-            ChildMode::Island => "--island",
-        }),
-        OsString::from("--nonce-handle"),
-        OsString::from(read_handle.to_string()),
-        OsString::from("--server-pid"),
-        OsString::from(server_pid.to_string()),
-    ]
+    let mut args = match mode {
+        ChildMode::Window => vec!["--window".to_owned()],
+        ChildMode::Island => vec!["--island".to_owned()],
+        ChildMode::Sudo(id) => vec!["--sudo".to_owned(), id.get().to_string()],
+    };
+    args.extend([
+        "--nonce-handle".to_owned(),
+        read_handle.to_string(),
+        "--server-pid".to_owned(),
+        server_pid.to_string(),
+    ]);
+    args.into_iter().map(OsString::from).collect()
 }
 
 /// Lanza `dayana-win-ui` en `mode` con la lectura de una tubería anónima como único *handle* heredado y
@@ -322,6 +327,76 @@ impl IslandChild for IslandProcess {
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+/// El lanzador real de la ventana `--sudo` (`dayana-win-ui --sudo <id>`, W-08a), para
+/// [`super::SudoNonceSpawner`].
+#[derive(Debug)]
+pub struct SudoUiSpawner {
+    ui_exe: PathBuf,
+}
+
+impl SudoUiSpawner {
+    /// `ui_exe`: la misma imagen que lanza `WindowLauncher`.
+    pub fn new(ui_exe: PathBuf) -> Self {
+        Self { ui_exe }
+    }
+}
+
+/// La ventana `--sudo` lanzada y la escritura de su tubería del *nonce*, que se suelta al dárselo.
+#[derive(Debug)]
+pub struct SudoProcess {
+    child: Child,
+    write: Option<File>,
+}
+
+impl SudoUiLauncher for SudoUiSpawner {
+    type Child = SudoProcess;
+
+    fn launch(&self, id: ApprovalId) -> io::Result<SudoProcess> {
+        let (child, write) = spawn_ui(&self.ui_exe, ChildMode::Sudo(id))?;
+        Ok(SudoProcess {
+            child,
+            write: Some(write),
+        })
+    }
+}
+
+impl WindowChild for SudoProcess {
+    fn pid(&self) -> u32 {
+        self.child.pid
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<String>> {
+        match self.child.wait(Duration::ZERO) {
+            Ok(code) => Ok(Some(format!("código {code}"))),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.child.terminate()
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        // Con plazo: se llama al soltar la ranura, desde el hilo del runtime.
+        self.child.wait(Duration::from_secs(5)).map(drop)
+    }
+}
+
+impl SudoUiChild for SudoProcess {
+    fn creation_time(&self) -> u64 {
+        self.child.creation_time
+    }
+
+    fn give_nonce(&mut self, nonce: &[u8; 32]) -> io::Result<()> {
+        let mut write = self
+            .write
+            .take()
+            .ok_or_else(|| io::Error::other("el nonce de la ventana sudo ya se dio"))?;
+        write.write_all(nonce)
     }
 }
 
@@ -644,6 +719,25 @@ mod tests {
                 "1234",
                 "--server-pid",
                 &me.to_string()
+            ]
+        );
+    }
+
+    /// W-08a: la ventana `--sudo` lleva además su id, justo detrás de `--sudo`.
+    #[test]
+    fn the_sudo_window_gets_its_id_and_the_same_rest() {
+        let id = ApprovalId::new(7).expect("7 no es 0");
+        let args = window_args(ChildMode::Sudo(id), 1234, 42);
+        let args: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            [
+                "--sudo",
+                "7",
+                "--nonce-handle",
+                "1234",
+                "--server-pid",
+                "42"
             ]
         );
     }

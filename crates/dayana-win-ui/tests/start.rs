@@ -244,15 +244,34 @@ fn island_with_a_server_mismatch_returns_the_error_and_shows_nothing() {
     );
 }
 
+/// W-08a: la ventana `--sudo` lanzada por el demonio se conecta como las demás.
 #[test]
-fn unsupported_modes_exit_without_calling_the_connector() {
-    for mode in [sudo_mode(), shell_op_mode()] {
-        for launch in [Some(launch()), None] {
-            let (connector, log) = fake();
-            let started = start(mode.clone(), launch, &connector);
-            assert!(matches!(started, Ok(Start::Exit)), "{mode:?}");
-            assert_eq!(calls(&log), [], "{mode:?} no debía ni conectar");
-        }
+fn sudo_with_a_launch_connects_once_and_shows() {
+    let (connector, log) = fake();
+    let started = start(sudo_mode(), Some(launch()), &connector);
+    assert!(matches!(started, Ok(Start::Show(_))));
+    assert_eq!(
+        calls(&log),
+        [Call::Connect {
+            server_pid: SERVER_PID,
+            nonce: [7; 32]
+        }]
+    );
+}
+
+/// RF-05: sin el demonio que la lance, `--sudo` no muestra nada ni toca la tubería; la orden de un solo
+/// uso tampoco pasa por aquí.
+#[test]
+fn modes_without_a_role_exit_without_calling_the_connector() {
+    for (mode, launch) in [
+        (sudo_mode(), None),
+        (shell_op_mode(), None),
+        (shell_op_mode(), Some(launch())),
+    ] {
+        let (connector, log) = fake();
+        let started = start(mode.clone(), launch, &connector);
+        assert!(matches!(started, Ok(Start::Exit)), "{mode:?}");
+        assert_eq!(calls(&log), [], "{mode:?} no debía ni conectar");
     }
 }
 

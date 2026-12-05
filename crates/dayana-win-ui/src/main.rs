@@ -5,7 +5,7 @@
 
 use std::process::ExitCode;
 
-use dayana_win_ui::{Args, Mode, diag, parse_args, supported};
+use dayana_win_ui::{Args, Mode, diag, parse_args};
 
 fn main() -> ExitCode {
     // Sin consola (subsistema GUI), el pánico por defecto se pierde: se manda por `diag`.
@@ -19,11 +19,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // 1 = argumentos válidos pero modo sin implementar; 2 = argumentos mal.
-    if let Err(e) = supported(&args.mode) {
-        diag!("dayana-win-ui: {e}");
-        return ExitCode::from(1);
-    }
     // La orden de un solo uso (`--shell-op`) no es ni la ventana ni la isla: va por su rama, que corre
     // antes de mirar el SID o la tubería del demonio.
     if let Mode::ShellOp { op_handle } = &args.mode {
@@ -79,7 +74,7 @@ fn shell_op(_op_handle: std::num::NonZeroU64) -> ExitCode {
 }
 
 /// Lanzada por el demonio (`--nonce-handle` y `--server-pid`): lee el *nonce*, comprueba al servidor,
-/// saluda y muestra la ventana o la isla (`--island`, W-10a). Desde Inicio (`--window` a secas): pide al demonio abrirla y sale.
+/// saluda y muestra la ventana, la isla (`--island`, W-10a) o la de `sudo` (`--sudo`, W-08a). Desde Inicio (`--window` a secas): pide al demonio abrirla y sale.
 /// Un fallo se muestra sin el *nonce* ni lo recibido y sale con 1.
 #[cfg(windows)]
 fn launch(args: &Args) -> ExitCode {
@@ -87,7 +82,7 @@ fn launch(args: &Args) -> ExitCode {
 
     use dayana_win_ui::{
         Launch, LinkError, Mode, NONCE_TIMEOUT, PipeConnector, Start, read_nonce, start, ui,
-        ui_island,
+        ui_island, ui_sudo,
     };
 
     let run = || -> Result<(), LinkError> {
@@ -111,6 +106,8 @@ fn launch(args: &Args) -> ExitCode {
                 // La isla: sin foco al crearse, y sale sola cuando el demonio cierra la tubería.
                 Mode::Island => ui_island::select_no_focus_backend()
                     .and_then(|()| ui_island::run_island(link, connector)),
+                // La ventana de administrador (W-08a): solo su petición, y sale cuando se resuelve.
+                Mode::Sudo { id } => ui_sudo::run(link, id),
                 _ => ui::run_session(link),
             }
             .map_err(|e| {
