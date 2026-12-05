@@ -15,7 +15,7 @@ use crate::policy::risk::{Reason, Risk};
 use crate::policy::windows::command::program_name;
 use crate::policy::windows::elevate::elevation_detail;
 use crate::providers::AssistantTurn;
-use crate::redact::hide_secrets;
+use crate::redact::hide_params;
 use crate::tools::sudo_windows::Elevation;
 use crate::tools::{
     self, Action, DesktopAction, DriveAction, GmailAction, SystemAction, UNKNOWN_TOOL, command,
@@ -490,7 +490,7 @@ pub(super) fn log<R: CommandRunner>(
         Some(e) => Some(elevation_detail(
             &e.exe,
             &e.sha256,
-            &hide_secrets(&e.params),
+            &hide_params(&e.exe, &e.params),
             out.outcome.as_sql(),
             entry.approval.as_sql(),
             entry.motive,
