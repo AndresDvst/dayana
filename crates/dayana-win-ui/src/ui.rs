@@ -1,8 +1,8 @@
 //! Ventana de Windows de Dayana: conversación y tarjeta de aprobación (W-06b, ADR-63, RF-06.1).
 //!
-//! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43) y las pestañas Historial, Notas y
-//! Registro, en `ui_pages` (W-11a #46, W-11b #47); aquí queda el marco de la ventana (conversación, Mica y enlace con el
-//! demonio).
+//! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43), las pestañas Historial, Notas y
+//! Registro, en `ui_pages` (W-11a #46, W-11b #47), y Ajustes, en `ui_settings` (W-11b); aquí queda
+//! el marco de la ventana (conversación, Mica y enlace con el demonio).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::paths::Paths;
 use dayana_win32::window_style;
 
 use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecModel, Weak};
@@ -31,7 +32,8 @@ mod view {
         import { Button, LineEdit, ListView, Palette, TabWidget } from "std-widgets.slint";
         import { ApprovalPanel } from "ui/card.slint";
         import { ActionsPage, AttachRow, ConfirmPanel, HistoryPage, ListRow, NotesPage, PageText, TurnRow } from "ui/pages.slint";
-        export { AttachRow, ListRow, PageText, TurnRow }
+        import { AppRow, ProviderFields, Range, SettingsForm, SettingsPage } from "ui/settings.slint";
+        export { AppRow, AttachRow, ListRow, PageText, ProviderFields, Range, SettingsForm, TurnRow }
 
         export struct Message { from-user: bool, is-error: bool, text: string }
 
@@ -69,7 +71,7 @@ mod view {
             // «Aprobar» ganó (true) o perdió (false) el foco del teclado.
             callback approve-focus-changed(bool);
 
-            // Pestañas (W-11a, W-11b): 0 Conversación, 1 Historial, 2 Notas, 3 Registro.
+            // Pestañas (W-11a, W-11b): 0 Conversación, 1 Historial, 2 Notas, 3 Registro, 4 Ajustes.
             in-out property <int> page;
             callback page-changed(int);
             changed page => { root.page-changed(root.page); }
@@ -226,6 +228,14 @@ mod view {
                             filtered(on) => { root.actions-filtered(on); }
                         }
                     }
+
+                    Tab {
+                        title: "Ajustes";
+
+                        // Con tarjeta no basta ocultarla: un desplegable abierto quedaría encima (RF-05).
+                        // Lo escrito vive en `SettingsForm`.
+                        if !root.card-visible : SettingsPage { }
+                    }
                 }
             }
 
@@ -257,7 +267,9 @@ mod view {
 }
 
 use view::Message;
-pub(crate) use view::{AttachRow, ListRow, MainWindow, PageText, TurnRow};
+pub(crate) use view::{
+    AppRow, AttachRow, ListRow, MainWindow, PageText, ProviderFields, Range, SettingsForm, TurnRow,
+};
 
 /// Quién escribe un mensaje de la conversación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,10 +378,10 @@ impl DayanaWindow {
         self.card.hide();
     }
 
-    /// Une las pestañas Historial, Notas y Registro con la base de `db_path`, y la pregunta al cerrar
-    /// con una nota sin guardar (W-11a, W-11b).
-    pub fn attach_pages(&self, db_path: Option<PathBuf>) {
-        crate::ui_pages::attach(&self.window, db_path);
+    /// Une las pestañas Historial, Notas y Registro con la base de `db_path`, la de Ajustes con los
+    /// archivos de `paths`, y la pregunta al cerrar con algo sin guardar (W-11a, W-11b).
+    pub fn attach_pages(&self, db_path: Option<PathBuf>, paths: Option<Paths>) {
+        crate::ui_pages::attach(&self.window, db_path, paths);
     }
 
     pub fn push_message(&self, sender: Sender, text: &str) {
@@ -492,7 +504,10 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let initial = link.take_initial_approval();
     let reader = link.reader();
     let window = DayanaWindow::new()?;
-    window.attach_pages(crate::ui_pages::default_db_path());
+    window.attach_pages(
+        crate::ui_pages::default_db_path(),
+        crate::ui_settings::default_paths(),
+    );
     let session = Rc::new(Session {
         window,
         link: RefCell::new(link),

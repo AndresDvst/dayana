@@ -1,13 +1,15 @@
 //! W-11a (#46) y W-11b (#47), RF-06.1, RF-08, ADR-63: une las pestañas Historial, Notas y Registro
-//! de `ui/pages.slint` con los modelos de [`crate::pages`]. Solo existe en Windows.
+//! de `ui/pages.slint` con los modelos de [`crate::pages`], conecta Ajustes ([`crate::ui_settings`])
+//! y pregunta antes de cerrar con algo sin guardar. Solo existe en Windows.
 //!
 //! RF-05: con una tarjeta de aprobación a la vista las páginas están ocultas y, además, nada de aquí
 //! hace efecto aunque algo las active por UIA.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use dayana_common::paths::Paths;
 use dayana_common::ui_views::{
     ABOUT_USER_LABEL, ABOUT_USER_NOTICE, ACTIONS_ONLY_CRITICAL_LABEL, NOTE_BODY_A11Y,
     NOTE_NEW_LABEL, NOTE_REMIND_A11Y, NOTE_REMIND_PLACEHOLDER, NOTE_TITLE_A11Y,
@@ -16,13 +18,16 @@ use dayana_common::ui_views::{
 use dayana_win32::{KnownFolder, known_folder};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
-use crate::pages::{self, Actions, History, Notes, Reading, TurnBlock};
+use crate::pages::{self, Actions, Confirm, History, Notes, Reading, TurnBlock};
+use crate::settings::DISCARD_QUESTION;
 use crate::ui::{AttachRow, ListRow, MainWindow, PageText, TurnRow};
+use crate::ui_settings::{self, SettingsView};
 
 /// Las pestañas, en el orden de `MainWindow`.
 const HISTORY_PAGE: i32 = 1;
 const NOTES_PAGE: i32 = 2;
 const ACTIONS_PAGE: i32 = 3;
+const SETTINGS_PAGE: i32 = 4;
 
 /// La base del demonio; `None` (y las páginas lo dicen) si Windows no da la carpeta.
 pub(crate) fn default_db_path() -> Option<PathBuf> {
@@ -44,10 +49,13 @@ struct Pages {
     turns: Rc<VecModel<TurnRow>>,
     note_rows: Rc<VecModel<ListRow>>,
     action_rows: Rc<VecModel<ListRow>>,
+    settings: Rc<SettingsView>,
+    /// Se quiso cerrar con cambios sin guardar en Ajustes y falta la respuesta.
+    discard_asked: Cell<bool>,
 }
 
 /// Pone los textos y los avisos de las páginas en `window`. Cada pestaña se relee al entrar en ella.
-pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
+pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>, paths: Option<Paths>) {
     let text = window.global::<PageText>();
     text.set_new_note(NOTE_NEW_LABEL.into());
     text.set_title_placeholder(NOTE_TITLE_PLACEHOLDER.into());
@@ -68,6 +76,8 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
         turns: Rc::default(),
         note_rows: Rc::default(),
         action_rows: Rc::default(),
+        settings: ui_settings::attach(window, paths),
+        discard_asked: Cell::new(false),
     });
     window.set_history_rows(ModelRc::from(pages.history_rows.clone()));
     window.set_reading_turns(ModelRc::from(pages.turns.clone()));
@@ -89,6 +99,7 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
             }
             NOTES_PAGE => p.on_notes(&window, Notes::reload),
             ACTIONS_PAGE => p.on_actions(&window, Actions::reload),
+            SETTINGS_PAGE => p.settings.enter(&window),
             _ => {}
         }
     });
@@ -147,7 +158,12 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
             return;
         };
         let mut close = false;
-        p.on_notes(&window, |notes| close = notes.answer(accept));
+        if p.discard_asked.replace(false) {
+            close = accept;
+            p.on_notes(&window, |_| {});
+        } else {
+            p.on_notes(&window, |notes| close = notes.answer(accept));
+        }
         if close && let Err(e) = window.hide() {
             crate::diag!("dayana-win-ui: no se pudo cerrar la ventana ({e})");
         }
@@ -159,6 +175,12 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
         let Some(window) = weak.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
+        // Como en GTK, una sola pregunta si lo que se perdería está en Ajustes (y quizá en Notas).
+        if pages.settings.has_unsaved(&window) {
+            pages.discard_asked.set(true);
+            pages.on_notes(&window, |_| {});
+            return CloseRequestResponse::KeepWindowShown;
+        }
         let mut close = true;
         pages.on_notes(&window, |notes| close = notes.request_close());
         if close {
@@ -171,7 +193,7 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
 }
 
 /// La ventana, solo si no hay una tarjeta de aprobación a la vista (RF-05).
-fn without_card(window: &Weak<MainWindow>) -> Option<MainWindow> {
+pub(crate) fn without_card(window: &Weak<MainWindow>) -> Option<MainWindow> {
     window.upgrade().filter(|w| !w.get_card_visible())
 }
 
@@ -289,7 +311,11 @@ impl Pages {
         window.set_note_body(form.body.as_str().into());
         window.set_note_remind(form.remind.as_str().into());
         window.set_note_about(form.about_user);
-        let ask = notes.confirm();
+        let ask: Option<Confirm> = if self.discard_asked.get() {
+            Some(DISCARD_QUESTION)
+        } else {
+            notes.confirm()
+        };
         window.set_ask_body(shared(ask.map(|a| a.body)));
         window.set_ask_cancel(shared(ask.map(|a| a.cancel)));
         window.set_ask_accept(shared(ask.map(|a| a.accept)));
@@ -397,7 +423,7 @@ mod tests {
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
         let window = MainWindow::new()?;
-        attach(&window, Some(path));
+        attach(&window, Some(path), None);
         let rejected = Rc::new(Cell::new(0));
         let r = rejected.clone();
         window.on_reject_clicked(move || r.set(r.get() + 1));

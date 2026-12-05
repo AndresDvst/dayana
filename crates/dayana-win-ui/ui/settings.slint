@@ -1,0 +1,364 @@
+//! La pestaña Ajustes de la ventana de Windows (W-11b #47, RF-06.7): cuatro partes y un solo Guardar.
+//!
+//! Solo pinta y avisa; lo que se decide está en `settings.rs`. La clave tecleada vive solo en su
+//! campo (`key0`…`key2`): nunca en un modelo ni en un struct, y de las guardadas solo llega el rótulo.
+
+import { Button, ComboBox, LineEdit, ScrollView, Slider, Switch, TabWidget, Palette } from "std-widgets.slint";
+
+export struct ProviderFields {
+    kind: int,
+    // El tipo que la fila tenía antes del último cambio del desplegable.
+    shown-kind: int,
+    model: string,
+    images: bool,
+    project: string,
+    location: string,
+    key-label: string,
+}
+export struct AppRow { section: string, label: string, allowed: bool }
+export struct Range { minimum: float, maximum: float, step: float }
+
+export global SettingsForm {
+    // La parte a la vista; aquí para que siga puesta si la página se vuelve a crear.
+    in-out property <int> section;
+
+    // Proveedores: como mucho 3 filas.
+    in property <[string]> kinds;
+    in property <int> vertex-kind;
+    in property <int> count;
+    in-out property <ProviderFields> row0;
+    in-out property <ProviderFields> row1;
+    in-out property <ProviderFields> row2;
+    in-out property <string> key0;
+    in-out property <string> key1;
+    in-out property <string> key2;
+    in property <bool> can-add;
+    in property <string> add-hint;
+    callback kind-changed(int);
+    callback move-row(int, bool);
+    callback remove-row(int);
+    callback add-row();
+
+    // Voz.
+    in property <[string]> stt-options;
+    in-out property <int> stt;
+    in property <string> stt-note;
+    in property <[string]> voices;
+    in-out property <int> voice;
+    in property <Range> length-range;
+    in property <Range> noise-range;
+    in property <Range> noise-w-range;
+    in property <Range> sensitivity-range;
+    in-out property <float> length;
+    in-out property <float> noise;
+    in-out property <float> noise-w;
+    in-out property <float> sensitivity;
+    in property <string> sensitivity-note;
+    callback stt-changed();
+    callback sensitivity-moved();
+
+    // Apps y Avisos. `sections-read` falso: `[alerts]` y `[apps]` no se pudieron leer.
+    in property <bool> sections-read: true;
+    in-out property <[AppRow]> apps;
+    in-out property <bool> battery;
+    in-out property <bool> disk;
+    in-out property <bool> speak;
+    in-out property <[string]> repos;
+    in property <bool> can-add-repo;
+    callback add-repo();
+    callback remove-repo(int);
+    in property <[string]> positions;
+    in-out property <int> position;
+    in property <[string]> accents;
+    in-out property <int> accent;
+
+    in property <string> message;
+    callback save();
+}
+
+component Wrapped inherits Text {
+    wrap: word-wrap;
+    color: Palette.foreground;
+}
+
+component Heading inherits Wrapped {
+    font-weight: 700;
+}
+
+// Una parte de Ajustes, en columna y con su desplazamiento.
+component Section inherits ScrollView {
+    VerticalLayout {
+        width: root.visible-width;
+        alignment: start;
+        padding: 8px;
+        spacing: 8px;
+        @children
+    }
+}
+
+component Choice inherits VerticalLayout {
+    in property <string> label;
+    in property <[string]> options;
+    in-out property <int> current;
+    callback picked();
+    spacing: 2px;
+
+    Wrapped { text: root.label; accessible-role: none; }
+    ComboBox {
+        model: root.options;
+        current-index <=> root.current;
+        accessible-label: root.label;
+        selected => { root.picked(); }
+    }
+}
+
+component SliderRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <Range> range;
+    in-out property <float> value;
+    callback moved();
+    spacing: 2px;
+
+    Wrapped { text: root.label + ": " + root.value.to-fixed(2); }
+    Wrapped { text: root.hint; font-size: 11px; }
+    Slider {
+        minimum: root.range.minimum;
+        maximum: root.range.maximum;
+        step: root.range.step;
+        value <=> root.value;
+        accessible-label: root.label;
+        changed(v) => { root.moved(); }
+    }
+}
+
+component ProviderCard inherits VerticalLayout {
+    in property <int> index;
+    in-out property <ProviderFields> fields;
+    in-out property <string> key;
+    property <string> name: "Proveedor " + (root.index + 1);
+    spacing: 4px;
+
+    HorizontalLayout {
+        spacing: 4px;
+        Heading { text: root.name; vertical-alignment: center; horizontal-stretch: 1; }
+        Button {
+            text: "Subir";
+            accessible-label: "Subir el " + root.name;
+            enabled: root.index > 0;
+            clicked => { SettingsForm.move-row(root.index, true); }
+        }
+        Button {
+            text: "Bajar";
+            accessible-label: "Bajar el " + root.name;
+            enabled: root.index + 1 < SettingsForm.count;
+            clicked => { SettingsForm.move-row(root.index, false); }
+        }
+        Button {
+            text: "Quitar";
+            accessible-label: "Quitar el " + root.name;
+            enabled: SettingsForm.count > 1;
+            clicked => { SettingsForm.remove-row(root.index); }
+        }
+    }
+    ComboBox {
+        model: SettingsForm.kinds;
+        current-index <=> root.fields.kind;
+        accessible-label: root.name + ": tipo";
+        selected => { SettingsForm.kind-changed(root.index); }
+    }
+    LineEdit {
+        text <=> root.fields.model;
+        placeholder-text: "Modelo";
+        accessible-label: root.name + ": modelo";
+    }
+    Switch {
+        text: "Acepta imágenes";
+        checked <=> root.fields.images;
+    }
+    if root.fields.kind == SettingsForm.vertex-kind : VerticalLayout {
+        spacing: 4px;
+        LineEdit {
+            text <=> root.fields.project;
+            placeholder-text: "Proyecto (Vertex)";
+            accessible-label: root.name + ": proyecto de Vertex";
+        }
+        LineEdit {
+            text <=> root.fields.location;
+            placeholder-text: "Región (Vertex)";
+            accessible-label: root.name + ": región de Vertex";
+        }
+    }
+    Wrapped { text: root.fields.key-label; accessible-role: none; }
+    LineEdit {
+        text <=> root.key;
+        input-type: InputType.password;
+        placeholder-text: "Vacío = sin cambios";
+        accessible-label: root.name + ": " + root.fields.key-label;
+    }
+}
+
+export component SettingsPage inherits VerticalLayout {
+    TabWidget {
+        vertical-stretch: 1;
+        current-index <=> SettingsForm.section;
+
+        Tab {
+            title: "Proveedores";
+            Section {
+                if SettingsForm.count > 0 : ProviderCard {
+                    index: 0;
+                    fields <=> SettingsForm.row0;
+                    key <=> SettingsForm.key0;
+                }
+                if SettingsForm.count > 1 : ProviderCard {
+                    index: 1;
+                    fields <=> SettingsForm.row1;
+                    key <=> SettingsForm.key1;
+                }
+                if SettingsForm.count > 2 : ProviderCard {
+                    index: 2;
+                    fields <=> SettingsForm.row2;
+                    key <=> SettingsForm.key2;
+                }
+                Button {
+                    text: "Añadir proveedor";
+                    enabled: SettingsForm.can-add;
+                    clicked => { SettingsForm.add-row(); }
+                }
+                if SettingsForm.add-hint != "" : Wrapped { text: SettingsForm.add-hint; }
+            }
+        }
+
+        Tab {
+            title: "Voz";
+            Section {
+                Choice {
+                    label: "Whisper (qué transcribe lo que dices)";
+                    options: SettingsForm.stt-options;
+                    current <=> SettingsForm.stt;
+                    picked => { SettingsForm.stt-changed(); }
+                }
+                if SettingsForm.stt-note != "" : Wrapped { text: SettingsForm.stt-note; }
+                Heading { text: "Cómo habla Dayana"; }
+                Choice {
+                    label: "Voz";
+                    options: SettingsForm.voices;
+                    current <=> SettingsForm.voice;
+                }
+                SliderRow {
+                    label: "Velocidad";
+                    hint: "Más alto, habla más despacio";
+                    range: SettingsForm.length-range;
+                    value <=> SettingsForm.length;
+                }
+                SliderRow {
+                    label: "Expresividad";
+                    hint: "Más alto, entonación más viva";
+                    range: SettingsForm.noise-range;
+                    value <=> SettingsForm.noise;
+                }
+                SliderRow {
+                    label: "Variación";
+                    hint: "Más alto, ritmo menos regular entre palabras";
+                    range: SettingsForm.noise-w-range;
+                    value <=> SettingsForm.noise-w;
+                }
+                Heading { text: "Cómo te oye"; }
+                SliderRow {
+                    label: "Sensibilidad de «Dayana»";
+                    // shortcut: «0,45» a mano, cambiarlo si cambia el umbral de serie.
+                    hint: "Más alto, te oye más fácil (y se equivoca más); más bajo, hay que decirlo más claro. De serie, 0,45";
+                    range: SettingsForm.sensitivity-range;
+                    value <=> SettingsForm.sensitivity;
+                    moved => { SettingsForm.sensitivity-moved(); }
+                }
+                if SettingsForm.sensitivity-note != "" : Wrapped { text: SettingsForm.sensitivity-note; }
+            }
+        }
+
+        Tab {
+            title: "Apps";
+            Section {
+                Wrapped { text: "Lo que apagues aquí, Dayana no lo usa ni con aprobación."; }
+                if !SettingsForm.sections-read : Wrapped {
+                    text: "No se pudo leer qué apps estaban apagadas en config.toml: se muestran todas apagadas y, si guardas, se guardarán así salvo las que enciendas.";
+                }
+                for app in SettingsForm.apps : VerticalLayout {
+                    spacing: 4px;
+                    if app.section != "" : Heading { text: app.section; }
+                    Switch {
+                        text: app.label;
+                        checked <=> app.allowed;
+                    }
+                }
+            }
+        }
+
+        Tab {
+            title: "Avisos";
+            Section {
+                if !SettingsForm.sections-read : Wrapped {
+                    text: "No se pudieron leer los avisos de config.toml: se muestran los de serie. Si no los tocas, al guardar se conserva lo que se pueda del archivo.";
+                }
+                Switch { text: "Avisos de batería"; checked <=> SettingsForm.battery; }
+                Switch { text: "Avisos de disco lleno"; checked <=> SettingsForm.disk; }
+                Switch { text: "Decir los avisos en voz alta"; checked <=> SettingsForm.speak; }
+                Heading { text: "Apariencia"; }
+                Choice {
+                    label: "Posición de la isla";
+                    options: SettingsForm.positions;
+                    current <=> SettingsForm.position;
+                }
+                Choice {
+                    label: "Color de acento";
+                    options: SettingsForm.accents;
+                    current <=> SettingsForm.accent;
+                }
+                Wrapped { text: "Con Contraste alto se usan los colores del sistema"; }
+                Heading { text: "Repositorios vigilados"; }
+                Wrapped {
+                    text: "Dayana avisa de lo nuevo en ellos. Uno por fila, como mucho 10: github:dueño/repo o gitlab:grupo/proyecto.";
+                }
+                for repo[index] in SettingsForm.repos : HorizontalLayout {
+                    spacing: 4px;
+                    LineEdit {
+                        text <=> repo;
+                        accessible-label: "Repositorio " + (index + 1);
+                    }
+                    Button {
+                        text: "Quitar";
+                        accessible-label: "Quitar el repositorio " + (index + 1);
+                        clicked => { SettingsForm.remove-repo(index); }
+                    }
+                }
+                Button {
+                    text: "Añadir repositorio";
+                    enabled: SettingsForm.can-add-repo;
+                    clicked => { SettingsForm.add-repo(); }
+                }
+            }
+        }
+    }
+
+    // Abajo y fijo: el mensaje y Guardar valen para las cuatro partes.
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+
+        Wrapped {
+            text: SettingsForm.message;
+            horizontal-stretch: 1;
+            vertical-alignment: bottom;
+        }
+        VerticalLayout {
+            alignment: end;
+            Button {
+                text: "Guardar";
+                primary: true;
+                accessible-label: "Guardar los ajustes";
+                clicked => { SettingsForm.save(); }
+            }
+        }
+    }
+}

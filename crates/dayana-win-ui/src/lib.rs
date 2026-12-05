@@ -495,6 +495,8 @@ pub mod character;
 pub mod client;
 pub mod diag;
 pub mod pages;
+/// Los Ajustes de la ventana sin Slint (W-11b, RF-06.7): cargar, foto y guardar.
+pub mod settings;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
     PipeConnector, Transport, read_nonce, retry_busy,
@@ -515,6 +517,10 @@ pub mod card_host;
 /// Las pestañas Historial y Notas de la ventana (W-11a): une `ui/pages.slint` con [`pages`].
 #[cfg(windows)]
 mod ui_pages;
+
+/// La pestaña Ajustes de la ventana (W-11b): une `ui/settings.slint` con [`settings`].
+#[cfg(windows)]
+mod ui_settings;
 
 /// La ventana Slint de la isla (W-10a, ADR-64): solo existe en Windows.
 #[cfg(windows)]
