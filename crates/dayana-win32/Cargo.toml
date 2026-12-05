@@ -118,6 +118,29 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_UI_Shell_Common",
     # UISettings y UIColorType: el color de acento del sistema (`appearance`, W-11b).
     "UI_ViewManagement",
+    # Desde aquí, la captura de pantalla (`capture`, W-10c).
+    # GraphicsCaptureItem, Direct3D11CaptureFramePool y GraphicsCaptureSession.
+    "Graphics_Capture",
+    # DirectXPixelFormat.
+    "Graphics_DirectX",
+    # IDirect3DDevice e IDirect3DSurface: sin ella el grupo de fotogramas no tiene constructor.
+    "Graphics_DirectX_Direct3D11",
+    # D3D_DRIVER_TYPE y D3D_FEATURE_LEVEL, que pide la creación del dispositivo.
+    "Win32_Graphics_Direct3D",
+    # ID3D11Device, su contexto y la textura de lectura (`D3D11CreateDevice` se carga a mano, CC-01).
+    "Win32_Graphics_Direct3D11",
+    # IDXGIDevice (el paso a WinRT) y DXGI_ERROR_WAS_STILL_DRAWING.
+    "Win32_Graphics_Dxgi",
+    # DXGI_FORMAT: sin ella no existe D3D11_TEXTURE2D_DESC.
+    "Win32_Graphics_Dxgi_Common",
+    # MonitorFromPoint y HMONITOR: el monitor principal.
+    "Win32_Graphics_Gdi",
+    # WIC: el codificador PNG de Windows.
+    "Win32_Graphics_Imaging",
+    # IDirect3DDxgiInterfaceAccess: la textura que hay detrás de cada fotograma.
+    "Win32_System_WinRT_Direct3D11",
+    # IGraphicsCaptureItemInterop: capturar un monitor sin el selector de Windows.
+    "Win32_System_WinRT_Graphics_Capture",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.

@@ -25,6 +25,9 @@ const EXTERNAL_MAX: usize = 80;
 /// Avisos pendientes de decir en voz alta; los que no caben solo se ven (F5-U03b, §0.2 punto 6).
 pub const ANNOUNCE_CAP: usize = 4;
 
+/// El aviso de cada captura de pantalla (D-13).
+pub(crate) const SCREEN_TAKEN: &str = "Capturé la pantalla";
+
 /// Nivel de un aviso. Por D-Bus viaja como texto (`as_str`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -125,6 +128,17 @@ impl AlertStore {
     /// Info más viejo; si todos son Warn, sale el Warn más viejo para otro Warn, y un Info que
     /// llega se descarta (M-SF): un Info nunca echa a un Warn. Lo que sale deja un `warn!`.
     pub fn push(&self, level: Level, text: &str) {
+        self.try_push(level, text);
+    }
+
+    /// Si un aviso de `level` entraría ahora: con la lista llena de `Warn`, un `Info` se descarta.
+    pub fn accepts(&self, level: Level) -> bool {
+        let rows = self.rows.borrow();
+        level == Level::Warn || rows.len() < CAP || rows.iter().any(|a| a.level == Level::Info)
+    }
+
+    /// Como [`AlertStore::push`], y dice si el aviso quedó guardado.
+    pub fn try_push(&self, level: Level, text: &str) -> bool {
         let text = sanitize_line(text, TEXT_MAX);
         let stored = self.rows.send_if_modified(|rows| {
             if let Some(i) = rows.iter().position(|a| a.level == level && a.text == text) {
@@ -163,7 +177,7 @@ impl AlertStore {
             true
         });
         if !stored {
-            return;
+            return false;
         }
         #[cfg(test)]
         if let Some(hook) = &self.hook {
@@ -181,6 +195,7 @@ impl AlertStore {
         {
             tracing::debug!("aviso sin decir en voz alta: {e}");
         }
+        true
     }
 
     /// Quita el aviso `id`. `false` si no existía (y entonces no publica nada).

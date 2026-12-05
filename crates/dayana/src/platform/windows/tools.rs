@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub mod media;
 pub mod net;
 pub mod process;
+pub(crate) mod screen;
 pub mod system;
 
 /// El sistema operativo visto por las herramientas: una función por cada llamada de `dayana-win32`.
@@ -62,6 +63,9 @@ pub trait Os: Debug + Send + Sync + 'static {
     fn process_open(&self, pid: u32, to_kill: bool) -> io::Result<Box<dyn ProcHandle>>;
     /// Las carpetas cuyos procesos no se cierran.
     fn protected(&self) -> io::Result<Protected>;
+    /// El monitor principal en PNG, en memoria. `Err`: no se llegó a capturar. `Ok(Err(_))`: la
+    /// pantalla se capturó, pero no se pudo hacer el PNG. `stop` se mira en cada espera.
+    fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>>;
 }
 
 /// Un proceso abierto: se comprueba y se termina con el mismo (M6).
@@ -156,6 +160,9 @@ impl Os for RealOs {
             &text(dayana_win32::known_folder(KnownFolder::ProgramData)?)?,
             &text(dayana_win32::final_path(dir)?)?,
         )
+    }
+    fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>> {
+        dayana_win32::capture::screen_png(stop)
     }
 }
 

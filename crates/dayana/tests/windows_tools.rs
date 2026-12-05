@@ -22,6 +22,8 @@
 //!   `toggle_speaker_mute`, `set_microphone_mute`, `media_sessions`, `media_send`), `struct RealOs` y
 //!   `Executor::with_os(Arc<dyn Os>)`. Sin `with_os`, todo da `NotExecuted`.
 //!
+//! W-10c (#45): `screenshot` (RF-08.12, D-13) con `Os::screenshot` y `Executor::with_alerts`.
+//!
 //! Con el reloj parado (`start_paused`), un `spawn_blocking` en vuelo impide que el reloj de tokio
 //! avance solo: un temporizador de tokio no vence mientras el hilo no vuelva. Por eso el plazo de
 //! `suspend` es de reloj real y estas pruebas solo avanzan el tiempo a mano (`advance`), con un
@@ -41,6 +43,7 @@ use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use common::policy_env::env_at;
 use dayana::agent::{Conversation, Native, Part, ToolCtx};
+use dayana::alerts::{AlertStore, Level};
 use dayana::daemon::{QUEUE_CAP, Request, TurnSlot, TurnState, run_worker, serve_text};
 use dayana::exec::{Executor, ToolOutput};
 use dayana::platform::windows::tools::{Os, ProcHandle, RealOs};
@@ -52,7 +55,7 @@ use dayana::policy::{Denied, authorize};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::{Action, DesktopAction, SystemAction};
 use dayana::voice::MediaPauser;
-use dayana_common::config::{ProviderConfig, ProviderKind};
+use dayana_common::config::{App, AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::db::{Db, Outcome};
 use dayana_win32::audio::VolumeStep;
 use dayana_win32::media::{MediaOrder, MediaSession, MediaStatus};
@@ -103,7 +106,11 @@ struct FakeOs {
     bt: Result<Vec<BtDevice>, ErrorKind>,
     /// Lo que dan `bt_connect` y `bt_disconnect`: Windows no sabe hacerlo.
     bt_order: Result<(), ErrorKind>,
-    /// Si lo hay, `lock`, `suspend`, `media_send`, `wifi_list`, `wifi_connect` y `radio_set` esperan a que se suelte el otro extremo (o a 30 s).
+    /// Lo que da `screenshot`: el error externo es «no se capturó» y el interno, «no hay PNG».
+    shot: Result<Result<Vec<u8>, ErrorKind>, ErrorKind>,
+    /// Si lo hay, `screenshot` mete esos avisos `Warn` mientras captura.
+    fills: Option<Arc<AlertStore>>,
+    /// Si lo hay, `lock`, `suspend`, `media_send`, `screenshot`, `wifi_list`, `wifi_connect` y `radio_set` esperan a que se suelte el otro extremo (o a 30 s).
     gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -129,6 +136,8 @@ impl FakeOs {
             radio_set_message: None,
             bt: Ok(Vec::new()),
             bt_order: Err(ErrorKind::Unsupported),
+            shot: Ok(Ok(png(64))),
+            fills: None,
             gate: Mutex::new(None),
         }
     }
@@ -305,6 +314,15 @@ impl Os for FakeOs {
             gate: self.gate.lock().expect("puerta").take(),
             kill: self.kill,
         }))
+    }
+    fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>> {
+        self.note("screenshot");
+        self.hold();
+        self.note(format!("screenshot_end(stop={})", stop()));
+        if let Some(alerts) = &self.fills {
+            fill_with_warnings(alerts);
+        }
+        lift(&self.shot).map(|inner| inner.map_err(fail))
     }
     fn protected(&self) -> io::Result<Protected> {
         self.note("protected");
@@ -2450,6 +2468,227 @@ async fn a_list_that_cannot_be_read_is_an_error() {
     .await;
     assert_eq!(out.outcome, Outcome::Ok);
     assert_eq!(out.content, "no hay procesos tuyos");
+}
+
+// ---- 7b. la captura de pantalla (W-10c; RF-08.12, D-13) ----
+
+const TAKEN: &str = "Capturé la pantalla";
+
+/// `len` bytes con la firma PNG.
+fn png(len: usize) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(len, 7);
+    bytes
+}
+
+fn fill_with_warnings(alerts: &AlertStore) {
+    for i in 0..50 {
+        alerts.push(Level::Warn, &format!("aviso {i}"));
+    }
+}
+
+fn notices(alerts: &AlertStore) -> usize {
+    alerts
+        .snapshot()
+        .iter()
+        .filter(|a| a.level == Level::Info && a.text == TAKEN)
+        .count()
+}
+
+fn shooter(os: &Arc<FakeOs>) -> (Executor<FakeRunner>, Arc<AlertStore>) {
+    let alerts = AlertStore::new();
+    (executor(os).with_alerts(Arc::clone(&alerts)), alerts)
+}
+
+async fn shoot(ex: &Executor<FakeRunner>, cancel: &CancellationToken) -> Result<Part, ToolOutput> {
+    let auth = authorize(music(DesktopAction::Screenshot), &env_for(ex), None).expect("Allow");
+    // Con tope, para que un fallo no cuelgue la prueba.
+    tokio::time::timeout(Duration::from_secs(600), ex.run_screenshot(auth, cancel))
+        .await
+        .expect("la captura no volvió")
+}
+
+async fn shot_error(ex: &Executor<FakeRunner>) -> ToolOutput {
+    let out = shoot(ex, &CancellationToken::new())
+        .await
+        .expect_err("no debía dar imagen");
+    assert!(out.is_error(), "{}", out.content);
+    assert!(!out.content.contains(MARKER), "{}", out.content);
+    assert!(!out.content.contains("PNG\r"), "{}", out.content);
+    out
+}
+
+/// Espera (reloj real, también con el de tokio parado) a que el hilo de la captura haga algo.
+fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..5000 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("no pasó: {what}");
+}
+
+#[tokio::test]
+async fn a_screenshot_is_a_png_image_and_always_leaves_its_notice() {
+    let os = Arc::new(FakeOs::new());
+    let (ex, alerts) = shooter(&os);
+    let part = shoot(&ex, &CancellationToken::new()).await.expect("imagen");
+    assert_eq!(
+        part,
+        Part::Image {
+            mime: "image/png".to_owned(),
+            data: Arc::from(png(64)),
+        }
+    );
+    assert_eq!(notices(&alerts), 1);
+    assert_eq!(os.calls(), ["screenshot", "screenshot_end(stop=false)"]);
+}
+
+#[tokio::test]
+async fn without_a_place_for_the_notice_the_screen_is_never_captured() {
+    let os = Arc::new(FakeOs::new());
+    // Sin almacén de avisos.
+    let out = shot_error(&executor(&os)).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(out.content.contains("avisar"), "{}", out.content);
+    // Lleno de avisos que un `Info` no puede echar.
+    let (ex, alerts) = shooter(&os);
+    fill_with_warnings(&alerts);
+    let out = shot_error(&ex).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(out.content.contains("avisar"), "{}", out.content);
+    assert!(os.calls().is_empty(), "{:?}", os.calls());
+}
+
+#[tokio::test]
+async fn a_capture_whose_notice_no_longer_fits_is_thrown_away() {
+    let alerts = AlertStore::new();
+    let os = Arc::new(FakeOs {
+        fills: Some(Arc::clone(&alerts)),
+        ..FakeOs::new()
+    });
+    let ex = executor(&os).with_alerts(Arc::clone(&alerts));
+    let out = shot_error(&ex).await;
+    assert!(out.content.contains("avisar"), "{}", out.content);
+    assert_eq!(notices(&alerts), 0);
+}
+
+#[tokio::test]
+async fn a_screen_that_was_grabbed_is_announced_even_if_there_is_no_image() {
+    for shot in [
+        Ok(Err(ErrorKind::Other)),
+        Ok(Ok(b"GIF89a".to_vec())),
+        Ok(Ok(png(8 * 1024 * 1024 + 1))),
+    ] {
+        let os = Arc::new(FakeOs {
+            shot,
+            ..FakeOs::new()
+        });
+        let (ex, alerts) = shooter(&os);
+        let out = shot_error(&ex).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert_eq!(notices(&alerts), 1, "{}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn a_png_of_exactly_eight_mib_is_attached() {
+    let os = Arc::new(FakeOs {
+        shot: Ok(Ok(png(8 * 1024 * 1024))),
+        ..FakeOs::new()
+    });
+    let (ex, _alerts) = shooter(&os);
+    assert!(shoot(&ex, &CancellationToken::new()).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_screen_that_could_not_be_grabbed_is_an_error_without_notice_or_detail() {
+    let os = Arc::new(FakeOs {
+        shot: Err(ErrorKind::PermissionDenied),
+        ..FakeOs::new()
+    });
+    let (ex, alerts) = shooter(&os);
+    let out = shot_error(&ex).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(notices(&alerts), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_does_not_start_a_capture() {
+    let os = Arc::new(FakeOs::new());
+    let (ex, alerts) = shooter(&os);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = shoot(&ex, &cancel).await.expect_err("cancelada");
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert!(os.calls().is_empty());
+    assert_eq!(notices(&alerts), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_capture_stops_the_wait_stays_the_only_one_and_is_still_announced() {
+    let (fake, release) = FakeOs::gated();
+    let os = Arc::new(fake);
+    let (ex, alerts) = shooter(&os);
+    let cancel = CancellationToken::new();
+    let canceller = async {
+        for _ in 0..5000 {
+            if !os.calls().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(shoot(&ex, &cancel), canceller);
+    let out = out.expect_err("cancelada");
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    // El hilo sigue dentro del sistema: no se apila otro.
+    let second = shot_error(&ex).await;
+    assert_eq!(second.outcome, Outcome::NotExecuted, "{}", second.content);
+    assert!(second.content.contains("anterior"), "{}", second.content);
+    drop(release);
+    until("el aviso de la captura tardía", || notices(&alerts) == 1);
+    assert_eq!(os.calls(), ["screenshot", "screenshot_end(stop=true)"]);
+    // Acabado el hilo, se puede pedir otra.
+    for _ in 0..5000 {
+        if shoot(&ex, &CancellationToken::new()).await.is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("la captura no se liberó");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_system_that_never_answers_runs_out_of_time_and_is_told_to_stop() {
+    let (fake, release) = FakeOs::gated();
+    let os = Arc::new(fake);
+    let (ex, _alerts) = shooter(&os);
+    let out = shot_error(&ex).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.contains("a tiempo"), "{}", out.content);
+    until("la captura llegó al sistema", || !os.calls().is_empty());
+    drop(release);
+    until("el hilo acaba", || os.calls().len() == 2);
+    assert_eq!(os.calls()[1], "screenshot_end(stop=true)");
+}
+
+#[test]
+fn with_the_screen_app_off_a_screenshot_is_denied_even_if_approved() {
+    let env = PolicyEnv {
+        apps_off: AppsOff::default().with(App::Screen),
+        ..env_at("C:/prueba", DAEMON_PID)
+    };
+    let a = music(DesktopAction::Screenshot);
+    for decision in [None, approve::approved(ApprovedBy::Window)] {
+        assert!(matches!(
+            authorize(a.clone(), &env, decision),
+            Err(Denied::Forbidden(_))
+        ));
+    }
 }
 
 // ---- 8. Con el sistema real: solo lecturas, para `--include-ignored` en el PC ----

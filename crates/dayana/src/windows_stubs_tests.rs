@@ -201,7 +201,7 @@ async fn screenshot_never_comes_back_as_an_image_with_the_windows_runner() {
     let out = Executor::new(RealRunner)
         .run_screenshot(a, &CancellationToken::new())
         .await
-        .expect_err("en Windows no hay capturas");
+        .expect_err("sin sistema conectado no hay capturas");
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert!(out.is_error());
     assert!(out.content.contains("no se ejecutó"), "{}", out.content);
