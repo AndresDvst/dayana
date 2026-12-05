@@ -2,8 +2,8 @@
 //! valores de `character.js` y `model.js` de la isla de GNOME.
 
 use dayana_win_ui::character::{
-    FRAME_REST, Frame, Layer, blink_delay_ms, blink_random, blink_scale, frame, is_moving, layers,
-    needs_frames, pivot, rotated_svg, sprite,
+    FRAME_REST, Frame, Layer, Timers, blink_delay_ms, blink_random, blink_scale, frame, is_moving,
+    layers, needs_frames, pivot, restarts, rotated_svg, sprite, timers,
 };
 
 const EPS: f32 = 1e-4;
@@ -193,13 +193,21 @@ fn paused_locked_la_z_flota() {
     approx(f.opacity, 1.0, "float tramo 1 opacidad");
     approx(f.dx, 0.02, "float tramo 1 dx");
     approx(f.dy, -0.05, "float tramo 1 dy");
-    // Fin total (1800 ms): se apaga; luego, reposo.
+    // Fin total (1800 ms): se apaga y se queda apagada arriba, como en `character.js`.
     approx(
         frame(Some("paused_locked"), "z", 1799).opacity,
         0.0,
         "float casi al final",
     );
-    frame_is_rest(frame(Some("paused_locked"), "z", 1800), "float fin");
+    for t in [1800, 60_000] {
+        let f = frame(Some("paused_locked"), "z", t);
+        approx(f.opacity, 0.0, "float fin opacidad");
+        approx(f.dx, 0.045, "float fin dx");
+        approx(f.dy, -0.14, "float fin dy");
+    }
+    // Sin animaciones la «z» sigue visible.
+    let still = sprite(Some("paused_locked"), "z", 60_000, None, false, 18.0);
+    approx(still.opacity, 1.0, "z sin animaciones");
     assert!(is_moving(Some("paused_locked"), 1799), "flota hasta 1800");
     assert!(!is_moving(Some("paused_locked"), 1800), "después, quieto");
 }
@@ -478,4 +486,99 @@ fn every_layer_can_be_rotated_around_the_canvas_center() {
         );
     }
     assert_eq!(rotated_svg("no es un svg", 8.0), None);
+}
+
+// ---- Cuándo se arman los temporizadores de la isla (CC-01) ----
+
+const EVERY_STATE: [Option<&str>; 11] = [
+    None,
+    Some("idle"),
+    Some("listening"),
+    Some("thinking"),
+    Some("speaking"),
+    Some("approval"),
+    Some("muted"),
+    Some("paused_locked"),
+    Some("deaf"),
+    Some("voice_off"),
+    Some("levitating"),
+];
+
+#[test]
+fn without_animations_there_are_no_frames_and_no_blink() {
+    for state in EVERY_STATE {
+        for t in [0, 100, 60_000] {
+            for blink_t in [None, Some(0), Some(90)] {
+                assert_eq!(
+                    timers(state, false, t, blink_t),
+                    Timers {
+                        frames: false,
+                        blink: false
+                    },
+                    "{state:?} t={t} blink={blink_t:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_blink_is_only_scheduled_in_idle() {
+    for state in EVERY_STATE {
+        for t in [0, 60_000] {
+            assert_eq!(
+                timers(state, true, t, None).blink,
+                state == Some("idle"),
+                "{state:?} t={t}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frames_stop_when_each_hit_ends_and_go_on_in_the_loops() {
+    for (state, end) in [
+        ("approval", 2160),
+        ("muted", 720),
+        ("paused_locked", 1800),
+        ("deaf", 1200),
+    ] {
+        assert!(timers(Some(state), true, 0, None).frames, "{state} empieza");
+        assert!(
+            timers(Some(state), true, end - 1, None).frames,
+            "{state} antes del final"
+        );
+        assert!(
+            !timers(Some(state), true, end, None).frames,
+            "{state} al acabar"
+        );
+    }
+    for state in ["listening", "thinking", "speaking"] {
+        assert!(timers(Some(state), true, u32::MAX, None).frames, "{state}");
+    }
+    for state in [None, Some("idle"), Some("voice_off"), Some("levitating")] {
+        assert!(!timers(state, true, 0, None).frames, "{state:?} quieto");
+    }
+    // El parpadeo en reposo pide fotogramas solo mientras dura.
+    assert!(timers(Some("idle"), true, 15_000, Some(179)).frames);
+    assert!(!timers(Some("idle"), true, 15_000, Some(180)).frames);
+}
+
+#[test]
+fn repeating_the_same_state_does_not_restart() {
+    for state in EVERY_STATE {
+        for animate in [false, true] {
+            assert!(
+                !restarts((state, animate), (state, animate)),
+                "{state:?} {animate}"
+            );
+            assert!(
+                restarts((state, animate), (state, !animate)),
+                "{state:?}: cambian las animaciones"
+            );
+        }
+    }
+    assert!(restarts((Some("idle"), true), (Some("muted"), true)));
+    assert!(restarts((None, true), (Some("idle"), true)));
+    assert!(restarts((Some("idle"), true), (None, true)));
 }
