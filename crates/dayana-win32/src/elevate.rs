@@ -1,5 +1,5 @@
 //! W-08a, parte 2 (#38, RF-05, ADR-66 y ADR-72): los envoltorios de Win32 que necesita `sudo` con UAC,
-//! `open` y la papelera. Fase RED: solo los esqueletos (`Unsupported`) y las pruebas.
+//! `open` y la papelera. A medias: `shell_*`, `wait_or_kill` y `recycle*` siguen como esqueletos.
 //!
 //! Las decisiones (qué es crítico, qué se rechaza, A4 y A6) son de la parte pura del crate `dayana`;
 //! aquí solo se leen hechos del sistema y se llama a Win32. Todo falla cerrado: ante la duda, `Err` o
@@ -26,30 +26,29 @@
 //!   pub(crate) fn recycle_flags() -> u32                           // pura: las banderas de `IFileOperation`
 //!   pub fn recycle(path: &Path) -> io::Result<()>
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS,
 };
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
 use windows_sys::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RegGetValueW,
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
 
 use crate::AceInfo;
-use crate::{
-    check_input_path, last_error, open_read_control, owner_and_aces, read_wide_nul, to_u32, to_wide,
-};
+use crate::{check_input_path, open_read_control, owner_and_aces, read_wide_nul, to_u32, to_wide};
 
 fn unsupported<T>() -> io::Result<T> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -93,8 +92,7 @@ pub fn read_hklm_dword(subkey: &str, value: &str) -> io::Result<Option<u32>> {
             }
             Ok(Some(data))
         }
-        // El valor existe pero no es un DWORD (p. ej. `Path` es REG_EXPAND_SZ): error, no `None`.
-        ERROR_UNSUPPORTED_TYPE => Err(with_code(rc)),
+        // Incluido `ERROR_UNSUPPORTED_TYPE`: un valor de otro tipo es un error, no `None`.
         _ => Err(with_code(rc)),
     }
 }
@@ -114,42 +112,38 @@ pub fn system_path() -> io::Result<Vec<String>> {
         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
     ))?;
     let value = to_wide(OsStr::new("Path"))?;
-    // Primera llamada: solo el tamaño. `data` nulo y `size` = 0 con `RRF_RT_REG_EXPAND_SZ` hace que la
-    // API expanda las variables (`%SystemRoot%`) y diga cuántos bytes hacen falta.
+    // Con `RRF_RT_REG_SZ` y sin `RRF_NOEXPAND`, la API expande un `REG_EXPAND_SZ` (`%SystemRoot%`) y lo
+    // admite como `REG_SZ`; `RRF_RT_REG_EXPAND_SZ` sin `RRF_NOEXPAND` da `ERROR_INVALID_PARAMETER`.
+    // Primera llamada: solo el tamaño, en bytes.
     let mut size: u32 = 0;
-    // SAFETY: punteros válidos o nulos; con `data` nulo la API solo devuelve el tamaño en `size`.
+    // SAFETY: `subkey` y `value` terminan en NUL y viven durante la llamada; con `data` nulo la API solo
+    // escribe el tamaño en `size`.
     let rc = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             subkey.as_ptr(),
             value.as_ptr(),
-            RRF_RT_REG_EXPAND_SZ,
+            RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut size,
         )
     };
-    if rc != ERROR_INSUFFICIENT_BUFFER && rc != ERROR_SUCCESS {
+    if rc != ERROR_SUCCESS {
         return Err(with_code(rc));
     }
-    if size == 0 {
-        return Err(io::Error::other(
-            "RegGetValueW no devolvió el tamaño del `Path` del sistema",
-        ));
-    }
-    // `size` incluye el NUL final. Se reserva un `u16` de más por si el valor cambió entre llamadas.
-    let mut units = size.div_ceil(2).saturating_add(1) as usize;
-    let mut buf: Vec<u16> = Vec::new();
-    loop {
-        buf = vec![0u16; units];
+    // El valor puede crecer entre llamadas: pocos intentos y, si no, error.
+    for _ in 0..3 {
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
         let mut cap = to_u32(buf.len() * size_of::<u16>())?;
-        // SAFETY: `buf` tiene `cap` bytes escribibles y vive durante la llamada.
+        // SAFETY: `buf` tiene `cap` bytes escribibles y vive durante la llamada; `subkey` y `value`, igual
+        // que arriba.
         let rc = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
                 subkey.as_ptr(),
                 value.as_ptr(),
-                RRF_RT_REG_EXPAND_SZ,
+                RRF_RT_REG_SZ,
                 std::ptr::null_mut(),
                 buf.as_mut_ptr().cast(),
                 &mut cap,
@@ -157,46 +151,28 @@ pub fn system_path() -> io::Result<Vec<String>> {
         };
         match rc {
             ERROR_SUCCESS => {
-                // Se recorta al contenido real: `cap` son los bytes escritos, NUL incluido.
-                let used = cap as usize / size_of::<u16>();
-                buf.truncate(used);
-                break;
+                // Se corta en el primer NUL: al expandir, `cap` puede contar de más.
+                let end = buf.iter().position(|&c| c == 0).ok_or_else(|| {
+                    io::Error::other("el `Path` del sistema vino sin terminar en NUL")
+                })?;
+                let expanded = String::from_utf16(&buf[..end]).map_err(|e| {
+                    io::Error::other(format!("el `Path` del sistema no es UTF-16 válido: {e}"))
+                })?;
+                return Ok(split_path_list(&expanded));
             }
-            // Creció entre las dos llamadas: se reintenta una vez con lo que pide.
-            ERROR_INSUFFICIENT_BUFFER => {
-                units = (cap as usize / size_of::<u16>()).saturating_add(1);
-            }
+            ERROR_MORE_DATA => size = cap.max(size.saturating_mul(2)),
             _ => return Err(with_code(rc)),
         }
     }
-    // Se quita el NUL final si lo trae y se parte la lista (los trozos vacíos no cuentan).
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    let expanded = String::from_utf16(&buf)
-        .map_err(|_| io::Error::other("el `Path` del sistema no es UTF-16 válido"))?;
-    Ok(split_path_list(&expanded))
+    Err(io::Error::other(
+        "el `Path` del sistema no deja de crecer mientras se lee",
+    ))
 }
 
 /// D-95 sin contar al usuario actual: solo SYSTEM, Administradores y TrustedInstaller son de confianza.
 pub fn grants_write_to_non_admins(owner: &str, aces: Option<&[AceInfo]>) -> Result<(), String> {
-    let trusted = |sid: &str| crate::TRUSTED_SIDS.contains(&sid);
-    if !trusted(owner) {
-        return Err(format!("el dueño es {owner}, que no es de confianza"));
-    }
-    let Some(aces) = aces else {
-        return Err("la carpeta no tiene DACL: todos tienen acceso total".to_owned());
-    };
-    let unsafe_ace = aces.iter().find(|a| {
-        a.allow
-            && a.mask & crate::WRITE_RIGHTS != 0
-            && !trusted(&a.sid)
-            && !(a.inherit_only && a.sid == crate::CREATOR_OWNER_SID)
-    });
-    match unsafe_ace {
-        Some(a) => Err(format!("{} puede escribir (derechos {:#x})", a.sid, a.mask)),
-        None => Ok(()),
-    }
+    // Como «usuario» va SYSTEM, que ya es de confianza: no se añade nadie a la lista.
+    crate::grants_write_to_others(owner, aces, crate::TRUSTED_SIDS[0])
 }
 
 /// `true` solo si el dueño y todas las ACE de escritura son de administradores.
@@ -209,26 +185,11 @@ pub fn admin_only_dir(path: &Path) -> io::Result<bool> {
 
 /// ¿El destino o algún antepasado es un punto de reanálisis (enlace simbólico o unión)?
 pub fn has_reparse_in_path(path: &Path) -> io::Result<bool> {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "la ruta está vacía",
-        ));
-    }
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "la ruta no es absoluta",
-        ));
-    }
-    // El propio `path` y cada antepasado, de abajo arriba; `symlink_metadata` no sigue el enlace.
+    check_input_path(path)?;
+    // El propio `path` y cada antepasado, de abajo arriba; `symlink_metadata` no sigue el enlace y, si
+    // algo no existe o no se puede leer, es un error (fallo cerrado).
     for ancestor in path.ancestors() {
-        let attrs = match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) => meta.file_attributes(),
-            // No existe: fallo cerrado (`NotFound`), no una suposición.
-            Err(e) => return Err(e),
-        };
+        let attrs = std::fs::symlink_metadata(ancestor)?.file_attributes();
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(true);
         }
@@ -243,10 +204,10 @@ pub(crate) fn drive_type_has_recycle_bin(drive_type: u32) -> bool {
 
 /// ¿El volumen de `path` tiene papelera? Ante cualquier duda, `false`.
 pub fn volume_has_recycle_bin(path: &Path) -> io::Result<bool> {
-    // `check_input_path` rechaza NUL (entre otras cosas) con `InvalidInput` y exige ruta absoluta.
     check_input_path(path)?;
-    let root = volume_root(path)?;
-    let wide = to_wide(OsStr::new(&root))?;
+    // `check_input_path` no mira los NUL y la raíz sola no los llevaría: se valida la ruta entera.
+    to_wide(path.as_os_str())?;
+    let wide = to_wide(&volume_root(path)?)?;
     // SAFETY: `wide` termina en NUL y vive durante la llamada.
     let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
     if !drive_type_has_recycle_bin(drive_type) {
@@ -263,25 +224,18 @@ pub fn volume_has_recycle_bin(path: &Path) -> io::Result<bool> {
     Ok(hr >= 0)
 }
 
-/// La raíz del volumen de una ruta absoluta (`C:\Windows` → `C:\`, `\\srv\c$\x` → `\\srv\c$\`).
-fn volume_root(path: &Path) -> io::Result<String> {
-    for comp in path.components() {
-        if let Component::Prefix(p) = comp {
-            let prefix = p.as_os_str().to_string_lossy();
-            // Un prefijo de unidad (`C:`) o de UNC (`\\srv\c$`) más la barra final forma la raíz.
-            let root = if prefix.ends_with('\\') {
-                prefix.into_owned()
-            } else {
-                format!("{prefix}\\")
-            };
-            return Ok(root);
-        }
-        break;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "la ruta no tiene una unidad o un recurso de red al principio",
-    ))
+/// La raíz del volumen de una ruta absoluta (`C:\Windows` → `C:\`, `\\srv\c$\x` → `\\srv\c$\`):
+/// `GetDriveTypeW` la quiere con la barra final.
+fn volume_root(path: &Path) -> io::Result<OsString> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la ruta no tiene una unidad o un recurso de red al principio",
+        ));
+    };
+    let mut root = prefix.as_os_str().to_owned();
+    root.push(r"\");
+    Ok(root)
 }
 
 /// Un nombre de familia de paquete MSIX: `Nombre_IdEditor`, letras, cifras, `.`, `-` y `_`, de 1 a 64.
@@ -304,96 +258,88 @@ pub fn appx_package_dir(family: &str) -> io::Result<Option<PathBuf>> {
         ));
     }
     let wide_family = to_wide(OsStr::new(family))?;
-    // Primera llamada: cuántos nombres completos hay y cuánto búfer piden.
+    // Primera llamada: cuántos nombres completos hay y cuántos CARACTERES (no bytes) ocupan.
     let mut count: u32 = 0;
-    let mut buf_len: u32 = 0;
-    // SAFETY: búferes nulos y `count`/`buf_len` recién inicializados; la API solo reporta tamaños.
+    let mut chars: u32 = 0;
+    // SAFETY: `wide_family` termina en NUL; búferes nulos con `count` y `chars` a 0: la API solo da tamaños.
     let rc = unsafe {
         GetPackagesByPackageFamily(
             wide_family.as_ptr(),
             &mut count,
             std::ptr::null_mut(),
-            &mut buf_len,
+            &mut chars,
             std::ptr::null_mut(),
         )
     };
-    if rc == ERROR_SUCCESS {
+    match rc {
         // Ningún paquete instalado de esa familia.
-        if count == 0 {
-            return Ok(None);
+        ERROR_SUCCESS if count == 0 => return Ok(None),
+        ERROR_INSUFFICIENT_BUFFER => {}
+        ERROR_SUCCESS => {
+            return Err(io::Error::other(
+                "GetPackagesByPackageFamily devolvió éxito sin haber dado los nombres completos",
+            ));
         }
-        return Err(io::Error::other(
-            "GetPackagesByPackageFamily devolvió éxito sin haber pedido los nombres completos",
-        ));
+        _ => return Err(with_code(rc)),
     }
-    if rc != ERROR_INSUFFICIENT_BUFFER {
-        // La familia no existe o no se puede consultar: `None` solo si no está; otro fallo es error.
-        if rc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        return Err(with_code(rc));
-    }
-    if count == 0 {
-        return Ok(None);
-    }
-    // Segunda llamada: el búfer de caracteres y el array de punteros a los nombres completos.
-    let mut names_buf: Vec<u16> = vec![0u16; buf_len as usize / size_of::<u16>()];
+    // Segunda llamada: el búfer de caracteres y el array de punteros a los nombres completos. Si entre
+    // las dos se instala otro paquete, `ERROR_INSUFFICIENT_BUFFER` es un error.
+    let mut names: Vec<u16> = vec![0u16; chars as usize];
     let mut pointers: Vec<*mut u16> = vec![std::ptr::null_mut(); count as usize];
-    let mut got: u32 = count;
-    let mut cap: u32 = buf_len;
-    // SAFETY: `names_buf` tiene `cap` bytes y `pointers` tiene `count` elementos; ambos viven hasta el final.
+    // SAFETY: `pointers` tiene `count` elementos y `names` tiene `chars` caracteres; ambos viven hasta el
+    // final de la función.
     let rc = unsafe {
         GetPackagesByPackageFamily(
             wide_family.as_ptr(),
-            &mut got,
+            &mut count,
             pointers.as_mut_ptr(),
-            &mut cap,
-            names_buf.as_mut_ptr(),
+            &mut chars,
+            names.as_mut_ptr(),
         )
     };
     if rc != ERROR_SUCCESS {
         return Err(with_code(rc));
     }
-    if got == 0 {
+    // Se desinstaló entre las dos llamadas.
+    if count == 0 {
         return Ok(None);
     }
-    // El primer nombre completo apunta dentro de `names_buf` (termina en NUL).
-    // SAFETY: `pointers[0]` apunta a una cadena UTF-16 terminada en NUL dentro de `names_buf`, que
-    // sigue vivo; el límite de 256 corta una respuesta absurda.
-    let mut full_name = unsafe { read_wide_nul(pointers[0].cast_const(), 256) }?;
+    let Some(first) = pointers.first().filter(|p| !p.is_null()) else {
+        return Err(io::Error::other(
+            "GetPackagesByPackageFamily no devolvió el primer nombre completo",
+        ));
+    };
+    // SAFETY: `first` no es nulo y apunta a una cadena UTF-16 terminada en NUL dentro de `names`, que
+    // sigue vivo; el límite de 256 corta una respuesta absurda (un nombre completo no pasa de 127).
+    let mut full_name = unsafe { read_wide_nul(first.cast_const(), 256) }?;
     // `read_wide_nul` quita el NUL: se vuelve a poner para las llamadas de Win32.
     full_name.push(0);
-    package_path_by_full_name(&full_name)
+    package_path_by_full_name(&full_name).map(Some)
 }
 
 /// La ruta del paquete de un nombre completo, con `GetPackagePathByFullName` (doble llamada).
-fn package_path_by_full_name(full_name: &[u16]) -> io::Result<Option<PathBuf>> {
+fn package_path_by_full_name(full_name: &[u16]) -> io::Result<PathBuf> {
     let mut len: u32 = 0;
-    // SAFETY: `full_name` termina en NUL y vive durante la llamada; `len` es un puntero de salida válido.
+    // SAFETY: `full_name` termina en NUL y vive durante la llamada; con `len` a 0 y búfer nulo la API solo
+    // da la longitud (en caracteres, NUL incluido).
     let rc =
         unsafe { GetPackagePathByFullName(full_name.as_ptr(), &mut len, std::ptr::null_mut()) };
-    if rc == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
-    }
-    if rc != ERROR_INSUFFICIENT_BUFFER && rc != ERROR_SUCCESS {
+    if rc != ERROR_INSUFFICIENT_BUFFER {
         return Err(with_code(rc));
     }
-    if len == 0 {
-        return Err(io::Error::other(
-            "GetPackagePathByFullName no devolvió la longitud de la ruta",
-        ));
-    }
     let mut buf: Vec<u16> = vec![0u16; len as usize];
-    // SAFETY: `full_name` termina en NUL y vive durante la llamada; `buf` tiene `len` `u16` y vive.
+    // SAFETY: `full_name` termina en NUL y vive durante la llamada; `buf` tiene `len` caracteres.
     let rc = unsafe { GetPackagePathByFullName(full_name.as_ptr(), &mut len, buf.as_mut_ptr()) };
     if rc != ERROR_SUCCESS {
         return Err(with_code(rc));
     }
-    while buf.last() == Some(&0) {
-        buf.pop();
+    match buf.iter().position(|&c| c == 0) {
+        // Una ruta vacía haría relativo lo que se le añada después.
+        Some(end) if end > 0 => Ok(PathBuf::from(OsString::from_wide(&buf[..end]))),
+        _ => Err(io::Error::other(
+            "GetPackagePathByFullName devolvió una ruta vacía o sin terminar",
+        )),
     }
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&buf));
-    Ok(Some(path))
 }
 
 /// Un error de `ShellExecuteExW` con su código de Win32 conservado en `raw_os_error`.
@@ -437,7 +383,7 @@ mod tests {
     use std::ffi::OsString;
     use std::os::windows::fs::MetadataExt;
 
-    use windows_sys::Win32::Storage::FileSystem::{
+    use windows_sys::Win32::System::WindowsProgramming::{
         DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
         DRIVE_UNKNOWN,
     };

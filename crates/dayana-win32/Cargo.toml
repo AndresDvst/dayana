@@ -66,7 +66,7 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_UI_WindowsAndMessaging",
     # WTSQuerySessionInformationW, WTSRegisterSessionNotification y WTSFreeMemory (¿sesión bloqueada?: `notify`, W-08b, y el vigilante `session_lock`, W-09a 2b).
     "Win32_System_RemoteDesktop",
-    # RegGetValueW con RRF_RT_REG_DWORD / REG_EXPAND_SZ y HKEY_LOCAL_MACHINE: `EnableLUA` y el PATH del
+    # RegGetValueW con RRF_RT_REG_DWORD / REG_SZ y HKEY_LOCAL_MACHINE: `EnableLUA` y el PATH del
     # sistema (`elevate`, W-08a).
     "Win32_System_Registry",
     # GetPackagesByPackageFamily y GetPackagePathByFullName: la carpeta real de `winget.exe` en
