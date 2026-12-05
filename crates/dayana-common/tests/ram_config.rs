@@ -112,6 +112,7 @@ fn save_keeps_the_ram_section_of_the_file_round_trip() {
         apps_off: None,
         island_position: None,
         accent: None,
+        ram_total_mb: None,
     }
     .save(&path)
     .expect("guarda");

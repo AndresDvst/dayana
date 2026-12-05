@@ -5,12 +5,17 @@
 //! Contrato: `dayana_common::island::{Rect{x,y,w,h}, Size{w,h}, Point{x,y}, IslandPosition, island_origin}`,
 //! todo en `i32`; `IslandPosition::{ALL, as_str, parse}` con `parse` de un texto desconocido = `None`
 //! (la tabla, como `config.toml`, lo trata como `Top`).
+//!
+//! La tabla es el contrato de GNOME con `model.js`: solo se comprueba fuera de Windows. En Windows la
+//! isla va pegada al borde y se comprueba con casos propios.
 
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
+#[cfg(not(windows))]
 use dayana_common::island::{IslandPosition, Point, Rect, Size, island_origin};
 
 /// Las líneas de un .tsv de la isla (sin comentarios ni vacías), partidas por el tabulador.
+#[cfg(not(windows))]
 fn cases(text: &str) -> Vec<Vec<String>> {
     text.lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -18,6 +23,7 @@ fn cases(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[cfg(not(windows))]
 fn ints(field: &str) -> Vec<i32> {
     field
         .split(' ')
@@ -25,6 +31,7 @@ fn ints(field: &str) -> Vec<i32> {
         .collect()
 }
 
+#[cfg(not(windows))]
 #[test]
 fn island_origin_matches_the_shared_table() {
     let rows = cases(include_str!(
@@ -57,6 +64,7 @@ fn island_origin_matches_the_shared_table() {
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn the_position_names_are_the_four_valid_ones_in_order() {
     let valid: Vec<String> = cases(include_str!(
@@ -70,6 +78,7 @@ fn the_position_names_are_the_four_valid_ones_in_order() {
     assert_eq!(all, valid);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn parse_round_trips_and_an_unknown_text_is_none() {
     for p in IslandPosition::ALL {
@@ -77,5 +86,30 @@ fn parse_round_trips_and_an_unknown_text_is_none() {
     }
     for raw in ["bogus", "", "TOP", " top", "top\n"] {
         assert_eq!(IslandPosition::parse(raw), None, "{raw:?}");
+    }
+}
+
+/// En Windows la isla va pegada al borde (margen 0, RF-06.12): sin la línea superior de Wayland que en
+/// GNOME exige los 8 px. Área 1366x728, isla 240x40.
+#[cfg(windows)]
+#[test]
+fn island_origin_docks_flush_to_the_border_on_windows() {
+    use dayana_common::island::{IslandPosition, Point, Rect, Size, island_origin};
+
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1366,
+        h: 728,
+    };
+    let size = Size { w: 240, h: 40 };
+    let cases = [
+        (IslandPosition::Top, Point { x: 563, y: 0 }),
+        (IslandPosition::Bottom, Point { x: 563, y: 688 }),
+        (IslandPosition::Left, Point { x: 0, y: 344 }),
+        (IslandPosition::Right, Point { x: 1126, y: 344 }),
+    ];
+    for (position, want) in cases {
+        assert_eq!(island_origin(area, size, position), want, "{position:?}");
     }
 }

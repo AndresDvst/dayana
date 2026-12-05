@@ -81,9 +81,13 @@ fn run_command(line: &str, decision: Option<Decision>) -> ToolOutput {
         .block_on(Executor::new(RealRunner).run(authorized, &CancellationToken::new()))
 }
 
-/// `dir` de un solo archivo conocido de System32: la salida es corta (listar la carpeta entera se recorta).
-fn dir_cmd_exe() -> String {
-    format!(r"dir {}\cmd.exe", real_policy::install().system32.display())
+/// `dir` de una CARPETA corta de System32 que tiene `hosts` (la salida es pequeña, no se recorta). No un
+/// archivo de System32: en Windows real son enlaces duros con WinSxS y la política los confirma (ADR-68).
+fn dir_drivers_etc() -> String {
+    format!(
+        r"dir {}\drivers\etc",
+        real_policy::install().system32.display()
+    )
 }
 
 /// Con la protección puesta, como en el arranque, un hijo todavía se puede lanzar por la barrera.
@@ -97,21 +101,21 @@ fn protecting_the_process_still_lets_a_child_launch() {
         dayana_win32::protect_interactive_desktop,
     )
     .expect("el proceso y el escritorio se protegen");
-    let out = run_command(&dir_cmd_exe(), None);
+    let out = run_command(&dir_drivers_etc(), None);
     assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
-    assert!(out.content.to_lowercase().contains("cmd.exe"), "{out:?}");
+    assert!(out.content.to_lowercase().contains("hosts"), "{out:?}");
 }
 
-/// `dir` sobre System32 por la barrera real: éxito y un nombre que se sabe que está.
+/// `dir` sobre una carpeta de System32 por la barrera real: éxito y un nombre que se sabe que está.
 #[test]
 #[ignore = "PC real: sesión interactiva (WinSta0)"]
 fn dir_on_system32_succeeds_through_the_real_barrier() {
     let _serial = serial();
     let _tmp = TmpGuard::new();
-    let out = run_command(&dir_cmd_exe(), None);
+    let out = run_command(&dir_drivers_etc(), None);
     assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
     assert_eq!(out.exit_code, Some(0), "{out:?}");
-    assert!(out.content.to_lowercase().contains("cmd.exe"), "{out:?}");
+    assert!(out.content.to_lowercase().contains("hosts"), "{out:?}");
 }
 
 /// El archivo que escribe la trampa si llega a ejecutarse (forma de `sh`: barras normales).

@@ -159,6 +159,14 @@ pub fn command_risk_with(
 ) -> Risk {
     match wp {
         Some(wp) => classify_action(line, wp, apps_off, exists),
+        // Una app apagada se niega igual que en Linux aunque no haya política (ADR-43): solo hace falta
+        // el nombre escrito. La imagen resuelta sí necesita el plan, y este, la política.
+        None if words(line)
+            .next()
+            .is_some_and(|w| word_off(&program_name(w), apps_off)) =>
+        {
+            Risk::Deny(APP_OFF)
+        }
         None => Risk::Deny(NO_POLICY),
     }
 }
@@ -516,6 +524,32 @@ mod tests {
     }
 
     #[test]
+    fn dir_de_un_archivo_de_system32_con_enlaces_duros_pide_confirmacion_y_la_carpeta_no() {
+        // En Windows real, System32 son enlaces duros con WinSxS: se confirma (ADR-68). La carpeta no.
+        let file = format!(r"{}\cmd.exe", kf().system32());
+        let line = format!("dir {file}");
+        let with_links = |links| wp_with(FakeResolver::identity().map(&file, &file, links));
+        assert!(
+            matches!(
+                classify_action(&line, &with_links(2), AppsOff::default(), &none),
+                Risk::Confirm(_)
+            ),
+            "links 2 pide confirmación"
+        );
+        assert_eq!(
+            classify_action(&line, &with_links(1), AppsOff::default(), &none),
+            Risk::Allow,
+            "links 1 se permite"
+        );
+        let folder = format!("dir {}", kf().system32());
+        assert_eq!(
+            classify_action(&folder, &wp(), AppsOff::default(), &none),
+            Risk::Allow,
+            "la carpeta se permite"
+        );
+    }
+
+    #[test]
     fn un_programa_de_una_app_apagada_se_niega_con_cualquier_extension_y_mayuscula() {
         for (app, line) in [
             (App::Github, "gh auth status"),
@@ -590,6 +624,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sin_politica_una_app_apagada_se_niega_con_el_texto_de_app_apagada() {
+        let github = off(App::Github);
+        for line in ["gh auth status", "GH.exe auth status"] {
+            assert_eq!(
+                command_risk_with(None, line, github, &none),
+                Risk::Deny(APP_OFF),
+                "{line:?}"
+            );
+        }
+        // Otra app apagada o ninguna: sigue siendo la política que falta.
+        assert_eq!(
+            command_risk_with(None, "gh auth status", off(App::Music), &none),
+            Risk::Deny(NO_POLICY)
+        );
     }
 
     // ---- recheck (TOCTOU) ----

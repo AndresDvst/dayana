@@ -100,6 +100,7 @@
   - hay que portar las vistas a `.slint`;
   - los textos y las tablas se comparten en `dayana-common::ui_text` (lección de AR-21);
   - RAM en reposo: 0 MB.
+- **Nota (W-10a, 2026-12-05):** `slint` va fijado en `=1.19.1` porque la isla usa la *feature* `unstable-winit-030` (para crearse sin robar el foco), que está fuera de semver: una versión menor podría romperla. Subir de versión exige repetir las pruebas de la isla en el PC.
 
 ### ADR-64 · La isla: un hijo del demonio, siempre encima y sin foco
 
@@ -111,7 +112,7 @@
     - **como mucho 5 reintentos en 10 min.** Pasado ese límite, deja de lanzarla, lo registra y avisa en la bandeja: «La isla no arranca; Dayana sigue escuchando». Se vuelve a intentar desde «Abrir isla» en la bandeja o al reiniciar la sesión;
     - cada caída se registra con su código de salida.
   - En reposo muestra «Dayana» y solo anima el parpadeo (ADR-46). El dibujo sale del estado de la tubería.
-  - **Bandeja** (la registra el demonio, con `tray-icon`). Solo tiene acciones **no críticas**: «abrir ventana», «abrir isla» (si se agotaron los reintentos) y «silenciar». **Iniciar Meet sale de la bandeja (M10):** se hace desde la isla o la ventana.
+  - **Bandeja** (la registra el demonio, con `tray-icon`). Solo tiene acciones **no críticas**: «abrir ventana», «abrir isla» (si se agotaron los reintentos) y «silenciar». **Iniciar Meet sale de la bandeja (M10):** se hace solo desde la isla (RF-06.5 y RF-07.13).
   - **Ventana desde Inicio o desde la bandeja (M1):** el acceso directo ejecuta `dayana-win-ui --window`. Ese proceso no habla con el demonio: le pide «abrir ventana» por la tubería (el único método que admite un proceso no lanzado por el demonio) y termina. **La ventana de verdad la lanza el demonio**, con su *nonce*.
   - **Aprobar desde la isla o la ventana (M10):**
     - el botón «Aprobar» se activa 1,5 s después de mostrarse, y el foco empieza en «Cancelar» en todas las aprobaciones críticas;
@@ -141,6 +142,16 @@
 ---
 
 ## 3. IPC y RNF-04
+
+### ADR-77 · Ejecutables sin ventana de consola (#104)
+
+- **Contexto.** `dayana.exe` y `dayana-win-ui.exe` se compilaban como programas de consola (CUI). La clave `Run` arranca el demonio al iniciar sesión, y Windows le abría una ventana de consola negra. Los modos `--text`, `--detect`, `--set-key` e `--init-config`, que usa `install.ps1`, sí necesitan consola.
+- **Decisión (mantenedor, 2026-12-05): un solo exe sin consola.**
+  - `dayana.exe` y `dayana-win-ui.exe` pasan al subsistema GUI (`windows_subsystem = "windows"`, solo en Windows).
+  - En los modos de consola, `dayana.exe` se engancha a la consola de quien lo lanzó (`AttachConsole(ATTACH_PARENT_PROCESS)`). Si stdin o stdout llegan redirigidos (como en `install.ps1`), se usan esos y no se toca la consola.
+  - El demonio (`--pipe`) no abre ni engancha ninguna consola; lo que antes iba a stderr va al registro.
+- **Riesgos que se prueban en el PC:** PowerShell no siempre espera a un programa GUI. `install.ps1` tiene que seguir leyendo la salida y `$LASTEXITCODE` de `--detect`, `--set-key` e `--init-config`, y `dayana.exe --text` tiene que funcionar en una terminal.
+- **Descartadas:** dos exe (`dayana-daemon.exe`), y soltar la consola al arrancar, que deja un parpadeo negro.
 
 ### ADR-65 · Una tubería con nombre: DACL mínima, comprobación mutua, *nonce* y *digest*
 
@@ -413,7 +424,7 @@
   - **Meet:**
     - el micrófono, más `new_application_loopback_client(pid, true)` para la app que elija el usuario (Windows 10 20348 o posterior; LTSC 2024 cumple);
     - si no se puede, *loopback* de todo el sistema, avisando al usuario;
-    - implementa `Sink`.
+    - las dos capturas implementan `Source`; el `Sink` de siempre (el `.md`) ordena los canales «Tú» y «Otros», sin sumar muestras.
   - **Música:** `MediaPauser` con SMTC.
   - **Bloqueo:** `WTSRegisterSessionNotification`. Al bloquear se para el micrófono.
 - **Descartado:**
@@ -453,7 +464,11 @@
 - **`ShellExecuteExW("open")` es una forma de ejecutar (A6):**
   - sin preguntar, solo una URL `http(s)://` validada, de 256 caracteres como mucho;
   - se rechazan `file:`, `ms-*:`, `search-ms:` y UNC;
-  - abrir un archivo con extensión ejecutable (`.exe .bat .cmd .com .pif .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación.
+  - ~~abrir un archivo con extensión ejecutable (`.exe .bat .cmd .com .pif .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación.~~
+  - **Lista blanca de datos (decisión del mantenedor, 2026-12-05, #38; sustituye a la lista negra de extensiones de A6):**
+    - sin preguntar se abren solo las carpetas y los archivos de datos `txt md pdf png jpg jpeg gif webp bmp mp3 flac wav ogg mp4 mkv webm csv json log`;
+    - todo lo demás pide confirmación: cualquier otra extensión, un archivo sin extensión, una ruta con `:` después de la unidad (flujos NTFS) o con argumentos pegados;
+    - motivo: con una lista negra, cualquier extensión nueva con programa asociado (`.wsf`, `.chm`, `.appref-ms`…) se ejecutaría sin preguntar.
 - **Hijo corto (M5):**
   - `IFileOperation` (papelera), `ShellExecuteExW` e `IDesktopWallpaper` se ejecutan en un hijo bajo demanda (`dayana-win-ui --shell-op`), no en el demonio. Así las extensiones de shell de terceros no se cargan en el demonio ni le suman RAM;
   - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza. Borrar es mandar a la papelera.
@@ -621,7 +636,9 @@
     - Ajustes la escribe en `config.toml` y llama a `reload_config`.
     - Un valor desconocido se trata como `top` y se registra un aviso.
   - **Geometría:** la isla es **siempre horizontal**, **centrada en el borde elegido** y **dentro del área de trabajo**. No tapa la barra de tareas ni la barra superior de GNOME. Decisión del mantenedor: no hay diseño vertical.
-  - **Función pura común:** `island_origin(work_area, island_size, position) -> (x, y)`, en `dayana-common`, con un margen fijo de 8 px lógicos al borde.
+  - **Función pura común:** `island_origin(work_area, island_size, position) -> (x, y)`, en `dayana-common`, con un margen al borde que depende del SO:
+    - **Windows: 0**, la isla va pegada al borde (decisión del mantenedor, 2026-12-05, al verla en el PC; #43);
+    - **GNOME: 8 px lógicos**, por la línea superior de Wayland. Los escritorios de Linux sin Wayland se ajustan cuando lleguen.
     - `top`: x centrada, y = arriba + margen.
     - `bottom`: x centrada, y = abajo − alto − margen.
     - `left` / `right`: y centrada, x pegada al borde con el margen.

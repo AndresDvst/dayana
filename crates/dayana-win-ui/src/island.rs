@@ -1,0 +1,90 @@
+//! W-10a, tanda B1 (#43, RF-06.2, RF-06.3, ADR-64): lo que decide la isla de Windows, sin nada de Windows
+//! para probarlo en Linux. La ventana Slint (`ui_island`) solo pinta lo que sale de aquí.
+
+use crate::{Connector, Event, Link, LinkError};
+use dayana_common::accent::{Accent, Rgb, VIOLET};
+use dayana_common::character::character_color;
+use dayana_common::island::Rect;
+use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
+
+/// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`), más el
+/// estado cuando es conocido (`None` si no llegó ninguno o no es de esta versión: nunca lleva texto
+/// de fuera). Así la isla sabe qué postura del personaje pintar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IslandView {
+    pub label: String,
+    pub accessible_name: String,
+    pub state: Option<String>,
+}
+
+/// Lo que cambia en la isla cuando llega algo del demonio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IslandUpdate {
+    /// Un `State` ya traducido a lo que se pinta.
+    State(IslandView),
+    /// El acento tal como llegó; B2 lo valida y lo pinta.
+    Accent(String),
+}
+
+/// La etiqueta de reposo: «Dayana» es el estado `idle`, y es también lo que se pinta cuando no hay
+/// estado o cuando el que llegó no es de esta versión.
+fn resting_label() -> String {
+    state_view("idle").label
+}
+
+/// Lo que se pinta con el último `State` recibido (`None` si todavía no llegó ninguno). Un valor que no
+/// es de esta versión se pinta como el reposo: nunca lleva texto de fuera. El `state` solo se guarda si
+/// es conocido.
+pub fn island_view(state: Option<&str>) -> IslandView {
+    let known = state.map(state_view).filter(|view| !view.unknown);
+    let label = known.map(|view| view.label).unwrap_or_else(resting_label);
+    IslandView {
+        accessible_name: format!("{label}. {OPEN_WINDOW_HINT}"),
+        label,
+        state: state.filter(|s| !state_view(s).unknown).map(str::to_owned),
+    }
+}
+
+/// El área de trabajo del monitor principal como `Rect` de `dayana_common`. Puro para poder probarlo sin
+/// Windows: `(left, top, right, bottom)` son las cuatro esquinas tal como las da Win32.
+pub fn work_area_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+}
+
+/// Atiende los eventos del demonio hasta que la tubería se cierra o falla, y devuelve ese error: con él
+/// la isla termina y el proceso sale. `State` y `Accent` llegan a `on_update`; lo demás no es de la isla.
+pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) -> LinkError {
+    loop {
+        match link.next_event() {
+            Ok(Event::State(state)) => on_update(IslandUpdate::State(island_view(Some(&state)))),
+            Ok(Event::Accent(accent)) => on_update(IslandUpdate::Accent(accent)),
+            // Mensajes y respuestas no son de la isla: se ignoran sin terminar el bucle.
+            Ok(Event::Message { .. } | Event::Reply { .. } | Event::Approval(_)) => {}
+            Err(error) => return error,
+        }
+    }
+}
+
+/// Pulsar la isla: pide al demonio abrir la ventana (`open_window`, sin rol). Si falla, devuelve el error
+/// para que quien llama lo registre; la isla sigue viva y la siguiente pulsación lo reintenta.
+pub fn open_main_window(connector: &dyn Connector) -> Result<(), LinkError> {
+    connector.open_window()
+}
+
+/// El color con el que se tintan las capas de estado (`*-symbolic.svg`) del personaje: el acento del
+/// estado `state` resuelto con el acento configurado. Un acento ausente, inválido o `"system"` da el
+/// violeta de Dayana (el del sistema necesita leer Windows, que es de W-11b).
+// shortcut: `"system"` cae al violeta; el acento del sistema llega con W-11b
+pub fn tint(state: Option<&str>, accent: Option<&str>) -> Rgb {
+    let accent = accent
+        .and_then(Accent::parse)
+        .unwrap_or(Accent::Color(VIOLET));
+    // CC-03, `unwrap_or` justificado: `character_color` sale de `to_hex` o de `STATE_COLORS`, siempre
+    // `#RRGGBB`, así que el parseo no puede fallar.
+    Rgb::parse_hex(&character_color(state, accent.resolve(None))).unwrap_or(VIOLET)
+}

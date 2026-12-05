@@ -14,6 +14,8 @@ Gracias por querer ayudar. Antes de empezar, lee el [código de conducta](CODE_O
 
 Nada se trabaja sin issue. Busca uno existente o abre uno nuevo, y cita su número en el PR.
 
+Los números `#n` de los commits y documentos anteriores a la publicación son del repositorio original y no corresponden a los issues de este.
+
 Etiquetas (en inglés):
 - `type:` bug, feature, design, docs, security, performance, chore, accessibility;
 - `status:` todo, in progress, in review, waiting, blocked (una sola a la vez);
@@ -81,6 +83,6 @@ Tipos: `feat`, `fix`, `test`, `docs`, `refactor`, `chore`. `#n` es el issue.
 
 Se permiten si se declaran: con la casilla del PR o con `Co-Authored-By` en el commit. Pasan las mismas puertas que las demás, y quien las envía responde de ellas.
 
-## Licencia
+## Licencia y CLA
 
-Al contribuir, aceptas que tu aporte se distribuya bajo GPL-3.0-or-later (ver [LICENSE](LICENSE) y [NOTICE](NOTICE)).
+Dayana se distribuye bajo GPL-3.0-or-later (ver [LICENSE](LICENSE) y [NOTICE](NOTICE)). Para contribuir hay que firmar el [acuerdo de licencia de colaborador (CLA)](CLA.md): conservas tu copyright y permites que tu aporte se distribuya bajo la GPL y también bajo otras licencias, incluida una comercial. Un bot lo pide en tu primer PR.
