@@ -5,7 +5,7 @@
 
 use std::process::ExitCode;
 
-use dayana_win_ui::{Args, diag, parse_args, supported};
+use dayana_win_ui::{Args, Mode, diag, parse_args, supported};
 
 fn main() -> ExitCode {
     // Sin consola (subsistema GUI), el pánico por defecto se pierde: se manda por `diag`.
@@ -24,7 +24,58 @@ fn main() -> ExitCode {
         diag!("dayana-win-ui: {e}");
         return ExitCode::from(1);
     }
+    // La orden de un solo uso (`--shell-op`) no es ni la ventana ni la isla: va por su rama, que corre
+    // antes de mirar el SID o la tubería del demonio.
+    if let Mode::ShellOp { op_handle } = &args.mode {
+        return shell_op(*op_handle);
+    }
     launch(&args)
+}
+
+/// `--shell-op --op-handle <n>` (RF-05, ADR-66): lee UNA orden de la tubería heredada y la ejecuta.
+/// Un fallo de lectura o una petición mal formada sale con [`EXIT_BAD_REQUEST`]; un fallo de la
+/// operación, con `EXIT_FAILED` y un aviso sin la ruta completa ([`dayana_win_ui::perform`]).
+#[cfg(windows)]
+fn shell_op(op_handle: std::num::NonZeroU64) -> ExitCode {
+    use dayana_common::shell_op::EXIT_BAD_REQUEST;
+    use dayana_win_ui::{SHELL_OP_TIMEOUT, perform, read_op};
+
+    let handle = match usize::try_from(op_handle.get()) {
+        Ok(handle) => handle,
+        Err(_) => {
+            diag!("dayana-win-ui: el handle de la orden no cabe");
+            return ExitCode::from(EXIT_BAD_REQUEST);
+        }
+    };
+    let pipe = match dayana_win32::inherited_pipe(handle) {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            diag!(
+                "dayana-win-ui: no se pudo abrir la tubería de la orden ({:?})",
+                e.kind()
+            );
+            return ExitCode::from(EXIT_BAD_REQUEST);
+        }
+    };
+    let op = match read_op(pipe, SHELL_OP_TIMEOUT) {
+        Ok(op) => op,
+        Err(e) => {
+            diag!("dayana-win-ui: no se pudo leer la orden ({:?})", e.kind());
+            return ExitCode::from(EXIT_BAD_REQUEST);
+        }
+    };
+    ExitCode::from(perform(
+        op,
+        dayana_win32::elevate::recycle,
+        dayana_win32::elevate::shell_open,
+    ))
+}
+
+/// Fuera de Windows la orden no existe: mismo fallo cerrado que la ventana.
+#[cfg(not(windows))]
+fn shell_op(_op_handle: std::num::NonZeroU64) -> ExitCode {
+    diag!("dayana-win-ui: la orden del sistema solo existe en Windows");
+    ExitCode::from(1)
 }
 
 /// Lanzada por el demonio (`--nonce-handle` y `--server-pid`): lee el *nonce*, comprueba al servidor,

@@ -14,10 +14,11 @@
 //! usuario) hasta W-08a, así que esa nota no se podría dar nunca. Se añade junto con W-08a.
 
 use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
-use super::paths::{KnownFolders, PathResolver};
+use super::paths::{KnownFolders, PathResolver, protection_via, takes_never};
 use crate::exec::{CmdEnv, CmdMode, CmdSpec};
 use crate::policy::blacklist::word_off;
-use crate::policy::risk::{APP_OFF, Risk};
+use crate::policy::paths::{Access, Protection};
+use crate::policy::risk::{APP_OFF, Reason, Risk};
 use dayana_common::config::AppsOff;
 use dayana_common::paths::Paths;
 use std::path::PathBuf;
@@ -26,6 +27,9 @@ use std::time::Duration;
 
 /// Lo que dice el riesgo `Deny` cuando la política de Windows no se instaló (fallo cerrado).
 pub const NO_POLICY: &str = "la política de Windows no está cargada; el comando no se ejecuta";
+
+/// El `Deny` de una ruta cuando la política de Windows no se instaló (fallo cerrado).
+pub const NO_POLICY_PATH: &str = "la política de Windows no está cargada; la ruta no se usa";
 
 /// Lo que recibe el modelo si el riesgo cambió entre autorizar y ejecutar (el mismo texto que en Linux).
 pub const RISK_CHANGED: &str = "el riesgo del comando cambió desde que se autorizó (algo cambió en el \
@@ -95,6 +99,28 @@ pub fn system_path_dirs(kf: &KnownFolders) -> Vec<String> {
         format!(r"{system32}\WindowsPowerShell\v1.0"),
         format!(r"{}\Git\cmd", kf.program_files()),
     ]
+}
+
+/// Riesgo de usar `path` con ese acceso, con las rutas de Windows (ADR-68): lo que el texto ya rechaza
+/// o desvía (UNC, dispositivo) se decide sin resolver. Sin política, `Deny`.
+pub fn path_risk(path: &str, access: Access, wp: Option<&WinPolicy>) -> Risk {
+    let Some(wp) = wp else {
+        return Risk::Deny(NO_POLICY_PATH);
+    };
+    match protection_via(path, access, wp.kf(), wp.paths(), wp.resolver()) {
+        Protection::Free => Risk::Allow,
+        Protection::Confirm => Risk::Confirm(Reason::ProtectedPath),
+        Protection::Never => Risk::Deny("ruta prohibida"),
+    }
+}
+
+/// Riesgo de mandar `path` a la papelera: el de escribir en ella y, además, `Deny` si con ella se iría
+/// algo que no se toca nunca (la configuración de Dayana, `secrets.bin` o `gcloud`). Sin política, `Deny`.
+pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
+    if wp.is_some_and(|wp| takes_never(path, wp.kf(), wp.paths(), wp.resolver())) {
+        return Risk::Deny("ruta prohibida");
+    }
+    path_risk(path, Access::Write, wp)
 }
 
 /// Las palabras de `line`, partida por ` ` y por tab como lo hace `cmd` (sin vacías).
@@ -316,7 +342,7 @@ mod tests {
     use super::super::command::RunPlan;
     use super::super::fakes::{FakeResolver, kf, paths};
     use super::*;
-    use crate::policy::risk::{APP_OFF, Reason};
+    use crate::policy::risk::APP_OFF;
     use dayana_common::config::App;
     use std::path::PathBuf;
 
@@ -883,5 +909,92 @@ mod tests {
             let r = spec_of(line, &wp(), &none);
             assert!(r.is_err(), "{line}: {r:?}");
         }
+    }
+
+    /// Un resolutor que no se puede llamar: abrir una UNC filtraría NTLM (ADR-68).
+    struct Untouchable;
+
+    impl PathResolver for Untouchable {
+        fn resolve(&self, input: &str) -> std::io::Result<super::super::paths::Resolved> {
+            panic!("no se debía resolver {input:?}")
+        }
+    }
+
+    #[test]
+    fn trash_risk_denies_every_ancestor_of_what_is_never_touched() {
+        let short = r"C:\Users\x\APPDAT~1";
+        let wp = wp_with(FakeResolver::identity().map(short, r"\\?\C:\Users\x\AppData\Roaming", 1));
+        for path in [
+            r"C:\Users\x\AppData\Roaming",
+            r"c:\users\x\appdata\roaming",
+            r"C:\USERS\X\APPDATA\LOCAL",
+            r"c:\users\x\appdata\local\",
+            r"C:\Users\x\AppData\Local\Dayana",
+            r"C:\Users\x",
+            r"c:\USERS\x",
+            "C:/Users/x/AppData",
+            r"C:\",
+            short,
+        ] {
+            assert_eq!(
+                trash_risk(path, Some(&wp)),
+                Risk::Deny("ruta prohibida"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn trash_risk_does_not_deny_a_sibling_with_a_similar_prefix() {
+        for path in [
+            r"C:\Users\xavier",
+            r"C:\Users\x\AppData\Roaming2",
+            r"C:\Users\x\AppData\Loc",
+            r"C:\Users\x\Documents\a.txt",
+        ] {
+            assert_eq!(trash_risk(path, Some(&wp())), Risk::Allow, "{path}");
+        }
+        assert_eq!(
+            trash_risk(r"C:\Users\x\a.txt", None),
+            Risk::Deny(NO_POLICY_PATH)
+        );
+    }
+
+    #[test]
+    fn path_risk_without_a_policy_denies() {
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(
+                path_risk(r"C:\Users\x\a.txt", access, None),
+                Risk::Deny(NO_POLICY_PATH)
+            );
+        }
+    }
+
+    #[test]
+    fn path_risk_decides_unc_and_device_paths_without_resolving() {
+        let wp = WinPolicy::new(kf(), paths(), Box::new(Untouchable));
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(
+                path_risk(r"\\srv\x", access, Some(&wp)),
+                Risk::Confirm(Reason::ProtectedPath)
+            );
+            for path in [r"\\?\C:\x", r"\\.\pipe\x", ""] {
+                let risk = path_risk(path, access, Some(&wp));
+                assert!(matches!(risk, Risk::Deny(_)), "{path:?}: {risk:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_risk_maps_the_protection_to_the_risk() {
+        let wp = wp();
+        let read = |path| path_risk(path, Access::Read, Some(&wp));
+        assert_eq!(read(r"C:\Users\x\Documents\a.txt"), Risk::Allow);
+        assert_eq!(
+            read(r"C:\Users\x\.ssh\id_ed25519"),
+            Risk::Confirm(Reason::ProtectedPath)
+        );
+        let never = read(&paths().secrets_file.to_string_lossy());
+        assert!(matches!(never, Risk::Deny(_)), "{never:?}");
     }
 }

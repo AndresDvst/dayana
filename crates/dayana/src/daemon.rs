@@ -1701,7 +1701,7 @@ mod tests {
             .find(concat!("open_then", "_clear("))
             .expect("serve abre y limpia");
         let pipe = serve
-            .find(concat!("open_", "pipe(exe)"))
+            .find(concat!("open_", "pipe(ui_exe"))
             .expect("abre la tubería");
         assert!(open < pipe, "la tubería se abre dentro de open_then_clear");
         assert!(
