@@ -15,13 +15,12 @@
 | #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 instalado con UAC; S1, S2, S3, S13 y RAM ✅. Falta lo de a mano y reinstalar con el paquete nuevo |
 | #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
 | #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
-| #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 hechas (`w-10c-a`, G2 y G1 en curso); T4-T5 a medias |
-| #130 | El modelo creía estar «en Linux» | Orquestadora | 🔄 PC ✅; se fusiona tras la G1 en curso |
+| #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
+| #130 | El modelo creía estar «en Linux» | Orquestadora | 🔄 PC ✅ y fusionado en `main` local; se cierra al subir (G1 final en curso) |
 | #131 | Archivos: listar, leer, buscar, escribir, mover, copiar | E7 | 🔄 2 de 3 tandas en main; la de escritura, con la sonda del PC ✅ |
 | #129 | Proteger hooks, configuraciones de agentes y enlaces colgantes | E7 | 🔄 |
 | #137 | Lista de lectura sensible más corta que en Linux | E7 | ⬜ tras el #129 |
 | #85 | Órdenes sin aprobación a integridad Baja | E8 | 🔄 PC ✅; entra después de W-10c T1-T3 |
-| #118 | Aviso cuando una grabación de «Dayana» no vale | Orquestadora | 🔄 fusionado en local; G1: Linux 5983/0 ✅, Wine en curso |
 | #135 | Visual C++ Redistributable en `install.ps1` | E8 | ⬜ decidido: instalarlo con aprobación (tras el #85) |
 | #128 | `gpupdate /boot`, `/logoff` y `tsdiscon` sin aprobación | E6 | ⬜ tras W-10c |
 | #133 | La descripción de `run_command` habla de «~» y de fs write | E6 | ⬜ tras el #130 |
@@ -35,14 +34,14 @@
 
 | Área | Issues | Cuántos | Estado |
 |---|---|---|---|
-| Barrera y política | #70, #79, #84, #107 | 4 | 🔄 #84 r2 y #107 tanda 1 en `main`; siguen abiertos |
-| Voz | #80, #86, #89, #112, #121 | 5 | ⬜ E8, tras el #85 |
-| Isla y ventana | #94, #100, #113, #116, #120, #127, #134 | 7 | ⬜ E6, tras W-10c |
-| Instalador y arranque | #81, #91 | 2 | 🔄 #91 a medias |
-| Herramientas, Meet y PDF | #83, #101, #132 | 3 | ✅ cerrados 2026-12-05 |
-| Otros | #103 | 1 | ⬜ |
+| Barrera y política | #70, #79, #82, #84, #107 | 5 | 🔄 #82 (E9), #84 ronda 2 y #107 tanda 1 (Grok de Andrés) fusionados en `main` local, sin subir |
+| Voz | #80, #86, #89, #112, #118, #121 | 6 | ⬜ E8, tras el #85 (#118: el aviso ya en main) |
+| Isla y ventana | #94, #100, #113, #116, #120, #127, #134, #139 | 8 | ⬜ E6, tras W-10c (#139: la isla no dice «no hay memoria») |
+| Instalador y arranque | #81, #91, #93, #136 | 4 | 🔄 #93 y #136 (E9) fusionados en `main` local; #91 a medias |
+| Herramientas, Meet y PDF | #87, #101, #109, #138, #140 | 5 | 🔄 #87 y #109 (E9) en `main` local · #101 reabierto (a medias) · #140: lo que dejó la G2 de 63deed4 · #138: W-10c |
+| Otros | #95, #102, #103 | 3 | 🔄 #95 y #102 (E9) fusionados en `main` local |
 
-**Cola E9 (Grok)**, no entran en la tabla de arriba: 🔄 trabajando en #109, #102 y #82 · ⬜ #87, #93, #95, #136.
+**E9 (Grok, composer-2.5):** terminó sus 10 tareas (cupo de Grok: 1 % → 26 % de la semana). Espera a que Andrés diga si sigue. **Grok de Andrés en `main`:** #84 r2, #107 t1 y la deuda del #83, #101 y #132; G2 sin CRÍTICO ni ALTO; dos pruebas suyas fallaban (una en Windows real) y ya están arregladas.
 
 ## Linux · fase 6 y G3 de Linux
 #55-#62 (instalador de Linux, G0 aprobado) ⬜ tras Windows · #10 AR-04 ⏸ **tú:** lanzar la sonda · #11, #12, #13 y #15 ⏸ cuando haya Linux.
