@@ -459,6 +459,10 @@ pub trait Link {
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError>;
     /// Pide al demonio que relea `[ui]` y aplique el acento y la posición (W-11b). Solo la ventana.
     fn reload_ui(&mut self) -> Result<u64, LinkError>;
+    /// Pide transcribir la reunión de la app del proceso `pid` (RF-06.5). Solo la isla.
+    fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError>;
+    /// Pide terminar la reunión. Solo la isla.
+    fn stop_meet(&mut self) -> Result<u64, LinkError>;
     fn next_event(&mut self) -> Result<Event, LinkError>;
 
     /// La aprobación que traía la primera `Prop` del saludo (la que había al abrir la ventana). Se da
@@ -523,6 +527,9 @@ pub use approval_state::{
 };
 
 pub mod character;
+
+/// Meet en la isla sin Slint (W-12a): textos, lista de ventanas y llamadas.
+pub mod meet;
 
 /// El acento y el contraste alto (W-11b): lo que se pinta con ellos.
 pub mod look;

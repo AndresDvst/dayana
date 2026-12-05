@@ -10,6 +10,7 @@ use dayana_common::accent::{Accent, Rgb, VIOLET};
 use dayana_common::character::character_color;
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::{IslandPosition, Rect, Size, island_origin};
+use dayana_common::pipe::MeetProp;
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
 /// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`), más el
@@ -40,6 +41,8 @@ pub enum IslandUpdate {
         ok: bool,
         error: Option<String>,
     },
+    /// En qué está Meet (W-12a, RF-06.5).
+    Meet(MeetProp),
 }
 
 /// La forma de la isla según tenga o no una tarjeta de aprobación (RF-05.11, RF-06.2, ADR-64).
@@ -120,8 +123,8 @@ pub fn place(
 }
 
 /// Atiende los eventos del demonio hasta que la tubería se cierra o falla, y devuelve ese error: con él
-/// la isla termina y el proceso sale. `State`, `Accent`, `IslandPosition`, `Approval` y `Reply` llegan a
-/// `on_update`; los mensajes no son de la isla.
+/// la isla termina y el proceso sale. `State`, `Accent`, `IslandPosition`, `Approval`, `Reply` y `Meet`
+/// llegan a `on_update`; los mensajes no son de la isla.
 pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) -> LinkError {
     loop {
         match link.next_event() {
@@ -139,9 +142,7 @@ pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) 
             Ok(Event::Reply { id, ok, error }) => on_update(IslandUpdate::Reply { id, ok, error }),
             // Los mensajes no son de la isla: se ignoran sin terminar el bucle.
             Ok(Event::Message { .. }) => {}
-            // shortcut: la isla aún no pinta Meet; el botón, la lista de apps y el aviso de «todo el
-            // sistema» son de W-12a tanda B2.
-            Ok(Event::Meet(_)) => {}
+            Ok(Event::Meet(meet)) => on_update(IslandUpdate::Meet(meet)),
             Err(error) => return error,
         }
     }

@@ -350,6 +350,14 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
         self.call(|| CallKind::ReloadUi)
     }
 
+    fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError> {
+        self.call(|| CallKind::StartMeet { pid })
+    }
+
+    fn stop_meet(&mut self) -> Result<u64, LinkError> {
+        self.call(|| CallKind::StopMeet)
+    }
+
     fn next_event(&mut self) -> Result<Event, LinkError> {
         if self.state().closed {
             return Err(LinkError::Closed);

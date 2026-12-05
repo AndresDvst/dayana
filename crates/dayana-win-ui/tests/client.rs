@@ -644,6 +644,34 @@ fn the_island_position_prop_is_an_event_as_it_arrives() {
     link.send_text("hola").expect("el enlace no se cerró");
 }
 
+/// W-12a (RF-06.5): «Reunión» y «Parar» de la isla, por la tubería.
+#[test]
+fn meet_calls_have_the_wire_format() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    let start = link.start_meet(4242).expect("start_meet");
+    let stop = link.stop_meet().expect("stop_meet");
+    assert_ne!(start, stop);
+    let writes = rig.writes();
+    let calls: Vec<Call> = writes[writes.len() - 2..]
+        .iter()
+        .map(|line| call_of(line))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            Call {
+                id: start,
+                call: CallKind::StartMeet { pid: 4242 }
+            },
+            Call {
+                id: stop,
+                call: CallKind::StopMeet
+            },
+        ]
+    );
+}
+
 /// W-12a (RF-06.5): `Prop::Meet` llega como evento, tal cual, y el enlace sigue vivo.
 #[test]
 fn the_meet_prop_is_an_event_as_it_arrives() {
