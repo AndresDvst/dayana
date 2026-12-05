@@ -698,7 +698,8 @@ mod tests {
 
     /// `cmd` abre la copia como stdin de un bucle que no acaba: el hijo REAL, tras la barrera, la tiene
     /// abierta (sin compartir el borrado) cuando vence el plazo o se cancela. Al volver el *runner* ya
-    /// tiene que haber salido, o la copia se quedaría en el disco.
+    /// tiene que haber salido, o la copia se quedaría en el disco. La abre por la redirección, que no
+    /// enumera la carpeta (`type` y `dir` sí, y la DACL N1 lo prohíbe).
     #[tokio::test]
     #[ignore = "proceso real con la barrera, repetido: se comprueba en el PC"]
     async fn pdf_copy_held_by_the_real_child_is_deleted_after_timeout_and_cancel() {
@@ -713,7 +714,13 @@ mod tests {
             let file = copy.file.clone();
             let mut argv = vec![cmd.to_owned(), "/d".into(), "/c".into(), "<".into()];
             argv.push(file.to_str().expect("utf8").to_owned());
-            argv.extend(["(for", "/l", "%i", "in", "(0,0,1)", "do", "@rem)"].map(String::from));
+            // El cuerpo no puede ser `rem`: en `cmd` real se come el `)` y el bloque queda sin cerrar.
+            argv.extend(
+                [
+                    "(for", "/l", "%i", "in", "(0,0,1)", "do", "@if", "0==1", "echo", "x)",
+                ]
+                .map(String::from),
+            );
             let spec = CmdSpec {
                 argv,
                 arg0: None,

@@ -6352,6 +6352,7 @@ mod tests {
             "read_control" => probe_dac_rights(&arg, READ_CONTROL, false),
             "user32" => probe_user32(),
             "read_file" => probe_read_file(&arg),
+            "n1_input" => probe_n1_input(&arg),
             other => {
                 eprintln!("modo de sonda desconocido: {other:?}");
                 3
@@ -7398,29 +7399,90 @@ mod tests {
         std::fs::remove_dir(&sub).expect("y su carpeta");
     }
 
-    /// Lo que de verdad importa de N1: el hijo con barrera lee la entrada y no puede cambiarla.
+    /// Hija: sobre el archivo de `arg` y su carpeta, sin `cmd`, intenta cada acceso y escribe
+    /// `n1 <nombre>: ok` o `n1 <nombre>: error <código>`. Borrar va al final.
+    fn probe_n1_input(arg: &str) -> i32 {
+        use std::os::windows::fs::OpenOptionsExt;
+        fn show(what: &str, result: io::Result<()>) {
+            match result {
+                Ok(()) => println!("n1 {what}: ok"),
+                Err(e) => println!("n1 {what}: error {}", os_code(&e)),
+            }
+        }
+        let file = Path::new(arg);
+        let Some(dir) = file.parent() else {
+            return PROBE_BROKEN;
+        };
+        let open = |access: u32| File::options().access_mode(access).open(file).map(drop);
+        show(
+            "leer",
+            std::fs::read(file).and_then(|b| {
+                (b == b"contenido")
+                    .then_some(())
+                    .ok_or_else(|| io::Error::other("otro contenido"))
+            }),
+        );
+        show(
+            "listar",
+            std::fs::read_dir(dir).and_then(|mut d| d.try_for_each(|e| e.map(drop))),
+        );
+        // FILE_WRITE_DATA, FILE_APPEND_DATA y WRITE_OWNER (winnt.h).
+        show("sobrescribir", open(0x2));
+        show("anexar", open(0x4));
+        show("cambiar DACL", open(WRITE_DAC));
+        show("cambiar dueño", open(0x8_0000));
+        show(
+            "crear al lado",
+            File::create_new(dir.join("otro.txt")).map(drop),
+        );
+        show("borrar", std::fs::remove_file(file));
+        PROBE_DENIED
+    }
+
+    /// Lo que de verdad importa de N1: el hijo con barrera lee la entrada abriéndola directamente y
+    /// no puede cambiarla ni listar su carpeta (por eso `type` y `dir`, que enumeran, no la leen).
     #[test]
     #[ignore = "PC real: token restringido y DACL (Wine no las aplica)"]
     fn a_barrier_child_reads_its_input_but_cannot_change_list_or_delete_it() {
+        const OPS: [&str; 8] = [
+            "leer",
+            "listar",
+            "sobrescribir",
+            "anexar",
+            "cambiar DACL",
+            "cambiar dueño",
+            "crear al lado",
+            "borrar",
+        ];
+        let child = |path: &Path| -> Vec<String> {
+            let (code, text) = run_probe("n1_input", path.to_str().expect("utf8"));
+            assert_eq!(code, 0, "{text}");
+            text.lines()
+                .filter_map(|l| l.find("n1 ").map(|i| l[i..].trim_end().to_owned()))
+                .collect()
+        };
         let dir = tempfile::tempdir().expect("tempdir");
+
+        // Control positivo: en una carpeta normal el mismo hijo puede con todo.
+        let plain = dir.path().join("normal");
+        std::fs::create_dir(&plain).expect("carpeta normal");
+        let path = plain.join("in.pdf");
+        std::fs::write(&path, b"contenido").expect("escribir");
+        assert_eq!(child(&path), OPS.map(|op| format!("n1 {op}: ok")));
+        assert!(!path.exists(), "el control no borró");
+
+        // N1: solo lee; lo demás lo niega la DACL (error 5, acceso denegado).
         let sub = create_child_input_dir(dir.path()).expect("carpeta");
         let (mut file, path) = create_child_input_file(&sub, "in.pdf").expect("archivo");
         io::Write::write_all(&mut file, b"contenido").expect("escribir");
         drop(file);
-        let (file_arg, sub_arg) = (path.to_str().expect("utf8"), sub.to_str().expect("utf8"));
-        let (code, read, err) = run_to_end(&["type", file_arg]);
-        assert!(
-            read.contains("contenido"),
-            "no pudo leer: código {code:#x}, stdout {read:?}, stderr {err:?}"
-        );
-        let (_, listed, _) = run_to_end(&["dir", "/b", sub_arg]);
-        assert!(!listed.contains("in.pdf"), "listó la carpeta: {listed:?}");
-        run_to_end(&["del", "/q", file_arg]);
-        run_to_end(&["copy", "/y", "nul", file_arg]);
-        let other = format!(r"{sub_arg}\otro.txt");
-        run_to_end(&["copy", "nul", &other]);
+        let expected = OPS.map(|op| match op {
+            "leer" => format!("n1 {op}: ok"),
+            _ => format!("n1 {op}: error 5"),
+        });
+        assert_eq!(child(&path), expected);
         assert_eq!(std::fs::read(&path).expect("sigue"), b"contenido");
-        assert!(!Path::new(&other).exists(), "creó un archivo");
+        assert!(!sub.join("otro.txt").exists(), "creó un archivo");
     }
 
     // --- W-12c: sonda del PC para la lectura de la entrada N1 (solo informa; no cambia nada) ---
