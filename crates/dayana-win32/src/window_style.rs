@@ -14,10 +14,10 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA,
-    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
 };
 /// Los bits de [`window_ex_style`] que mira la isla.
 pub use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -257,6 +257,22 @@ pub fn primary_work_area() -> io::Result<(i32, i32, i32, i32)> {
     Ok((rect.left, rect.top, rect.right, rect.bottom))
 }
 
+/// `true` si el sistema tiene las animaciones de la interfaz activadas
+/// (`SPI_GETCLIENTAREAANIMATION`): con ellas el personaje de la isla se anima (F4.2).
+pub fn animations_enabled() -> io::Result<bool> {
+    // El parámetro de salida de esta consulta es un `BOOL` (un `i32`, no un `bool` de Rust).
+    let mut enabled: i32 = 0;
+    // SAFETY: `enabled` es un `i32` válido y exclusivo durante la llamada; con
+    // `SPI_GETCLIENTAREAANIMATION` el sistema lo escribe y no lee punteros de entrada.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(enabled != 0)
+}
+
 /// Mueve la esquina superior izquierda de la ventana a `(x, y)` (pantalla) sin cambiar su tamaño, su
 /// orden ni el foco (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`). Un HWND inválido da `Err`.
 pub fn move_window(hwnd: NonZeroIsize, x: i32, y: i32) -> io::Result<()> {
@@ -456,6 +472,14 @@ mod tests {
     #[test]
     fn apply_island_styles_with_invalid_hwnd_is_err() {
         assert!(apply_island_styles(FAKE).is_err());
+    }
+
+    #[test]
+    fn animations_enabled_is_ok() {
+        // Wine responde a esta consulta: se llama 3 veces y las 3 deben dar `Ok`.
+        for i in 0..3 {
+            animations_enabled().unwrap_or_else(|e| panic!("animaciones ({i}): {e}"));
+        }
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //!
 //! Solo en el PC (`--include-ignored`), en la sesión interactiva y desbloqueada, sin tocar ratón ni
 //! teclado mientras corre. Lanza `dayana-win-ui.exe --island` y comprueba la ventana real (estilos,
-//! primer plano y posición) y que al cerrar la tubería el proceso sale en menos de dos segundos.
+//! primer plano y posición) con todos los estados y dos acentos, y que al cerrar la tubería el proceso
+//! sale en menos de dos segundos. Para hacer capturas desde fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la
+//! prueba ese tiempo tras cada estado y acento e imprime su nombre (con `--nocapture`).
 //!
 //! Compilada en otro equipo, la ruta de `CARGO_BIN_EXE_dayana-win-ui` no existe en el PC: se pone
 //! `DAYANA_WIN_UI_EXE` con la ruta absoluta del ejecutable (como en `island_process.rs` de `dayana`).
@@ -42,6 +44,24 @@ const POLL_STEP: Duration = Duration::from_millis(50);
 const SETTLED: Duration = Duration::from_millis(500);
 /// Cuánto se saca la isla de su sitio antes de cada `State`.
 const OFFSET: i32 = 150;
+/// Más que el golpe de entrada más largo (aprobar, 2160 ms).
+const HIT_DONE: Duration = Duration::from_millis(2300);
+const HIT_STATES: [&str; 4] = ["approval", "muted", "paused_locked", "deaf"];
+/// Todos los del protocolo y uno que esta versión no conoce; `idle` va al final.
+const STATES: [&str; 10] = [
+    "listening",
+    "thinking",
+    "speaking",
+    "approval",
+    "muted",
+    "paused_locked",
+    "deaf",
+    "voice_off",
+    "levitating",
+    "idle",
+];
+/// Uno claro y uno oscuro, que la isla tiene que aclarar.
+const ACCENTS: [&str; 2] = ["#38BDF8", "#123456"];
 
 type Rect = (i32, i32, i32, i32);
 
@@ -66,6 +86,28 @@ impl Drop for Island {
             eprintln!("no se pudo matar la isla (PID {}): {e}", self.0.pid);
         }
     }
+}
+
+/// La pausa para las capturas; sin la variable no hay ninguna.
+fn capture_pause() -> Option<Duration> {
+    let value = std::env::var_os("DAYANA_ISLAND_PAUSE_MS")?;
+    let ms = value
+        .to_str()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("DAYANA_ISLAND_PAUSE_MS no son milisegundos: {value:?}"));
+    Some(Duration::from_millis(ms))
+}
+
+fn pause_for_capture(pause: Option<Duration>, shown: &str) {
+    if let Some(pause) = pause {
+        println!("captura: {shown}");
+        sleep(pause);
+    }
+}
+
+fn assert_alive(island: &Island, step: &str) {
+    let exited = island.0.wait(Duration::ZERO);
+    assert!(exited.is_err(), "{step}: la isla salió: {exited:?}");
 }
 
 fn send(runtime: &Runtime, pipe: &mut BufReader<NamedPipeServer>, prop: Prop) {
@@ -215,7 +257,8 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
     wait_docked(hwnd, "al arrancar");
     assert!(window_style::is_shown(hwnd), "la isla no se ve");
 
-    for state in ["listening", "thinking", "idle"] {
+    let pause = capture_pause();
+    for state in STATES {
         let rect = still_docked(hwnd, state);
         // Se saca de su sitio y se comprueba que no vuelve sola: así, que vuelva tras el `State`
         // demuestra que la isla lo recibió y se recolocó.
@@ -230,6 +273,21 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
 
         send(&runtime, &mut pipe, Prop::State(state.to_owned()));
         wait_docked(hwnd, state);
+        pause_for_capture(pause, state);
+        if HIT_STATES.contains(&state) {
+            sleep(HIT_DONE);
+        }
+        assert_alive(&island, state);
+        still_docked(hwnd, state);
+    }
+    // El acento solo tiñe los estados activos: se mira escuchando, que tiñe los arcos.
+    send(&runtime, &mut pipe, Prop::State("listening".to_owned()));
+    for accent in ACCENTS {
+        send(&runtime, &mut pipe, Prop::Accent(accent.to_owned()));
+        pause_for_capture(pause, accent);
+        sleep(HIT_DONE);
+        assert_alive(&island, accent);
+        still_docked(hwnd, accent);
     }
     let rect = still_docked(hwnd, "tras el último estado");
     println!(
@@ -237,10 +295,7 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
         window_style::foreground_window()
     );
 
-    assert!(
-        island.0.wait(Duration::ZERO).is_err(),
-        "la isla salió antes de cerrar la tubería"
-    );
+    assert_alive(&island, "antes de cerrar la tubería");
     let closed = Instant::now();
     drop(pipe);
     // La instancia se cierra de verdad cuando el *runtime* recoge la lectura cancelada.

@@ -3,8 +3,6 @@
 
 use dayana_common::accent::{Accent, Rgb, VIOLET, accent_for};
 
-use dayana_common::ui_text::{STATE_COLORS, state_color};
-
 const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 };
 /// Fondo de las tarjetas: sobre él se lee el texto en color de acento.
 const CARD_BG: Rgb = Rgb {
@@ -69,15 +67,4 @@ pub fn accent_css(accent: Rgb) -> String {
 .dayana-speaking .dayana-dot {{ background-color: {dot}; }}
 "
     )
-}
-
-/// El color de las capas de estado del personaje: el acento (a 4,5:1 sobre negro) en los estados
-/// activos y el de [`state_color`] en los demás.
-pub fn character_color(state: Option<&str>, accent: Rgb) -> String {
-    let color = state_color(state);
-    if color == STATE_COLORS[0] {
-        accent_for(BLACK, accent).to_hex()
-    } else {
-        color.to_owned()
-    }
 }
