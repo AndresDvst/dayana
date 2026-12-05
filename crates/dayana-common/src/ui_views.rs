@@ -68,9 +68,14 @@ pub fn open_with(
     open: fn(&Path) -> Result<Db, DbError>,
 ) -> Result<Db, Unread> {
     let Some(path) = path else {
-        return Err(Unread::Failed(
-            "no se sabe dónde está la base de datos (falta HOME)".to_owned(),
-        ));
+        let missing = if cfg!(windows) {
+            "la carpeta de datos locales"
+        } else {
+            "HOME"
+        };
+        return Err(Unread::Failed(format!(
+            "no se sabe dónde está la base de datos (falta {missing})"
+        )));
     };
     match open(path) {
         Ok(db) => Ok(db),

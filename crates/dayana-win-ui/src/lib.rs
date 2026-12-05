@@ -509,6 +509,10 @@ pub mod ui;
 #[cfg(windows)]
 pub mod card_host;
 
+/// Las pestañas Historial y Notas de la ventana (W-11a): une `ui/pages.slint` con [`pages`].
+#[cfg(windows)]
+mod ui_pages;
+
 /// La ventana Slint de la isla (W-10a, ADR-64): solo existe en Windows.
 #[cfg(windows)]
 pub mod ui_island;

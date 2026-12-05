@@ -1,14 +1,14 @@
 //! Los modelos de las páginas Historial y Notas de la ventana de Windows (W-11a, RF-06.1, RF-08,
 //! ADR-63), sin Slint. Leen SQLite directo, como la ventana de GTK; los textos y las reglas puras
-//! son los de [`dayana_common::ui_views`]. `ui.rs` solo pinta lo que dan.
+//! son los de [`dayana_common::ui_views`]. `ui_pages.rs` solo pinta lo que dan.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use dayana_common::AttachKind;
 use dayana_common::db::{
     Db, DbError, HISTORY_SHOWN, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, Page,
     SessionRow, ShownRole, ShownTurn, StoredNote,
 };
+use dayana_common::paths::Paths;
 use dayana_common::ui_text::{one_line, strip_unsafe};
 use dayana_common::ui_views::{
     ABOUT_USER_NOTICE, CONTINUES_EARLIER, HISTORY_EMPTY, HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ,
@@ -20,7 +20,29 @@ use dayana_common::ui_views::{
     tool_line, turn_time,
 };
 
+use dayana_common::{AttachKind, attach_line};
+
 use crate::Focus;
+
+/// La base del demonio dentro de la carpeta de datos locales.
+pub fn db_path(local_app_data: &Path) -> PathBuf {
+    // `db_file` solo depende de la carpeta local: la personal y la de Roaming no cuentan aquí.
+    Paths::resolve_windows(local_app_data, local_app_data, local_app_data).db_file
+}
+
+/// Hoy (`AAAA-MM-DD`, hora local) para acortar la hora de los turnos. Vacío si no se puede saber:
+/// entonces cada turno sale con su fecha, y la página ya dice por qué no se lee la base.
+pub fn today(db_path: Option<&Path>) -> String {
+    match open_db(db_path).and_then(|db| db.local_now().map_err(Unread::from)) {
+        Ok(now) => now.chars().take(10).collect(),
+        Err(e) => {
+            if let Unread::Failed(_) = e {
+                crate::diag!("dayana-win-ui: {}", e.text("la fecha de hoy"));
+            }
+            String::new()
+        }
+    }
+}
 
 /// Texto de la BD en una línea y sin caracteres invisibles.
 fn clean(text: &str) -> String {
@@ -55,6 +77,30 @@ pub struct Bubble {
     pub text: String,
     /// La nota de las partes que no se pueden mostrar.
     pub skipped: Option<String>,
+}
+
+impl TurnView {
+    /// Quién lo dice (vacío si solo hay llamadas) y todo lo demás en un texto, que es el que se ve
+    /// y el que lee el lector de pantalla.
+    pub fn block(&self) -> (bool, String, String) {
+        let mut lines = Vec::new();
+        let (mut from_user, mut head) = (false, String::new());
+        if let Some(b) = &self.bubble {
+            from_user = b.from_user;
+            head.clone_from(&b.head);
+            // shortcut: el adjunto sale como texto; los iconos de Fluent son de W-11b.
+            lines.extend(
+                b.attachments
+                    .iter()
+                    .map(|(kind, name)| attach_line(*kind, name)),
+            );
+            lines.push(b.text.clone());
+            lines.extend(b.skipped.clone());
+        }
+        lines.extend(self.tools.iter().map(|(_, line)| line.clone()));
+        lines.retain(|line| !line.is_empty());
+        (from_user, head, lines.join("\n"))
+    }
 }
 
 /// El turno tal como se pinta; `today` es `AAAA-MM-DD`.
@@ -248,6 +294,8 @@ enum Pending {
     Load(StoredNote),
     New,
     Delete(i64),
+    /// Cerrar la ventana.
+    Close,
 }
 
 /// La página Notas: la lista, el editor (el aviso de la nota es el recordatorio) y el próximo
@@ -436,25 +484,43 @@ impl Notes {
         }
     }
 
-    /// La respuesta a [`Self::confirm`]; `false` es Cancelar (también cerrar el diálogo).
-    pub fn answer(&mut self, accept: bool) {
+    /// Se quiere cerrar la ventana: `true` si se puede ya. Con cambios sin guardar pregunta antes (o
+    /// deja la pregunta que ya estuviera abierta).
+    pub fn request_close(&mut self) -> bool {
+        if !self.has_unsaved() {
+            return true;
+        }
+        if self.pending.is_none() {
+            self.pending = Some(Pending::Close);
+        }
+        false
+    }
+
+    /// La respuesta a [`Self::confirm`]; `false` es Cancelar (también cerrar el diálogo). Devuelve
+    /// `true` si lo aceptado es cerrar la ventana.
+    pub fn answer(&mut self, accept: bool) -> bool {
         let Some(pending) = self.pending.take() else {
-            return;
+            return false;
         };
         if !accept {
-            return;
+            return false;
         }
         match pending {
             Pending::Load(note) => self.load(&note),
             Pending::New => self.clear_form(),
             Pending::Delete(id) => self.delete(id),
+            Pending::Close => {
+                self.clear_form();
+                return true;
+            }
         }
+        false
     }
 
     pub fn confirm(&self) -> Option<Confirm> {
         // Textos fijos: la pregunta no muestra nada de la nota.
         let (title, body, accept) = match self.pending.as_ref()? {
-            Pending::Load(_) | Pending::New => {
+            Pending::Load(_) | Pending::New | Pending::Close => {
                 ("¿Descartar los cambios?", NOTE_DISCARD_BODY, "Descartar")
             }
             Pending::Delete(_) => (NOTE_DELETE_TITLE, NOTE_DELETE_BODY, "Borrar"),

@@ -20,7 +20,7 @@ use dayana_common::ui_views::{
     tool_line,
 };
 use dayana_win_ui::Focus;
-use dayana_win_ui::pages::{History, Notes, Reading, TurnView, turn_view};
+use dayana_win_ui::pages::{History, Notes, Reading, TurnView, db_path, today, turn_view};
 use tempfile::TempDir;
 
 const TODAY: &str = "2026-11-17";
@@ -139,6 +139,44 @@ fn a_turn_with_only_calls_shows_only_their_lines() {
             tools: vec![tool_line(&tool)],
         }
     );
+}
+
+#[test]
+fn a_turn_reads_as_one_block() {
+    let mut turn = shown(ShownRole::User, "Archivo adjunto: a.txt\nhola");
+    turn.skipped = 1;
+    let (from_user, head, body) = turn_view(&turn, TODAY).block();
+    assert!(from_user);
+    assert_eq!(head, "Tú · 16:03");
+    assert_eq!(
+        body,
+        format!(
+            "Archivo adjunto: a.txt\nhola\n{}",
+            skipped_text(1).expect("nota")
+        )
+    );
+
+    let tool = ShownTool {
+        name: "fs".into(),
+        action: Some("read".into()),
+        ..ShownTool::default()
+    };
+    let mut only = shown(ShownRole::Assistant, "");
+    only.calls = vec![tool.clone()];
+    assert_eq!(
+        turn_view(&only, TODAY).block(),
+        (false, String::new(), tool_line(&tool).1)
+    );
+}
+
+#[test]
+fn the_database_is_the_daemons_and_today_comes_from_it() {
+    let local = Path::new("local");
+    assert_eq!(db_path(local), local.join("Dayana").join("dayana.db"));
+    let (_dir, path, db) = created();
+    let now = db.local_now().expect("hora");
+    assert_eq!(today(Some(&path)), now[..10]);
+    assert_eq!(today(None), "");
 }
 
 // ---------- Historial ----------
@@ -577,4 +615,38 @@ fn deleting_asks_first_and_cancel_is_the_default() {
     page.answer(true);
     assert_eq!(page.status(), NOTE_ALREADY_GONE);
     assert_eq!(page.editing(), None);
+}
+
+#[test]
+fn closing_with_unsaved_changes_asks_first() {
+    let (_dir, path, db) = created();
+    let id = add(&db, "t", "b");
+    let mut page = notes_page(&path);
+    assert!(page.request_close(), "sin cambios se cierra");
+    page.select(id);
+    assert!(page.request_close());
+    assert_eq!(page.confirm(), None);
+
+    let written = form("t", "sin guardar", "");
+    page.edit(written.clone());
+    assert!(!page.request_close());
+    let ask = page.confirm().expect("pregunta");
+    assert_eq!(ask.body, NOTE_DISCARD_BODY);
+    assert_eq!((ask.cancel, ask.accept), ("Cancelar", "Descartar"));
+    assert_eq!(ask.focus, Focus::Cancel);
+    assert!(!page.answer(false));
+    assert_eq!(page.form(), &written);
+
+    // Con otra pregunta abierta no se cierra ni se cambia de pregunta.
+    page.request_delete();
+    let delete = page.confirm();
+    assert!(!page.request_close());
+    assert_eq!(page.confirm(), delete);
+    assert!(!page.answer(false));
+    assert_eq!(stored(&db).len(), 1);
+
+    assert!(!page.request_close());
+    assert!(page.answer(true), "descartar cierra");
+    assert!(page.request_close());
+    assert_eq!(stored(&db)[0].body, "b", "descartar no guarda");
 }
