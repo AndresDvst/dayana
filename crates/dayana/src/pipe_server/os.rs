@@ -15,7 +15,7 @@ use dayana_common::accent::Accent;
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_win32::{
     Child, disconnect_pipe, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
-    same_image, spawn_child,
+    same_image, spawn_child, window_list, window_style,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -175,8 +175,10 @@ impl WindowLauncher {
         let mut slot = lock_recovering(&self.child, "de la ventana lanzada");
         if let Some(child) = slot.as_ref() {
             match child.wait(Duration::ZERO) {
-                // shortcut: no trae la ventana al frente; W-06b
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(()),
+                // El hijo sigue vivo: si su ventana ya existe, se trae al frente (RF-06.2).
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    return bring_window_to_front(child.pid);
+                }
                 Err(e) => return Err(e),
                 Ok(_) => *slot = None,
             }
@@ -192,6 +194,16 @@ impl WindowLauncher {
         write.write_all(&nonce)?;
         Ok(())
     }
+}
+
+/// Trae al frente la ventana del hijo `pid` si ya existe (RF-06.2). Si todavía no hay ninguna
+/// (la ventana aún arranca), no es un error: se devuelve `Ok` y la próxima pulsación la traerá.
+fn bring_window_to_front(pid: u32) -> io::Result<()> {
+    let windows = window_list::visible_windows()?;
+    let Some(window) = windows.iter().find(|w| w.pid == pid) else {
+        return Ok(());
+    };
+    window_style::bring_to_front(window.hwnd)
 }
 
 /// El lanzador real de la isla (`dayana-win-ui --island`) para [`crate::island::supervise`].

@@ -13,10 +13,11 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetProcessDPIAware, SetWindowLongPtrW,
-    SetWindowPos, SystemParametersInfoW,
+    AllowSetForegroundWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA,
+    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW,
 };
 /// Los bits de [`window_ex_style`] que mira la isla.
 pub use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -145,6 +146,38 @@ pub fn foreground_window() -> Option<NonZeroIsize> {
 /// ¿Es la ventana en primer plano? Un HWND inválido da `false`.
 pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
     foreground_window() == Some(hwnd)
+}
+
+/// Trae la ventana al frente: si está minimizada la restaura (`SW_RESTORE`) y después la activa
+/// (`SetForegroundWindow`). Un HWND inválido da `Err`. La restauración no falla con una ventana viva;
+/// si `SetForegroundWindow` devuelve 0 es porque Windows no le deja robar el foco (documentación de
+/// Microsoft), y se avisa con un error en vez de fingir que se hizo.
+pub fn bring_to_front(hwnd: NonZeroIsize) -> io::Result<()> {
+    let hwnd = ensure_window(hwnd)?;
+    // SAFETY: `IsIconic` acepta cualquier HWND (con uno inválido devuelve 0).
+    if unsafe { IsIconic(hwnd) } != 0 {
+        // SAFETY: la ventana ya está validada; `SW_RESTORE` no tiene más precondiciones.
+        unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+    // SAFETY: la ventana ya está validada; `SetForegroundWindow` no tiene más precondiciones.
+    if unsafe { SetForegroundWindow(hwnd) } == 0 {
+        return Err(io::Error::other(
+            "no se pudo poner la ventana en primer plano",
+        ));
+    }
+    Ok(())
+}
+
+/// Cede al proceso `pid` el permiso de poner una ventana en primer plano
+/// (`AllowSetForegroundWindow`), para que el hijo pueda traer su ventana al frente aunque el foco
+/// no sea del demonio. Solo se cede a ese PID: el permiso para cualquiera sería `ASFW_ANY`, que aquí
+/// no se usa. 0 => `Err` con el código del sistema.
+pub fn allow_set_foreground(pid: u32) -> io::Result<()> {
+    // SAFETY: `AllowSetForegroundWindow` solo recibe un PID y no toca memoria.
+    if unsafe { AllowSetForegroundWindow(pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Declara el proceso consciente del DPI del sistema: sin ello Windows le escala las coordenadas y no
@@ -281,6 +314,18 @@ mod tests {
     }
 
     #[test]
+    fn bring_to_front_with_invalid_hwnd_is_err() {
+        assert!(bring_to_front(FAKE).is_err());
+    }
+
+    #[test]
+    fn allow_set_foreground_accepts_the_own_process() {
+        // El propio proceso siempre existe: el permiso se concede.
+        let pid = std::process::id();
+        assert!(allow_set_foreground(pid).is_ok());
+    }
+
+    #[test]
     fn hresult_with_a_win32_facility_gives_the_win32_code() {
         // 0x80070057 = HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER).
         let e = hresult_error(0x8007_0057_u32 as i32);
@@ -304,7 +349,8 @@ mod tests {
 
     use std::ptr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WS_POPUP,
+        CreateWindowExW, DestroyWindow, SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow,
+        WS_POPUP,
     };
 
     /// Una ventana `STATIC` invisible de 200×40 en (10, 20); se destruye al soltarla.
@@ -353,6 +399,11 @@ mod tests {
         fn hide(&self) {
             // SAFETY: la ventana es nuestra y sigue viva.
             unsafe { ShowWindow(self.0.get() as HWND, SW_HIDE) };
+        }
+
+        fn minimize(&self) {
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { ShowWindow(self.0.get() as HWND, SW_MINIMIZE) };
         }
     }
 
@@ -464,5 +515,28 @@ mod tests {
                 "ronda {round}: cambió el primer plano al ocultar"
             );
         }
+    }
+
+    /// PC: una ventana minimizada vuelve a no estar minimizada tras `bring_to_front` (RF-06.2). La
+    /// parte de primer plano puede fallar sin que sea cosa nuestra (Windows no deja robar el foco): se
+    /// ignora SOLO ese error.
+    #[test]
+    #[ignore = "PC: abre y minimiza una ventana de prueba y comprueba que se restaura"]
+    fn bring_to_front_restores_a_minimized_window() {
+        let window = TestWindow::new();
+        window.show_without_activating();
+        window.minimize();
+        // SAFETY: la ventana es nuestra y sigue viva.
+        let minimized = unsafe { IsIconic(window.0.get() as HWND) } != 0;
+        assert!(minimized, "quedó minimizada");
+        match bring_to_front(window.0) {
+            Ok(()) => {}
+            // El primer plano lo puede negar el sistema; restaurar no.
+            Err(e) if e.raw_os_error().is_none() => {}
+            Err(e) => panic!("bring_to_front falló: {e}"),
+        }
+        // SAFETY: la ventana es nuestra y sigue viva.
+        let still_minimized = unsafe { IsIconic(window.0.get() as HWND) } != 0;
+        assert!(!still_minimized, "seguía minimizada tras traerla al frente");
     }
 }
