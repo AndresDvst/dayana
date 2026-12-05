@@ -144,7 +144,7 @@ pub fn frame(state: Option<&str>, layer: &str, t_ms: u32) -> Frame {
             "arcR" => pulse(t, 350.0, 610.0, 1.3, 120.0 / 255.0),
             _ => FRAME_REST,
         },
-        // Golpes únicos: cada capa acaba en reposo al terminar su tramo.
+        // Golpes únicos: cada capa acaba en reposo al terminar su tramo, salvo la «z», que queda apagada.
         Some("approval") => match layer {
             "root" if t < 360.0 => jump(t),
             "badge" => beat(t, 360.0),
@@ -209,6 +209,30 @@ const BLINK_MS: u32 = 180;
 /// (`blink_t`, ms desde que empezó). En falso, el temporizador de la isla se para (CC-01).
 pub fn needs_frames(state: Option<&str>, t_ms: u32, blink_t: Option<u32>) -> bool {
     is_moving(state, t_ms) || blink_t.is_some_and(|t| t < BLINK_MS)
+}
+
+/// Lo que la isla tiene que tener armado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timers {
+    /// El temporizador que pinta fotogramas.
+    pub frames: bool,
+    /// El disparo del siguiente parpadeo.
+    pub blink: bool,
+}
+
+/// Qué temporizadores tocan en el estado `state`, `t_ms` ms después de entrar en él y con un parpadeo
+/// que empezó hace `blink_t` ms. Sin animaciones, ninguno; el parpadeo solo se programa en reposo.
+pub fn timers(state: Option<&str>, animate: bool, t_ms: u32, blink_t: Option<u32>) -> Timers {
+    Timers {
+        frames: animate && needs_frames(state, t_ms, blink_t),
+        blink: animate && state == Some("idle"),
+    }
+}
+
+/// ¿Hay que volver a entrar en el estado? Se compara `(estado, animaciones)`: el mismo estado repetido
+/// no reinicia la animación ni repite su golpe de entrada.
+pub fn restarts(shown: (Option<&str>, bool), next: (Option<&str>, bool)) -> bool {
+    shown != next
 }
 
 /// Reparte los nanosegundos del reloj (menos de 10^9) por todo `u32`, que es lo que espera
@@ -399,8 +423,8 @@ fn pop(t: f64, delay: f64) -> Frame {
     frame_f64(0.0, 0.0, s, s, 1.0, 0.0)
 }
 
-/// `float` (la «z» en pausa): sube y se desvanece (540 ms) y sigue subiendo hasta apagarse (1260 ms),
-/// las dos con `EASE_OUT_QUAD`.
+/// `float` (la «z» en pausa): sube mientras aparece (540 ms) y sigue subiendo hasta apagarse (1260 ms),
+/// las dos con `EASE_OUT_QUAD`; después se queda apagada arriba, como en `character.js`.
 fn float(t: f64) -> Frame {
     if t < 0.0 {
         return frame_f64(0.0, 0.0, 1.0, 1.0, 0.0, 0.0);
@@ -409,18 +433,15 @@ fn float(t: f64) -> Frame {
         let p = ease_out_quad(t / 540.0);
         return frame_f64(0.02 * p, -0.05 * p, 1.0, 1.0, p, 0.0);
     }
-    if t < 1800.0 {
-        let p = ease_out_quad((t - 540.0) / 1260.0);
-        return frame_f64(
-            0.02 + (0.045 - 0.02) * p,
-            -0.05 + (-0.14 + 0.05) * p,
-            1.0,
-            1.0,
-            1.0 - p,
-            0.0,
-        );
-    }
-    FRAME_REST
+    let p = ease_out_quad(((t - 540.0) / 1260.0).min(1.0));
+    frame_f64(
+        0.02 + (0.045 - 0.02) * p,
+        -0.05 + (-0.14 + 0.05) * p,
+        1.0,
+        1.0,
+        1.0 - p,
+        0.0,
+    )
 }
 
 /// `sway` (el personaje mareado): gira ±8° y vuelve, dos veces (`repeat` 2) y luego a 0, 240 ms por

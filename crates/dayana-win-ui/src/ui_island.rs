@@ -19,7 +19,7 @@ use slint::{
 };
 
 use crate::character::{
-    Layer, blink_delay_ms, blink_random, layers, needs_frames, rotated_svg, sprite,
+    Layer, blink_delay_ms, blink_random, layers, restarts, rotated_svg, sprite, timers,
 };
 use crate::ui::{UiError, hwnd_of};
 use crate::{
@@ -217,8 +217,10 @@ impl Stage {
             let animate = animations();
             {
                 let mut scene = on_state.scene.borrow_mut();
-                // El mismo estado repetido no reinicia la animación ni repite su golpe de entrada.
-                if scene.state == state && scene.animate == animate {
+                if !restarts(
+                    (scene.state.as_deref(), scene.animate),
+                    (state.as_deref(), animate),
+                ) {
                     return;
                 }
                 scene.state = state;
@@ -247,7 +249,7 @@ impl Stage {
                 .collect();
             let blank: Vec<LayerItem> = scene.layers.iter().map(|_| LayerItem::default()).collect();
             self.items.set_vec(blank);
-            scene.animate && scene.state.as_deref() == Some("idle")
+            timers(scene.state.as_deref(), scene.animate, 0, None).blink
         };
         self.paint_tint();
         if self.render() {
@@ -292,7 +294,7 @@ impl Stage {
                 },
             );
         }
-        scene.animate && needs_frames(state, t, blink_t)
+        timers(state, scene.animate, t, blink_t).frames
     }
 
     fn run_frames(self: &Rc<Self>) {
