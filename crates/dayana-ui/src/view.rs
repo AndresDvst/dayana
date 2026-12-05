@@ -13,14 +13,15 @@ pub use dayana_common::ui_text::{
 
 // Movidos a `dayana-common` (W-11a): los comparte la ventana de Windows.
 pub use dayana_common::ui_views::{
-    ABOUT_USER_LABEL, ABOUT_USER_NOTICE, CONTINUES_EARLIER, Cleaned, HISTORY_EMPTY,
-    HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ, HISTORY_PICK, NO_PREVIEW, NOTE_ALREADY_GONE,
-    NOTE_BODY_A11Y, NOTE_BODY_MAX, NOTE_DELETE_BODY, NOTE_DELETE_TITLE, NOTE_DELETED,
-    NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE, NOTE_NEW_LABEL, NOTE_REMIND_A11Y,
+    ABOUT_USER_LABEL, ABOUT_USER_NOTICE, ACTIONS_ONLY_CRITICAL_LABEL, CONTINUES_EARLIER, Cleaned,
+    HISTORY_EMPTY, HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ, HISTORY_PICK, NO_PREVIEW,
+    NOTE_ALREADY_GONE, NOTE_BODY_A11Y, NOTE_BODY_MAX, NOTE_DELETE_BODY, NOTE_DELETE_TITLE,
+    NOTE_DELETED, NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE, NOTE_NEW_LABEL, NOTE_REMIND_A11Y,
     NOTE_REMIND_PLACEHOLDER, NOTE_SAVED, NOTE_TITLE_A11Y, NOTE_TITLE_MAX, NOTE_TITLE_PLACEHOLDER,
-    NOTE_UNTITLED, NOTES_EMPTY, NoteForm, RESUME_LABEL, RESUME_TOOLTIP, channel_label,
-    cleaned_notice, continues_from_text, editable_text, form_changed, more_text, note_error_text,
-    note_subtitle, note_too_long, reminder_input, sendable, skipped_text,
+    NOTE_UNTITLED, NOTES_EMPTY, NoteForm, RESUME_LABEL, RESUME_TOOLTIP, action_subtitle,
+    action_title, actions_empty_text, channel_label, cleaned_notice, continues_from_text,
+    editable_text, form_changed, more_text, note_error_text, note_subtitle, note_too_long,
+    reminder_input, sendable, skipped_text,
 };
 
 /// Tipo de una línea del detalle de una aprobación.
@@ -192,53 +193,6 @@ impl Shown {
 /// los ids vuelven a empezar y el mismo número sería otra aprobación.
 pub fn deliverable(order_epoch: u64, current: u64) -> bool {
     order_epoch == current
-}
-
-// ---------- Historial y Registro (F4-U06): textos puros ----------
-
-/// La segunda línea de una fila del Registro: hora, herramienta, riesgo, quién aprobó, resultado y
-/// código. Lo que viene de la BD pasa por `strip_unsafe`; los valores que no conoce, también. Una
-/// fila incoherente (aprobada sin aprobador, o un aprobador sin aprobación) lo dice.
-pub fn action_subtitle(row: &dayana_common::db::ActionRow) -> String {
-    let clean = |s: &str| one_line(&strip_unsafe(s));
-    let mut approval = match (row.approval.as_str(), row.approved_by.as_deref()) {
-        ("no_requerida", _) => "sin aprobación".to_owned(),
-        ("aprobada", Some(by)) => format!(
-            "aprobada por {}",
-            match by {
-                "voice" => "voz".to_owned(),
-                "island" => "la isla".to_owned(),
-                "window" => "la ventana".to_owned(),
-                "sudo_window" => "la ventana de administrador".to_owned(),
-                other => clean(other),
-            }
-        ),
-        ("aprobada", None) => "aprobada (sin aprobador registrado)".to_owned(),
-        ("rechazada", _) => "rechazada".to_owned(),
-        ("caducada", _) => "caducada".to_owned(),
-        ("cancelada", _) => "cancelada".to_owned(),
-        (other, _) => clean(other),
-    };
-    if let (false, Some(by)) = (row.approval == "aprobada", row.approved_by.as_deref()) {
-        approval.push_str(&format!(" · aprobador inesperado: {}", clean(by)));
-    }
-    let outcome = match row.outcome.as_str() {
-        "ok" => "bien".to_owned(),
-        "error" => "error".to_owned(),
-        "cancelada" => "cancelada".to_owned(),
-        "no_ejecutada" => "no se ejecutó".to_owned(),
-        "auth_cancelada" => "contraseña cancelada".to_owned(),
-        other => clean(other),
-    };
-    let code = row
-        .exit_code
-        .map_or_else(String::new, |c| format!(" (código {c})"));
-    format!(
-        "{} · {} · riesgo {} · {approval} · {outcome}{code}",
-        clean(&row.ts_local),
-        clean(&row.tool),
-        clean(&row.risk)
-    )
 }
 
 mod accent;

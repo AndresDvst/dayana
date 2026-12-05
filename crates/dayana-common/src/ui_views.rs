@@ -1,9 +1,9 @@
-//! Lógica pura y textos de las vistas de historial y notas, que comparten la ventana de GTK y la
-//! de Windows (W-11a). Movidos de `dayana-ui` sin cambiar la conducta.
+//! Lógica pura y textos de las vistas de historial, registro y notas, que comparten la ventana de
+//! GTK y la de Windows (W-11a, W-11b). Movidos de `dayana-ui` sin cambiar la conducta.
 
 use std::path::{Path, PathBuf};
 
-use crate::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
+use crate::db::{ActionRow, Db, DbError, ShownRole, ShownTool, ShownTurn};
 use crate::ui_text::{one_line, strip_unsafe};
 use crate::{AttachKind, cut_chars, parse_attach_line};
 
@@ -686,6 +686,77 @@ pub fn note_too_long(title: &str, body: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+// ---------- Registro (RF-08.3): las comparten las dos ventanas (W-11b) ----------
+
+pub const ACTIONS_ONLY_CRITICAL_LABEL: &str = "Solo con aprobación";
+pub const ACTIONS_NONE: &str = "Dayana todavía no ha hecho nada en el equipo.";
+pub const ACTIONS_NONE_CRITICAL: &str = "No hay acciones que pidieran aprobación.";
+pub const ACTION_NO_SUMMARY: &str = "(sin resumen)";
+
+/// El aviso del Registro sin filas, según el filtro.
+pub fn actions_empty_text(only_critical: bool) -> &'static str {
+    if only_critical {
+        ACTIONS_NONE_CRITICAL
+    } else {
+        ACTIONS_NONE
+    }
+}
+
+/// La primera línea de una fila del Registro: el resumen, limpio.
+pub fn action_title(row: &ActionRow) -> String {
+    let summary = one_line(&strip_unsafe(&row.summary));
+    if summary.is_empty() {
+        ACTION_NO_SUMMARY.to_owned()
+    } else {
+        summary
+    }
+}
+
+/// La segunda línea de una fila del Registro: hora, herramienta, riesgo, quién aprobó, resultado y
+/// código. Lo que viene de la BD pasa por `strip_unsafe`; los valores que no conoce, también. Una
+/// fila incoherente (aprobada sin aprobador, o un aprobador sin aprobación) lo dice.
+pub fn action_subtitle(row: &ActionRow) -> String {
+    let clean = |s: &str| one_line(&strip_unsafe(s));
+    let mut approval = match (row.approval.as_str(), row.approved_by.as_deref()) {
+        ("no_requerida", _) => "sin aprobación".to_owned(),
+        ("aprobada", Some(by)) => format!(
+            "aprobada por {}",
+            match by {
+                "voice" => "voz".to_owned(),
+                "island" => "la isla".to_owned(),
+                "window" => "la ventana".to_owned(),
+                "sudo_window" => "la ventana de administrador".to_owned(),
+                other => clean(other),
+            }
+        ),
+        ("aprobada", None) => "aprobada (sin aprobador registrado)".to_owned(),
+        ("rechazada", _) => "rechazada".to_owned(),
+        ("caducada", _) => "caducada".to_owned(),
+        ("cancelada", _) => "cancelada".to_owned(),
+        (other, _) => clean(other),
+    };
+    if let (false, Some(by)) = (row.approval == "aprobada", row.approved_by.as_deref()) {
+        approval.push_str(&format!(" · aprobador inesperado: {}", clean(by)));
+    }
+    let outcome = match row.outcome.as_str() {
+        "ok" => "bien".to_owned(),
+        "error" => "error".to_owned(),
+        "cancelada" => "cancelada".to_owned(),
+        "no_ejecutada" => "no se ejecutó".to_owned(),
+        "auth_cancelada" => "contraseña cancelada".to_owned(),
+        other => clean(other),
+    };
+    let code = row
+        .exit_code
+        .map_or_else(String::new, |c| format!(" (código {c})"));
+    format!(
+        "{} · {} · riesgo {} · {approval} · {outcome}{code}",
+        clean(&row.ts_local),
+        clean(&row.tool),
+        clean(&row.risk)
+    )
 }
 
 #[cfg(test)]

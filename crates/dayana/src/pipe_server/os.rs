@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dayana_common::accent::Accent;
-use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_common::shell_op::ShellOp;
 use dayana_win32::{
@@ -26,7 +24,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Ctx, NonceTable, Transport, handle_connection, log_closed, next_backoff,
+    ClientInfo, Ctx, NonceTable, Transport, UiSource, handle_connection, log_closed, next_backoff,
     should_log_failure,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
@@ -340,10 +338,8 @@ pub struct Shared {
     pub launcher: WindowLauncher,
     /// El estado que se manda a la ventana y a la isla (W-10a).
     pub state: watch::Receiver<State>,
-    /// `[ui] accent`, para la ventana y la isla (W-10a).
-    pub accent: Accent,
-    /// `[ui] island_position`, para la ventana y la isla (RF-06.12).
-    pub island_position: IslandPosition,
+    /// `[ui]` (acento y posición de la isla), para la ventana y la isla (W-10a, RF-06.12, W-11b).
+    pub ui: UiSource,
 }
 
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
@@ -413,8 +409,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             slot: &shared.slot,
             voice: &shared.voice,
             state: &shared.state,
-            accent: shared.accent,
-            island_position: shared.island_position,
+            ui: &shared.ui,
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
@@ -435,8 +430,11 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
     use std::thread::JoinHandle;
 
+    use dayana_common::accent::Accent;
+    use dayana_common::island::IslandPosition;
     use dayana_win32::create_pipe_pool;
 
+    use super::super::UiPrefs;
     use super::*;
 
     fn pipe_name(tag: &str) -> String {
@@ -565,8 +563,13 @@ mod tests {
             voice: VoiceLink::new(),
             launcher: WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
             state,
-            accent: Accent::default(),
-            island_position: IslandPosition::default(),
+            ui: UiSource::new(
+                PathBuf::from(r"C:\no\existe\config.toml"),
+                UiPrefs {
+                    accent: Accent::default(),
+                    island_position: IslandPosition::default(),
+                },
+            ),
         })
     }
 

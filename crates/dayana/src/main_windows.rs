@@ -24,7 +24,7 @@ use dayana::logging::{self, RedactedStderr};
 use dayana::pipe_server::os::{
     IslandSpawner, Shared, ShellOpSpawner, WindowLauncher, serve_pipe as serve_connections,
 };
-use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
+use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable, UiPrefs, UiSource};
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
@@ -33,9 +33,7 @@ use dayana::policy::caller::SudoSlot;
 use dayana::policy::windows::paths::KnownFolders;
 use dayana::policy::windows::wiring::{self, WinPolicy};
 use dayana::voice;
-use dayana_common::accent::Accent;
 use dayana_common::db::Db;
-use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -322,8 +320,13 @@ async fn serve(
                 voice: &voice_link,
                 alerts: &alerts,
                 turn: state.subscribe(),
-                accent: loaded.accent(),
-                island_position: loaded.island_position(),
+                ui: UiSource::new(
+                    paths.config_file.clone(),
+                    UiPrefs {
+                        accent: loaded.accent(),
+                        island_position: loaded.island_position(),
+                    },
+                ),
             };
             return serve_pipe(setup, tx, parts).await;
         }
@@ -428,10 +431,9 @@ struct PipeParts<'a> {
     voice: &'a Arc<VoiceLink>,
     alerts: &'a Arc<AlertStore>,
     turn: watch::Receiver<TurnState>,
-    /// `[ui] accent`; sin él, el de la plataforma (en Windows, `system`, ADR-74).
-    accent: Accent,
-    /// `[ui] island_position`; sin él, arriba (RF-06.12).
-    island_position: IslandPosition,
+    /// `[ui]`; sin él, el acento de la plataforma (en Windows, `system`, ADR-74) y la isla arriba
+    /// (RF-06.12). `ReloadUi` lo relee de `config.toml` (W-11b).
+    ui: UiSource,
 }
 
 /// Cuántas órdenes de «Abrir isla» caben sin atender.
@@ -469,8 +471,7 @@ async fn serve_pipe(
         voice,
         alerts,
         turn,
-        accent,
-        island_position,
+        ui,
     } = parts;
     let voice_state = voice.state();
     let (state_tx, state) = watch::channel(combined(*turn.borrow(), *voice_state.borrow()));
@@ -496,8 +497,7 @@ async fn serve_pipe(
         voice: Arc::clone(voice),
         launcher: WindowLauncher::new(setup.ui_exe),
         state,
-        accent,
-        island_position,
+        ui,
     });
     // Se para al soltarla, también si el demonio sale por Ctrl+C.
     let _tray = tray_ui::start(Arc::clone(&shared), island_tx);

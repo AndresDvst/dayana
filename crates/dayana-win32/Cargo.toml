@@ -54,6 +54,8 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_Graphics_Gdi",
     # GetSystemDirectoryW (`system_cmd_exe`).
     "Win32_System_SystemInformation",
+    # HIGHCONTRASTW y HCF_HIGHCONTRASTON: el contraste alto (`appearance`, W-11b).
+    "Win32_UI_Accessibility",
     # AttachConsole y ATTACH_PARENT_PROCESS: engancharse a la consola padre (ADR-77).
     "Win32_System_Console",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
@@ -111,6 +113,8 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_UI_Shell",
     # Tipos comunes del shell que exigen las firmas de IFileOperation (W-08a).
     "Win32_UI_Shell_Common",
+    # UISettings y UIColorType: el color de acento del sistema (`appearance`, W-11b).
+    "UI_ViewManagement",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.

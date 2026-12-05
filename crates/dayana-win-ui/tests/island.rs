@@ -130,28 +130,46 @@ fn a_known_state_is_kept_and_an_unknown_one_falls_to_idle() {
 // ---- el tinte del personaje ----
 
 /// En los estados activos, un acento válido y legible sale tal cual y uno oscuro se aclara hasta
-/// 4,5:1 sobre negro (RF-06.4); ausente, inválido o `"system"` da el violeta de Dayana (el del sistema
-/// llega con W-11b).
+/// 4,5:1 sobre negro (RF-06.4); ausente o inválido, o `"system"` sin acento de Windows, da el violeta
+/// de Dayana.
 #[test]
 fn tint_resolves_the_accent_and_falls_back_to_the_violet() {
     let violet = dayana_common::accent::VIOLET;
-    let legible = tint(Some("listening"), Some("#38BDF8"));
+    let legible = tint(Some("listening"), Some("#38BDF8"), None);
     assert_eq!(legible.to_hex(), "#38BDF8", "acento legible");
-    let dark = tint(Some("listening"), Some("#123456"));
+    let dark = tint(Some("listening"), Some("#123456"), None);
     let black = Rgb { r: 0, g: 0, b: 0 };
     assert!(contrast(dark, black) >= 4.5, "acento oscuro: {dark:?}");
     assert_ne!(dark, violet, "el acento oscuro se aclara, no se descarta");
     // Ausente, inválido o `system` caen al violeta.
     for accent in [None, Some(""), Some("rojo"), Some("system")] {
-        assert_eq!(tint(Some("listening"), accent), violet, "{accent:?}");
+        assert_eq!(tint(Some("listening"), accent, None), violet, "{accent:?}");
     }
+    // W-11b (ADR-74): `system` es el de Windows, con la misma regla de contraste; los demás no lo miran.
+    let windows = Rgb {
+        r: 0x38,
+        g: 0xBD,
+        b: 0xF8,
+    };
+    assert_eq!(
+        tint(Some("listening"), Some("system"), Some(windows)),
+        windows
+    );
+    assert_eq!(tint(Some("listening"), Some("rojo"), Some(windows)), violet);
+    let navy = Rgb {
+        r: 0,
+        g: 0,
+        b: 0x60,
+    };
+    let lifted = tint(Some("listening"), Some("system"), Some(navy));
+    assert!(contrast(lifted, black) >= 4.5, "{lifted:?}");
 }
 
 /// En un estado de color propio (`approval`, ámbar) el acento no cambia el resultado.
 #[test]
 fn tint_does_not_change_a_fixed_state_color() {
     let amber = dayana_common::accent::Rgb::parse_hex("#F5B547");
-    let with_accent = tint(Some("approval"), Some("#123456"));
+    let with_accent = tint(Some("approval"), Some("#123456"), None);
     assert_eq!(with_accent, amber.unwrap(), "approval ignora el acento");
 }
 
@@ -176,6 +194,9 @@ impl Link for ScriptedLink {
         Err(LinkError::Closed)
     }
     fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
+    fn reload_ui(&mut self) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }
     fn next_event(&mut self) -> Result<Event, LinkError> {

@@ -89,6 +89,9 @@ impl Link for FakeLink {
         push(&self.log, Call::SendText(text.to_owned()));
         Ok(1)
     }
+    fn reload_ui(&mut self) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
     fn next_event(&mut self) -> Result<Event, LinkError> {
         push(&self.log, Call::NextEvent);
         // No se construye ningún `Event`: ningún caso de arranque necesita uno.
