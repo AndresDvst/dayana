@@ -35,7 +35,7 @@
 
 | Área | Issues | Cuántos | Estado |
 |---|---|---|---|
-| Barrera y política | #70, #79, #84, #107 | 4 | 🔄 #84 a medias |
+| Barrera y política | #70, #79, #84, #107 | 4 | 🔄 #84 ronda 2 en `main` (d281ac5); sigue abierto |
 | Voz | #80, #86, #89, #112, #121 | 5 | ⬜ E8, tras el #85 |
 | Isla y ventana | #94, #100, #113, #116, #120, #127, #134 | 7 | ⬜ E6, tras W-10c |
 | Instalador y arranque | #81, #91 | 2 | 🔄 #91 a medias |
