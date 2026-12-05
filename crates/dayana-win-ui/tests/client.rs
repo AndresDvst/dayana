@@ -30,8 +30,8 @@ use dayana_common::pipe::{
 use dayana_common::ui_text::shown_digest;
 use dayana_win_ui::{
     ApprovalView, BUSY_BUDGET, Connector, ERROR_PIPE_BUSY, Event, FIRST_PROP_TIMEOUT, Launch, Link,
-    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, Transport, read_nonce,
-    retry_busy,
+    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, SHELL_OP_TIMEOUT,
+    Transport, read_nonce, read_op, retry_busy,
 };
 
 const SERVER_PID: u32 = 4242;
@@ -147,6 +147,58 @@ fn a_nonce_never_shows_in_debug() {
     let nonce = read_nonce(Cursor::new(NONCE.to_vec()), NONCE_TIMEOUT).expect("32 bytes");
     let shown = format!("{nonce:?}");
     assert_eq!(shown, "Nonce(..)");
+}
+
+// ---- la orden de un solo uso (`--shell-op`, W-08a) ----
+
+#[test]
+fn the_op_is_read_from_one_line_and_round_trips() {
+    use dayana_common::shell_op::ShellOp;
+
+    let op = ShellOp::Trash {
+        path: r"C:\Users\u\a.txt".to_owned(),
+    };
+    let line = op.to_line().expect("codificar");
+    assert_eq!(
+        read_op(Cursor::new(line.into_bytes()), SHELL_OP_TIMEOUT).expect("leer"),
+        op
+    );
+
+    let op = ShellOp::Open {
+        target: "https://example.com".to_owned(),
+    };
+    let line = op.to_line().expect("codificar");
+    assert_eq!(
+        read_op(Cursor::new(line.into_bytes()), SHELL_OP_TIMEOUT).expect("leer"),
+        op
+    );
+}
+
+#[test]
+fn a_reader_that_never_delivers_an_op_times_out() {
+    let started = Instant::now();
+    let err = read_op(Never, Duration::from_millis(50)).expect_err("sin respuesta");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "el plazo no se aplicó: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_bad_op_line_is_invalid_data() {
+    // Sin salto, vacío, dos líneas o basura: `InvalidData`, y el error no repite lo recibido.
+    for bad in [
+        &b"{\"op\":\"trash\",\"path\":\"x\"}"[..],
+        b"\n",
+        b"x\n",
+        b"{}\n",
+    ] {
+        let err =
+            read_op(Cursor::new(bad.to_vec()), SHELL_OP_TIMEOUT).expect_err("no es una orden");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+    }
 }
 
 // ---- reintento ante ERROR_PIPE_BUSY ----

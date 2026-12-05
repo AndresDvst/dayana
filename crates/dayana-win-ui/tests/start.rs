@@ -127,6 +127,18 @@ fn sudo_mode() -> Mode {
     }
 }
 
+/// W-08a: el modo de la orden de un solo uso, armado desde sus argumentos como lo lanza el demonio.
+fn shell_op_mode() -> Mode {
+    match dayana_win_ui::parse_args([
+        std::ffi::OsString::from("--shell-op"),
+        std::ffi::OsString::from("--op-handle"),
+        std::ffi::OsString::from("9"),
+    ]) {
+        Ok(args) => args.mode,
+        Err(e) => panic!("`--shell-op --op-handle 9` debía analizarse: {e:?}"),
+    }
+}
+
 #[test]
 fn window_with_a_launch_connects_once_and_shows() {
     let (connector, log) = fake();
@@ -231,7 +243,7 @@ fn island_with_a_server_mismatch_returns_the_error_and_shows_nothing() {
 
 #[test]
 fn unsupported_modes_exit_without_calling_the_connector() {
-    for mode in [sudo_mode(), Mode::ShellOp] {
+    for mode in [sudo_mode(), shell_op_mode()] {
         for launch in [Some(launch()), None] {
             let (connector, log) = fake();
             let started = start(mode.clone(), launch, &connector);

@@ -12,6 +12,7 @@ use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::pipe::{
     Call, CallKind, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
 };
+use dayana_common::shell_op::{MAX_SHELL_OP_BYTES, ShellOp};
 
 use crate::{Connector, Event, Launch, Link, LinkError, MessageRole, Nonce};
 
@@ -52,6 +53,50 @@ pub fn read_nonce<R: Read + Send + 'static>(
     <[u8; 32]>::try_from(bytes)
         .map(Nonce::new)
         .map_err(|_| LinkError::NonceUnavailable)
+}
+
+/// Como mucho se espera esto a que el demonio escriba la orden en el *handle* heredado (`--shell-op`).
+pub const SHELL_OP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lee la orden del *handle* heredado: una sola línea JSON terminada en `\n`. Con el plazo `within`,
+/// un error a medias, o una línea de más de [`MAX_SHELL_OP_BYTES`] es [`io::ErrorKind::TimedOut`] o
+/// [`io::ErrorKind::InvalidData`]; el lector nunca recibe más del tope.
+pub fn read_op<R: Read + Send + 'static>(reader: R, within: Duration) -> io::Result<ShellOp> {
+    let (tx, rx) = mpsc::channel();
+    // Un hilo aparte: leer de un *handle* no tiene plazo propio. Un byte de más del tope basta para
+    // saber que la línea no cabe; el hilo no acumula nada más.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let limit = MAX_SHELL_OP_BYTES + 1;
+            let mut bytes = Vec::with_capacity(limit);
+            let got = reader
+                .take(limit as u64)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            // Si venció el plazo, nadie escucha ya: el resultado se tira.
+            match tx.send(got) {
+                Ok(()) | Err(_) => {}
+            }
+        })
+        .map_err(|_| io::Error::other("no se pudo lanzar el hilo que lee la orden"))?;
+    let bytes = match rx.recv_timeout(within) {
+        Ok(Ok(bytes)) => bytes,
+        // Un fallo a medias del lector tampoco es una orden.
+        Ok(Err(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "la orden no se pudo leer",
+            ));
+        }
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no llegó la orden a tiempo",
+            ));
+        }
+    };
+    ShellOp::from_line(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "orden no válida"))
 }
 
 /// Abre con reintentos mientras el error sea `ERROR_PIPE_BUSY`: hace `pause(step)` entre intentos y

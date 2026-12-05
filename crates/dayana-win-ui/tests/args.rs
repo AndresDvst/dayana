@@ -5,9 +5,11 @@
 //!   nombre del programa. W-06b C: `Args { mode, launch: Option<LaunchArgs> }` y
 //!   `LaunchArgs { handle: NonZeroU64, server_pid: NonZeroU32 }`; `launch` solo existe con
 //!   `--window --nonce-handle <n> --server-pid <p>` (lo que lanza el demonio, D3).
-//! - `enum Mode { Window, Sudo { id: NonZeroU64 }, Island, ShellOp }` con `Debug + Clone + PartialEq`.
+//! - `enum Mode { Window, Sudo { id: NonZeroU64 }, Island, ShellOp { op_handle: NonZeroU64 } }` con
+//!   `Debug + Clone + PartialEq`.
 //! - `UsageError` con `Debug`.
-//! - `supported(&Mode) -> Result<(), UsageError>`: `Window` e `Island` (W-10a); el resto falla cerrado.
+//! - `supported(&Mode) -> Result<(), UsageError>`: `Window`, `Island` (W-10a) y `ShellOp` (W-08a);
+//!   el resto falla cerrado.
 //! - W-10a: `--island --nonce-handle <n> --server-pid <p>` es `Mode::Island` con `launch`; `--island` a
 //!   secas es un error de uso, porque a la isla solo la lanza el demonio.
 
@@ -33,6 +35,13 @@ fn sudo(id: u64) -> Mode {
     }
 }
 
+#[allow(clippy::expect_used)] // en pruebas, un handle inválido es un error del test
+fn shell_op(handle: u64) -> Mode {
+    Mode::ShellOp {
+        op_handle: NonZeroU64::new(handle).expect("handle de prueba distinto de cero"),
+    }
+}
+
 /// Como `assert_eq!` sobre el `Result`, sin exigir `PartialEq` a `UsageError`.
 fn assert_parses(args: &[&str], want: Mode) {
     match parse(args) {
@@ -54,7 +63,7 @@ fn each_mode_parses() {
         &["--island", "--nonce-handle", "1234", "--server-pid", "4242"],
         Mode::Island,
     );
-    assert_parses(&["--shell-op"], Mode::ShellOp);
+    assert_parses(&["--shell-op", "--op-handle", "7"], shell_op(7));
 }
 
 #[test]
@@ -157,7 +166,13 @@ fn only_window_and_island_are_supported_in_w10a() {
     );
     // Falla cerrado: estos modos nunca arrancan la ventana normal.
     assert!(supported(&sudo(1)).is_err());
-    assert!(supported(&Mode::ShellOp).is_err());
+    assert!(
+        supported(&Mode::ShellOp {
+            op_handle: NonZeroU64::new(1).expect("handle")
+        })
+        .is_ok(),
+        "la orden de un solo uso ya arranca (W-08a)"
+    );
 }
 
 // ---- W-06b (tanda C), D3: `--window --nonce-handle <n> --server-pid <p>` ----
@@ -196,8 +211,8 @@ fn a_bare_window_is_still_the_start_menu_launch_without_a_launch() {
     assert_eq!(args.mode, Mode::Window);
     assert_eq!(args.launch, None);
     // Los demás modos tampoco llevan `launch`.
-    let args = parse_full(&["--shell-op"]).expect("--shell-op");
-    assert_eq!((args.mode, args.launch), (Mode::ShellOp, None));
+    let args = parse_full(&["--shell-op", "--op-handle", "9"]).expect("--shell-op");
+    assert_eq!((args.mode, args.launch), (shell_op(9), None));
     let args = parse_full(&["--sudo", "5"]).expect("--sudo 5");
     assert_eq!((args.mode, args.launch), (sudo(5), None));
 }
@@ -330,6 +345,34 @@ fn a_launch_cannot_be_mixed_with_another_mode() {
             "--server-pid",
             "4242",
         ],
+    ];
+    for args in bad {
+        assert_usage_error(args);
+    }
+}
+
+// ---- W-08a: `--shell-op --op-handle <n>` ----
+
+#[test]
+fn shell_op_needs_the_op_handle() {
+    assert_parses(&["--shell-op", "--op-handle", "1234"], shell_op(1234));
+    // El mayor handle.
+    assert_parses(
+        &["--shell-op", "--op-handle", "18446744073709551615"],
+        shell_op(u64::MAX),
+    );
+    // `--shell-op` a secas, sin handle, es un error de uso.
+    assert_usage_error(&["--shell-op"]);
+    let bad: &[&[&str]] = &[
+        &["--shell-op", "--op-handle"],
+        &["--shell-op", "--op-handle", "0"],
+        &["--shell-op", "--op-handle", "-1"],
+        &["--shell-op", "--op-handle", "+1"],
+        &["--shell-op", "--op-handle", "abc"],
+        &["--shell-op", "--op-handle", ""],
+        &["--shell-op", "--op-handle", "18446744073709551616"],
+        &["--shell-op", "--op-handle=1234"],
+        &["--shell-op", "--op-handle", "1", "extra"],
     ];
     for args in bad {
         assert_usage_error(args);
