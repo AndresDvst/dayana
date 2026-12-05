@@ -233,6 +233,15 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
     }
 }
 
+/// Si el proceso debe tener una consola visible (ADR-77): solo el demonio `--pipe` va sin ella.
+/// Mira los argumentos crudos, no el parseo: `--pipe` con cualquier otra cosa NO es el modo pipe.
+/// `args` llega sin el nombre del programa.
+pub fn wants_console(args: &[std::ffi::OsString]) -> bool {
+    // Esqueleto (T1 RED): siempre `true`; la prueba del caso `--pipe` debe fallar.
+    let _ = args;
+    true
+}
+
 /// Lo que comparten el demonio y el controlador de voz (F3-U07a): el estado de la voz, el silencio,
 /// la última transcripción y el aviso de `Cancel()`. Los `watch` guardan el valor aunque nadie mire.
 /// Los campos son privados: cada lado solo escribe lo suyo.
@@ -1773,5 +1782,23 @@ mod tests {
         let err = StartError::Subreaper(std::io::Error::other("prctl falló"));
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("subreaper"), "{err}");
+    }
+
+    /// ADR-77: solo el demonio `--pipe` (él solo) va sin consola; todo lo demás la abre.
+    #[test]
+    fn wants_console_only_says_no_to_a_lone_pipe() {
+        let a = |list: &[&str]| {
+            list.iter()
+                .map(|s| OsString::from(*s))
+                .collect::<Vec<_>>()
+        };
+        assert!(!wants_console(&a(&["--pipe"])));
+        assert!(wants_console(&a(&[])));
+        assert!(wants_console(&a(&["--text"])));
+        assert!(wants_console(&a(&["--detect"])));
+        assert!(wants_console(&a(&["--set-key", "x"])));
+        assert!(wants_console(&a(&["--init-config"])));
+        assert!(wants_console(&a(&["--pipe", "--text"])));
+        assert!(wants_console(&a(&["--pipe", "x"])));
     }
 }
