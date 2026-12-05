@@ -2,6 +2,7 @@
 //! pruebas están en `tests/window_view.rs` (módulo `mb17a`).
 
 use dayana_common::accent::Rgb;
+use dayana_common::character::layer_svg;
 use dayana_common::config::ProviderKind;
 use dayana_common::dbus_api::WireState;
 
@@ -9,6 +10,7 @@ use super::strip_unsafe;
 use crate::{ClientError, one_line};
 
 // Movidos a `dayana-common` (W-06a): los comparte la ventana de Windows.
+pub use dayana_common::character::character_color;
 pub use dayana_common::ui_text::{
     LOOP_CLASS, STATE_COLORS, character_classes, character_layers, character_parts, model_label,
     provider_label, provider_line, sidebar_state_label, state_color,
@@ -95,52 +97,12 @@ pub fn tint_svg(svg: &str, color: &str) -> Result<String, BadColor> {
     Ok(svg.replace("currentColor", color))
 }
 
-macro_rules! layer_files {
-    ($($name:literal),* $(,)?) => {
-        &[$(($name, include_str!(concat!(
-            "../../../../extension/dayana@andresdvst.github.io/character/", $name
-        )))),*]
-    };
-}
-
-/// Las capas de las posturas, las mismas que dibuja la isla.
-const LAYER_FILES: &[(&str, &str)] = layer_files!(
-    "arc-left-symbolic.svg",
-    "arc-right-symbolic.svg",
-    "body.svg",
-    "body-dim.svg",
-    "body-outline.svg",
-    "eye-l-open.svg",
-    "eye-r-open.svg",
-    "eye-l-wide.svg",
-    "eye-r-wide.svg",
-    "eye-l-up.svg",
-    "eye-r-up.svg",
-    "eye-l-closed.svg",
-    "eye-r-closed.svg",
-    "eye-l-cross.svg",
-    "eye-r-cross.svg",
-    "eye-l-closed-dim.svg",
-    "eye-r-closed-dim.svg",
-    "eye-l-dot.svg",
-    "eye-r-dot.svg",
-    "dot-1-symbolic.svg",
-    "dot-2-symbolic.svg",
-    "dot-3-symbolic.svg",
-    "badge-bang-symbolic.svg",
-    "badge-cross-symbolic.svg",
-    "badge-z-symbolic.svg",
-    "z-symbolic.svg",
-);
-
 /// Lo de dentro del `<svg>` de una capa.
 fn layer_body(name: &str) -> &'static str {
     // Sin capa o sin la forma `<svg …>…</svg>` queda vacía: los SVG son fijos (`include_str!`) y
     // `composed_has_exactly_the_layers_of_the_state` comprueba cada capa de cada estado.
-    LAYER_FILES
-        .iter()
-        .find(|(file, _)| *file == name)
-        .and_then(|(_, svg)| {
+    layer_svg(name)
+        .and_then(|svg| {
             let start = svg.find("<svg")?;
             let open = start + svg[start..].find('>')? + 1;
             let close = svg.rfind("</svg>")?;

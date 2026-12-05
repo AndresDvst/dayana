@@ -54,6 +54,8 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_Graphics_Gdi",
     # GetSystemDirectoryW (`system_cmd_exe`).
     "Win32_System_SystemInformation",
+    # AttachConsole y ATTACH_PARENT_PROCESS: engancharse a la consola padre (ADR-77).
+    "Win32_System_Console",
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
     # CreateToolhelp32Snapshot, Thread32First y Thread32Next: los hilos del propio proceso

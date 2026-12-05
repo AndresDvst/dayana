@@ -2,14 +2,19 @@
 //! para probarlo en Linux. La ventana Slint (`ui_island`) solo pinta lo que sale de aquí.
 
 use crate::{Connector, Event, Link, LinkError};
+use dayana_common::accent::{Accent, Rgb, VIOLET};
+use dayana_common::character::character_color;
 use dayana_common::island::Rect;
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
-/// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`).
+/// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`), más el
+/// estado cuando es conocido (`None` si no llegó ninguno o no es de esta versión: nunca lleva texto
+/// de fuera). Así la isla sabe qué postura del personaje pintar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IslandView {
     pub label: String,
     pub accessible_name: String,
+    pub state: Option<String>,
 }
 
 /// Lo que cambia en la isla cuando llega algo del demonio.
@@ -28,13 +33,15 @@ fn resting_label() -> String {
 }
 
 /// Lo que se pinta con el último `State` recibido (`None` si todavía no llegó ninguno). Un valor que no
-/// es de esta versión se pinta como el reposo: nunca lleva texto de fuera.
+/// es de esta versión se pinta como el reposo: nunca lleva texto de fuera. El `state` solo se guarda si
+/// es conocido.
 pub fn island_view(state: Option<&str>) -> IslandView {
     let known = state.map(state_view).filter(|view| !view.unknown);
     let label = known.map(|view| view.label).unwrap_or_else(resting_label);
     IslandView {
         accessible_name: format!("{label}. {OPEN_WINDOW_HINT}"),
         label,
+        state: state.filter(|s| !state_view(s).unknown).map(str::to_owned),
     }
 }
 
@@ -67,4 +74,17 @@ pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) 
 /// para que quien llama lo registre; la isla sigue viva y la siguiente pulsación lo reintenta.
 pub fn open_main_window(connector: &dyn Connector) -> Result<(), LinkError> {
     connector.open_window()
+}
+
+/// El color con el que se tintan las capas de estado (`*-symbolic.svg`) del personaje: el acento del
+/// estado `state` resuelto con el acento configurado. Un acento ausente, inválido o `"system"` da el
+/// violeta de Dayana (el del sistema necesita leer Windows, que es de W-11b).
+// shortcut: `"system"` cae al violeta; el acento del sistema llega con W-11b
+pub fn tint(state: Option<&str>, accent: Option<&str>) -> Rgb {
+    let accent = accent
+        .and_then(Accent::parse)
+        .unwrap_or(Accent::Color(VIOLET));
+    // CC-03, `unwrap_or` justificado: `character_color` sale de `to_hex` o de `STATE_COLORS`, siempre
+    // `#RRGGBB`, así que el parseo no puede fallar.
+    Rgb::parse_hex(&character_color(state, accent.resolve(None))).unwrap_or(VIOLET)
 }

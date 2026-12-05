@@ -36,9 +36,10 @@ use crate::{
 };
 
 /// SDDL de la tubería del demonio (ADR-65, A1): deniega al marcador y concede solo al usuario
-/// `0x00120083` = `SYNCHRONIZE | READ_CONTROL | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES |
-/// FILE_WRITE_DATA | FILE_READ_DATA`. No incluye `FILE_CREATE_PIPE_INSTANCE`: nadie más crea instancias.
-/// `(A;;;;;OW)` quita los derechos implícitos del dueño. Sin SYSTEM, administradores ni «todos».
+/// `0x00120083` = `SYNCHRONIZE` (0x100000) | `READ_CONTROL` (0x20000) | `FILE_READ_ATTRIBUTES`
+/// (0x80) | `FILE_WRITE_DATA` (0x2) | `FILE_READ_DATA` (0x1). No incluye `FILE_WRITE_ATTRIBUTES`
+/// (0x100) ni `FILE_CREATE_PIPE_INSTANCE`: nadie más crea instancias. `(A;;;;;OW)` quita los
+/// derechos implícitos del dueño. Sin SYSTEM, administradores ni «todos».
 pub fn pipe_server_sddl(user_sid: &str) -> String {
     format!("D:P(D;;GA;;;{MARKER_SID})(A;;0x00120083;;;{user_sid})(A;;;;;OW)")
 }
