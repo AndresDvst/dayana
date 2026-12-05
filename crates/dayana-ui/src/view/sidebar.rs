@@ -97,7 +97,6 @@ pub fn tint_svg(svg: &str, color: &str) -> Result<String, BadColor> {
     Ok(svg.replace("currentColor", color))
 }
 
-/// El SVG entero de la capa (W-10a: movido a `dayana-common`).
 /// Lo de dentro del `<svg>` de una capa.
 fn layer_body(name: &str) -> &'static str {
     // Sin capa o sin la forma `<svg …>…</svg>` queda vacía: los SVG son fijos (`include_str!`) y
