@@ -2,8 +2,7 @@
 //!
 //! El texto de `src/ui_sudo.rs` se revisa aquí porque aprobar un `sudo` es una acción crítica: la
 //! ventana debe construir la tarjeta con `CardHost::for_sudo` (las mismas guardas que la ventana),
-//! llamar a `try_approve` antes que a `approve` y escuchar el cambio de foco del botón. Las
-//! cadenas buscadas se escriben con `concat!` para que este archivo no se confunda a sí mismo.
+//! llamar a `try_approve` antes que a `approve` y escuchar el cambio de foco del botón.
 
 /// El código de `ui_sudo.rs` sin las pruebas, si algún día las lleva.
 fn source() -> &'static str {
@@ -29,11 +28,11 @@ fn position(text: &str, needle: &str) -> Option<usize> {
 fn the_card_is_built_for_sudo_with_the_same_guards() {
     let src = source();
     assert!(
-        src.contains(concat!("CardHost::for_sudo(")),
+        src.contains("CardHost::for_sudo("),
         "la ventana `--sudo` debe construir la tarjeta con CardHost::for_sudo"
     );
     assert_eq!(
-        count(src, concat!("CardHost::new(")),
+        count(src, "CardHost::new("),
         0,
         "la ventana `--sudo` no debe construir la tarjeta con CardHost::new"
     );
@@ -44,17 +43,17 @@ fn the_card_is_built_for_sudo_with_the_same_guards() {
 fn approve_is_reached_only_after_try_approve_inside_the_click_handler() {
     let src = source();
     assert_eq!(
-        count(src, concat!(".approve(")),
+        count(src, ".approve("),
         1,
         "`.approve(` debe aparecer exactamente una vez"
     );
 
     let handler_at = position(src, "on_approve_clicked(")
         .expect("debe conectarse el manejador on_approve_clicked(");
-    let try_at = position(&src[handler_at..], concat!(".try_approve("))
+    let try_at = position(&src[handler_at..], ".try_approve(")
         .expect("dentro de on_approve_clicked( debe llamarse a .try_approve(")
         + handler_at;
-    let approve_at = position(src, concat!(".approve(")).expect("debe llamarse a .approve(");
+    let approve_at = position(src, ".approve(").expect("debe llamarse a .approve(");
     assert!(
         try_at < approve_at,
         ".try_approve( debe ir antes que .approve( dentro del bloque de on_approve_clicked"
@@ -70,7 +69,7 @@ fn the_focus_change_of_the_button_is_connected() {
         "debe conectarse on_approve_focus_changed"
     );
     assert!(
-        src.contains(concat!("on_approve_focus(")),
+        src.contains("on_approve_focus("),
         "debe llamarse a on_approve_focus("
     );
 }
