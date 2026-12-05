@@ -19,16 +19,14 @@ use super::super::stt::local::{capture_stderr, report};
 use super::config::{PiperConfig, check_piper, empty, open_folder, pw_play};
 use super::play::{Ctx, Feed, Out, Played, play, play_all};
 use super::{
-    CUE_PLAY_TIMEOUT, Cue, Fut, MAX_SENTENCE_CHARS, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT,
+    CUE_PLAY_TIMEOUT, Cue, Fut, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT, cue_wav,
+    sanitized_lines,
 };
 use crate::daemon::VoiceSample;
 use crate::reaper::{self, Own};
 
 /// El WAV del sonido de escucha (MB-18), dentro de la carpeta de voz.
 const CUE_FILE: &str = "cue.wav";
-/// Extremos de los pitidos de escucha. AR-19: Andrés los oyó chillones a 600-900 Hz.
-const CUE_LOW_HZ: f32 = 350.0;
-const CUE_HIGH_HZ: f32 = 520.0;
 
 /// Borra el sonido al soltarse, también si se suelta a medias el futuro de `cue` (SF M2).
 struct CueFile(Arc<OwnedFd>);
@@ -205,24 +203,7 @@ impl PiperSpeaker {
         }
         // Una frase por línea: un salto dentro descuadraría las rutas con las frases. Se sanea y se
         // recorta aquí también (SEC B3): el trait no obliga a pasar por `sentences`.
-        let mut wanted = Vec::new();
-        let mut text = String::new();
-        for (i, s) in sentences.iter().enumerate() {
-            let line: String = s
-                .chars()
-                .filter_map(|c| match c {
-                    c if c.is_whitespace() => Some(' '),
-                    c if dayana_common::is_unsafe_char(c) => None,
-                    c => Some(c),
-                })
-                .take(MAX_SENTENCE_CHARS)
-                .collect();
-            if !line.trim().is_empty() {
-                wanted.push(i);
-                text.push_str(&line);
-                text.push('\n');
-            }
-        }
+        let (wanted, text) = sanitized_lines(&sentences);
         let written = match self.piper.as_mut() {
             Some(p) => {
                 tokio::time::timeout(WRITE_TIMEOUT, async {
@@ -300,12 +281,8 @@ impl PiperSpeaker {
             &path,
         )
         .map_err(|e| TtsError::Helper(format!("pw-play: {e}")))?;
-        let (from, to, ms) = match cue {
-            Cue::Start => (CUE_LOW_HZ, CUE_HIGH_HZ, 140),
-            Cue::End => (CUE_HIGH_HZ, CUE_LOW_HZ, 110),
-        };
-        let wav = dayana_voice::wav::wav_bytes(&dayana_voice::wav::tone(from, to, ms), 16_000)
-            .ok_or_else(|| TtsError::Helper("el sonido no cabe en un WAV".into()))?;
+        let wav =
+            cue_wav(cue).ok_or_else(|| TtsError::Helper("el sonido no cabe en un WAV".into()))?;
         // Siempre nuevo y 0600: lo que hubiera con ese nombre se borra y `EXCL` no sigue enlaces.
         match unlinkat(&*fd, CUE_FILE, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}

@@ -10,16 +10,17 @@
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #105 G3-E1 | G3 de la entrega 1 de Windows en el PC | alta | Por la mañana: instalar con `install.ps1` (UAC) y los puntos a mano de la guía | 🔄 Esta noche: S1 ✅ (con registro, #106), S2 ✅, S3 ✅, S13 ✅ (misma sesión) y RAM ✅ 38 MB; **#104 y #106 ✅ en main** (sin consolas, clave Run con `--pipe`) (`docs/guias/resultados-PC-2026-12-05.md`). S8, S10, S12 y S14, tras las partes 2-4 de W-08a |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | Mañana: la papelera (con diálogo), runas aceptar/cancelar/tiempo, abrir https y la papelera sin papelera | 🔄 Parte 1 ✅ y **parte 2** ✅ en main (53466f8: papelera con veto del borrado definitivo, ShellExecuteEx, runas, admin_only; PC elevate 37/37 y com 1/1). Partes 3-4 (E7) |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 Esta noche (E8): el paso 1 (voz en Windows) y el resto (Whisper y Piper con barrera). Pasos 0-0c hechos, 24/24 en el PC |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A, B1 y **A2** ✅ en main (A2: la ventana vuelve al frente al pulsar la isla, abierta, tapada o minimizada, y la isla pegada al borde; PC 17/17, 11/11, 2/2, 1/1 y clics simulados 3/3). **B2** ✅ en main (personaje, acento y animaciones; PC: capturas de los 10 estados, reposo 31 ms de CPU en 30 s, isla 31,6 MB + demonio 20,8 MB). **C** ✅ en main (aprobaciones desde la isla: 1,5 s, foco en «Cancelar», el clic inyectado en «Aprobar» se rechaza con aviso, sudo solo avisa; PC 21/21 e isla real 1/1 con capturas). Queda para Andrés: aprobar con el ratón de verdad, Narrador, 125/150 %. Siguen W-10d y W-11a (E6) |
-| #108 W-09c | Enlazar la voz al demonio de Windows (controlador, bucle de voz, bloqueo y VoiceLink) | alta | — | ⬜ E8, tras W-09b (hueco del plan) |
+| #108 W-09c | Enlazar la voz al demonio de Windows (controlador, bucle de voz, bloqueo y VoiceLink) | alta | — | 🔄 E8 (W-09b ✅ en main: la voz funciona en el PC) |
 | #111 | Windows: aprobar por voz sin `no_speech` de whisper-cli (hoy falla cerrado: solo con clic) | media | Decidir: sin voz, otro dato de whisper-cli o whisper-rs con msvc | ⏸ |
+| #114 | Notas «sobre ti»: ¿pedir aprobación para crearlas? (entran en todas las instrucciones) | media | Decidir: así o con aprobación | ⏸ |
 | #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ Esta noche (E6), tras W-10a |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ Esta noche (E7), tras W-08a |
 | #46 W-11a | Ventana: historial y notas | media | — | ⬜ Esta noche (E6), en paralelo con W-10a |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
 | #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); la tanda B, tras W-09b y W-10a |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | — | ⬜ Decidido (Piper fijada de rhasspy si hace falta, ORT la de `ort`, reintentar y parar limpio). E8, tras W-09b y W-12c |
+| #112 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ (el primero va en W-09c) |
 | #110 | #104: hallazgos MEDIO y BAJO de la G2 | media | `--text` en una terminal: ¿lanzador `dayana.com`? | ⬜ |
 | #109 | W-12c: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #107 | W-08a parte 1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |

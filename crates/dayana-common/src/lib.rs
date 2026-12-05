@@ -20,6 +20,15 @@ pub mod secrets;
 pub mod sha256;
 pub mod ui_text;
 
+/// Contexto del codificador de Whisper (AR-06) para `samples` muestras a 16 kHz: una trama cada 320
+/// muestras más 150 de margen (3 s), entre 384 (7,7 s) y 1500 (los 30 s, tope de whisper.cpp). Así
+/// una orden corta no paga los 30 s enteros. Lo usan `dayana-stt` y, en Windows, `whisper-cli`.
+pub fn audio_ctx_for(samples: usize) -> i32 {
+    let ctx = samples.div_ceil(320).saturating_add(150).clamp(384, 1500);
+    // Inalcanzable tras el `clamp`: `ctx` queda en 384..=1500 y siempre cabe en `i32`.
+    i32::try_from(ctx).unwrap_or(1500)
+}
+
 /// Caracteres de control (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los
 /// separadores de línea y de párrafo, que cambian el orden visible del texto o lo parten. Es lo que
 /// no debe llegar a una terminal; los emojis con ZWJ y los espacios de la tipografía sí pasan.

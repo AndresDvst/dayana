@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+dayana-common = { path = "../dayana-common" }
 dayana-voice = { path = "../dayana-voice" }
 # Revisión SEC previa de F3-U01a: sin ninguna feature (ni GPU, ni openmp, ni raw-api, ni registro).
 whisper-rs = { version = "=0.16.0", default-features = false }

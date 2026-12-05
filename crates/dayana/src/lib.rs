@@ -30,7 +30,7 @@ pub(crate) mod test_pipe;
 pub mod tools;
 #[cfg(any(windows, test))]
 pub mod tray;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod voice;
 #[cfg(target_os = "linux")]
 pub mod voices;

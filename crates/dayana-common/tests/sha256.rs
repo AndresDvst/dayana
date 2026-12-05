@@ -4,7 +4,7 @@
 //!
 //! Contrato: `dayana_common::sha256::sha256(data: &[u8]) -> [u8; 32]`.
 
-use dayana_common::sha256::{sha256, sha256_hex};
+use dayana_common::sha256::{Sha256, sha256, sha256_hex};
 
 fn hex(digest: [u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -64,4 +64,47 @@ fn sha256_hex_is_the_lowercase_hex_of_the_digest() {
         sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+/// El hasher por trozos (W-09b, para verificar un modelo de 190 MB sin leerlo entero a memoria)
+/// da el mismo digest que la pasada única, con cortes arbitrarios: corta en cada frontera de bloque
+/// (64 bytes), en un byte antes y después, y con trozos de longitud variada.
+#[test]
+fn streaming_matches_one_shot_with_arbitrary_cuts() {
+    // Mensajes de NIST y otros que cruzan varias fronteras de bloque.
+    let messages: [&[u8]; 6] = [
+        b"",
+        b"abc",
+        b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+        b"the quick brown fox jumps over the lazy dog",
+        b"1234567890",
+    ];
+    for msg in messages {
+        let want = sha256(msg);
+        // Cortes: uno por cada posición de 0 a len (cubre todas las fronteras de bloque).
+        for cut in 0..=msg.len() {
+            let mut h = Sha256::new();
+            h.update(&msg[..cut]);
+            h.update(&msg[cut..]);
+            assert_eq!(h.finish(), want, "msg de {} con corte {cut}", msg.len());
+        }
+        // Cortes de un byte, por trozos, hasta la longitud de 1 byte.
+        let mut h = Sha256::new();
+        for b in msg.iter().copied() {
+            h.update(&[b]);
+        }
+        assert_eq!(h.finish(), want, "msg de {} byte a byte", msg.len());
+    }
+}
+
+/// `finish_hex` en minúscula coincide con `sha256_hex` sobre el mismo mensaje, por trozos.
+#[test]
+fn streaming_hex_matches_direct_hex() {
+    let msg: Vec<u8> = (0..200u32).map(|i| (i * 7) as u8).collect();
+    let mut h = Sha256::new();
+    for chunk in msg.chunks(13) {
+        h.update(chunk);
+    }
+    assert_eq!(h.finish_hex(), sha256_hex(&msg));
 }

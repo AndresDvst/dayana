@@ -1,9 +1,13 @@
-//! Voz de salida: Piper en modo carpeta y `pw-play` por frase (F3-U05; RF-02.3, RF-08.1, CC-01.3,
-//! CC-10.3, ADR-04, R-8, R-24).
+//! Voz de salida: Piper en modo carpeta y `pw-play` por frase en Linux (F3-U05; RF-02.3, RF-08.1,
+//! CC-01.3, CC-10.3, ADR-04, R-8, R-24); en Windows, `speaker_win` (W-09b, ADR-69).
 
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+
+use dayana_common::config::{LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::daemon::VoiceSample;
 use crate::voice::text::normalize;
@@ -21,9 +25,23 @@ pub const PLAY_TIMEOUT: Duration = Duration::from_secs(60);
 /// el ejecutor, para que lo mate y lo recoja `play` y no lo suelte a medias.
 const CUE_PLAY_TIMEOUT: Duration = Duration::from_millis(800);
 /// Lo que se registra del stderr de un `pw-play` que falla.
+#[cfg(target_os = "linux")]
 const PLAY_STDERR_CAP: usize = 1024;
 /// Tope de una línea de stdout de Piper (una ruta).
+#[cfg(target_os = "linux")]
 const MAX_LINE: u64 = 4096;
+/// Extremos de los pitidos de escucha. AR-19: Andrés los oyó chillones a 600-900 Hz.
+const CUE_LOW_HZ: f32 = 350.0;
+const CUE_HIGH_HZ: f32 = 520.0;
+
+/// El WAV (16 kHz) del sonido de escucha (MB-18); `None` si no cabe en un WAV.
+fn cue_wav(cue: Cue) -> Option<Vec<u8>> {
+    let (from, to, ms) = match cue {
+        Cue::Start => (CUE_LOW_HZ, CUE_HIGH_HZ, 140),
+        Cue::End => (CUE_HIGH_HZ, CUE_LOW_HZ, 110),
+    };
+    dayana_voice::wav::wav_bytes(&dayana_voice::wav::tone(from, to, ms), 16_000)
+}
 
 /// Lo que el hablante cuenta al demonio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +72,24 @@ pub enum TtsError {
     /// No se pudo lanzar Piper o `pw-play`.
     #[error("no se pudo lanzar la voz: {0}")]
     Helper(String),
+}
+
+/// Envía `event` salvo que se haya cortado; `false` si se cortó.
+async fn send(
+    events: &mpsc::Sender<SpeakEvent>,
+    cancel: &CancellationToken,
+    event: SpeakEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        sent = events.send(event) => {
+            if sent.is_err() {
+                tracing::debug!("voz: nadie escucha los eventos del hablante");
+            }
+            true
+        }
+    }
 }
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -117,6 +153,58 @@ fn is_line_break(c: char) -> bool {
     )
 }
 
+/// Argumentos `--length_scale`, `--noise_scale` y `--noise_w` de los que estén puestos. Un valor no
+/// finito o fuera de rango se omite con un aviso: no llega a Piper.
+fn voice_args(
+    length_scale: Option<f32>,
+    noise_scale: Option<f32>,
+    noise_w: Option<f32>,
+) -> Vec<std::ffi::OsString> {
+    let params = [
+        ("--length_scale", length_scale, &LENGTH_SCALE_RANGE),
+        ("--noise_scale", noise_scale, &NOISE_SCALE_RANGE),
+        ("--noise_w", noise_w, &NOISE_W_RANGE),
+    ];
+    let mut args = Vec::new();
+    for (flag, value, range) in params {
+        let Some(v) = value else { continue };
+        // `contains` ya rechaza NaN; `is_finite` deja la intención explícita.
+        if v.is_finite() && range.contains(&v) {
+            args.push(std::ffi::OsString::from(flag));
+            args.push(std::ffi::OsString::from(format!("{v}")));
+        } else {
+            tracing::warn!("voz: {flag} fuera de rango o no finito; no se pasa a Piper");
+        }
+    }
+    args
+}
+
+/// Sanea cada frase a una sola línea (un salto dentro descuadraría las rutas con las frases), la
+/// recorta a [`MAX_SENTENCE_CHARS`] y descarta las que quedan vacías. Devuelve los índices que
+/// sobreviven y el texto ya unido (una frase por línea), porque el trait no obliga a pasar por
+/// [`sentences`].
+fn sanitized_lines(sentences: &[String]) -> (Vec<usize>, String) {
+    let mut wanted = Vec::new();
+    let mut text = String::new();
+    for (i, s) in sentences.iter().enumerate() {
+        let line: String = s
+            .chars()
+            .filter_map(|c| match c {
+                c if c.is_whitespace() => Some(' '),
+                c if dayana_common::is_unsafe_char(c) => None,
+                c => Some(c),
+            })
+            .take(MAX_SENTENCE_CHARS)
+            .collect();
+        if !line.trim().is_empty() {
+            wanted.push(i);
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    (wanted, text)
+}
+
 /// Cierra la frase en curso: espacios simples, fuera si no tiene letras ni cifras, y partida en
 /// trozos de [`MAX_SENTENCE_CHARS`], por un espacio si lo hay.
 fn flush(cur: &mut String, out: &mut Vec<String>) {
@@ -166,10 +254,18 @@ fn without_name(s: &str) -> String {
     out
 }
 
+#[cfg(target_os = "linux")]
 mod config;
+#[cfg(target_os = "linux")]
 mod play;
+#[cfg(target_os = "linux")]
 mod speaker;
+#[cfg(any(windows, test))]
+pub mod speaker_win;
 
+#[cfg(target_os = "linux")]
 pub use config::{PiperConfig, pw_play};
+#[cfg(target_os = "linux")]
 pub(crate) use config::{check_owner, check_owner_or_root};
+#[cfg(target_os = "linux")]
 pub use speaker::PiperSpeaker;
