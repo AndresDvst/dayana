@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CONNECT_FAIL_FATAL, ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher,
-    Transport, UiSource, handle_connection, log_closed, next_backoff, should_log_failure,
+    ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher, Transport, UiSource,
+    connect_failure_level, handle_connection, log_closed, next_backoff,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -419,10 +419,6 @@ pub struct Shared {
     pub meet: MeetControl,
 }
 
-/// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
-/// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
-/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
-/// `Err` solo cuando ya no queda ninguna instancia viva.
 /// #84: espera a que las tareas de instancia salgan del bucle tras cancelar `shutdown`; si no, las aborta.
 async fn drain_instances(instances: &mut JoinSet<()>) {
     const DRAIN: Duration = Duration::from_secs(2);
@@ -445,6 +441,10 @@ async fn drain_instances(instances: &mut JoinSet<()>) {
     }
 }
 
+/// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
+/// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
+/// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
+/// `Err` solo cuando ya no queda ninguna instancia viva.
 pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::Result<()> {
     let mut instances: JoinSet<()> = JoinSet::new();
     for pipe in pool {
@@ -486,10 +486,15 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
         if let Err(e) = connected {
             failures = failures.saturating_add(1);
             pause = next_backoff(pause);
-            if failures >= CONNECT_FAIL_FATAL {
-                tracing::error!(error = %e, failures, "tubería: connect falla seguido; se reintenta");
-            } else if should_log_failure(failures) {
-                tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
+            match connect_failure_level(failures) {
+                None => {}
+                Some(tracing::Level::ERROR) => {
+                    tracing::error!(error = %e, failures, "tubería: connect falla seguido; se reintenta");
+                }
+                Some(tracing::Level::WARN) => {
+                    tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
+                }
+                Some(_) => {}
             }
             if let Err(e) = disconnect_pipe(&pipe) {
                 tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
