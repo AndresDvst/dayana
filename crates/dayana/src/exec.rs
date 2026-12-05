@@ -86,6 +86,22 @@ pub enum CmdMode {
     CaptureUpTo(usize),
     /// Salida descartada y sin `killpg` si termina bien (`systemd-run`, `wl-copy`; R-20).
     Detached,
+    /// Como `Capture`, para el `run_command` de Windows que corre sin aprobación: la barrera lo lanza en
+    /// integridad Baja (#85).
+    Unapproved,
+}
+
+impl CmdMode {
+    /// ¿Va el hijo en integridad Baja (#85)? Sin comodín: un modo nuevo obliga a decidirlo aquí.
+    #[doc(hidden)]
+    pub fn low_integrity(self) -> bool {
+        match self {
+            CmdMode::Unapproved => true,
+            CmdMode::Capture | CmdMode::Approved | CmdMode::CaptureUpTo(_) | CmdMode::Detached => {
+                false
+            }
+        }
+    }
 }
 
 /// Entorno del hijo.

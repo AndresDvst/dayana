@@ -1977,14 +1977,9 @@ struct RealSys {
     /// escritorio `Default`. `false` solo lo usan las sondas del PC (W-07b), que miden si se puede quitar:
     /// el SID queda entonces como de solo denegar (`SidsToDisable`).
     logon_restricting: bool,
-    /// ¿Baja el token restringido a integridad Baja (#85)? En producción no (el hijo sigue en Media);
-    /// por ahora solo lo activa la sonda del PC.
+    /// ¿Baja el token restringido a integridad Baja (#85)? Solo las órdenes sin aprobación
+    /// (`UNAPPROVED`); su escritorio privado nace entonces con la misma etiqueta.
     low_integrity: bool,
-    /// ¿Nacen la estación y el escritorio privados con etiqueta de integridad Baja? Sin ella son Media y
-    /// un hijo Bajo no puede escribir en ellos. La sonda del #85 mide las dos cosas.
-    // shortcut: la estación sin nombre se comparte por sesión de inicio y conserva la etiqueta de quien
-    // la creó; antes de conectar la integridad Baja al producto hay que cubrir hijos Media y Baja a la vez.
-    low_window_objects: bool,
 }
 
 impl RealSys {
@@ -1992,18 +1987,25 @@ impl RealSys {
     const PRODUCTION: Self = Self {
         logon_restricting: true,
         low_integrity: false,
-        low_window_objects: false,
     };
 
-    /// Parte SACL del SDDL de la estación y del escritorio: vacía salvo que se pida la etiqueta Baja.
-    fn window_label(&self) -> &'static str {
-        if self.low_window_objects {
-            "S:(ML;;NW;;;LW)"
-        } else {
-            ""
-        }
+    /// Como `PRODUCTION`, pero con el hijo en integridad Baja: no puede escribir en lo del usuario (que
+    /// es Medio) ni inyectarse en sus procesos (#85).
+    const UNAPPROVED: Self = Self {
+        low_integrity: true,
+        ..Self::PRODUCTION
+    };
+
+    /// Parte SACL del SDDL del escritorio privado. Cada hijo tiene el suyo: solo el de un hijo Bajo se
+    /// etiqueta Bajo, así que un hijo Bajo no puede escribir en el escritorio de uno Medio.
+    fn desktop_label(&self) -> &'static str {
+        if self.low_integrity { LOW_LABEL } else { "" }
     }
 }
+
+/// Etiqueta de integridad Baja (`NO_WRITE_UP`) para el SDDL de un objeto de ventanas: sin ella es Medio y
+/// un hijo Bajo muere con 0xC0000142 al arrancar `user32`.
+const LOW_LABEL: &str = "S:(ML;;NW;;;LW)";
 
 /// SID de la integridad Baja.
 const LOW_INTEGRITY_SID: &str = "S-1-16-4096";
@@ -3270,9 +3272,12 @@ impl FullSys for RealSys {
         // token restringido se comprueba contra sus SID restrictivos y el usuario es también el normal.
         let token = open_own_token(TOKEN_QUERY)?;
         let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
-        let label = self.window_label();
+        // La etiqueta Baja va SIEMPRE, también para un hijo Medio: la estación sin nombre se comparte por
+        // sesión de inicio y conserva la de quien la creó (#85). No abre nada a un hijo Medio ni da más
+        // derechos: la DACL es la misma y dentro solo viven escritorios de la barrera, cada uno con su
+        // propia etiqueta; el *job* ya veta el portapapeles, los átomos globales y crear escritorios.
         let sd = sddl_to_descriptor(&format!(
-            "D:(A;;{STATION_USER_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon}){label}"
+            "D:(A;;{STATION_USER_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon}){LOW_LABEL}"
         ))
         .map_err(station_error)?;
         let attrs = SECURITY_ATTRIBUTES {
@@ -3313,7 +3318,7 @@ impl FullSys for RealSys {
         // necesita para conectar el hilo del hijo a `user32` (si falta, 0xC0000142).
         let token = open_own_token(TOKEN_QUERY)?;
         let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
-        let label = self.window_label();
+        let label = self.desktop_label();
         let sd = sddl_to_descriptor(&format!(
             "D:(A;;{DESKTOP_RIGHTS:#x};;;{user})(A;;{DESKTOP_RIGHTS:#x};;;SY)(A;;{DESKTOP_RIGHTS:#x};;;{logon}){label}"
         ))?;
@@ -3565,6 +3570,13 @@ pub fn spawn_lock() -> MutexGuard<'static, ()> {
 /// Toma `spawn_lock()` mientras lanza (abarca de sobra desde `create_io` hasta `release_child_ends`).
 pub fn barrier_spawn(spec: &BarrierSpec) -> io::Result<BarrierChild> {
     spawn_barrier_child(&RealSys::PRODUCTION, spec)
+}
+
+/// Como `barrier_spawn`, pero el hijo corre en integridad Baja (#85): para las órdenes de `run_command`
+/// sin aprobación. No puede escribir en nada Medio, tampoco en `TEMP`. Si no se puede bajar la integridad,
+/// no se ejecuta nada.
+pub fn barrier_spawn_low(spec: &BarrierSpec) -> io::Result<BarrierChild> {
+    spawn_barrier_child(&RealSys::UNAPPROVED, spec)
 }
 
 /// Como `barrier_spawn`, pero con dos diferencias (W-09b, ADR-69): deja al padre el extremo de escritura
@@ -7541,13 +7553,6 @@ mod tests {
 
     // --- #85: la barrera a integridad Baja ---
 
-    /// Barrera de producción con el token y las ventanas privadas a integridad Baja.
-    const LOW: RealSys = RealSys {
-        low_integrity: true,
-        low_window_objects: true,
-        ..RealSys::PRODUCTION
-    };
-
     /// SID de integridad (`S-1-16-…`) de un token con `TOKEN_QUERY`.
     fn integrity_sid(token: &OwnedHandle) -> String {
         let buf = token_info(token, TokenIntegrityLevel).expect("TokenIntegrityLevel");
@@ -7561,13 +7566,29 @@ mod tests {
         let own = integrity_sid(&open_own_token(TOKEN_QUERY).expect("token propio"));
         let production = RealSys::PRODUCTION.restricted_token().expect("producción");
         assert_eq!(integrity_sid(&production), own, "producción no la cambia");
-        assert_eq!(RealSys::PRODUCTION.window_label(), "");
+    }
+
+    #[test]
+    fn only_the_low_barrier_labels_its_desktop() {
+        // El escritorio es de cada hijo: el de un hijo Medio no se abre a los Bajos.
+        assert_eq!(RealSys::PRODUCTION.desktop_label(), "");
+        assert_eq!(RealSys::UNAPPROVED.desktop_label(), LOW_LABEL);
+    }
+
+    #[test]
+    #[ignore = "PC real (#85): Wine acepta `TokenIntegrityLevel` sobre cualquier handle; no lanza nada"]
+    fn real_a_failure_lowering_the_integrity_is_an_error_85() {
+        // `restricted_token` lo propaga y, como en
+        // `barrier_with_failure_at_each_step_runs_nothing_and_leaks_nothing`, no se lanza nada.
+        let not_a_token = RealSys::PRODUCTION.create_job().expect("job");
+        let err = set_token_low_integrity(&not_a_token).expect_err("no es un token");
+        assert!(err.to_string().contains("TokenIntegrityLevel"), "{err}");
     }
 
     #[test]
     #[ignore = "PC real: sonda #85, Wine 10 no aplica `TokenIntegrityLevel`"]
     fn real_low_integrity_token_is_low_85() {
-        let low = LOW.restricted_token().expect("Baja");
+        let low = RealSys::UNAPPROVED.restricted_token().expect("Baja");
         assert_eq!(integrity_sid(&low), LOW_INTEGRITY_SID);
     }
 
@@ -7757,16 +7778,9 @@ mod tests {
         let user32 = probe_spec("user32", "", dir.path());
         let vm_write = probe_spec("vm_write", &pid, dir.path());
         let whoami = tool("whoami.exe", &["/groups"]);
-        // La primera, para que ninguna estación etiquetada anterior la favorezca. Solo informa.
-        let unlabeled = RealSys {
-            low_window_objects: false,
-            ..LOW
-        };
-        probe_row(&unlabeled, "Baja sin etiqueta", "user32", &user32);
-
         let mut failures = Vec::new();
         for (label, sys, expected) in [
-            ("Baja", LOW, LOW_INTEGRITY_SID),
+            ("Baja", RealSys::UNAPPROVED, LOW_INTEGRITY_SID),
             ("Media (control)", RealSys::PRODUCTION, "S-1-16-8192"),
         ] {
             let low = sys.low_integrity;
@@ -7805,6 +7819,34 @@ mod tests {
             eprintln!("AVISO: no se pudo borrar la carpeta de prueba: {e}");
         }
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    #[ignore = "PC real (#85): hijos Medios y Bajos a la vez en la estación compartida; sesión normal sin elevar, lanza findstr y este binario"]
+    fn real_low_and_medium_children_share_the_station_85() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // `findstr` leyendo de una tubería abierta: vive mientras no se cierre.
+        let mut waits = cmd_spec(&[], dir.path());
+        waits.exe = system_dir().expect("system_dir").join("findstr.exe");
+        waits.args = vec![OsString::from("nada")];
+        for (first, then) in [
+            (RealSys::PRODUCTION, RealSys::UNAPPROVED),
+            (RealSys::UNAPPROVED, RealSys::PRODUCTION),
+        ] {
+            let alive =
+                spawn_barrier_child_piped(&first, &waits, JOB_MEMORY_LIMIT).expect("el primero");
+            let spec = probe_spec("user32", "", dir.path());
+            let (code, out) =
+                probe_row(&then, "estación compartida", "user32", &spec).expect("el segundo");
+            assert_eq!(
+                alive.wait(Duration::ZERO).map_err(|e| e.kind()),
+                Err(io::ErrorKind::TimedOut),
+                "el primero ya no estaba vivo"
+            );
+            alive.kill().expect("matar al primero");
+            assert!(out.contains("running 1 test"), "la sonda no corrió: {out}");
+            assert_eq!(code, 0, "user32 con la estación de otro hijo");
+        }
     }
 
     /// La configuración B (solo sondas) también lanza: sin el SID de inicio de sesión como restrictivo

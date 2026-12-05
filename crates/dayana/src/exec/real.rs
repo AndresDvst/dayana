@@ -114,7 +114,7 @@ impl RealRunner {
         // Lo que se guarda de cada canal; el resto se lee y se tira.
         let cap = match spec.mode {
             CmdMode::CaptureUpTo(cap) => cap.min(CAP_UP_TO_MAX),
-            CmdMode::Capture | CmdMode::Approved | CmdMode::Detached => CAP,
+            CmdMode::Capture | CmdMode::Unapproved | CmdMode::Approved | CmdMode::Detached => CAP,
         };
         let flood = if spec.mode == CmdMode::Approved {
             usize::MAX
@@ -122,7 +122,10 @@ impl RealRunner {
             MAX_DISCARD
         };
         let pipe = || match spec.mode {
-            CmdMode::Capture | CmdMode::Approved | CmdMode::CaptureUpTo(_) => Stdio::piped(),
+            CmdMode::Capture
+            | CmdMode::Unapproved
+            | CmdMode::Approved
+            | CmdMode::CaptureUpTo(_) => Stdio::piped(),
             // shortcut: en `Detached` se pierde el stderr, así que un `systemd-run` que falla solo deja su código, sin el porqué (R-20); llevarlo a un archivo del registro o a `journald` si hace falta diagnosticarlo.
             CmdMode::Detached => Stdio::null(),
         };

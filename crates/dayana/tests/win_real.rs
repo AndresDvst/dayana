@@ -221,3 +221,53 @@ fn git_status_runs_no_hostile_hook_or_fsmonitor() {
         "una trampa del repositorio se ejecutó"
     );
 }
+
+/// El SID de integridad (`S-1-16-…`) de un `whoami /groups` lanzado por `run_command`.
+fn assert_integrity(out: &ToolOutput, expected: &str, other: &str) {
+    assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert!(
+        out.content.contains(expected) && !out.content.contains(other),
+        "se esperaba {expected}: {out:?}"
+    );
+}
+
+/// #85 por la ruta del producto (política, aprobación, `Executor`, `RealRunner` y barrera): lo libre
+/// corre en integridad Baja y lo aprobado en Media. La aprobada va primero y sigue viva (`ping` al
+/// propio equipo, sin ventanas) mientras corre la libre: las dos comparten la estación de ventanas.
+#[test]
+#[ignore = "PC real (#85): sesión interactiva (WinSta0) sin elevar; lanza whoami y ping a 127.0.0.1 por la barrera"]
+fn unapproved_runs_at_low_integrity_and_approved_at_medium_85() {
+    const LOW: &str = "S-1-16-4096";
+    const MEDIUM: &str = "S-1-16-8192";
+    let _serial = serial();
+    let _tmp = TmpGuard::new();
+    protect_process(
+        dayana_win32::protect_own_process,
+        dayana_win32::protect_interactive_desktop,
+    )
+    .expect("el proceso y el escritorio se protegen");
+    let whoami = "whoami /groups /fo csv /nh";
+
+    assert_integrity(&run_command(whoami, None), LOW, MEDIUM);
+    let through_cmd = format!("cmd /c {whoami}");
+    assert_integrity(
+        &run_command(&through_cmd, approved(ApprovedBy::Window)),
+        MEDIUM,
+        LOW,
+    );
+
+    let long = std::thread::spawn(|| {
+        run_command("cmd /c ping -n 8 127.0.0.1", approved(ApprovedBy::Window))
+    });
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let during = run_command(whoami, None);
+    let still_running = !long.is_finished();
+    let long = long.join().expect("el hilo de la aprobada");
+    assert_integrity(&during, LOW, MEDIUM);
+    assert!(
+        still_running,
+        "la aprobada acabó antes: no se probó a la vez"
+    );
+    assert_eq!(long.exit_code, Some(0), "{long:?}");
+}
