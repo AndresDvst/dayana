@@ -58,10 +58,12 @@
 //!   5. un `Call` con un *digest* o un id mal formados nunca llega a `answer`;
 //!   6. una línea que no se entiende cierra con `Protocol`; el cierre del otro lado, con `Eof`;
 //!      W-10a: tras la `Approval`, a `Window` e `Island` (no a `SudoWindow`) el servidor les manda
-//!      `Prop::State(<texto de WireState de ctx.state>)`, `Prop::Accent(<ctx.accent.as_config_str()>)` y
-//!      (W-10d, RF-06.12) `Prop::IslandPosition(<ctx.island_position.as_str()>)`, y
+//!      `Prop::State(<texto de WireState de ctx.state>)`, `Prop::Accent(<el acento de ctx.ui>)` y
+//!      (W-10d, RF-06.12) `Prop::IslandPosition(<la posición de ctx.ui>)`, y
 //!      después un `Prop::State` cada vez que `ctx.state` cambia de valor (no si se repite).
-//!      `Ctx` gana `state: &watch::Receiver<State>`, `accent: Accent` e `island_position: IslandPosition`.
+//!      `Ctx` gana `state: &watch::Receiver<State>` y `ui: &UiSource` (W-11b: acento y posición recargables).
+//!      W-11b: `ReloadUi` (solo `Window`) relee `[ui]` y manda otra vez `Accent` e `IslandPosition` a la
+//!      ventana y a la isla vivas; con `config.toml` ilegible contesta con error y conserva lo anterior.
 //!      `Peer::recv` salta esos tres `Prop` (las pruebas viejas no los miran); `Peer::recv_raw` los entrega.
 //!   7. pasados `IDLE_LIMIT` sin mensajes cierra con `Idle`, salvo `Window`, `Island` y (W-08a)
 //!      `SudoWindow` (no cierran nunca por inactividad tras el `Hello`). La cuenta empieza al aceptar (también antes del primer mensaje) y se
@@ -86,11 +88,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable,
-    SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, WRITE_LIMIT, digest_matches,
-    handle_connection, log_closed, next_backoff, should_log_failure,
+    SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, UiPrefs, UiSource, WRITE_LIMIT,
+    digest_matches, handle_connection, log_closed, next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
-use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceState, combined};
+use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
 use crate::policy::approval::{
     ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
 };
@@ -105,6 +107,11 @@ const ACCENT: Accent = Accent::Color(VIOLET);
 const ACCENT_TEXT: &str = "#A78BFA";
 /// La posición de las pruebas: no es la de por defecto, así que solo puede salir de `ctx` (RF-06.12).
 const POSITION: IslandPosition = IslandPosition::Left;
+/// Lo de `[ui]` con el que arranca el demonio de las pruebas.
+const PREFS: UiPrefs = UiPrefs {
+    accent: ACCENT,
+    island_position: POSITION,
+};
 
 fn id(n: u64) -> ApprovalId {
     ApprovalId::new(n).expect("el id de prueba no es 0")
@@ -358,8 +365,12 @@ struct Env {
     rx: Mutex<mpsc::Receiver<Request>>,
     shutdown: CancellationToken,
     slot: TurnSlot,
+    voice: Arc<VoiceLink>,
     state: watch::Sender<State>,
     state_rx: watch::Receiver<State>,
+    ui: UiSource,
+    /// La carpeta del `config.toml` que relee `ReloadUi`.
+    dir: tempfile::TempDir,
     opened: AtomicUsize,
 }
 
@@ -367,6 +378,8 @@ impl Env {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(4);
         let (state_tx, state_rx) = watch::channel(State::Idle);
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let ui = UiSource::new(dir.path().join("config.toml"), PREFS);
         Self {
             nonces: Mutex::new(counter_rng()),
             approvals: Approvals::new(),
@@ -374,8 +387,11 @@ impl Env {
             rx: Mutex::new(rx),
             shutdown: CancellationToken::new(),
             slot: TurnSlot::default(),
+            voice: VoiceLink::new(),
             state: state_tx,
             state_rx,
+            ui,
+            dir,
             opened: AtomicUsize::new(0),
         }
     }
@@ -471,9 +487,9 @@ impl Env {
             requests: &self.tx,
             shutdown: &self.shutdown,
             slot: &self.slot,
+            voice: &self.voice,
             state: &self.state_rx,
-            accent: ACCENT,
-            island_position: POSITION,
+            ui: &self.ui,
             open_window: &open,
         };
         // Con el reloj pausado, una conexión que no cierra cuando debía se quedaría esperando para
@@ -733,9 +749,9 @@ async fn an_oversize_line_from_the_transport_closes_with_protocol() {
         requests: &env.tx,
         shutdown: &env.shutdown,
         slot: &env.slot,
+        voice: &env.voice,
         state: &env.state_rx,
-        accent: ACCENT,
-        island_position: POSITION,
+        ui: &env.ui,
         open_window: &open,
     };
     let closed = handle_connection(&mut TooLong, client(), &ctx).await;
@@ -924,6 +940,8 @@ async fn an_island_cannot_send_text_but_can_cancel() {
     let nonce = env.issue(NonceRole::Island);
     let token = CancellationToken::new();
     env.slot.publish_for_test(token.clone());
+    // W-09c (#108): como `Cancel()` por D-Bus, también corta lo que la voz diga o escuche.
+    let voice = env.voice.cancelled();
     env.run(async |peer| {
         peer.send(&hello(nonce));
         assert_eq!(peer.recv().await, no_approval());
@@ -938,6 +956,10 @@ async fn an_island_cannot_send_text_but_can_cancel() {
         peer.send(&call(2, CallKind::Cancel));
         assert_eq!(peer.recv().await, ok_reply(2));
         assert!(token.is_cancelled());
+        assert!(
+            voice.has_changed().expect("la voz sigue"),
+            "Cancel no llegó a la voz"
+        );
         peer.close();
     })
     .await;
@@ -951,6 +973,7 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
     let nonce = env.issue(NonceRole::SudoWindow(id(2)));
     let token = CancellationToken::new();
     env.slot.publish_for_test(token.clone());
+    let voice = env.voice.cancelled();
     env.run(async |peer| {
         peer.send(&hello(nonce));
         // La pendiente es la 1, no la suya: no la ve.
@@ -970,6 +993,7 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
         peer.send(&call(4, CallKind::Cancel));
         assert_refused(&peer.recv().await, 4);
         assert!(!token.is_cancelled());
+        assert!(!voice.has_changed().expect("la voz sigue"));
         assert!(env.queued().is_none());
         env.assert_pending(&task).await;
         peer.close();
@@ -1224,6 +1248,139 @@ async fn a_sudo_window_gets_neither_the_state_nor_the_accent() {
         env.set_state(TurnState::Idle, VoiceState::Speaking);
         settle().await;
         // `cancel` no es suyo: solo contesta con el rechazo, sin `State`, `Accent` ni `IslandPosition` por delante.
+        peer.send(&call(1, CallKind::Cancel));
+        assert_refused(&peer.recv_raw().await, 1);
+        peer.close();
+    })
+    .await;
+}
+
+// -- W-11b: `ReloadUi` --
+
+const NEW_UI: &str = "[[providers]]\nkind = 'groq'\nmodel = 'm'\n\n[ui]\nisland_position = 'bottom'\naccent = '#112233'\n";
+
+fn new_accent_prop() -> ServerMsg {
+    ServerMsg::Prop(Prop::Accent("#112233".to_owned()))
+}
+
+fn new_position_prop() -> ServerMsg {
+    ServerMsg::Prop(Prop::IslandPosition("bottom".to_owned()))
+}
+
+impl Env {
+    fn write_config(&self, text: &str) {
+        std::fs::write(self.dir.path().join("config.toml"), text).expect("config");
+    }
+
+    fn prefs(&self) -> UiPrefs {
+        *self.ui.subscribe().borrow()
+    }
+}
+
+/// El saludo de una ventana o una isla: aprobación, estado, acento y posición.
+async fn greeted(peer: &mut Peer, nonce: [u8; 32]) {
+    peer.send(&hello(nonce));
+    assert_eq!(peer.recv_raw().await, no_approval());
+    assert_eq!(peer.recv_raw().await, state_prop("idle"));
+    assert_eq!(peer.recv_raw().await, accent_prop());
+    assert_eq!(peer.recv_raw().await, position_prop());
+}
+
+/// La ventana pide releer y tanto ella como la isla viva reciben el acento y la posición nuevos; quien
+/// conecta después, también.
+#[tokio::test(start_paused = true)]
+async fn reload_ui_from_the_window_reaches_the_live_window_and_island() {
+    let env = Env::new();
+    let window = env.issue(NonceRole::Window);
+    let island = env.issue(NonceRole::Island);
+    let ready = tokio::sync::Notify::new();
+    let islands = env.run(async |peer| {
+        greeted(peer, island).await;
+        ready.notify_one();
+        assert_eq!(peer.recv_raw().await, new_accent_prop());
+        assert_eq!(peer.recv_raw().await, new_position_prop());
+        peer.close();
+    });
+    let windows = env.run(async |peer| {
+        greeted(peer, window).await;
+        ready.notified().await;
+        env.write_config(NEW_UI);
+        peer.send(&call(1, CallKind::ReloadUi));
+        assert_eq!(peer.recv_raw().await, ok_reply(1));
+        assert_eq!(peer.recv_raw().await, new_accent_prop());
+        assert_eq!(peer.recv_raw().await, new_position_prop());
+        peer.close();
+    });
+    tokio::join!(islands, windows);
+    let later = env.issue(NonceRole::Island);
+    env.run(async |peer| {
+        peer.send(&hello(later));
+        assert_eq!(peer.recv_raw().await, no_approval());
+        assert_eq!(peer.recv_raw().await, state_prop("idle"));
+        assert_eq!(peer.recv_raw().await, new_accent_prop());
+        assert_eq!(peer.recv_raw().await, new_position_prop());
+        peer.close();
+    })
+    .await;
+}
+
+/// Solo la ventana: la isla y la ventana de `sudo` reciben un rechazo y nada cambia.
+#[tokio::test(start_paused = true)]
+async fn reload_ui_is_refused_to_the_island_and_the_sudo_window() {
+    for role in [NonceRole::Island, NonceRole::SudoWindow(id(2))] {
+        let env = Env::new();
+        env.write_config(NEW_UI);
+        let nonce = env.issue(role);
+        env.run(async |peer| {
+            peer.send(&hello(nonce));
+            assert_eq!(peer.recv().await, no_approval());
+            peer.send(&call(1, CallKind::ReloadUi));
+            assert_refused(&peer.recv().await, 1);
+            peer.close();
+        })
+        .await;
+        assert_eq!(env.prefs(), PREFS, "{role:?}");
+    }
+}
+
+/// `config.toml` ausente o roto: error sin repetir su contenido, se conserva lo anterior y no se
+/// manda nada.
+#[tokio::test(start_paused = true)]
+async fn reload_ui_with_an_unreadable_config_keeps_the_previous_values() {
+    for broken in [None, Some("[ui]\naccent = 'SECRETA'\n[[[")] {
+        let env = Env::new();
+        if let Some(text) = broken {
+            env.write_config(text);
+        }
+        let nonce = env.issue(NonceRole::Window);
+        env.run(async |peer| {
+            greeted(peer, nonce).await;
+            peer.send(&call(1, CallKind::ReloadUi));
+            let reply = peer.recv_raw().await;
+            assert_refused(&reply, 1);
+            assert!(!format!("{reply:?}").contains("SECRETA"), "{reply:?}");
+            // Lo siguiente es la respuesta a otra llamada: no se coló ningún `Prop`.
+            settle().await;
+            peer.send(&call(2, CallKind::Cancel));
+            assert_eq!(peer.recv_raw().await, ok_reply(2));
+            peer.close();
+        })
+        .await;
+        assert_eq!(env.prefs(), PREFS, "{broken:?}");
+    }
+}
+
+/// La ventana de `sudo` no recibe el acento ni la posición tampoco tras una recarga (RF-05).
+#[tokio::test(start_paused = true)]
+async fn a_sudo_window_gets_nothing_from_a_reload() {
+    let env = Env::new();
+    env.write_config(NEW_UI);
+    let nonce = env.issue(NonceRole::SudoWindow(id(2)));
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv_raw().await, no_approval());
+        env.ui.reload().expect("recarga");
+        settle().await;
         peer.send(&call(1, CallKind::Cancel));
         assert_refused(&peer.recv_raw().await, 1);
         peer.close();
@@ -1560,9 +1717,9 @@ async fn serve_window(
         requests: &env.tx,
         shutdown: &env.shutdown,
         slot: &env.slot,
+        voice: &env.voice,
         state: &env.state_rx,
-        accent: ACCENT,
-        island_position: POSITION,
+        ui: &env.ui,
         open_window: &open,
     };
     tokio::time::timeout(limit, handle_connection(conn, client(), &ctx)).await

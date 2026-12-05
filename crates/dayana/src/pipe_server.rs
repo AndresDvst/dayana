@@ -7,11 +7,13 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dayana_common::accent::Accent;
 use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
+use dayana_common::config::{Config, ConfigError};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
@@ -25,7 +27,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{self, Reply, Request, State, TurnSlot, lock_recovering, state_str};
+use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
 use crate::policy::approval::{ApprovalKind, ApprovalView, Approvals, ApprovedBy};
 use crate::policy::caller::{Method, SudoSpawner, WindowChild, allowed, approver};
 
@@ -190,6 +192,44 @@ pub fn digest_matches(view: &ApprovalView, digest: &[u8; 32]) -> bool {
     ct_eq(&shown_digest(&card), digest)
 }
 
+/// Lo de `[ui]` que se manda a la ventana y a la isla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiPrefs {
+    pub accent: Accent,
+    pub island_position: IslandPosition,
+}
+
+/// Lo de `[ui]` en uso y el archivo del que `ReloadUi` lo relee (W-11b, ADR-76).
+pub struct UiSource {
+    config_file: PathBuf,
+    prefs: watch::Sender<UiPrefs>,
+}
+
+impl UiSource {
+    pub fn new(config_file: PathBuf, initial: UiPrefs) -> Self {
+        Self {
+            config_file,
+            prefs: watch::Sender::new(initial),
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<UiPrefs> {
+        self.prefs.subscribe()
+    }
+
+    /// Relee `config.toml` y publica SOLO su `[ui]`: nada más de la configuración cambia. Si no se
+    /// puede leer, se conserva lo anterior. Avisa a las conexiones aunque el valor sea el mismo.
+    pub fn reload(&self) -> Result<(), ConfigError> {
+        // Entero y con su validación: un archivo que no valdría al arrancar tampoco vale aquí.
+        let config = Config::load(&self.config_file)?;
+        self.prefs.send_replace(UiPrefs {
+            accent: config.accent(),
+            island_position: config.island_position(),
+        });
+        Ok(())
+    }
+}
+
 /// Lo que comparte el demonio con cada conexión.
 pub struct Ctx<'a> {
     pub nonces: &'a Mutex<NonceTable>,
@@ -197,12 +237,13 @@ pub struct Ctx<'a> {
     pub requests: &'a mpsc::Sender<Request>,
     pub shutdown: &'a CancellationToken,
     pub slot: &'a TurnSlot,
+    /// Para que `Cancel` llegue también a la voz (W-09c).
+    pub voice: &'a VoiceLink,
     /// El estado que publica el demonio (`daemon::combined`): se manda a la ventana y a la isla (W-10a).
     pub state: &'a watch::Receiver<State>,
-    /// `[ui] accent`: se manda a la ventana y a la isla (W-10a).
-    pub accent: Accent,
-    /// `[ui] island_position`: se manda a la ventana y a la isla (RF-06.12).
-    pub island_position: IslandPosition,
+    /// `[ui]` (acento y posición de la isla): se manda a la ventana y a la isla (W-10a, RF-06.12), y
+    /// `ReloadUi` lo relee (W-11b).
+    pub ui: &'a UiSource,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -275,6 +316,14 @@ async fn next_line<T: Transport>(conn: &mut T, deadline: Option<Instant>) -> Nex
     }
 }
 
+/// El acento y la posición de la isla, en ese orden.
+async fn send_ui<T: Transport>(conn: &mut T, prefs: UiPrefs) -> io::Result<()> {
+    let accent = prefs.accent.as_config_str();
+    send(conn, &ServerMsg::Prop(Prop::Accent(accent))).await?;
+    let position = prefs.island_position.as_str().to_owned();
+    send(conn, &ServerMsg::Prop(Prop::IslandPosition(position))).await
+}
+
 /// Lo que ve esta clase de la aprobación pendiente: la ventana `sudo` solo la suya (RF-05).
 fn visible(class: CallerClass, view: Option<ApprovalView>) -> Option<ApprovalWire> {
     let view = view?;
@@ -343,23 +392,18 @@ pub async fn handle_connection<T: Transport>(
     // recibe (RF-05).
     let wants_state = matches!(class, CallerClass::Window | CallerClass::Island);
     let mut state = ctx.state.clone();
+    let mut ui = ctx.ui.subscribe();
     let mut last_state = None;
     if wants_state {
         let now = *state.borrow_and_update();
-        let accent = ctx.accent.as_config_str();
-        let position = ctx.island_position.as_str().to_owned();
+        let prefs = *ui.borrow_and_update();
         if send(
             conn,
             &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
         )
         .await
         .is_err()
-            || send(conn, &ServerMsg::Prop(Prop::Accent(accent)))
-                .await
-                .is_err()
-            || send(conn, &ServerMsg::Prop(Prop::IslandPosition(position)))
-                .await
-                .is_err()
+            || send_ui(conn, prefs).await.is_err()
         {
             return Closed::Eof;
         }
@@ -371,6 +415,7 @@ pub async fn handle_connection<T: Transport>(
             Line(Next),
             Approval,
             State,
+            Ui,
             Turn(Reply),
         }
         let event = tokio::select! {
@@ -386,6 +431,12 @@ pub async fn handle_connection<T: Transport>(
                     return Closed::Eof;
                 }
                 Event::State
+            }
+            changed = ui.changed(), if wants_state => {
+                if changed.is_err() {
+                    return Closed::Eof;
+                }
+                Event::Ui
             }
             Some(done) = turns.join_next(), if !turns.is_empty() => match done {
                 Ok(Ok(reply)) => Event::Turn(reply),
@@ -420,6 +471,12 @@ pub async fn handle_connection<T: Transport>(
                     {
                         return Closed::Eof;
                     }
+                }
+            }
+            Event::Ui => {
+                let prefs = *ui.borrow_and_update();
+                if send_ui(conn, prefs).await.is_err() {
+                    return Closed::Eof;
                 }
             }
             Event::Turn(reply) => {
@@ -484,6 +541,8 @@ fn run_call(
         CallKind::Approve { .. } => Method::Approve,
         CallKind::Reject { .. } => Method::Reject,
         CallKind::Cancel => Method::Cancel,
+        // El mismo permiso que `ReloadConfig` en D-Bus: solo la ventana, que es quien guarda Ajustes.
+        CallKind::ReloadUi => Method::ReloadConfig,
     };
     if !allowed(method, class) {
         return Err("no permitido");
@@ -500,6 +559,8 @@ fn run_call(
                 })
         }
         CallKind::Cancel => {
+            // Como por D-Bus: también corta lo que la voz diga o escuche.
+            ctx.voice.cancel();
             ctx.slot.cancel();
             Ok(None)
         }
@@ -515,6 +576,11 @@ fn run_call(
             }
             answer(ctx, id, by, true)
         }
+        CallKind::ReloadUi => ctx.ui.reload().map(|()| None).map_err(|e| {
+            // `ConfigError` no lleva valores del archivo (solo la ruta y la línea).
+            tracing::warn!(error = %e, "no se pudo releer [ui]; se mantiene lo anterior");
+            "no se pudo leer config.toml"
+        }),
         CallKind::Reject { approval } => {
             let (id, by, _view) = pending_for(*approval, class, ctx)?;
             answer(ctx, id, by, false)

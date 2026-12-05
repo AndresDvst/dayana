@@ -7,9 +7,7 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
 use dayana_common::config::{ProviderKind, SttChoice, VoiceConfig};
-#[cfg(target_os = "linux")]
 use dayana_common::secrets::{ApiKey, Secrets};
 use dayana_voice::stt_wire::MAX_SAMPLES;
 #[cfg(target_os = "linux")]
@@ -19,9 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
 use super::local::LocalTranscriber;
-#[cfg(target_os = "linux")]
 use super::openai::OpenAiTranscriber;
-#[cfg(target_os = "linux")]
 use super::riva::RivaTranscriber;
 use super::{Heard, SttError, Transcriber, understood};
 use crate::providers::ProviderError;
@@ -192,10 +188,9 @@ fn cooldown(e: &SttError) -> Duration {
     }
 }
 
-/// Monta el transcriptor según `[voice]`: el local con `models_dir/whisper_model` y de 1 a 4 hilos,
-/// y detrás de él el Whisper de `groq`, `openrouter` o `nvidia` (Riva) si su clave está en
-/// `secrets`. Sin clave, sin remoto y con un `warn!` que nombra el proveedor. `local_slot` es la
-/// ranura del Whisper local que comparten todos los `Fallback` del demonio (ADR-37).
+/// Monta el transcriptor de Linux: el local (`dayana-stt`) con `models_dir/whisper_model` y de 1 a 4
+/// hilos, y delante el remoto de [`with_local`]. `local_slot` es la ranura del Whisper local que
+/// comparten todos los `Fallback` del demonio (ADR-37).
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn from_config(
@@ -205,6 +200,21 @@ pub fn from_config(
     helper: PathBuf,
     local_slot: Arc<Semaphore>,
 ) -> Fallback {
+    let local = LocalTranscriber::new(
+        helper,
+        models_dir.join(voice.whisper_model()),
+        super::local_threads(),
+        local_slot,
+        dayana_common::ram::read_ram,
+    );
+    with_local(voice, secrets, Box::new(local))
+}
+
+/// El respaldo de `[voice]` sobre el Whisper local de cada sistema: delante, el Whisper de `groq`,
+/// `openrouter` o `nvidia` (Riva) si su clave está en `secrets`. Sin clave, sin remoto y con un
+/// `warn!` que nombra el proveedor.
+#[must_use]
+pub fn with_local(voice: &VoiceConfig, secrets: &Secrets, local: Box<dyn Transcriber>) -> Fallback {
     let kind = match voice.stt {
         SttChoice::Local => None,
         SttChoice::Groq => Some(ProviderKind::Groq),
@@ -214,8 +224,13 @@ pub fn from_config(
     let remote: Option<Box<dyn Transcriber>> = match kind.map(|k| (k, secrets.get(k))) {
         None => None,
         Some((kind, None)) => {
+            let file = if cfg!(windows) {
+                "secrets.bin"
+            } else {
+                "secrets.toml"
+            };
             tracing::warn!(
-                "voz: falta la clave de {} en secrets.toml; transcribe el Whisper local",
+                "voz: falta la clave de {} en {file}; transcribe el Whisper local",
                 kind.name()
             );
             None
@@ -231,21 +246,10 @@ pub fn from_config(
             }
         },
     };
-    // Sin el número de núcleos, 1 hilo: más lento, pero transcribe.
-    // shortcut: hilos según los núcleos (tope 4); fijarlo como constante si la medida en el PC de la G3 muestra que otro número transcribe más rápido.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
-    let local = LocalTranscriber::new(
-        helper,
-        models_dir.join(voice.whisper_model()),
-        threads,
-        local_slot,
-        dayana_common::ram::read_ram,
-    );
-    Fallback::new(remote, Box::new(local))
+    Fallback::new(remote, local)
 }
 
 /// NVIDIA va por gRPC (Riva); Groq y OpenRouter, por el formato de OpenAI.
-#[cfg(target_os = "linux")]
 fn remote_for(kind: ProviderKind, key: ApiKey) -> Result<Box<dyn Transcriber>, SttError> {
     Ok(match kind {
         ProviderKind::Nvidia => Box::new(RivaTranscriber::for_production(key)?),

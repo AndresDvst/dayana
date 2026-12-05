@@ -174,14 +174,13 @@ pub fn open_main_window_detached(
 }
 
 /// El color con el que se tintan las capas de estado (`*-symbolic.svg`) del personaje: el acento del
-/// estado `state` resuelto con el acento configurado. Un acento ausente, inválido o `"system"` da el
-/// violeta de Dayana (el del sistema necesita leer Windows, que es de W-11b).
-// shortcut: `"system"` cae al violeta; el acento del sistema llega con W-11b
-pub fn tint(state: Option<&str>, accent: Option<&str>) -> Rgb {
+/// estado `state` resuelto con el acento configurado; `system` es el de Windows (`system`, W-11b). Un
+/// acento ausente o inválido, o `system` sin él, da el violeta de Dayana.
+pub fn tint(state: Option<&str>, accent: Option<&str>, system: Option<Rgb>) -> Rgb {
     let accent = accent
         .and_then(Accent::parse)
         .unwrap_or(Accent::Color(VIOLET));
     // CC-03, `unwrap_or` justificado: `character_color` sale de `to_hex` o de `STATE_COLORS`, siempre
     // `#RRGGBB`, así que el parseo no puede fallar.
-    Rgb::parse_hex(&character_color(state, accent.resolve(None))).unwrap_or(VIOLET)
+    Rgb::parse_hex(&character_color(state, accent.resolve(system))).unwrap_or(VIOLET)
 }

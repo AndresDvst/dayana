@@ -14,11 +14,11 @@ use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use common::real_policy;
 use dayana::agent::{Conversation, Native, Part, ToolCtx, turn::Input};
-use dayana::daemon::{State, TurnSlot, TurnState};
+use dayana::daemon::{State, TurnSlot, TurnState, VoiceLink};
 use dayana::exec::Executor;
 use dayana::pipe_server::{
     ClientInfo, Closed, Ctx, NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport,
-    handle_connection,
+    UiPrefs, UiSource, handle_connection,
 };
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::policy::approval::{ApprovalId, Approvals, ApprovedBy};
@@ -339,15 +339,24 @@ impl Rig {
         let slot = TurnSlot::default();
         let (_state_tx, state) = watch::channel(State::Idle);
         let open_window = || Ok(());
+        let voice = VoiceLink::new();
+        // Nadie lo relee: `ReloadUi` no es de la ventana `sudo`.
+        let ui = UiSource::new(
+            "config.toml".into(),
+            UiPrefs {
+                accent: Accent::System,
+                island_position: IslandPosition::default(),
+            },
+        );
         let ctx = Ctx {
             nonces: &self.nonces,
             approvals: &self.approvals,
             requests: &requests,
             shutdown: &shutdown,
             slot: &slot,
+            voice: &voice,
             state: &state,
-            accent: Accent::System,
-            island_position: IslandPosition::default(),
+            ui: &ui,
             open_window: &open_window,
         };
         let info = ClientInfo {

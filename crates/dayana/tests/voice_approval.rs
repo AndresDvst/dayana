@@ -1,10 +1,11 @@
-#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F3-U06a: `parse_answer` decide una aprobación por voz (RF-05.4, ADR-25, F3.5 punto 5, CC-03.3).
 //! Regla: normalizado, como mucho 3 palabras, todas conocidas, y exactamente una clase
 //! (sí / no / parar); las palabras neutras (por, favor, dayana, ya) no cuentan como clase, y «ya»
 //! solo vale con «no» o «parar» («ya vale» suele ser «basta»).
 
+// El banco de punta a punta (`mod e2e`) usa sockets Unix: solo Linux.
+#[cfg(target_os = "linux")]
 mod common;
 
 use std::io;
@@ -2493,6 +2494,7 @@ fn con_unknown_al_llegar_la_respuesta_no_contesta() {
 // tiene sus pruebas en `voice/lock.rs`). Las de arriba son de la máquina pura.
 // ====================================================================================
 
+#[cfg(target_os = "linux")]
 mod e2e {
     use std::sync::atomic::Ordering;
     use std::time::Duration;

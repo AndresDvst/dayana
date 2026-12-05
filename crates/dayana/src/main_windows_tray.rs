@@ -1,23 +1,22 @@
 //! La bandeja y los *toasts* del demonio de Windows (W-08b, #39, ADR-64). La lógica pura (menú, XML,
 //! avisos pendientes) vive en `dayana::tray`; aquí solo se cablea con `tray-icon` y `dayana-win32`.
-//! RF-05: la bandeja abre la ventana, relanza la isla o silencia los avisos; nada más, y un *toast* nunca aprueba nada.
+//! RF-05: la bandeja abre la ventana, relanza la isla o silencia a Dayana (voz y avisos); nada más, y un
+//! *toast* nunca aprueba nada.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dayana::alerts::AlertStore;
+use dayana::daemon::VoiceLink;
 use dayana::island::IslandCommand;
 use dayana::pipe_server::os::Shared;
 use dayana::tray::{self, TrayAction};
 use dayana_win32::notify::{MessageLoop, session_locked, show_toast};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-
-/// ¿Los avisos están en silencio? Lo cambia la bandeja y lo lee la tarea de los *toasts*.
-pub(crate) type Muted = Arc<watch::Sender<bool>>;
 
 /// Plazo de cada aviso (`session_locked` + `show_toast`). Si WinRT se cuelga, la cola no puede
 /// quedarse parada para siempre: pasado el plazo se sigue con el siguiente.
@@ -51,12 +50,8 @@ impl Drop for TrayLoop {
 }
 
 /// Arranca la bandeja. Si no se puede, el demonio sigue sin ella: no es crítica.
-pub(crate) fn start(
-    shared: Arc<Shared>,
-    muted: Muted,
-    island: mpsc::Sender<IslandCommand>,
-) -> TrayLoop {
-    match MessageLoop::spawn(move || build(shared, muted, island)) {
+pub(crate) fn start(shared: Arc<Shared>, island: mpsc::Sender<IslandCommand>) -> TrayLoop {
+    match MessageLoop::spawn(move || build(shared, island)) {
         Ok(looped) => TrayLoop(Some(looped)),
         Err(e) => {
             tracing::warn!(error = %e, "no se pudo iniciar el hilo de la bandeja");
@@ -66,22 +61,24 @@ pub(crate) fn start(
 }
 
 /// Corre en el hilo del bucle: los eventos del menú llegan a ese mismo hilo.
-fn build(shared: Arc<Shared>, muted: Muted, island: mpsc::Sender<IslandCommand>) {
+fn build(shared: Arc<Shared>, island: mpsc::Sender<IslandCommand>) {
+    // Puede arrancar ya silenciada: el texto del menú sale de la voz.
+    let muted = *shared.voice.muted().borrow();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        on_event(&shared, &muted, &island, &event);
+        on_event(&shared, &island, &event);
     }));
-    if let Err(e) = create() {
+    if let Err(e) = create(muted) {
         tracing::warn!(error = %e, "no se pudo crear la bandeja");
     }
 }
 
-fn create() -> Result<(), String> {
+fn create(muted: bool) -> Result<(), String> {
     let icon = Icon::from_resource(ICON_RESOURCE, None).map_err(|e| format!("icono: {e}"))?;
     let [
         (open, open_text),
         (open_island, island_text),
         (mute, mute_text),
-    ] = tray::menu(false);
+    ] = tray::menu(muted);
     let open_item = MenuItem::with_id(tray::action_id(open), open_text, true, None);
     let island_item = MenuItem::with_id(tray::action_id(open_island), island_text, true, None);
     let mute_item = MenuItem::with_id(tray::action_id(mute), mute_text, true, None);
@@ -105,12 +102,7 @@ fn create() -> Result<(), String> {
     Ok(())
 }
 
-fn on_event(
-    shared: &Shared,
-    muted: &Muted,
-    island: &mpsc::Sender<IslandCommand>,
-    event: &MenuEvent,
-) {
+fn on_event(shared: &Shared, island: &mpsc::Sender<IslandCommand>, event: &MenuEvent) {
     match tray::action_from_id(event.id().as_ref()) {
         Some(TrayAction::OpenWindow) => {
             if let Err(e) = shared.launcher.open(&shared.nonces) {
@@ -124,12 +116,9 @@ fn on_event(
             }
         }
         Some(TrayAction::ToggleMute) => {
-            let mut now = false;
-            muted.send_modify(|m| {
-                *m = !*m;
-                now = *m;
-            });
-            // shortcut: silenciar solo apaga los toasts; la voz de Windows llega en W-09.
+            // Solo escribe este hilo: leer y escribir no se pisa. Lo leen la voz y los *toasts*.
+            let now = !*shared.voice.muted().borrow();
+            shared.voice.set_muted(now);
             PARTS.with_borrow(|parts| {
                 if let Some(parts) = parts {
                     parts.mute_item.set_text(tray::menu(now)[2].1);
@@ -142,7 +131,12 @@ fn on_event(
 
 /// Muestra un *toast* por cada aviso nuevo hasta que se cierra el demonio. Con la sesión bloqueada (o si
 /// no se puede saber) no sale el texto del aviso. Un fallo se registra sin el texto y se sigue.
-pub(crate) async fn run_toasts(alerts: Arc<AlertStore>, muted: Muted, shutdown: CancellationToken) {
+pub(crate) async fn run_toasts(
+    alerts: Arc<AlertStore>,
+    voice: Arc<VoiceLink>,
+    shutdown: CancellationToken,
+) {
+    let muted = voice.muted();
     let mut rows = alerts.watch();
     let mut last_shown = 0;
     loop {

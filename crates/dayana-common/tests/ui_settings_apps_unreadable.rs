@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! AR-07 (RF-05, R-65): un `config.toml` ilegible + Guardar deja las apps como se ven (de partida,
@@ -11,7 +10,7 @@ use std::path::{Path, PathBuf};
 use dayana_common::config::{
     App, AppsOff, Config, ConfigDraft, ConfigError, ProviderConfig, ProviderKind, VoiceConfig,
 };
-use dayana_ui::{apps_merge, apps_to_show, save_steps};
+use dayana_common::ui_settings::{apps_merge, apps_to_show, save_steps};
 
 struct Dir(PathBuf);
 
@@ -50,7 +49,7 @@ fn provider(model: &str) -> ProviderConfig {
 }
 
 /// Lo que hace `Settings::read_config` con un archivo: `None` = ilegible.
-// shortcut: copia de Settings::read_config (mod.rs:294), si cambia allí hay que cambiarla aquí
+// shortcut: copia de Settings::read_config (dayana-ui/src/window/settings/mod.rs), si cambia allí hay que cambiarla aquí
 fn read_apps(path: &Path) -> Option<AppsOff> {
     match Config::load(path) {
         Ok(config) => Some(config.apps_off()),

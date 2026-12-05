@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Heard, SttError, Transcriber, acquire_slot, check_ram, request_timeout, understood};
 pub use crate::voice::helper::{HelperChild, Launcher, Request};
 use crate::voice::helper::{KillGuard, drain};
-use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, verify};
+use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, check_bin_dir, verify};
 
 /// El ejecutable de whisper.cpp.
 pub const WHISPER_EXE: &str = "whisper-cli.exe";
@@ -288,9 +288,10 @@ fn whisper_args(model: &Path, threads: usize, samples: usize) -> Vec<OsString> {
     args
 }
 
-/// Verifica el ejecutable, todas sus DLL y el modelo. Si algo falla, `Helper` con el nombre del
+/// Comprueba la carpeta de los binarios y verifica el ejecutable, todas sus DLL y el modelo. Si algo falla, `Helper` con el nombre del
 /// archivo (nunca la ruta) y no se lanza nada. Los descriptores se devuelven para retenerlos.
 fn verify_files(files: &WhisperFiles) -> Result<Vec<Verified>, SttError> {
+    check_bin_dir(&files.bin_dir).map_err(|e| SttError::Helper(e.to_string()))?;
     let mut held = Vec::with_capacity(files.binaries.len() + 1);
     for pinned in &files.binaries {
         held.push(verify(&files.bin_dir, pinned).map_err(|e| SttError::Helper(e.to_string()))?);
@@ -362,7 +363,7 @@ mod tests {
     use super::*;
     #[cfg(windows)]
     use crate::voice::helper::tap::TapLauncher;
-    use crate::voice::verified::verify;
+    use crate::voice::verified::{close_to_others, open_to_others};
 
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const AUDIO: [f32; 4] = [0.0, 0.5, -0.5, 0.25];
@@ -712,6 +713,7 @@ mod tests {
             };
             for (base, p) in all(&files) {
                 std::fs::create_dir_all(base).expect("carpeta");
+                close_to_others(base);
                 std::fs::write(base.join(p.name), "abc").expect("escribir");
                 verify(base, &p).expect("la fixture pasa la barrera");
             }
@@ -881,6 +883,22 @@ mod tests {
         assert!(message.contains("CreateRestrictedToken"), "{message}");
         assert_eq!(rig.log.attempts(), 1, "sin reintento por otro camino");
         assert!(rig.log.children.lock().unwrap().is_empty());
+        rig.slot_is_free().await;
+    }
+
+    /// #112: con todos los archivos buenos, una carpeta que otros pueden escribir no lanza nada.
+    #[cfg_attr(
+        windows,
+        ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`"
+    )]
+    #[tokio::test]
+    async fn una_carpeta_de_binarios_abierta_no_lanza_nada() {
+        let rig = Rig::new();
+        check_bin_dir(&rig.files.bin_dir).expect("control");
+        open_to_others(&rig.files.bin_dir);
+        let message = helper_message(rig.run(reply("hola")).await);
+        assert!(message.contains("carpeta «bin»"), "{message}");
+        assert_eq!(rig.log.attempts(), 0);
         rig.slot_is_free().await;
     }
 

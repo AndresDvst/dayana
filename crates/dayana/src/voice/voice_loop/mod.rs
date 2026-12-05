@@ -51,13 +51,9 @@ pub const SELF_ECHO_WINDOW: Duration = Duration::from_millis(1500);
 /// Una respuesta de aprobación con más `no_speech` que esto (o sin él) cuenta como no oída.
 pub const NO_SPEECH_MAX: f32 = 0.5;
 
-/// Estado de la pantalla; empieza en `Unknown`. Solo `Unlocked` deja aprobar por voz (D-6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockState {
-    Unknown,
-    Locked,
-    Unlocked,
-}
+/// Estado de la pantalla; empieza en `Unknown`. Solo `Unlocked` deja aprobar por voz (D-6). Es el
+/// del vigilante de Windows; en Linux lo manda `voice::lock`.
+pub use dayana_voice::audio::lock::LockState;
 
 /// La aprobación pendiente tal como la ve la voz; `action_line` es la parte del demonio.
 #[derive(Clone, PartialEq, Eq)]
