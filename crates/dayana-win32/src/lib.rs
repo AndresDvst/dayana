@@ -3157,9 +3157,15 @@ struct RealDesktop {
 
 impl Drop for RealDesktop {
     fn drop(&mut self) {
-        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. El valor se
-        // descarta porque en `Drop` no hay a quién informar.
-        unsafe { CloseDesktop(self.raw as HANDLE) };
+        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. Si el cierre
+        // falla, solo queda registrarlo: en `Drop` no hay a quién devolver un error.
+        let ok = unsafe { CloseDesktop(self.raw as HANDLE) };
+        if ok == 0 {
+            tracing::warn!(
+                error = %io::Error::last_os_error(),
+                "no se pudo cerrar el escritorio privado"
+            );
+        }
     }
 }
 
