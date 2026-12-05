@@ -5,13 +5,12 @@ use super::{CHANGED, Ctx, REOPEN, off_thread};
 use crate::exec::ToolOutput;
 use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
+pub(super) use crate::tools::fs::text::{bytes, clean, io_fail};
 use crate::tools::{Action, DriveAction, done};
 use dayana_common::db::Outcome;
-use dayana_common::is_control_or_bidi;
 use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
 use rustix::io::Errno;
 use std::ffi::OsStr;
-use std::fmt::Display;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -202,28 +201,5 @@ pub(super) fn open_error(path: &Path, e: Errno) -> ToolOutput {
         }
         Errno::ACCESS | Errno::PERM => io_fail(path, "no hay permiso para abrirlo")(e),
         _ => io_fail(path, "no se pudo abrir")(e),
-    }
-}
-
-/// Un fallo de E/S: el detalle, al registro; al modelo, `text`, sin `errno` ni rutas.
-pub(super) fn io_fail<E: Display>(path: &Path, text: &'static str) -> impl FnOnce(E) -> ToolOutput {
-    move |e| {
-        tracing::warn!(?path, error = %e, "fs: {text}");
-        done(Outcome::Error, text)
-    }
-}
-
-/// Un nombre de archivo para el modelo: el control y el bidi engañan al mostrarse (U+FFFD).
-pub(super) fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if is_control_or_bidi(c) { '\u{FFFD}' } else { c })
-        .collect()
-}
-
-pub(super) fn bytes(n: i64) -> String {
-    if n == 1 {
-        "1 byte".to_owned()
-    } else {
-        format!("{n} bytes")
     }
 }

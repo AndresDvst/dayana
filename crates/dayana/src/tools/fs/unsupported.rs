@@ -1,5 +1,5 @@
-//! Las herramientas de archivos en Windows: todavía no existen, así que cada paso **falla
-//! cerrado** (RF-05). Nada se prepara, se lee ni se escribe.
+//! Lo de las herramientas de archivos que en Windows todavía no existe: cada paso **falla cerrado**
+//! (RF-05). Nada se prepara, se sube ni se baja. `list` y `read` están en `windows.rs`.
 
 use super::PrepareError;
 use crate::exec::ToolOutput;
@@ -34,7 +34,8 @@ pub fn prepare(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError>
             Err(PrepareError::Refused(format!("{NO_FILES}; no se subió")))
         }
         // Igual que `linux/prepare.rs`. La papelera pasa: `Executor::run` la manda al hijo, solo aprobada
-        // (`shell_windows`). El resto lo paran `Executor::run` (`unavailable`) y los stubs de lectura/bajada.
+        // (`shell_windows`). Del resto, `windows::run` solo ejecuta `list` y `read`, y los stubs de
+        // subida y bajada paran lo demás.
         other => Ok(other),
     }
 }

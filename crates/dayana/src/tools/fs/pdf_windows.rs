@@ -232,7 +232,7 @@ impl Drop for TmpCopy {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
     use super::*;
@@ -770,7 +770,7 @@ mod tests {
     // ---- abrir el adjunto con ADR-68 ----
 
     /// Una política con las carpetas conocidas dentro de la carpeta temporal de la prueba.
-    fn policy(root: &Path, resolver: Box<dyn PathResolver + Send + Sync>) -> WinPolicy {
+    pub(crate) fn policy(root: &Path, resolver: Box<dyn PathResolver + Send + Sync>) -> WinPolicy {
         let home = root.join("home");
         let roaming = home.join("AppData").join("Roaming");
         let local = home.join("AppData").join("Local");
@@ -792,7 +792,7 @@ mod tests {
     }
 
     /// Crea `root\home\<parts>` con `content`.
-    fn put(root: &Path, parts: &[&str], content: &[u8]) -> PathBuf {
+    pub(crate) fn put(root: &Path, parts: &[&str], content: &[u8]) -> PathBuf {
         let path = parts.iter().fold(root.join("home"), |p, part| p.join(part));
         std::fs::create_dir_all(path.parent().expect("padre")).expect("carpetas");
         std::fs::write(&path, content).expect("archivo");
