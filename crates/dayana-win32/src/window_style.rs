@@ -168,10 +168,8 @@ pub fn bring_to_front(hwnd: NonZeroIsize) -> io::Result<()> {
     Ok(())
 }
 
-/// Cede al proceso `pid` el permiso de poner una ventana en primer plano
-/// (`AllowSetForegroundWindow`), para que el hijo pueda traer su ventana al frente aunque el foco
-/// no sea del demonio. Solo se cede a ese PID: el permiso para cualquiera sería `ASFW_ANY`, que aquí
-/// no se usa. 0 => `Err` con el código del sistema.
+/// Cede al proceso `pid` (el demonio) el permiso de poner una ventana en primer plano
+/// (`AllowSetForegroundWindow`). Solo ese PID, nunca `ASFW_ANY`. 0 => `Err` con el código del sistema.
 pub fn allow_set_foreground(pid: u32) -> io::Result<()> {
     // SAFETY: `AllowSetForegroundWindow` solo recibe un PID y no toca memoria.
     if unsafe { AllowSetForegroundWindow(pid) } == 0 {
