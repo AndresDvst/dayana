@@ -331,14 +331,14 @@ impl Stage {
 /// Si Windows tiene las animaciones activadas; si no se puede saber, el personaje se queda quieto.
 fn animations() -> bool {
     window_style::animations_enabled().unwrap_or_else(|e| {
-        eprintln!("dayana-win-ui: no se sabe si hay animaciones, la isla queda quieta ({e})");
+        crate::diag!("dayana-win-ui: no se sabe si hay animaciones, la isla queda quieta ({e})");
         false
     })
 }
 
 fn load_svg(key: &str, svg: &str) -> Option<Image> {
     Image::load_from_svg_data(svg.as_bytes())
-        .inspect_err(|e| eprintln!("dayana-win-ui: no se pudo leer la capa {key} ({e})"))
+        .inspect_err(|e| crate::diag!("dayana-win-ui: no se pudo leer la capa {key} ({e})"))
         .ok()
 }
 
@@ -374,7 +374,7 @@ fn spawn_reader(
                         window.invoke_accent_changed(accent.into());
                     });
                     if let Err(e) = delivered {
-                        eprintln!("dayana-win-ui: no se pudo pintar el acento ({e})");
+                        crate::diag!("dayana-win-ui: no se pudo pintar el acento ({e})");
                     }
                 }
             });
