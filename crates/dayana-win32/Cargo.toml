@@ -113,6 +113,9 @@ windows = { version = "0.62", default-features = false, features = [
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.
 windows-future = { version = "0.3", default-features = false }
+# La macro `windows::core::implement` (el `sink` de `elevate::recycle`) genera rutas `::windows_core::…`.
+# Ya entra en el grafo con `windows` (misma versión del `Cargo.lock`).
+windows-core = { version = "0.62", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3"

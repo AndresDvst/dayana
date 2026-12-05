@@ -61,10 +61,15 @@ impl ComGuard {
     /// COM en un apartamento de un solo hilo (STA) en el hilo que llama. Lo quiere `IFileOperation`
     /// (`recycle`): en STA la operación del shell es síncrona y `GetAnyOperationsAborted` es fiable.
     /// No llama a `keep_mta_alive`: eso metería este hilo en el MTA y el STA daría `RPC_E_CHANGED_MODE`.
+    /// Si el hilo ya está en el MTA (`RPC_E_CHANGED_MODE`) no hay STA: `Err`.
     pub(crate) fn init_sta() -> io::Result<Self> {
         // SAFETY: no hay puntero reservado (`None`) y `COINIT_APARTMENTTHREADED` es un modo válido.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self::from_hr(hr, "CoInitializeEx(STA)")
+        hr.ok().map_err(|e| com_err("CoInitializeEx(STA)", e))?;
+        Ok(Self {
+            owned: true,
+            _not_send: PhantomData,
+        })
     }
 
     fn from_hr(hr: windows::core::HRESULT, api: &str) -> io::Result<Self> {
@@ -116,5 +121,20 @@ pub(crate) fn wait<T: RuntimeType>(
             ));
         }
         sleep(POLL_EVERY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_sta_fails_on_a_thread_that_is_already_in_the_mta() {
+        std::thread::spawn(|| {
+            let _mta = ComGuard::init().expect("MTA");
+            assert!(ComGuard::init_sta().is_err(), "no hay STA sobre el MTA");
+        })
+        .join()
+        .expect("el hilo no entra en pánico");
     }
 }

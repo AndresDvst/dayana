@@ -24,6 +24,7 @@
 //!   pub fn shell_execute_runas(exe: &Path, params: &str, timeout: Duration) -> io::Result<u32>
 //!   pub fn shell_open(url: &str) -> io::Result<()>
 //!   pub(crate) fn recycle_flags() -> u32                           // pura: las banderas de `IFileOperation`
+//!   pub(crate) fn recycle_outcome(recycled, failed, aborted, gone: bool) -> io::Result<()>   // pura
 //!   pub fn recycle(path: &Path) -> io::Result<()>
 
 use std::ffi::{OsStr, OsString};
@@ -32,6 +33,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -51,12 +54,14 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
-    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+    IShellItem, SHCreateItemFromParsingName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
-use windows::core::HSTRING;
+use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 
 use crate::AceInfo;
 use crate::com::{ComGuard, com_err};
@@ -463,6 +468,149 @@ pub(crate) fn recycle_flags() -> u32 {
     (FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOERRORUI).0
 }
 
+/// Lo que vio el `sink` durante `PerformOperations`.
+#[derive(Default)]
+struct SinkState {
+    /// El shell confirmó un elemento que acabó en la papelera.
+    recycled: AtomicBool,
+    /// Se rechazó un borrado definitivo o un borrado terminó sin llegar a la papelera.
+    failed: AtomicBool,
+}
+
+/// `IFileOperationProgressSink`: veta todo borrado que no vaya a la papelera y anota cómo acabó.
+#[implement(IFileOperationProgressSink)]
+struct RecycleSink(Arc<SinkState>);
+
+impl IFileOperationProgressSink_Impl for RecycleSink_Impl {
+    fn PreDeleteItem(&self, dwflags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+        // Sin esta bandera el shell va a borrar de forma definitiva: se aborta antes de que ocurra.
+        if dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0.cast_unsigned() == 0 {
+            self.0.failed.store(true, Ordering::SeqCst);
+            return Err(E_ABORT.into());
+        }
+        Ok(())
+    }
+
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        hrdelete: HRESULT,
+        psinewlycreated: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        // El elemento nuevo es el de la papelera: si es nulo, no llegó allí aunque `hrdelete` sea éxito.
+        if hrdelete.is_ok() && !psinewlycreated.is_null() {
+            self.0.recycled.store(true, Ordering::SeqCst);
+        } else {
+            self.0.failed.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Solo hay éxito si el shell confirmó la papelera, nada falló ni se abortó y la ruta ya no está.
+pub(crate) fn recycle_outcome(
+    recycled: bool,
+    failed: bool,
+    aborted: bool,
+    gone: bool,
+) -> io::Result<()> {
+    if recycled && !failed && !aborted && gone {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "no se confirmó el envío a la papelera (confirmado por el shell: {recycled}, rechazado o \
+         fallido: {failed}, abortado: {aborted}, comprobado que la ruta ya no está: {gone})"
+    )))
+}
+
 /// Manda `path` a la papelera con `IFileOperation`, en un hilo STA propio. Nunca borra de forma definitiva.
 pub fn recycle(path: &Path) -> io::Result<()> {
     // Frontera de confianza: ruta absoluta, sin prefijos de dispositivo ni NUL (falla cerrado).
@@ -483,8 +631,22 @@ pub fn recycle(path: &Path) -> io::Result<()> {
         ));
     }
 
-    // `IFileOperation` quiere COM en el hilo que llama; en STA para que la operación sea síncrona y
-    // `GetAnyOperationsAborted` diga algo. Los objetos COM se declaran después del guardián.
+    // Hilo nuevo: el que llama puede estar ya en el MTA y `IFileOperation` quiere un STA.
+    let owned = path.to_owned();
+    std::thread::Builder::new()
+        .spawn(move || recycle_in_sta(&owned))?
+        .join()
+        .map_err(|_| {
+            io::Error::other(
+                "no se confirmó el envío a la papelera: el hilo de COM entró en pánico",
+            )
+        })?
+}
+
+/// La parte COM de `recycle`, en un hilo que todavía no tiene COM.
+fn recycle_in_sta(path: &Path) -> io::Result<()> {
+    // En STA la operación es síncrona y `GetAnyOperationsAborted` dice algo. Los objetos COM se
+    // declaran después del guardián.
     let _com = ComGuard::init_sta()?;
 
     // SAFETY: COM está iniciado en este hilo y el CLSID es el de la implementación del shell.
@@ -499,28 +661,44 @@ pub fn recycle(path: &Path) -> io::Result<()> {
     let item: IShellItem =
         unsafe { SHCreateItemFromParsingName(&HSTRING::from(full.as_ref()), None) }
             .map_err(|e| com_err("SHCreateItemFromParsingName", e))?;
-    // SAFETY: `op` y `item` son objetos COM vivos; sin `sink` de progreso (nulo).
-    unsafe { op.DeleteItem(&item, None) }.map_err(|e| com_err("IFileOperation::DeleteItem", e))?;
+    let state = Arc::new(SinkState::default());
+    let sink: IFileOperationProgressSink = RecycleSink(Arc::clone(&state)).into();
+    // SAFETY: `op`, `item` y `sink` son objetos COM vivos hasta el final de la función.
+    unsafe { op.DeleteItem(&item, &sink) }.map_err(|e| com_err("IFileOperation::DeleteItem", e))?;
     // SAFETY: `op` está vivo y ya tiene el elemento en su cola.
-    unsafe { op.PerformOperations() }
-        .map_err(|e| com_err("IFileOperation::PerformOperations", e))?;
+    unsafe { op.PerformOperations() }.map_err(|e| {
+        com_err(
+            "no se confirmó el envío a la papelera: IFileOperation::PerformOperations",
+            e,
+        )
+    })?;
     // SAFETY: `op` está vivo; se pregunta justo después de ejecutar.
-    let aborted = unsafe { op.GetAnyOperationsAborted() }
-        .map_err(|e| com_err("IFileOperation::GetAnyOperationsAborted", e))?;
-    // El usuario (o el shell) abortó: pudo no moverse nada o quedar a medias. Falla cerrado.
-    if aborted.as_bool() {
-        return Err(io::Error::other(
-            "IFileOperation abortó la operación; el elemento puede seguir donde estaba",
-        ));
-    }
-    Ok(())
+    let aborted = unsafe { op.GetAnyOperationsAborted() }.map_err(|e| {
+        com_err(
+            "no se confirmó el envío a la papelera: IFileOperation::GetAnyOperationsAborted",
+            e,
+        )
+    })?;
+    // Cualquier error distinto de `NotFound` no demuestra que la ruta ya no esté.
+    let gone =
+        matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    recycle_outcome(
+        state.recycled.load(Ordering::SeqCst),
+        state.failed.load(Ordering::SeqCst),
+        aborted.as_bool(),
+        gone,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
+    use windows_sys::Win32::Foundation::DuplicateHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
     use windows_sys::Win32::System::WindowsProgramming::{
         DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
         DRIVE_UNKNOWN,
@@ -528,6 +706,7 @@ mod tests {
 
     use super::*;
     use crate::{KnownFolder, known_folder, spawn_child, system_cmd_exe, system_dir};
+    use crate::{adopt_handle, terminate_process};
 
     const SYSTEM: &str = "S-1-5-18";
     const ADMINS: &str = "S-1-5-32-544";
@@ -954,30 +1133,70 @@ mod tests {
     }
 
     #[test]
+    fn wait_or_kill_says_the_process_is_still_alive_when_it_cannot_terminate_it() {
+        // R-133: con un handle sin `PROCESS_TERMINATE`, como el de un proceso elevado visto sin elevar.
+        let cmd = system_cmd_exe().expect("cmd.exe");
+        let args = ["/d", "/c", "ping", "-n", "30", "127.0.0.1"].map(OsString::from);
+        let child = spawn_child(&cmd, &args, &[]).expect("lanzar cmd");
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: no recibe nada; devuelve el pseudo-handle del propio proceso, que no se cierra.
+        let own = unsafe { GetCurrentProcess() };
+        // SAFETY: `own` y `child.handle` están vivos y `raw` es de salida.
+        let ok = unsafe {
+            DuplicateHandle(
+                own,
+                child.handle.as_raw_handle(),
+                own,
+                &mut raw,
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+            )
+        };
+        assert_ne!(ok, 0, "DuplicateHandle: {}", io::Error::last_os_error());
+        let limited = adopt_handle(raw).expect("handle duplicado");
+        let result = wait_or_kill(&limited, Duration::from_millis(300));
+        // Se limpia antes de comprobar; además `TerminateProcess` solo va bien si seguía vivo.
+        terminate_process(&child.handle).expect("terminar con el handle original");
+        let err = result.expect_err("vence y no se puede terminar");
+        assert_ne!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("sigue vivo"), "{err}");
+    }
+
+    #[test]
     fn shell_open_rejects_nul() {
         let err = shell_open("https://exa\0mple.com").expect_err("NUL");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
-    #[ignore = "PC real: UAC interactivo (pide el consentimiento); solo se pasa a mano"]
-    fn runas_whoami_gives_the_exit_code_or_a_cancel() {
-        let whoami = system_dir().expect("system_dir").join("whoami.exe");
-        match shell_execute_runas(&whoami, "/priv", Duration::from_secs(60)) {
-            Ok(code) => assert_eq!(code, 0, "whoami /priv termina bien"),
-            Err(e) => assert!(is_uac_cancelled(&e), "solo vale cancelar UAC: {e}"),
-        }
+    #[ignore = "PC real: sesión SIN elevar; hay que ACEPTAR el consentimiento de UAC"]
+    fn runas_fltmc_exits_zero_only_when_really_elevated() {
+        // `fltmc` sin elevar termina con error: un 0 demuestra que `runas` elevó.
+        let fltmc = system_dir().expect("system_dir").join("fltmc.exe");
+        let code = shell_execute_runas(&fltmc, "", Duration::from_secs(60)).expect("elevado");
+        assert_eq!(code, 0, "fltmc solo termina bien elevado");
     }
 
     #[test]
-    #[ignore = "PC real: UAC interactivo; comprueba R-133 con un proceso elevado de verdad"]
+    #[ignore = "PC real: sesión SIN elevar; hay que CANCELAR el consentimiento de UAC"]
+    fn runas_cancelled_uac_is_reported_as_cancelled() {
+        let fltmc = system_dir().expect("system_dir").join("fltmc.exe");
+        let err = shell_execute_runas(&fltmc, "", Duration::from_secs(60)).expect_err("cancelar");
+        assert!(is_uac_cancelled(&err), "{err}");
+    }
+
+    #[test]
+    #[ignore = "PC real: UAC interactivo; comprueba R-133 con un proceso elevado (usar --nocapture)"]
     fn runas_timeout_ends_the_elevated_process_or_says_it_is_still_alive() {
         // Un proceso elevado puede no dejarse terminar desde uno sin elevar: si no se pudo, el error
         // tiene que decirlo (no `TimedOut` a secas) y la prueba lo deja anotado para ADR-66.
         let ping = system_dir().expect("system_dir").join("ping.exe");
-        match shell_execute_runas(&ping, "-n 60 127.0.0.1", Duration::from_secs(3)) {
+        let result = shell_execute_runas(&ping, "-n 60 127.0.0.1", Duration::from_secs(3));
+        println!("R-133 con un proceso elevado: {result:?}");
+        match result {
             Ok(code) => panic!("no debería terminar en 3 s (código {code})"),
-            Err(e) if is_uac_cancelled(&e) => {}
+            Err(e) if is_uac_cancelled(&e) => panic!("UAC cancelado: no se probó nada ({e})"),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
             Err(e) => assert!(e.to_string().contains("sigue vivo"), "{e}"),
         }
@@ -1089,5 +1308,73 @@ mod tests {
         let err = recycle(&link.join("x.txt")).expect_err("pasa por una unión");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(file.exists(), "no se tocó nada");
+    }
+
+    #[test]
+    fn recycle_outcome_is_ok_only_when_everything_confirms_the_bin() {
+        // Las 16 combinaciones: bits de `recycled`, `failed`, `aborted` y `gone`.
+        for n in 0..16u8 {
+            let [recycled, failed, aborted, gone] = [8, 4, 2, 1].map(|bit| n & bit != 0);
+            let result = recycle_outcome(recycled, failed, aborted, gone);
+            if recycled && !failed && !aborted && gone {
+                assert!(result.is_ok());
+            } else {
+                let err = result.expect_err("no confirmado");
+                assert!(err.to_string().contains("no se confirmó"), "{n}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn recycle_sink_vetoes_a_permanent_delete_and_needs_the_new_item() {
+        let state = Arc::new(SinkState::default());
+        let sink: IFileOperationProgressSink = RecycleSink(Arc::clone(&state)).into();
+        let recycle_flag = TSF_DELETE_RECYCLE_IF_POSSIBLE.0.cast_unsigned();
+        // SAFETY: `sink` está vivo y los métodos admiten un elemento nulo.
+        unsafe { sink.PreDeleteItem(recycle_flag, None) }.expect("a la papelera: sigue");
+        assert!(!state.failed.load(Ordering::SeqCst));
+        // SAFETY: igual que arriba.
+        let veto = unsafe { sink.PreDeleteItem(0, None) }.expect_err("definitivo: se veta");
+        assert_eq!(veto.code(), E_ABORT);
+        assert!(state.failed.load(Ordering::SeqCst));
+
+        let state = Arc::new(SinkState::default());
+        let sink: IFileOperationProgressSink = RecycleSink(Arc::clone(&state)).into();
+        // SAFETY: igual que arriba; éxito sin elemento nuevo es un borrado que no llegó a la papelera.
+        unsafe { sink.PostDeleteItem(recycle_flag, None, HRESULT(0), None) }.expect("anota");
+        assert!(state.failed.load(Ordering::SeqCst));
+        assert!(!state.recycled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    #[ignore = "PC real: `\\\\localhost\\C$` (recurso administrativo) no tiene papelera"]
+    fn recycle_refuses_a_unc_path_and_leaves_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("unc.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let local = file.to_str().expect("ruta UTF-8");
+        let (drive, rest) = local.split_once(':').expect("ruta con unidad");
+        let unc = format!(r"\\localhost\{drive}${rest}");
+        let err = recycle(Path::new(&unc)).expect_err("sin papelera");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert!(file.exists(), "no se tocó nada");
+    }
+
+    #[test]
+    #[ignore = "PC real: un archivo abierto sin compartir no se puede mandar a la papelera"]
+    fn recycle_fails_on_a_locked_file_and_leaves_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("abierto.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .expect("abrir sin compartir");
+        let result = recycle(&file);
+        drop(lock);
+        println!("recycle de un archivo abierto: {result:?}");
+        result.expect_err("está abierto");
+        assert!(file.exists(), "el archivo sigue");
     }
 }
