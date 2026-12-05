@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::mfcc::{HOP, Mfcc, MfccVec, N_MFCC, WINDOW, mfcc_all};
 use crate::vad::{current_owner, read_owned};
@@ -40,7 +40,7 @@ pub trait WakeDetector: Send {
 }
 
 /// Tope de referencias WAV en la carpeta del detector.
-pub(crate) const MAX_REFS: usize = 8;
+pub const MAX_REFS: usize = 8;
 /// Tope de bytes de cada referencia WAV (128 KiB).
 pub(crate) const MAX_REF_BYTES: u64 = 128 * 1024;
 /// Ventanas MFCC mínimas de una referencia tras el recorte (0,3 s).
@@ -134,22 +134,8 @@ impl DtwDetector {
     /// y las subcarpetas. Una referencia inválida es un error: no se salta.
     pub fn load(dir: &Path, threshold: f32) -> Result<Self, WakeError> {
         check_threshold(threshold)?;
-        let folder = |e: std::io::Error| WakeError::Folder(format!("no se pudo listar: {e}"));
-        let mut files = Vec::new();
-        for entry in std::fs::read_dir(dir).map_err(folder)? {
-            let entry = entry.map_err(folder)?;
-            // `file_type` no sigue enlaces: un enlace `.wav` entra y `read_owned` lo rechaza.
-            if entry.file_type().map_err(folder)?.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
-            {
-                files.push(path);
-            }
-        }
+        let mut files = reference_files(dir)
+            .map_err(|e| WakeError::Folder(format!("no se pudo listar: {e}")))?;
         if files.is_empty() || files.len() > MAX_REFS {
             return Err(WakeError::Folder(format!(
                 "hay {} .wav y se admiten de 1 a {MAX_REFS}",
@@ -251,6 +237,35 @@ pub fn check_spec(spec: hound::WavSpec, duration: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Los `.wav` de `dir`, que son los que carga el detector: se ignora lo demás y las subcarpetas.
+pub fn reference_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // `file_type` no sigue enlaces: un enlace `.wav` entra y `read_owned` lo rechaza.
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+        {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// El criterio con el que `DtwDetector::load` acepta el contenido de una referencia (no mira el
+/// dueño ni los permisos del archivo).
+pub fn check_reference(wav: &[u8]) -> Result<(), String> {
+    if wav.len() as u64 > MAX_REF_BYTES {
+        return Err(format!("pasa de {MAX_REF_BYTES} bytes"));
+    }
+    reference_windows(wav).map(drop)
+}
+
 /// Lee, valida y recorta una referencia; da sus MFCC.
 fn load_reference(path: &Path) -> Result<Vec<MfccVec>, WakeError> {
     // Por archivo: en Windows el dueño es un SID (`String`), que no es `Copy`.
@@ -260,32 +275,37 @@ fn load_reference(path: &Path) -> Result<Vec<MfccVec>, WakeError> {
         .file_name()
         .map_or_else(|| "?".into(), |n| n.to_string_lossy());
     let fail = |what: String| WakeError::Reference(format!("«{name}»: {what}"));
+    reference_windows(&bytes).map_err(fail)
+}
+
+/// Valida y recorta el contenido de una referencia; da sus MFCC.
+fn reference_windows(bytes: &[u8]) -> Result<Vec<MfccVec>, String> {
     let reader = hound::WavReader::new(Cursor::new(bytes))
-        .map_err(|e| fail(format!("no es un WAV legible: {e}")))?;
-    check_spec(reader.spec(), reader.duration()).map_err(fail)?;
+        .map_err(|e| format!("no es un WAV legible: {e}"))?;
+    check_spec(reader.spec(), reader.duration())?;
     let samples = reader
         .into_samples::<i16>()
         .map(|s| s.map(|v| f32::from(v) / 32768.0))
         .collect::<Result<Vec<f32>, _>>()
-        .map_err(|e| fail(format!("audio corrupto: {e}")))?;
+        .map_err(|e| format!("audio corrupto: {e}"))?;
     if samples.len() < WINDOW {
-        return Err(fail(format!(
+        return Err(format!(
             "demasiado corto: {} muestras y hacen falta al menos {WINDOW}",
             samples.len()
-        )));
+        ));
     }
     let (first, last) = voiced_windows(&samples).ok_or_else(|| {
-        fail(format!(
+        format!(
             "solo hay silencio o ruido: la voz no destaca al menos {NOISE_MARGIN_DB} dB del ruido \
              de fondo; graba más cerca del micrófono o con menos ruido"
-        ))
+        )
     })?;
     let n = last - first + 1;
     if !(MIN_REF_WINDOWS..=MAX_REF_WINDOWS).contains(&n) {
-        return Err(fail(format!(
+        return Err(format!(
             "tras recortar el silencio y el ruido de fondo dura {n} ventanas y se admiten de \
              {MIN_REF_WINDOWS} a {MAX_REF_WINDOWS}"
-        )));
+        ));
     }
     let windows = mfcc_all(&samples[first * HOP..last * HOP + WINDOW]);
     // Un tono alineado con el salto o un valor constante repiten la ventana: tras la CMN quedan
@@ -298,10 +318,10 @@ fn load_reference(path: &Path) -> Result<Vec<MfccVec>, WakeError> {
         })
         .count();
     if same as f32 > MAX_SAME_FRACTION * (windows.len() - 1) as f32 {
-        return Err(fail(format!(
+        return Err(format!(
             "sin contenido espectral ({same} de {} ventanas repetidas): ¿un tono o un valor constante?",
             windows.len()
-        )));
+        ));
     }
     Ok(windows)
 }
@@ -563,6 +583,45 @@ mod tests {
             r.accept(6 * REFRACTORY_SAMPLES - 1),
             "el borde de la ventana nueva"
         );
+    }
+
+    // ---- lo que usa `dayana --record-wake` (#119) ----
+
+    #[test]
+    fn check_reference_acepta_la_palabra_y_rechaza_lo_que_la_carga_rechazaria() {
+        let take = |samples: &[f32]| crate::wav::wav_bytes(samples, SAMPLE_RATE).expect("cabe");
+        let good = [silence(0.4), word(), silence(0.6)].concat();
+        check_reference(&take(&good)).expect("vale");
+        for (bad, why) in [
+            (silence(2.0), "silencio"),
+            (
+                [silence(0.2), chirp(300.0, 3000.0, 1.6, 0.5), silence(0.2)].concat(),
+                "ventanas",
+            ),
+        ] {
+            let e = check_reference(&take(&bad)).expect_err(why);
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        assert!(check_reference(b"no es un wav").is_err());
+        let huge = check_reference(&take(&silence(5.0))).expect_err("pasa del tope");
+        assert!(huge.contains("bytes"), "{huge}");
+    }
+
+    #[test]
+    fn reference_files_solo_da_los_wav_y_no_las_carpetas() {
+        let dir = std::env::temp_dir().join(format!("dayana-reffiles-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub.wav")).expect("carpetas");
+        for name in ["a.wav", "B.WAV", "c.tmp", "d.txt"] {
+            fs::write(dir.join(name), b"x").expect("archivo");
+        }
+        let mut names: Vec<_> = reference_files(&dir)
+            .expect("lista")
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        fs::remove_dir_all(&dir).expect("limpiar");
+        assert_eq!(names, ["B.WAV", "a.wav"]);
     }
 
     // ---- detector MFCC + DTW (F3-U04a) ----
