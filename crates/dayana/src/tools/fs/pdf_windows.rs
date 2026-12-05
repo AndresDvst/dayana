@@ -849,6 +849,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_non_pdf_in_a_protected_folder_is_unsupported_without_pdftotext() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(root.path(), &[".ssh", "notas.txt"], b"secreto");
+        // Por extensión, antes de abrir y de `pdftotext`.
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::Unsupported);
+    }
+
+    #[test]
+    fn an_uppercase_pdf_in_a_protected_folder_is_pdf_protected_without_pdftotext() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(root.path(), &[".ssh", "INFORME.PDF"], PDF);
+        // `.PDF` cuenta igual; no se llega a `pdftotext`.
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::PdfProtected);
+    }
+
+    #[test]
     fn secrets_bin_is_never_attached() {
         let root = TempDir::new().expect("TempDir");
         let wp = policy(root.path(), Box::new(RealResolver));
