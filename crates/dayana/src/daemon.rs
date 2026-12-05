@@ -356,8 +356,8 @@ impl VoiceLink {
         self.muted.subscribe()
     }
 
-    /// `SetMuted`: solo el demonio.
-    pub(crate) fn set_muted(&self, muted: bool) {
+    /// `SetMuted`: solo el demonio (D-Bus en Linux, la bandeja en Windows).
+    pub fn set_muted(&self, muted: bool) {
         self.muted.send_replace(muted);
     }
 

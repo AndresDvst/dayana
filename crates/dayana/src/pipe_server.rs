@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{self, Reply, Request, State, TurnSlot, lock_recovering, state_str};
+use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
 use crate::policy::approval::{ApprovalView, Approvals, ApprovedBy};
 use crate::policy::caller::{Method, allowed, approver};
 
@@ -136,6 +136,8 @@ pub struct Ctx<'a> {
     pub requests: &'a mpsc::Sender<Request>,
     pub shutdown: &'a CancellationToken,
     pub slot: &'a TurnSlot,
+    /// Para que `Cancel` llegue también a la voz (W-09c).
+    pub voice: &'a VoiceLink,
     /// El estado que publica el demonio (`daemon::combined`): se manda a la ventana y a la isla (W-10a).
     pub state: &'a watch::Receiver<State>,
     /// `[ui] accent`: se manda a la ventana y a la isla (W-10a).
@@ -434,6 +436,8 @@ fn run_call(
                 })
         }
         CallKind::Cancel => {
+            // Como por D-Bus: también corta lo que la voz diga o escuche.
+            ctx.voice.cancel();
             ctx.slot.cancel();
             Ok(None)
         }

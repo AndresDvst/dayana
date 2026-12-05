@@ -270,12 +270,21 @@ struct Rig {
 impl Rig {
     /// `wakes`: las tramas (desde 0) en las que el detector oye «Dayana».
     fn start(local: ScriptedTranscriber, approvals: Arc<Approvals>, wakes: &[usize]) -> Rig {
+        Rig::start_in(LockState::Unlocked, local, approvals, wakes)
+    }
+
+    fn start_in(
+        first: LockState,
+        local: ScriptedTranscriber,
+        approvals: Arc<Approvals>,
+        wakes: &[usize],
+    ) -> Rig {
         let mics: Arc<Mutex<Vec<MicTx>>> = Arc::default();
         let opened = mics.clone();
         let (detector, _probe) = FakeWakeDetector::at(wakes);
         let (pieces, vad_resets) = pieces(Box::new(detector));
         let (speaker, speak_events, calls) = FakeSpeaker::new();
-        let (lock, lock_rx) = watch::channel(LockState::Unlocked);
+        let (lock, lock_rx) = watch::channel(first);
         let link = VoiceLink::new();
         let shutdown = CancellationToken::new();
         let controller = Controller {
@@ -363,6 +372,35 @@ async fn al_bloquear_suelta_la_fuente_y_al_desbloquear_la_reabre() {
         .expect("controlador vivo");
     until("micrófono reabierto", || rig.opened() == 2).await;
     until("reposo", || *rig.link.state().borrow() == VoiceState::Idle).await;
+    rig.stop().await;
+}
+
+/// 5b. W-09c T4 (RF-05): arrancando ya bloqueada (lo que da `lock_watch` si WTS falla o no sabe),
+/// el micrófono se cierra enseguida, nada se escucha ni se dice, y sigue así aunque el vigilante muera.
+#[tokio::test]
+async fn si_arranca_bloqueada_suelta_el_microfono_y_no_escucha() {
+    let local = ScriptedTranscriber::new(vec![]);
+    let spy = local.spy();
+    let mut rig = Rig::start_in(LockState::Locked, local, Approvals::new(), &[0]);
+    until("pausa", || {
+        *rig.link.state().borrow() == VoiceState::PausedLocked
+    })
+    .await;
+    // La fuente que abrió el hilo al nacer (si le dio tiempo) se suelta enseguida.
+    let closed = |rig: &Rig| (0..rig.opened()).all(|i| !rig.send(i, 0.0));
+    until("fuente suelta", || closed(&rig)).await;
+    // El vigilante muere: se pierde el emisor.
+    rig.lock = watch::channel(LockState::Locked).0;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(closed(&rig), "volvió a abrir el micrófono");
+    assert!(
+        rig.opened() <= 1,
+        "bloqueada no se reabre: {}",
+        rig.opened()
+    );
+    assert_eq!(*rig.link.state().borrow(), VoiceState::PausedLocked);
+    assert_eq!(rig.spoken(), 0);
+    assert_eq!(spy.calls(), 0, "no se transcribe nada");
     rig.stop().await;
 }
 

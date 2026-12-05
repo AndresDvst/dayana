@@ -33,7 +33,7 @@ pub const HELPER: &str = "el ayudante dayana-stt";
 #[cfg(windows)]
 pub const HELPER: &str = "Whisper (whisper-cli.exe)";
 const WHISPER: &str = "el modelo de Whisper";
-const ORT: &str = "ONNX Runtime";
+pub const ORT: &str = "ONNX Runtime";
 const SILERO: &str = "el modelo Silero";
 pub(crate) const PIPER: &str = "piper";
 const PIPER_VOICE: &str = "la voz de piper";
