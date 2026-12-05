@@ -8,6 +8,7 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
+| #105 G3-E1 | G3 de la entrega 1 de Windows en el PC | alta | Por la mañana: instalar con `install.ps1` (UAC) y los puntos a mano de la guía | 🔄 Esta noche (orquestadora): S1-S4, S8, S13, S14 y RAM por SSH; S10 y S12 cuando W-08a esté en main |
 | #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | 🔄 Decidido: lista blanca de datos para `open` (ADR-70). Ronda 1 de arreglos esta noche (E7) |
 | #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 Esta noche (E8): el paso 1 (voz en Windows) y el resto (Whisper y Piper con barrera). Pasos 0-0c hechos, 24/24 en el PC |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A+B1 ✅ en main (fc0f57f; PC 14/14, 2/2 y 1/1; revisión a mano bien). Esta noche (E6): ventana al frente, pegada al borde en Windows, B2 (personaje y acento) y C (aprobaciones) |
