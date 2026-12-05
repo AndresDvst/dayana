@@ -627,6 +627,22 @@ fn state_and_accent_props_are_events_and_the_link_stays_alive() {
     );
 }
 
+/// W-10d (RF-06.12): la posición de la isla llega como evento, tal como viene y sin validar, y el enlace
+/// sigue vivo.
+#[test]
+fn the_island_position_prop_is_an_event_as_it_arrives() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    for text in ["left", "levitating"] {
+        rig.say(&ServerMsg::Prop(Prop::IslandPosition(text.to_owned())));
+        assert_eq!(
+            link.next_event().expect("la IslandPosition"),
+            Event::IslandPosition(text.to_owned())
+        );
+    }
+    link.send_text("hola").expect("el enlace no se cerró");
+}
+
 fn wire() -> ApprovalWire {
     ApprovalWire {
         id: 9,

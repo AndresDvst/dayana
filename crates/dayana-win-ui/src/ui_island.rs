@@ -14,8 +14,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dayana_common::dbus_api::ApprovalWire;
-use dayana_common::island::{IslandPosition, Size, island_origin};
-use dayana_win32::window_style;
+use dayana_common::island::IslandPosition;
+use dayana_win32::notify::MessageLoop;
+use dayana_win32::{window_style, work_area};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
@@ -31,8 +32,8 @@ use crate::character::{
 use crate::ui::{UiError, hwnd_of};
 use crate::{
     ApprovalAction, ApprovalState, Connector, IslandApproval, IslandShape, IslandUpdate,
-    IslandView, Link, island_approval, island_shape, island_view, open_main_window_detached,
-    run_events, tint, work_area_rect,
+    IslandView, Link, island_approval, island_shape, island_view, open_main_window_detached, place,
+    run_events, tint,
 };
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
@@ -205,6 +206,9 @@ struct Panel {
 }
 
 thread_local! {
+    /// El borde junto al que va la isla (RF-06.12); arriba hasta que el demonio diga otro. Solo se toca en
+    /// el hilo de la interfaz.
+    static POSITION: Cell<IslandPosition> = const { Cell::new(IslandPosition::Top) };
     /// Quién atiende las aprobaciones; solo se toca en el hilo de la interfaz.
     static PANEL: RefCell<Option<Rc<Panel>>> = const { RefCell::new(None) };
 }
@@ -421,10 +425,33 @@ pub fn run_island(
     window.show()?;
     // winit crea la ventana de verdad cuando arranca el bucle: el HWND aún no existe aquí.
     settle_when_ready(window.as_weak(), SETTLE_TRIES);
+    let watcher = watch_work_area(window.as_weak());
     slint::run_event_loop()?;
+    if let Some(Err(e)) = watcher.map(MessageLoop::stop) {
+        crate::diag!("dayana-win-ui: no se pudo dejar de vigilar el área de trabajo ({e})");
+    }
     PANEL.with(|p| *p.borrow_mut() = None);
     window.hide()?;
     Ok(())
+}
+
+/// Recoloca la isla cuando cambia el área de trabajo. Sin vigilante la isla sigue: se recoloca igual con
+/// cada cambio de estado.
+fn watch_work_area(window: Weak<IslandWindow>) -> Option<MessageLoop> {
+    let watched = work_area::watch(move || {
+        let delivered = window
+            .upgrade_in_event_loop(|window| settle_when_ready(window.as_weak(), SETTLE_TRIES));
+        if let Err(e) = delivered {
+            crate::diag!("dayana-win-ui: no se pudo recolocar la isla ({e})");
+        }
+    });
+    match watched {
+        Ok(watcher) => Some(watcher),
+        Err(e) => {
+            crate::diag!("dayana-win-ui: no se vigila el área de trabajo ({e})");
+            None
+        }
+    }
 }
 
 fn paint(window: &IslandWindow, view: &IslandView) {
@@ -637,6 +664,15 @@ fn spawn_reader(
                         crate::diag!("dayana-win-ui: no se pudo pintar el acento ({e})");
                     }
                 }
+                IslandUpdate::Position(position) => {
+                    let delivered = window.upgrade_in_event_loop(move |window| {
+                        POSITION.set(position);
+                        settle_when_ready(window.as_weak(), SETTLE_TRIES);
+                    });
+                    if let Err(e) = delivered {
+                        crate::diag!("dayana-win-ui: no se pudo mover la isla ({e})");
+                    }
+                }
                 IslandUpdate::Approval(wire) => {
                     if let Err(e) = to_panel(move |panel| panel.on_approval(wire)) {
                         crate::diag!("dayana-win-ui: no se pudo mostrar la aprobación ({e})");
@@ -699,18 +735,15 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
     });
 }
 
-/// Los estilos de la isla y arriba al centro del monitor principal (la posición elegible es de W-10d).
+/// Los estilos de la isla y su sitio en el borde elegido del monitor principal (RF-06.12).
 fn dock(hwnd: NonZeroIsize, activatable: bool) -> io::Result<()> {
     window_style::apply_island_styles(hwnd, activatable)?;
-    let (left, top, right, bottom) = window_style::primary_work_area()?;
-    let work_area = work_area_rect(left, top, right, bottom);
-    let (left, top, right, bottom) = window_style::window_rect(hwnd)?;
-    let size = Size {
-        w: right - left,
-        h: bottom - top,
-    };
-    let origin = island_origin(work_area, size, IslandPosition::Top);
-    window_style::move_window(hwnd, origin.x, origin.y)
+    place(
+        window_style::primary_work_area()?,
+        window_style::window_rect(hwnd)?,
+        POSITION.get(),
+        |x, y| window_style::move_window(hwnd, x, y),
+    )
 }
 
 #[cfg(test)]

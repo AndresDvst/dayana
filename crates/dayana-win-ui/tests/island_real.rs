@@ -5,7 +5,7 @@
 //!
 //! Solo en el PC (`--include-ignored`), en la sesión interactiva y desbloqueada, sin tocar ratón ni
 //! teclado mientras corre (al final la prueba mueve el cursor y pulsa sola; después lo devuelve). Lanza `dayana-win-ui.exe --island` y comprueba la ventana real (estilos,
-//! primer plano y posición) con todos los estados y dos acentos, y que al cerrar la tubería el proceso
+//! primer plano y posición) con todos los estados, dos acentos y las cuatro posiciones (W-10d), y que al cerrar la tubería el proceso
 //! sale en menos de dos segundos. Arranca con una tarjeta ya pendiente. Después envía una aprobación
 //! normal y una `sudo` (W-10a C4): la isla crece sin tomar el primer plano, se puede activar, no manda
 //! nada sin entrada real y vuelve a la píldora. Al final inyecta teclas y clics con `SendInput`: ninguno
@@ -173,9 +173,9 @@ fn styles_ok(style: u32, card: bool) -> bool {
         && (style & WS_EX_NOACTIVATE == 0) == island_shape(card).activatable
 }
 
-/// El rect de la isla si tiene sus estilos y su tamaño y está arriba al centro del área de trabajo; si
-/// no, qué hay.
-fn docked(hwnd: NonZeroIsize, card: bool) -> Result<Rect, String> {
+/// El rect de la isla si tiene sus estilos y su tamaño y está centrada en el borde `position` del área de
+/// trabajo; si no, qué hay.
+fn docked(hwnd: NonZeroIsize, card: bool, position: IslandPosition) -> Result<Rect, String> {
     let style = window_style::window_ex_style(hwnd).expect("estilos de la isla");
     let rect = window_style::window_rect(hwnd).expect("rect de la isla");
     let (left, top, right, bottom) = window_style::primary_work_area().expect("área de trabajo");
@@ -183,11 +183,7 @@ fn docked(hwnd: NonZeroIsize, card: bool) -> Result<Rect, String> {
         w: rect.2 - rect.0,
         h: rect.3 - rect.1,
     };
-    let origin = island_origin(
-        work_area_rect(left, top, right, bottom),
-        size,
-        IslandPosition::Top,
-    );
+    let origin = island_origin(work_area_rect(left, top, right, bottom), size, position);
     // El tamaño lógico por la escala (de 100 % a 400 %), la misma en los dos ejes salvo el redondeo.
     let logical = island_shape(card).size;
     let scale = f64::from(size.w) / f64::from(logical.w);
@@ -206,12 +202,22 @@ fn wait_docked(hwnd: NonZeroIsize, card: bool, step: &str) -> Rect {
     wait_shape(hwnd, card, step, || assert_never_steals(hwnd, step))
 }
 
-/// Espera a la forma pedida; `watch` se comprueba en cada vuelta.
+/// Espera a la forma pedida, arriba; `watch` se comprueba en cada vuelta.
 fn wait_shape(hwnd: NonZeroIsize, card: bool, step: &str, watch: impl Fn()) -> Rect {
+    wait_at(hwnd, card, IslandPosition::Top, step, watch)
+}
+
+fn wait_at(
+    hwnd: NonZeroIsize,
+    card: bool,
+    position: IslandPosition,
+    step: &str,
+    watch: impl Fn(),
+) -> Rect {
     let deadline = Instant::now() + READY_WITHIN;
     loop {
         watch();
-        match docked(hwnd, card) {
+        match docked(hwnd, card, position) {
             Ok(rect) => return rect,
             Err(seen) => assert!(
                 Instant::now() < deadline,
@@ -226,7 +232,8 @@ fn wait_shape(hwnd: NonZeroIsize, card: bool, step: &str, watch: impl Fn()) -> R
 fn still_docked(hwnd: NonZeroIsize, card: bool, step: &str) -> Rect {
     sleep(SETTLED);
     assert_never_steals(hwnd, step);
-    docked(hwnd, card).unwrap_or_else(|seen| panic!("{step}: la isla no siguió colocada: {seen}"))
+    docked(hwnd, card, IslandPosition::Top)
+        .unwrap_or_else(|seen| panic!("{step}: la isla no siguió colocada: {seen}"))
 }
 
 /// Durante `during` la isla no escribe nada: sin entrada real no sale ningún `approve` (RF-05.11).
@@ -443,6 +450,46 @@ fn show_card(
     still_docked(hwnd, false, kind);
 }
 
+/// W-10d (RF-06.12): con cada valor de `island_position`, la píldora y la tarjeta quedan en su borde y
+/// enteras dentro de `rcWork`, sin tomar el primer plano. Acaba con un valor desconocido, que es arriba.
+fn every_position(
+    runtime: &Runtime,
+    pipe: &mut BufReader<NamedPipeServer>,
+    hwnd: NonZeroIsize,
+    pause: Option<Duration>,
+) {
+    let values = IslandPosition::ALL
+        .map(|p| (p.as_str(), p))
+        .into_iter()
+        .rev()
+        .chain([
+            ("bottom", IslandPosition::Bottom),
+            ("levitating", IslandPosition::Top),
+        ]);
+    for (text, position) in values {
+        send(runtime, pipe, Prop::IslandPosition(text.to_owned()));
+        for card in [false, true] {
+            let prop = if card {
+                approval(20, KIND_NORMAL, ONE_LINE.to_owned())
+            } else {
+                Prop::Approval(None)
+            };
+            send(runtime, pipe, prop);
+            let rect = wait_at(hwnd, card, position, text, || {
+                assert_never_steals(hwnd, text)
+            });
+            let work = window_style::primary_work_area().expect("área de trabajo");
+            assert!(
+                rect.0 >= work.0 && rect.1 >= work.1 && rect.2 <= work.2 && rect.3 <= work.3,
+                "{text}, tarjeta {card}: {rect:?} fuera de {work:?}"
+            );
+            pause_for_capture(pause, &format!("posición {text}, tarjeta {card}"));
+        }
+        send(runtime, pipe, Prop::Approval(None));
+        wait_at(hwnd, false, position, text, || {});
+    }
+}
+
 #[test]
 #[ignore = "PC real: demonio parado, sesión interactiva y desbloqueada"]
 fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
@@ -551,6 +598,8 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
         show_card(&runtime, &mut pipe, hwnd, card, pause);
         assert_alive(&island, card.1);
     }
+    every_position(&runtime, &mut pipe, hwnd, pause);
+    assert_alive(&island, "tras las posiciones");
     let rect = still_docked(hwnd, false, "tras el último estado");
     println!(
         "isla en {rect:?}; primer plano antes {before}, ahora {:?}, isla {hwnd}",

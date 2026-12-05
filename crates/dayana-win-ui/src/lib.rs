@@ -441,6 +441,9 @@ pub enum Event {
     State(String),
     /// El acento (`Prop::Accent`), tal como llegó y sin validar. Es de la isla; la ventana lo ignora.
     Accent(String),
+    /// La posición de la isla (`Prop::IslandPosition`), tal como llegó y sin validar. Es de la isla; la
+    /// ventana la ignora.
+    IslandPosition(String),
 }
 
 /// La conexión con rol ya establecida con el demonio: existe solo si el servidor se comprobó.
@@ -507,7 +510,7 @@ pub fn start(
 pub mod island;
 pub use island::{
     IslandShape, IslandUpdate, IslandView, island_shape, island_view, open_main_window,
-    open_main_window_detached, run_events, tint, work_area_rect,
+    open_main_window_detached, place, run_events, tint, work_area_rect,
 };
 
 pub mod approval_state;
