@@ -244,7 +244,8 @@ fn the_real_island_stays_docked_without_focus_and_leaves_with_the_pipe() {
     let closed = Instant::now();
     drop(pipe);
     // La instancia se cierra de verdad cuando el *runtime* recoge la lectura cancelada.
-    runtime.block_on(tokio::time::sleep(POLL_STEP));
+    // El `sleep` se crea dentro del `async`: fuera del *runtime*, solo construirlo entra en pánico.
+    runtime.block_on(async { tokio::time::sleep(POLL_STEP).await });
     let code = island
         .0
         .wait(EXIT_WITHIN.saturating_sub(closed.elapsed()))
