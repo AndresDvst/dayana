@@ -4,11 +4,12 @@
 //! tubería es hostil: nada se concede por el contenido de un mensaje sino por la tabla de nonces
 //! (atados al PID y a la hora de creación del hijo) y por la tabla común `callers::allowed`.
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dayana_common::accent::Accent;
@@ -20,7 +21,7 @@ use dayana_common::pipe::{
     Access, CallKind, MeetProp, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening,
 };
-use dayana_common::ui_text::{approval_card, shown_digest};
+use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -30,14 +31,15 @@ use crate::agent::{TurnChannel, TurnError};
 use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::meet_win::WHOLE_SYSTEM_TEXT;
-use crate::policy::approval::{ApprovalView, Approvals, ApprovedBy};
-use crate::policy::caller::{Method, allowed, approver};
+use crate::policy::approval::{ApprovalKind, ApprovalView, Approvals, ApprovedBy};
+use crate::policy::caller::{Method, SudoSpawner, WindowChild, allowed, approver};
 
 /// Instancias de la tubería, y con ellas las conexiones abiertas a la vez. Se crean todas al arrancar y
 /// el sistema da `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas.
 pub const MAX_CONNECTIONS: usize = 8;
 
-/// Sin mensajes durante este tiempo, la conexión se cierra (salvo la ventana y la isla).
+/// Sin mensajes durante este tiempo, la conexión se cierra (salvo la ventana, la isla y la de `sudo` una
+/// vez saludada).
 pub const IDLE_LIMIT: Duration = Duration::from_secs(300);
 
 /// #84: plazo de cada escritura al cliente. Una ventana o isla que deja de leer no retiene su instancia
@@ -63,6 +65,59 @@ pub fn next_backoff(prev: Duration) -> Duration {
 /// el primero y después uno de cada diez, para no llenar el registro.
 pub fn should_log_failure(failures: u32) -> bool {
     failures == 1 || failures.is_multiple_of(10)
+}
+
+/// El hijo `dayana-win-ui --sudo <id>` recién lanzado (W-08a, ADR-65).
+pub trait SudoUiChild: WindowChild {
+    fn creation_time(&self) -> u64;
+    /// Escribe el *nonce* en su tubería y la cierra. Solo una vez.
+    fn give_nonce(&mut self, nonce: &[u8; 32]) -> io::Result<()>;
+}
+
+/// Quién lanza la ventana `--sudo`; en Windows, `os::SudoUiSpawner`.
+pub trait SudoUiLauncher: Send + Sync + fmt::Debug {
+    type Child: SudoUiChild + 'static;
+    fn launch(&self, id: ApprovalId) -> io::Result<Self::Child>;
+}
+
+/// Lanza la ventana `--sudo` y le da un *nonce* atado a ESE id, PID y hora de creación (ADR-65). Sin
+/// *nonce* no sirve: se mata.
+pub struct SudoNonceSpawner<L> {
+    launcher: L,
+    nonces: Arc<Mutex<NonceTable>>,
+}
+
+impl<L> SudoNonceSpawner<L> {
+    pub fn new(launcher: L, nonces: Arc<Mutex<NonceTable>>) -> Self {
+        Self { launcher, nonces }
+    }
+}
+
+// A mano: la tabla de nonces no se enseña.
+impl<L: fmt::Debug> fmt::Debug for SudoNonceSpawner<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SudoNonceSpawner")
+            .field("launcher", &self.launcher)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<L: SudoUiLauncher> SudoSpawner for SudoNonceSpawner<L> {
+    fn spawn(&self, id: ApprovalId) -> io::Result<Box<dyn WindowChild>> {
+        let mut child = self.launcher.launch(id)?;
+        let nonce = lock_recovering(&self.nonces, "de los nonce de la tubería").issue(
+            NonceRole::SudoWindow(id),
+            child.pid(),
+            child.creation_time(),
+        );
+        if let Err(e) = nonce.and_then(|nonce| child.give_nonce(&nonce)) {
+            if let Err(killed) = child.kill().and_then(|()| child.wait()) {
+                tracing::warn!(error = %killed, "no se pudo cerrar la ventana sudo sin nonce");
+            }
+            return Err(e);
+        }
+        Ok(Box::new(child))
+    }
 }
 
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
@@ -125,10 +180,16 @@ impl NonceTable {
     }
 }
 
-/// D1: ¿el *digest* es el de lo que la ventana MUESTRA de esta aprobación? Sin tarjeta, `false`.
+/// D1: ¿el *digest* es el de lo que la ventana MUESTRA de esta aprobación? Un `sudo` solo lo contesta
+/// su ventana, así que se compara con su tarjeta (`sudo_card`). Sin tarjeta, `false`.
 #[must_use]
 pub fn digest_matches(view: &ApprovalView, digest: &[u8; 32]) -> bool {
-    let Some(card) = approval_card(&ApprovalWire::from(view)) else {
+    let wire = ApprovalWire::from(view);
+    let card = match view.kind {
+        ApprovalKind::Sudo => sudo_card(&wire),
+        ApprovalKind::Normal => approval_card(&wire),
+    };
+    let Some(card) = card else {
         return false;
     };
     ct_eq(&shown_digest(&card), digest)
@@ -340,7 +401,12 @@ pub async fn handle_connection<T: Transport>(
     let Access::Class(class) = classify_pipe_client(true, role) else {
         return Closed::Rejected;
     };
-    let keeps_open = matches!(class, CallerClass::Window | CallerClass::Island);
+    // La ventana `sudo` tampoco: su aprobación dura lo que `IDLE_LIMIT`, y el demonio la cierra al
+    // soltar su ranura.
+    let keeps_open = matches!(
+        class,
+        CallerClass::Window | CallerClass::Island | CallerClass::SudoWindow(_)
+    );
     let idle_from_now = || (!keeps_open).then(|| Instant::now() + IDLE_LIMIT);
     deadline = idle_from_now();
 
@@ -354,7 +420,7 @@ pub async fn handle_connection<T: Transport>(
     }
     // El estado, el acento y la posición solo son de la ventana y la isla: la ventana de `sudo` no los
     // recibe (RF-05).
-    let wants_state = keeps_open;
+    let wants_state = matches!(class, CallerClass::Window | CallerClass::Island);
     let mut state = ctx.state.clone();
     let mut ui = ctx.ui.subscribe();
     let mut last_state = None;

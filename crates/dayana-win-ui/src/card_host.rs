@@ -8,7 +8,7 @@
 //! de nuevo.
 
 use std::cell::RefCell;
-use std::num::NonZeroIsize;
+use std::num::{NonZeroIsize, NonZeroU64};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,8 @@ pub(crate) struct CardHost<W: CardWindow> {
     card: RefCell<Option<CardState>>,
     timer: Timer,
     window: Weak<W>,
+    /// En la ventana `--sudo`, su id: la tarjeta es solo la de esa petición. `None`, las `normal`.
+    sudo: Option<NonZeroU64>,
 }
 
 impl<W: CardWindow + 'static> CardHost<W> {
@@ -167,6 +169,15 @@ impl<W: CardWindow + 'static> CardHost<W> {
             card: RefCell::new(None),
             timer: Timer::default(),
             window,
+            sudo: None,
+        }
+    }
+
+    /// El de la ventana `--sudo <own>` (W-08a, ADR-66).
+    pub(crate) fn for_sudo(window: Weak<W>, own: NonZeroU64) -> Self {
+        Self {
+            sudo: Some(own),
+            ..Self::new(window)
         }
     }
 
@@ -241,7 +252,15 @@ impl<W: CardWindow + 'static> CardHost<W> {
         approved.map(|((id, digest), activation)| (id, digest, activation))
     }
 
-    /// Muestra la tarjeta de una aprobación normal; una nueva sustituye a la anterior. `false` si no
+    /// La vista que le toca a esta ventana, o `None` si no es suya.
+    fn view(sudo: Option<NonZeroU64>, wire: &ApprovalWire, at: Instant) -> Option<ApprovalView> {
+        match sudo {
+            Some(own) => ApprovalView::sudo(wire, own, at),
+            None => ApprovalView::new(wire, at),
+        }
+    }
+
+    /// Muestra la tarjeta de una aprobación normal (o la de `sudo` en su ventana); una nueva sustituye a la anterior. `false` si no
     /// tiene vista (no es `Normal` o no trae id): no se muestra nada y quien llama decide.
     #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
     pub(crate) fn show_approval(self: &Rc<Self>, wire: &ApprovalWire) -> bool {
@@ -260,7 +279,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
             return false;
         };
         // Solo para validar y leer lo que se pinta; la vista de verdad nace al verse la ventana.
-        let Some(probe) = ApprovalView::new(wire, Instant::now()) else {
+        let Some(probe) = Self::view(self.sudo, wire, Instant::now()) else {
             return false;
         };
         let card = probe.card();
@@ -369,7 +388,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
             Some(at) => card
                 .view
                 .take()
-                .or_else(|| ApprovalView::new(&card.wire, at)),
+                .or_else(|| Self::view(self.sudo, &card.wire, at)),
             None => None,
         };
         if card.view.is_none() {

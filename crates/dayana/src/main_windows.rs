@@ -25,9 +25,12 @@ use dayana::logging::{self, RedactedStderr};
 use dayana::meet::{self, MeetBranch};
 use dayana::meet_win::WinMeet;
 use dayana::pipe_server::os::{
-    IslandSpawner, Shared, ShellOpSpawner, WindowLauncher, serve_pipe as serve_connections,
+    IslandSpawner, Shared, ShellOpSpawner, SudoUiSpawner, WindowLauncher,
+    serve_pipe as serve_connections,
 };
-use dayana::pipe_server::{MAX_CONNECTIONS, MeetControl, NonceTable, UiPrefs, UiSource};
+use dayana::pipe_server::{
+    MAX_CONNECTIONS, MeetControl, NonceTable, SudoNonceSpawner, UiPrefs, UiSource,
+};
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
@@ -279,7 +282,14 @@ async fn serve(
         DaemonMode::Pipe => Approvals::from_clock(),
         _ => Approvals::rejecting(),
     };
-    let sudo = SudoSlot::new(Arc::clone(&approvals));
+    // La tabla de nonces es de la tubería; la ventana `--sudo` (en `--text` nunca se pide) la usa también.
+    let nonces = Arc::new(Mutex::new(NonceTable::new(
+        dayana_win32::random_bytes::<32>,
+    )));
+    let sudo = SudoSlot::new(Arc::clone(&approvals)).with_spawner(Arc::new(SudoNonceSpawner::new(
+        SudoUiSpawner::new(ui_exe.clone()),
+        Arc::clone(&nonces),
+    )));
     let pipe_mode = matches!(mode, DaemonMode::Pipe);
     // La voz es solo del demonio (`--pipe`): sin ella los avisos se ven y no se dicen.
     let (alerts, announce) = announcing_store_if(pipe_mode && loaded.alerts().speak, |_| {});
@@ -389,6 +399,7 @@ async fn serve(
                 voice: &voice_link,
                 alerts: &alerts,
                 meet: meet_control,
+                nonces: &nonces,
                 turn: state.subscribe(),
                 ui: UiSource::new(
                     paths.config_file.clone(),
@@ -525,6 +536,8 @@ struct PipeParts<'a> {
     voice: &'a Arc<VoiceLink>,
     alerts: &'a Arc<AlertStore>,
     meet: MeetControl,
+    /// Los *nonce* de los hijos: los comparten la tubería, la isla y la ventana `--sudo`.
+    nonces: &'a Arc<Mutex<NonceTable>>,
     turn: watch::Receiver<TurnState>,
     /// `[ui]`; sin él, el acento de la plataforma (en Windows, `system`, ADR-74) y la isla arriba
     /// (RF-06.12). `ReloadUi` lo relee de `config.toml` (W-11b).
@@ -566,26 +579,24 @@ async fn serve_pipe(
         voice,
         alerts,
         meet,
+        nonces,
         turn,
         ui,
     } = parts;
     let voice_state = voice.state();
     let (state_tx, state) = watch::channel(combined(*turn.borrow(), *voice_state.borrow()));
     tokio::spawn(publish_state(turn, voice_state, state_tx, shutdown.clone()));
-    let nonces = Arc::new(Mutex::new(NonceTable::new(
-        dayana_win32::random_bytes::<32>,
-    )));
     // La isla solo se lanza en este modo: `--text` no tiene ventana ni isla.
     let (island_tx, island_rx) = mpsc::channel::<IslandCommand>(ISLAND_COMMANDS);
     tokio::spawn(island::supervise(
         IslandSpawner::new(setup.ui_exe.clone()),
-        Arc::clone(&nonces),
+        Arc::clone(nonces),
         Arc::clone(alerts),
         island_rx,
         shutdown.clone(),
     ));
     let shared = Arc::new(Shared {
-        nonces,
+        nonces: Arc::clone(nonces),
         approvals: Arc::clone(approvals),
         requests,
         shutdown: shutdown.clone(),

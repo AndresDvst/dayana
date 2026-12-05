@@ -2,6 +2,7 @@
 //! la lectura de `/proc` queda aparte y cualquier error equivale a `None` (denegado).
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,29 +15,54 @@ use super::approval::{ApprovalId, Approvals, ApprovedBy};
 use crate::reaper::{Own, spawn_own};
 pub use dayana_common::callers::{CallerClass, Method, allowed, approver, may_read_sudo_request};
 #[cfg(windows)]
-use no_window::{Own, spawn_own};
+use no_reaper::{Own, spawn_own};
 
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::policy_caller::{classify_pid, is_gnome_shell};
 
-/// En Windows todavía no hay ventana `sudo`: lanzar siempre falla, sin crear ningún proceso, así que
-/// no hay aprobación posible y se deniega (RF-05). `Own` no tiene valores: ninguna ventana existe.
+/// En Windows no hay `reaper` (un proceso terminado no deja zombi): lanzar es solo `spawn`.
 #[cfg(windows)]
-mod no_window {
+mod no_reaper {
     use std::io;
 
     #[derive(Debug)]
-    pub(crate) enum Own {}
+    pub(crate) struct Own;
 
     pub(crate) fn spawn_own<C>(
-        _spawn: impl FnOnce() -> io::Result<C>,
+        spawn: impl FnOnce() -> io::Result<C>,
         _pid: impl FnOnce(&C) -> Option<u32>,
     ) -> io::Result<(C, Own)> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "la ventana de aprobación aún no está disponible en Windows",
-        ))
+        spawn().map(|child| (child, Own))
     }
+}
+
+/// La ventana `sudo` ya lanzada, sea un proceso de Linux o el hijo de Windows.
+pub trait WindowChild: Send + fmt::Debug {
+    fn pid(&self) -> u32;
+    /// `Some` con cómo terminó si ya terminó (queda recogida); `None` si sigue viva.
+    fn try_wait(&mut self) -> io::Result<Option<String>>;
+    fn kill(&mut self) -> io::Result<()>;
+    fn wait(&mut self) -> io::Result<()>;
+}
+
+impl WindowChild for Child {
+    fn pid(&self) -> u32 {
+        self.id()
+    }
+    fn try_wait(&mut self) -> io::Result<Option<String>> {
+        Ok(Child::try_wait(self)?.map(|status| status.to_string()))
+    }
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+    fn wait(&mut self) -> io::Result<()> {
+        Child::wait(self).map(drop)
+    }
+}
+
+/// Lanza la ventana `sudo` de `id` sin `Command` (W-08a: en Windows, `pipe_server::SudoNonceSpawner`).
+pub trait SudoSpawner: Send + Sync + fmt::Debug {
+    fn spawn(&self, id: ApprovalId) -> io::Result<Box<dyn WindowChild>>;
 }
 
 // shortcut: sin llamador en Windows hasta que el servidor de la tubería clasifique a sus clientes; quitar el `allow` entonces.
@@ -111,6 +137,8 @@ pub enum SudoLaunchError {
 pub struct SudoSlot {
     inner: Arc<Mutex<Option<ActiveWindow>>>,
     approvals: Arc<Approvals>,
+    /// Quien lanza la ventana en Windows; sin él, [`Self::launch_spawned`] falla.
+    spawner: Option<Arc<dyn SudoSpawner>>,
 }
 
 #[derive(Debug)]
@@ -118,7 +146,7 @@ struct ActiveWindow {
     id: ApprovalId,
     pid: u32,
     /// Sin recoger mientras está en la ranura: su PID no se puede reutilizar mientras está registrado.
-    child: Child,
+    child: Box<dyn WindowChild>,
     request: SudoRequest,
     /// Hijo propio para `reaper::sweep` (F2-U19). Un campo se suelta después del cuerpo de `Drop`,
     /// así que sale del registro cuando `child` ya está recogido.
@@ -201,7 +229,30 @@ impl SudoSlot {
         Self {
             inner: Arc::default(),
             approvals,
+            spawner: None,
         }
+    }
+
+    /// Con quien lanzará la ventana en [`Self::launch_spawned`].
+    #[must_use]
+    pub fn with_spawner(mut self, spawner: Arc<dyn SudoSpawner>) -> Self {
+        self.spawner = Some(spawner);
+        self
+    }
+
+    /// Como [`Self::launch`], pero con el `SudoSpawner` de la ranura. Sin él no se lanza nada.
+    pub fn launch_spawned(
+        &self,
+        id: ApprovalId,
+        request: SudoRequest,
+    ) -> Result<SudoWindowGuard, SudoLaunchError> {
+        let Some(spawner) = &self.spawner else {
+            return Err(SudoLaunchError::Spawn(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no hay quien lance la ventana de administrador",
+            )));
+        };
+        self.launch_child(id, request, || spawner.spawn(id))
     }
 
     /// Lanza la ventana de `id` con `spawn`, con el candado tomado durante el `spawn`, y registra su
@@ -216,6 +267,17 @@ impl SudoSlot {
     where
         F: FnOnce() -> io::Result<Child>,
     {
+        self.launch_child(id, request, || {
+            spawn().map(|child| Box::new(child) as Box<dyn WindowChild>)
+        })
+    }
+
+    fn launch_child(
+        &self,
+        id: ApprovalId,
+        request: SudoRequest,
+        spawn: impl FnOnce() -> io::Result<Box<dyn WindowChild>>,
+    ) -> Result<SudoWindowGuard, SudoLaunchError> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Err(SudoLaunchError::NoRuntime);
         };
@@ -229,11 +291,10 @@ impl SudoSlot {
         // Con el candado tomado: `classify` no puede ver al hijo vivo sin su PID registrado. Orden
         // de candados: este y después el del registro de `reaper`, que nunca toma este. El
         // `Command::spawn` va en el `spawn` de quien llama (`agent/turn/gate.rs`, con su `#[allow]`).
-        let (child, own) =
-            spawn_own(spawn, |c: &Child| Some(c.id())).map_err(SudoLaunchError::Spawn)?;
+        let (child, own) = spawn_own(spawn, |c| Some(c.pid())).map_err(SudoLaunchError::Spawn)?;
         *slot = Some(ActiveWindow {
             id,
-            pid: child.id(),
+            pid: child.pid(),
             child,
             request,
             _own: own,
@@ -863,7 +924,7 @@ pub(crate) mod tests {
         drop(ActiveWindow {
             id: id(7),
             pid,
-            child,
+            child: Box::new(child),
             request: request(),
             _own: own,
         });
@@ -991,25 +1052,16 @@ pub(crate) mod tests {
         assert_eq!(classify_pid(u32::MAX, &ctx(), SHELL), None);
     }
 
-    /// RF-05 en Windows: sin ventana de aprobación no hay aprobación posible; lanzar falla antes de
-    /// ejecutar el `spawn` y no deja nada en la ranura.
-    #[cfg(windows)]
+    /// RF-05: sin quien lance la ventana (el modo `--text` de Windows, por ejemplo) no se lanza nada y la
+    /// ranura queda vacía.
     #[tokio::test]
-    async fn windows_does_not_launch_the_sudo_window_and_leaves_the_slot_empty() {
+    async fn without_a_spawner_nothing_is_launched() {
         let slot = SudoSlot::new(Approvals::new());
-        let spawned = std::sync::atomic::AtomicBool::new(false);
-        let result = slot.launch(id(1), request(), || {
-            spawned.store(true, Ordering::SeqCst);
-            Command::new("cmd").spawn()
-        });
+        let result = slot.launch_spawned(id(1), request());
         assert!(
             matches!(&result, Err(SudoLaunchError::Spawn(e)) if e.kind() == io::ErrorKind::Unsupported),
             "{:?}",
             result.as_ref().err()
-        );
-        assert!(
-            !spawned.load(Ordering::SeqCst),
-            "no debía lanzarse ningún proceso"
         );
         assert_eq!(slot.pid_of(id(1)), None);
         assert!(slot.request(id(1)).is_none());

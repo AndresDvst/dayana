@@ -65,8 +65,8 @@
 //!      W-11b: `ReloadUi` (solo `Window`) relee `[ui]` y manda otra vez `Accent` e `IslandPosition` a la
 //!      ventana y a la isla vivas; con `config.toml` ilegible contesta con error y conserva lo anterior.
 //!      `Peer::recv` salta esos tres `Prop` (las pruebas viejas no los miran); `Peer::recv_raw` los entrega.
-//!   7. pasados `IDLE_LIMIT` sin mensajes cierra con `Idle`, salvo `Window` e `Island` (no cierran
-//!      nunca por inactividad). La cuenta empieza al aceptar (también antes del primer mensaje) y se
+//!   7. pasados `IDLE_LIMIT` sin mensajes cierra con `Idle`, salvo `Window`, `Island` y (W-08a)
+//!      `SudoWindow` (no cierran nunca por inactividad tras el `Hello`). La cuenta empieza al aceptar (también antes del primer mensaje) y se
 //!      reinicia con cada línea recibida.
 
 use std::io;
@@ -81,15 +81,15 @@ use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
     Call, CallKind, MeetProp, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
 };
-use dayana_common::ui_text::{approval_card, shown_digest};
+use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, MeetControl,
-    NonceTable, Transport, UiPrefs, UiSource, WRITE_LIMIT, digest_matches, handle_connection,
-    log_closed, next_backoff, should_log_failure,
+    NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, UiPrefs, UiSource,
+    WRITE_LIMIT, digest_matches, handle_connection, log_closed, next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -98,6 +98,7 @@ use crate::meet_win::WHOLE_SYSTEM_TEXT;
 use crate::policy::approval::{
     ApprovalKind, ApprovalView, Approvals, ApprovedBy, Decision, describe,
 };
+use crate::policy::caller::{SudoSpawner, WindowChild};
 use crate::policy::risk::{Reason, Risk};
 use crate::tools::{Action, CommandLine};
 
@@ -209,6 +210,32 @@ fn view(title: &str, detail: &str) -> ApprovalView {
 
 fn digest_of(view: &ApprovalView) -> [u8; 32] {
     shown_digest(&approval_card(&ApprovalWire::from(view)).expect("tarjeta"))
+}
+
+/// El *digest* de lo que muestra la ventana `--sudo`.
+fn sudo_digest_of(view: &ApprovalView) -> [u8; 32] {
+    shown_digest(&sudo_card(&ApprovalWire::from(view)).expect("tarjeta de sudo"))
+}
+
+/// RF-05.5, ADR-66: un `sudo` se firma con la tarjeta de su ventana (que lleva el detalle entero); la
+/// tarjeta genérica, sin detalle, no vale, ni la de otra petición.
+#[test]
+fn a_sudo_is_signed_with_the_card_of_its_window_not_with_the_generic_one() {
+    let mut sudo = view(
+        "Ejecutar un comando",
+        "Programa: reg.exe\nParámetros exactos: query HKLM",
+    );
+    sudo.kind = ApprovalKind::Sudo;
+    assert!(digest_matches(&sudo, &sudo_digest_of(&sudo)));
+    assert!(!digest_matches(&sudo, &digest_of(&sudo)), "la genérica");
+    let mut other = sudo.clone();
+    other.detail = "Programa: reg.exe\nParámetros exactos: delete HKLM".to_owned();
+    assert!(!digest_matches(&sudo, &sudo_digest_of(&other)));
+    // Y una normal no se firma con la tarjeta de sudo.
+    let normal = view("Ejecutar un comando", "ls");
+    let mut as_sudo = normal.clone();
+    as_sudo.kind = ApprovalKind::Sudo;
+    assert!(!digest_matches(&normal, &sudo_digest_of(&as_sudo)));
 }
 
 #[test]
@@ -849,7 +876,7 @@ async fn an_approve_that_answer_refuses_gets_a_refusal_and_the_approval_stays_pe
     env.run(async |peer| {
         peer.send(&hello(nonce));
         assert_eq!(peer.recv().await, approval_prop(&view));
-        peer.send(&approve(5, view.id.get(), digest_of(&view)));
+        peer.send(&approve(5, view.id.get(), sudo_digest_of(&view)));
         assert_refused(&peer.recv().await, 5);
         env.assert_pending(&task).await;
         peer.close();
@@ -886,7 +913,7 @@ async fn an_island_cannot_approve_a_sudo() {
     env.run(async |peer| {
         peer.send(&hello(nonce));
         assert_eq!(peer.recv().await, approval_prop(&view));
-        peer.send(&approve(5, view.id.get(), digest_of(&view)));
+        peer.send(&approve(5, view.id.get(), sudo_digest_of(&view)));
         assert_refused(&peer.recv().await, 5);
         env.assert_pending(&task).await;
         peer.close();
@@ -1436,31 +1463,160 @@ async fn an_island_connection_is_never_closed_for_inactivity() {
     );
 }
 
+/// W-08a: su aprobación dura lo mismo que `IDLE_LIMIT`; cerrarla por inactividad la rechazaría antes de
+/// tiempo. La cierra el demonio al soltar la ranura.
 #[tokio::test(start_paused = true)]
-async fn another_connection_closes_after_five_idle_minutes_and_activity_resets_the_count() {
+async fn a_sudo_window_connection_is_never_closed_for_inactivity() {
     let env = Env::new();
     let nonce = env.issue(NonceRole::SudoWindow(id(2)));
-    let started = tokio::time::Instant::now();
     let closed = env
         .run(async |peer| {
             peer.send(&hello(nonce));
             assert_eq!(peer.recv().await, no_approval());
-            // Llamadas que no hacen nada (no es su id): solo cuentan como actividad.
-            for call_id in [1, 2] {
-                tokio::time::sleep(Duration::from_secs(299)).await;
-                peer.send(&call(call_id, CallKind::Reject { approval: 7 }));
-                assert_refused(&peer.recv().await, call_id);
-            }
-            // Y ahora, callada.
+            tokio::time::sleep(Duration::from_secs(7200)).await;
+            // Sigue atendiendo: si la hubiera cerrado, nadie contestaría.
+            peer.send(&call(1, CallKind::Reject { approval: 2 }));
+            assert_refused(&peer.recv().await, 1);
+            peer.close();
         })
         .await;
-    assert_eq!(closed, Closed::Idle);
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_secs(299 * 2 + 300)
-            && elapsed < Duration::from_secs(299 * 2 + 310),
-        "cerró a los {elapsed:?}"
+    assert_eq!(closed, Closed::Eof);
+}
+
+// -- la ventana `--sudo` (W-08a, tanda C) --
+
+/// RF-05: la ventana `--sudo` de su id ve la pendiente y la aprueba con el *digest* de su tarjeta.
+#[tokio::test(start_paused = true)]
+async fn the_sudo_window_of_its_id_approves_with_the_digest_of_its_card() {
+    let env = Env::new();
+    let (task, view) = env.pend_sudo().await;
+    let nonce = env.issue(NonceRole::SudoWindow(view.id));
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, approval_prop(&view));
+        peer.send(&approve(1, view.id.get(), digest_of(&view)));
+        assert_refused(&peer.recv().await, 1);
+        env.assert_pending(&task).await;
+        peer.send(&approve(2, view.id.get(), sudo_digest_of(&view)));
+        let got = [peer.recv().await, peer.recv().await];
+        assert!(got.contains(&ok_reply(2)), "{got:?}");
+        peer.close();
+    })
+    .await;
+    match task.await.expect("la tarea") {
+        Decision::Approved(granted) => assert_eq!(granted.by(), ApprovedBy::SudoWindow),
+        other => panic!("debía aprobarse: {other:?}"),
+    }
+}
+
+#[derive(Debug, Default)]
+struct UiLog {
+    launched: Vec<ApprovalId>,
+    given: Vec<[u8; 32]>,
+    killed: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeSudoUi {
+    log: Arc<Mutex<UiLog>>,
+    fail_launch: bool,
+    fail_nonce: bool,
+}
+
+#[derive(Debug)]
+struct FakeSudoChild(FakeSudoUi);
+
+impl WindowChild for FakeSudoChild {
+    fn pid(&self) -> u32 {
+        PID
+    }
+    fn try_wait(&mut self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn kill(&mut self) -> io::Result<()> {
+        self.0.log.lock().expect("candado").killed += 1;
+        Ok(())
+    }
+    fn wait(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SudoUiChild for FakeSudoChild {
+    fn creation_time(&self) -> u64 {
+        BORN
+    }
+    fn give_nonce(&mut self, nonce: &[u8; 32]) -> io::Result<()> {
+        if self.0.fail_nonce {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.0.log.lock().expect("candado").given.push(*nonce);
+        Ok(())
+    }
+}
+
+impl SudoUiLauncher for FakeSudoUi {
+    type Child = FakeSudoChild;
+    fn launch(&self, id: ApprovalId) -> io::Result<FakeSudoChild> {
+        if self.fail_launch {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        self.log.lock().expect("candado").launched.push(id);
+        Ok(FakeSudoChild(self.clone()))
+    }
+}
+
+/// ADR-65: el *nonce* de la ventana `--sudo` queda atado a ESE id, al PID y a la hora del hijo lanzado.
+#[test]
+fn the_sudo_child_gets_a_nonce_bound_to_its_id_pid_and_birth() {
+    let ui = FakeSudoUi::default();
+    let nonces = Arc::new(Mutex::new(counter_rng()));
+    let spawner = SudoNonceSpawner::new(ui.clone(), Arc::clone(&nonces));
+    let child = spawner.spawn(id(9)).expect("lanzar");
+    assert_eq!(child.pid(), PID);
+    let given = ui.log.lock().expect("candado").given.clone();
+    assert_eq!(given, [nth_nonce(1)]);
+    assert_eq!(ui.log.lock().expect("candado").launched, [id(9)]);
+    assert_eq!(
+        nonces.lock().expect("candado").redeem(&given[0], PID, BORN),
+        Some(NonceRole::SudoWindow(id(9)))
     );
+    // Otro hijo, otro nonce; y no vale con otro PID.
+    spawner.spawn(id(9)).expect("lanzar");
+    let second = ui.log.lock().expect("candado").given[1];
+    assert_eq!(
+        nonces
+            .lock()
+            .expect("candado")
+            .redeem(&second, PID + 1, BORN),
+        None
+    );
+}
+
+#[test]
+fn a_sudo_child_without_its_nonce_is_an_error_and_is_killed() {
+    // No se puede lanzar.
+    let ui = FakeSudoUi {
+        fail_launch: true,
+        ..FakeSudoUi::default()
+    };
+    let spawner = SudoNonceSpawner::new(ui.clone(), Arc::new(Mutex::new(counter_rng())));
+    assert!(spawner.spawn(id(9)).is_err());
+    // No se le puede escribir.
+    let ui = FakeSudoUi {
+        fail_nonce: true,
+        ..FakeSudoUi::default()
+    };
+    let spawner = SudoNonceSpawner::new(ui.clone(), Arc::new(Mutex::new(counter_rng())));
+    assert!(spawner.spawn(id(9)).is_err());
+    assert_eq!(ui.log.lock().expect("candado").killed, 1);
+    // No hay entropía.
+    let ui = FakeSudoUi::default();
+    let dry = NonceTable::new(|| Err(io::Error::other("sin entropía")));
+    let spawner = SudoNonceSpawner::new(ui.clone(), Arc::new(Mutex::new(dry)));
+    assert!(spawner.spawn(id(9)).is_err());
+    let log = ui.log.lock().expect("candado");
+    assert_eq!((log.killed, log.given.len()), (1, 0));
 }
 
 /// Antes del primer mensaje también cuenta: ocho conexiones mudas no pueden agotar las plazas.

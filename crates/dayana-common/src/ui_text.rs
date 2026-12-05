@@ -422,6 +422,55 @@ mod tests {
         }
     }
 
+    fn pending(kind: &str, id: u64, detail: &str) -> ApprovalWire {
+        ApprovalWire {
+            id,
+            kind: kind.to_owned(),
+            title: "Ejecutar un comando".to_owned(),
+            detail: detail.to_owned(),
+            ..ApprovalWire::default()
+        }
+    }
+
+    /// ADR-66, RF-05.5: la tarjeta de `--sudo` enseña el detalle (con el exe y sus parámetros), trae el
+    /// id para aprobar y su *digest* no es el de la tarjeta genérica que ven la isla y la ventana.
+    #[test]
+    fn the_sudo_card_shows_the_detail_and_signs_it() {
+        let wire = pending(
+            KIND_SUDO,
+            7,
+            "Programa: C:\\x.exe\u{202E}\nParámetros exactos: a",
+        );
+        let card = sudo_card(&wire).expect("tarjeta de sudo");
+        assert_eq!(card.kind, CardKind::Sudo);
+        assert_eq!(card.approve_id, Some(7));
+        assert_eq!(card.title, "Permiso de administrador");
+        assert_eq!(card.text, "Programa: C:\\x.exe\nParámetros exactos: a");
+        let generic = approval_card(&wire).expect("tarjeta genérica");
+        assert_eq!(generic.approve_id, None, "fuera de `--sudo` no hay botones");
+        assert_ne!(shown_digest(&card), shown_digest(&generic));
+        let other = sudo_card(&pending(
+            KIND_SUDO,
+            7,
+            "Programa: C:\\x.exe\nParámetros exactos: b",
+        ))
+        .expect("tarjeta");
+        assert_ne!(shown_digest(&card), shown_digest(&other));
+    }
+
+    #[test]
+    fn only_a_pending_sudo_with_a_detail_gets_a_sudo_card() {
+        for wire in [
+            pending(KIND_NORMAL, 7, "algo"),
+            pending("otra", 7, "algo"),
+            pending(KIND_SUDO, 0, "algo"),
+            pending(KIND_SUDO, 7, ""),
+            pending(KIND_SUDO, 7, " \n\u{200B}"),
+        ] {
+            assert_eq!(sudo_card(&wire), None, "{wire:?}");
+        }
+    }
+
     #[test]
     fn heard_state_keeps_the_voice_under_thinking_and_approval() {
         use WireState::*;
@@ -472,6 +521,23 @@ pub struct Card {
     pub text: String,
 }
 
+/// La tarjeta de la ventana `--sudo` de Windows (W-08a, RF-05.5, ADR-66): solo un `sudo` pendiente con
+/// detalle. El texto es el detalle entero (el `.exe` y sus parámetros) y trae el id para aprobar; su
+/// *digest* es el que exige el demonio. Las demás superficies pintan [`approval_card`], sin botones.
+#[must_use]
+pub fn sudo_card(view: &ApprovalWire) -> Option<Card> {
+    let text = strip_unsafe(&view.detail);
+    (view.id != 0 && view.kind == KIND_SUDO && !text.trim().is_empty()).then(|| Card {
+        kind: CardKind::Sudo,
+        approve_id: Some(view.id),
+        title: SUDO_TITLE.to_owned(),
+        text,
+    })
+}
+
+/// El título fijo de un `sudo`.
+const SUDO_TITLE: &str = "Permiso de administrador";
+
 /// `None` sin pendiente (id 0). Una `normal` muestra su título y su detalle, limpios, con botones.
 /// Un `sudo` remite a su ventana de administrador con un título fijo, sin botones ni nada de lo
 /// que trae (el título también puede llevar el comando). Un tipo desconocido no se puede responder.
@@ -490,7 +556,7 @@ pub fn approval_card(view: &ApprovalWire) -> Option<Card> {
         KIND_SUDO => (
             CardKind::Sudo,
             None,
-            "Permiso de administrador".to_owned(),
+            SUDO_TITLE.to_owned(),
             "Necesita permisos de administrador. Revisa la ventana de administrador.".to_owned(),
         ),
         _ => (
@@ -510,8 +576,8 @@ pub fn approval_card(view: &ApprovalWire) -> Option<Card> {
 
 /// M10: el SHA-256 de lo que la ventana MUESTRA (`título ‖ 0x00 ‖ texto`, UTF-8, ya limpio). El
 /// demonio calcula el mismo valor con esta función para comprobar que se aprobó lo que se vio.
-/// El separador 0x00 es inequívoco solo para tarjetas de `approval_card`, que quita los controles
-/// (NUL incluido) del título y del texto.
+/// El separador 0x00 es inequívoco solo para tarjetas de `approval_card` y `sudo_card`, que quitan los
+/// controles (NUL incluido) del título y del texto.
 pub fn shown_digest(card: &Card) -> [u8; 32] {
     let bytes = [card.title.as_bytes(), &[0u8], card.text.as_bytes()].concat();
     sha256(&bytes)
