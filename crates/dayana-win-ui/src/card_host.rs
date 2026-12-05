@@ -1,6 +1,6 @@
 //! W-10a C2 (#43, RF-05): la tarjeta de aprobación como lógica propia, sobre un rasgo mínimo de
 //! ventana (`CardWindow`). Movida tal cual desde `ui`: mismas guardas (retardo, *digest*, entrada
-//! real, O-1, M10) y mismo estado. Solo existe en Windows.
+//! real, O-1, ADR-64, M10) y mismo estado. Solo existe en Windows.
 //!
 //! La decisión de aprobar es de [`ApprovalView::approve_with`]; aquí se reúnen sus datos: el
 //! `InputGuard` (marca de entrada real), la geometría de «Aprobar», el foco, el final del texto visto
@@ -128,7 +128,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
         }
     }
 
-    /// «Aprobar» ganó o perdió el foco: ganarlo cuenta como de confianza solo si hubo un Tab real.
+    /// «Aprobar» ganó o perdió el foco: ganarlo cuenta como de confianza solo si hubo un Tab real justo antes.
     pub(crate) fn on_approve_focus(&self, gained: bool) {
         let mut slot = self.card.borrow_mut();
         if let Some(card) = slot.as_mut() {
@@ -165,8 +165,13 @@ impl<W: CardWindow + 'static> CardHost<W> {
             .inspect_err(|error| eprintln!("dayana-win-ui: no se pudo medir la ventana ({error})"))
             .ok()
             .and_then(|(origin, rect)| {
-                ScreenRect::from_logical(origin, (x, y), (w, h), window.window().scale_factor())
-                    .map(|approve_rect| (approve_rect, rect))
+                ScreenRect::from_logical(
+                    origin,
+                    (x, y),
+                    (w, h),
+                    window.slint_window().scale_factor(),
+                )
+                .map(|approve_rect| (approve_rect, rect))
             });
         let Some((approve_rect, rect_now)) = measured else {
             card.notice = Some((Notice::Check, now));
@@ -181,7 +186,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
             activation,
             approve_rect,
             approve_focused: focused && card.focus_trusted,
-            seen_all: seen_end(window),
+            seen_all: seen_end(&window),
             active_since: card.active_since,
             window_unmoved,
         };
@@ -248,12 +253,11 @@ impl<W: CardWindow + 'static> CardHost<W> {
     fn start_tick(self: &Rc<Self>) {
         let weak_window = self.window.clone();
         let weak_host = Rc::downgrade(self);
-        self.timer
-            .start(TimerMode::Repeated, TICK, move || {
-                if let (Some(window), Some(host)) = (weak_window.upgrade(), weak_host.upgrade()) {
-                    host.tick(&window);
-                }
-            });
+        self.timer.start(TimerMode::Repeated, TICK, move || {
+            if let (Some(window), Some(host)) = (weak_window.upgrade(), weak_host.upgrade()) {
+                host.tick(&window);
+            }
+        });
     }
 
     /// Se revisa cada `TICK` mientras hay tarjeta: guardián, vista, activación y el aspecto de «Aprobar».
@@ -264,7 +268,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
             return;
         };
         let now = Instant::now();
-        let hwnd = hwnd_of(window.window());
+        let hwnd = hwnd_of(window.slint_window());
 
         // Guardián nuevo con cada tarjeta y con cada HWND (si la ventana se recrea): se suelta el
         // anterior, se instala y se descarta la marca que hubiera.

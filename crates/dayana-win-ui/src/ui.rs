@@ -11,12 +11,10 @@ use std::time::{Duration, Instant};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_win32::window_style;
 
-use slint::{
-    ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecModel, Weak,
-};
+use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecModel, Weak};
 
-use crate::card_host::{CardHost, CardWindow};
 pub(crate) use crate::card_host::hwnd_of;
+use crate::card_host::{CardHost, CardWindow};
 use crate::{
     Activation, ApprovalAction, ApprovalState, ApprovalView, Event, Link, LinkError, MessageRole,
 };
@@ -478,5 +476,118 @@ fn spawn_reader(mut reader: Box<dyn Link + Send>) {
         });
     if let Err(e) = spawned {
         eprintln!("dayana-win-ui: no se pudo lanzar el hilo de eventos ({e})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use dayana_common::ui_text::seen_all;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
+    use slint::{ComponentHandle, PhysicalSize, PlatformError, Rgb8Pixel, SharedString};
+
+    use super::MainWindow;
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// RF-05, M10 (#43): el cableado de `ApprovalPanel` con `MainWindow`, sin pantalla: foco inicial
+    /// en «Cancelar», desplazamiento que llega a Rust, geometría de «Aprobar» y aviso de foco.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn approval_panel_wiring() -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
+        let window = MainWindow::new()?;
+        let log = Rc::new(RefCell::new(Vec::<String>::new()));
+        let l = log.clone();
+        window.on_reject_clicked(move || l.borrow_mut().push("reject".into()));
+        let l = log.clone();
+        window.on_approve_focus_changed(move |f| l.borrow_mut().push(format!("focus {f}")));
+        let l = log.clone();
+        window.on_approve_clicked(move |x, y, w, h, f| {
+            let inside = x > 0.0 && y > 0.0 && w > 0.0 && h > 0.0 && x + w < 440.0 && y + h < 640.0;
+            l.borrow_mut().push(format!("approve {inside} {f}"));
+        });
+        screen.set_size(PhysicalSize::new(440, 640));
+        window.show()?;
+        let mut buffer = vec![Rgb8Pixel::default(); 440 * 640];
+        let mut frame = || {
+            for _ in 0..4 {
+                slint::platform::update_timers_and_animations();
+                screen.request_redraw();
+                screen.draw_if_needed(|r| {
+                    r.render(&mut buffer, 440);
+                });
+            }
+        };
+        let press = |key: Key| {
+            let text = SharedString::from(key);
+            let w = window.window();
+            w.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            w.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        let seen = || {
+            seen_all(
+                window.get_scroll_value().into(),
+                window.get_scroll_page().into(),
+                window.get_scroll_upper().into(),
+            )
+        };
+        let show = |text: &str| {
+            window.set_card_text(text.into());
+            window.set_card_serial(window.get_card_serial() + 1);
+            window.set_card_visible(true);
+        };
+        window
+            .window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        frame();
+
+        show(&"línea\n".repeat(200));
+        frame();
+        assert!(window.get_scroll_page() > 0.0);
+        assert!(window.get_scroll_upper() > window.get_scroll_page());
+        assert!(!seen(), "un texto largo sin bajar no está visto");
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["reject"], "el foco empieza en «Cancelar»");
+
+        window.set_approve_enabled(true);
+        frame();
+        press(Key::Tab);
+        frame();
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["focus true", "approve true true"]);
+
+        // Tarjeta nueva con la anterior a la vista: el foco vuelve a «Cancelar».
+        show("corto");
+        frame();
+        assert!(seen(), "un texto corto se ve entero");
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["focus false", "reject"]);
+
+        // Una tarjeta nueva tras ocultar la anterior.
+        window.set_card_visible(false);
+        frame();
+        log.borrow_mut().clear();
+        show(&"línea\n".repeat(200));
+        frame();
+        assert!(!seen());
+        assert_eq!(window.get_scroll_value(), 0.0);
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["reject"]);
+        Ok(())
     }
 }
