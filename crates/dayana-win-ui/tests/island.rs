@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dayana_common::accent::{Rgb, contrast};
+use dayana_common::dbus_api::ApprovalWire;
 use dayana_win_ui::{
     Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
     open_main_window, run_events, tint, work_area_rect,
@@ -218,7 +219,7 @@ fn a_read_error_ends_the_loop_and_is_returned() {
     }
 }
 
-/// Lo que no es de la isla (mensajes y respuestas) ni cambia nada ni la termina.
+/// Lo que no es de la isla (mensajes) ni cambia nada ni la termina.
 #[test]
 fn what_is_not_for_the_island_is_skipped_without_ending_it() {
     let mut link = scripted([
@@ -226,17 +227,48 @@ fn what_is_not_for_the_island_is_skipped_without_ending_it() {
             role: MessageRole::Assistant,
             text: "hola".to_owned(),
         }),
-        Ok(Event::Reply {
-            id: 1,
-            ok: true,
-            error: None,
-        }),
         Ok(Event::State("muted".to_owned())),
     ]);
     let (seen, ended) = updates_until_the_end(&mut link);
     assert_eq!(
         seen,
         [IslandUpdate::State(from_state(Some("muted"), "Silenciada"))]
+    );
+    assert_eq!(ended, LinkError::Closed);
+}
+
+/// Una aprobación y una respuesta llegan a `on_update` sin terminar el bucle (W-10a C1).
+#[test]
+fn approval_and_reply_reach_the_island() {
+    let wire = ApprovalWire {
+        id: 3,
+        kind: "normal".to_owned(),
+        title: "Borrar".to_owned(),
+        detail: "detalle".to_owned(),
+        expires_at: 0,
+        voice_ok: true,
+    };
+    let mut link = scripted([
+        Ok(Event::Approval(Some(wire.clone()))),
+        Ok(Event::Approval(None)),
+        Ok(Event::Reply {
+            id: 9,
+            ok: false,
+            error: Some("nope".to_owned()),
+        }),
+    ]);
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!(
+        seen,
+        [
+            IslandUpdate::Approval(Some(wire)),
+            IslandUpdate::Approval(None),
+            IslandUpdate::Reply {
+                id: 9,
+                ok: false,
+                error: Some("nope".to_owned()),
+            },
+        ]
     );
     assert_eq!(ended, LinkError::Closed);
 }

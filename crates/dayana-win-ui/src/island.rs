@@ -4,6 +4,7 @@
 use crate::{Connector, Event, Link, LinkError};
 use dayana_common::accent::{Accent, Rgb, VIOLET};
 use dayana_common::character::character_color;
+use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::Rect;
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
@@ -24,6 +25,14 @@ pub enum IslandUpdate {
     State(IslandView),
     /// El acento tal como llegó; B2 lo valida y lo pinta.
     Accent(String),
+    /// La aprobación pendiente, o `None` si no hay ninguna (W-10a C1).
+    Approval(Option<ApprovalWire>),
+    /// La contestación a una llamada: el `id` que devolvió `approve`, `reject` o `send_text` (W-10a C1).
+    Reply {
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
 /// La etiqueta de reposo: «Dayana» es el estado `idle`, y es también lo que se pinta cuando no hay
@@ -57,14 +66,17 @@ pub fn work_area_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
 }
 
 /// Atiende los eventos del demonio hasta que la tubería se cierra o falla, y devuelve ese error: con él
-/// la isla termina y el proceso sale. `State` y `Accent` llegan a `on_update`; lo demás no es de la isla.
+/// la isla termina y el proceso sale. `State`, `Accent`, `Approval` y `Reply` llegan a `on_update`; lo
+/// demás (los mensajes) no es de la isla.
 pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) -> LinkError {
     loop {
         match link.next_event() {
             Ok(Event::State(state)) => on_update(IslandUpdate::State(island_view(Some(&state)))),
             Ok(Event::Accent(accent)) => on_update(IslandUpdate::Accent(accent)),
-            // Mensajes y respuestas no son de la isla: se ignoran sin terminar el bucle.
-            Ok(Event::Message { .. } | Event::Reply { .. } | Event::Approval(_)) => {}
+            Ok(Event::Approval(approval)) => on_update(IslandUpdate::Approval(approval)),
+            Ok(Event::Reply { id, ok, error }) => on_update(IslandUpdate::Reply { id, ok, error }),
+            // Los mensajes no son de la isla: se ignoran sin terminar el bucle.
+            Ok(Event::Message { .. }) => {}
             Err(error) => return error,
         }
     }

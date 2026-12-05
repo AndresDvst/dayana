@@ -375,6 +375,10 @@ fn spawn_reader(
                         eprintln!("dayana-win-ui: no se pudo pintar el acento ({e})");
                     }
                 }
+                // W-10a C4
+                IslandUpdate::Approval(_) => {}
+                // W-10a C4
+                IslandUpdate::Reply { .. } => {}
             });
             eprintln!("dayana-win-ui: {error}; la isla se cierra");
             // El bucle de la interfaz aún no arranca cuando este hilo empieza, y `quit_event_loop`

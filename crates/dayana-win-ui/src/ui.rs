@@ -6,7 +6,6 @@
 //! vea habilitado es solo visual: al pulsar se decide de nuevo.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
@@ -23,8 +22,8 @@ use slint::{
 };
 
 use crate::{
-    Activation, ApprovalView, ApproveInput, Event, Link, LinkError, MessageRole,
-    REAL_INPUT_MAX_AGE, ScreenRect, focus_trusted, still, track, window_unmoved,
+    Activation, ApprovalAction, ApprovalState, ApprovalView, ApproveInput, Event, Link, LinkError,
+    MessageRole, REAL_INPUT_MAX_AGE, ScreenRect, focus_trusted, still, track, window_unmoved,
 };
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
@@ -707,10 +706,9 @@ fn apply_backdrop_when_ready(window: Weak<MainWindow>, tries_left: u32) {
 struct Session {
     window: DayanaWindow,
     link: RefCell<Box<dyn Link>>,
-    /// La aprobación que está en pantalla, para volver a mostrarla si el servidor rechaza un `approve`.
-    current: RefCell<Option<ApprovalWire>>,
-    /// Los `approve` pedidos y sin contestar: el `id` de la llamada y la tarjeta que se aprobó (D9).
-    approving: RefCell<HashMap<u64, ApprovalWire>>,
+    /// La aprobación que está en pantalla y los `approve` en vuelo (W-10a C1: lógica pura en
+    /// `approval_state`).
+    approvals: RefCell<ApprovalState>,
 }
 
 thread_local! {
@@ -725,22 +723,23 @@ impl Session {
 
     fn on_event(&self, event: Event) {
         match event {
-            Event::Approval(Some(wire)) => {
-                // La misma tarjeta otra vez (el servidor repite lo que ya se ve) no reinicia el retardo.
-                if self.current.borrow().as_ref() == Some(&wire) {
-                    return;
-                }
-                if self.window.show_approval(&wire) {
-                    *self.current.borrow_mut() = Some(wire);
-                } else {
+            Event::Approval(wire) => {
+                let action = self.approvals.borrow_mut().on_approval(wire, |wire| {
                     // Sin vista (no es una aprobación normal, D10): no se pinta nada ni se puede aprobar.
-                    self.window.hide_card();
-                    *self.current.borrow_mut() = None;
+                    ApprovalView::new(wire, Instant::now()).is_some()
+                });
+                match action {
+                    ApprovalAction::Show(wire) => {
+                        if !self.window.show_approval(&wire) {
+                            self.window.hide_card();
+                        }
+                    }
+                    ApprovalAction::Hide => self.window.hide_card(),
+                    // La misma tarjeta otra vez: no reinicia el retardo.
+                    ApprovalAction::Ignore => {}
+                    // `on_approval` nunca vuelve a mostrar; ese caso es del `Reply`.
+                    ApprovalAction::ShowAgain(_, _) => {}
                 }
-            }
-            Event::Approval(None) => {
-                self.window.hide_card();
-                *self.current.borrow_mut() = None;
             }
             Event::Message { role, text } => {
                 let sender = match role {
@@ -750,17 +749,16 @@ impl Session {
                 self.window.push_message(sender, &text);
             }
             Event::Reply { id, ok, error } => {
-                let again = self.approving.borrow_mut().remove(&id);
-                if ok {
-                    return;
-                }
-                let error = error.unwrap_or_else(|| "Dayana no aceptó la petición.".to_owned());
-                // Un `approve` rechazado deja la aprobación pendiente: la tarjeta vuelve con el error.
-                match again {
-                    Some(wire) if self.window.show_approval_again(&wire, &error) => {
-                        *self.current.borrow_mut() = Some(wire);
+                let action = self.approvals.borrow_mut().on_reply(id, ok, error);
+                match action {
+                    // Un `approve` rechazado deja la aprobación pendiente: vuelve con el error.
+                    ApprovalAction::ShowAgain(wire, error) => {
+                        if !self.window.show_approval_again(&wire, &error) {
+                            self.error(&error);
+                        }
                     }
-                    _ => self.error(&error),
+                    ApprovalAction::Ignore => {}
+                    ApprovalAction::Show(_) | ApprovalAction::Hide => {}
                 }
             }
             // El estado y el acento son de la isla (W-10a): la ventana no los pinta y sigue abierta.
@@ -770,7 +768,7 @@ impl Session {
 
     fn on_closed(&self, error: &LinkError) {
         self.window.hide_card();
-        *self.current.borrow_mut() = None;
+        self.approvals.borrow_mut().clear();
         self.error(&error.to_string());
     }
 }
@@ -785,8 +783,7 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let session = Rc::new(Session {
         window,
         link: RefCell::new(link),
-        current: RefCell::new(None),
-        approving: RefCell::new(HashMap::new()),
+        approvals: RefCell::new(ApprovalState::new()),
     });
     if let Some(wire) = initial {
         session.on_event(Event::Approval(Some(wire)));
@@ -803,12 +800,7 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     session.window.on_approve(move |id, digest, _activation| {
         let sent = s.link.borrow_mut().approve(id, digest);
         match sent {
-            Ok(call) => {
-                let wire = s.current.borrow().clone().filter(|w| w.id == id);
-                if let Some(wire) = wire {
-                    s.approving.borrow_mut().insert(call, wire);
-                }
-            }
+            Ok(call) => s.approvals.borrow_mut().note_approve_sent(call, id),
             Err(e) => s.error(&e.to_string()),
         }
     });
