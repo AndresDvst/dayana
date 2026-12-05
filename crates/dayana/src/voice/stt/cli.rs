@@ -228,9 +228,14 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
                     "el hijo de Whisper terminó con código {code}"
                 )));
             }
-            // El texto sale por stdout: nunca por los argumentos ni por un archivo. Se recorta el
-            // espacio de los bordes; `understood` sanea el resto y descarta el texto vacío.
-            let text = String::from_utf8_lossy(&out_buf).trim().to_owned();
+            // El texto sale por stdout, un segmento por línea (con `\r\n` en Windows): se unen con un
+            // espacio. `understood` sanea el resto y descarta el texto vacío.
+            let text = String::from_utf8_lossy(&out_buf)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             understood(Ok(Heard {
                 text,
                 no_speech: None,
@@ -248,7 +253,10 @@ enum Outcome {
 }
 
 /// Los argumentos fijos de `whisper-cli.exe`: modelo, español, hilos y sin adornos. El audio entra
-/// por stdin (`-f -`) y el texto sale por stdout: ninguno va aquí. `threads` se acota a 1..=4.
+/// por stdin (`-f -`) y el texto sale por stdout: ninguno va aquí. `-otxt` es obligatorio: con `-f -`
+/// el nombre de salida es `-` y whisper-cli (b5907) deja de imprimir los segmentos; solo escribe en
+/// stdout el formato pedido. `-bs 1 -bo 1`: búsqueda voraz, como en Linux (`dayana-stt`).
+/// `threads` se acota a 1..=4.
 fn whisper_args(model: &Path, threads: usize) -> Vec<OsString> {
     let threads = threads.clamp(1, 4).to_string();
     let mut args: Vec<OsString> = vec!["-m".into(), model.into()];
@@ -262,6 +270,11 @@ fn whisper_args(model: &Path, threads: usize) -> Vec<OsString> {
             "-np",
             "-nf",
             "-sns",
+            "-bs",
+            "1",
+            "-bo",
+            "1",
+            "-otxt",
             "-f",
             "-",
         ]
@@ -342,6 +355,8 @@ mod tests {
 
     use super::super::{READY_TIMEOUT, request_timeout};
     use super::*;
+    #[cfg(windows)]
+    use crate::voice::helper::tap::TapLauncher;
     use crate::voice::verified::verify;
 
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -777,6 +792,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn las_lineas_de_otxt_en_modo_texto_se_unen_con_un_espacio() {
+        let heard = Rig::new().run(reply("Hola.\r\n\r\n ¿Qué tal?\r\n")).await;
+        assert_eq!(heard.expect("texto").text, "Hola. ¿Qué tal?");
+    }
+
+    #[tokio::test]
     async fn los_argumentos_son_fijos_y_no_llevan_audio_ni_texto() {
         let rig = Rig::new();
         rig.run(reply("hola")).await.expect("texto");
@@ -784,7 +805,8 @@ mod tests {
         let mut args: Vec<OsString> = vec!["-m".into(), model.into()];
         args.extend(
             [
-                "-l", "es", "-t", "2", "-nt", "-np", "-nf", "-sns", "-f", "-",
+                "-l", "es", "-t", "2", "-nt", "-np", "-nf", "-sns", "-bs", "1", "-bo", "1",
+                "-otxt", "-f", "-",
             ]
             .map(Into::into),
         );
@@ -1072,20 +1094,6 @@ mod tests {
 
     // ---- PC real ----
 
-    /// El lanzador real, apuntando cuándo se lanza: lo anterior es la verificación.
-    #[cfg(windows)]
-    struct Stamped(Arc<Mutex<Option<std::time::Instant>>>);
-
-    #[cfg(windows)]
-    impl Launcher for Stamped {
-        type Child = dayana_win32::BarrierChild;
-
-        fn launch(&self, request: &Request) -> io::Result<Self::Child> {
-            *self.0.lock().unwrap() = Some(std::time::Instant::now());
-            crate::voice::helper::BarrierLauncher.launch(request)
-        }
-    }
-
     /// Las muestras de un WAV PCM de 16 bits, mono y a 16 kHz. Recorre los bloques: SAPI y ffmpeg
     /// no escriben la cabecera canónica de 44 bytes que pide `speaker_win::read_wav`.
     #[cfg(windows)]
@@ -1124,7 +1132,37 @@ mod tests {
         panic!("el WAV no tiene bloque data");
     }
 
-    /// Barrera, verificación de los archivos reales y el WAV por stdin, dos veces seguidas. Con
+    /// El mismo exe y los mismos argumentos SIN la barrera, con el WAV por stdin: solo diagnóstico.
+    #[cfg(windows)]
+    // Una prueba, no producción: whisper-cli se lanza aquí y se espera aquí mismo, sin el `reaper`.
+    #[allow(clippy::disallowed_methods)]
+    fn run_without_barrier(files: &WhisperFiles, audio: &[f32]) {
+        let _held = verify_files(files).expect("verificar");
+        let args = whisper_args(&files.model_dir.join(files.model.name), 4);
+        println!("\n--- sin barrera\nargumentos: {args:?}");
+        let mut child = {
+            let _lock = dayana_win32::spawn_lock();
+            std::process::Command::new(files.bin_dir.join(WHISPER_EXE))
+                .args(&args)
+                .current_dir(&files.bin_dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("lanzar sin barrera")
+        };
+        let stdin = Box::new(child.stdin.take().expect("stdin"));
+        let wav = wav_bytes(audio, 16_000).expect("wav");
+        let writer = std::thread::spawn(move || write_wav(stdin, wav));
+        let out = child.wait_with_output().expect("esperar");
+        writer.join().expect("escribir el audio");
+        println!("código de salida: {}", out.status);
+        println!("stdout: \"{}\"", out.stdout.escape_ascii());
+        println!("stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Barrera, verificación de los archivos reales y el WAV por stdin, dos veces seguidas; después,
+    /// dos pasadas de diagnóstico (sin `-np` y sin la barrera). De cada una se imprime todo. Con
     /// `DAYANA_WHISPER_WAV` exige texto; con el tono generado vale «no se entendió».
     #[cfg(windows)]
     #[tokio::test]
@@ -1142,33 +1180,45 @@ mod tests {
             Some(path) => samples_16k(&std::fs::read(path).expect("leer DAYANA_WHISPER_WAV")),
             None => dayana_voice::wav::tone(440.0, 440.0, 2_000),
         };
-        let launched = Arc::new(Mutex::new(None));
-        let mut stt = CliTranscriber::new(
-            Stamped(Arc::clone(&launched)),
-            files,
-            4,
-            Arc::new(Semaphore::new(1)),
-            dayana_common::ram::read_ram,
-        );
-        for request in 1..=2 {
+        println!("audio: {} muestras a 16 kHz", audio.len());
+        let mut failures = Vec::new();
+        for (label, dropped) in [
+            ("petición 1", None),
+            ("petición 2", None),
+            ("diagnóstico sin -np", Some("-np")),
+        ] {
+            let tap = TapLauncher::new(dropped);
+            let log = Arc::clone(&tap.log);
+            let mut stt = CliTranscriber::new(
+                tap,
+                files.clone(),
+                4,
+                Arc::new(Semaphore::new(1)),
+                dayana_common::ram::read_ram,
+            );
             let start = std::time::Instant::now();
             let heard = stt.transcribe(&audio, &CancellationToken::new()).await;
             let end = std::time::Instant::now();
-            let at =
-                launched.lock().unwrap().take().unwrap_or_else(|| {
-                    panic!("petición {request}: no se llegó a lanzar: {heard:?}")
-                });
-            println!(
-                "petición {request}: verificación {:?}, transcripción {:?}",
-                at - start,
-                end - at
-            );
+            println!("\n--- {label}");
+            if let Some(at) = log.launched_at() {
+                println!(
+                    "verificación {:?}, transcripción {:?}",
+                    at - start,
+                    end - at
+                );
+            }
+            println!("{}", log.report(usize::MAX));
+            println!("resultado: {heard:?}");
             match heard {
-                Ok(h) => println!("texto: {:?} · no_speech: {:?}", h.text, h.no_speech),
+                Ok(_) => {}
                 Err(SttError::Empty) if given.is_none() => println!("no se entendió (generado)"),
-                Err(e) => panic!("petición {request}: {e}"),
+                // La pasada sin `-np` es solo para mirar.
+                Err(e) if dropped.is_none() => failures.push(format!("{label}: {e}")),
+                Err(_) => {}
             }
         }
+        run_without_barrier(&files, &audio);
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[tokio::test]

@@ -107,3 +107,149 @@ pub(crate) fn drain(mut stderr: Box<dyn Read + Send>) {
         }
     }
 }
+
+/// Solo para las pruebas del PC: el lanzador real, guardando lo necesario para explicar un fallo.
+#[cfg(all(test, windows))]
+pub(crate) mod tap {
+    // En pruebas, un fallo de preparación debe abortar con mensaje.
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use dayana_win32::BarrierChild;
+
+    use super::*;
+
+    type Bytes = Arc<Mutex<Vec<u8>>>;
+
+    /// Cuándo se lanzó, con qué argumentos y el hijo.
+    type Launched = (Instant, Vec<OsString>, Arc<BarrierChild>);
+
+    #[derive(Default)]
+    pub(crate) struct Log {
+        launch: Mutex<Option<Launched>>,
+        stdout: Bytes,
+        stderr: Bytes,
+    }
+
+    impl Log {
+        pub(crate) fn launched_at(&self) -> Option<Instant> {
+            self.launch.lock().unwrap().as_ref().map(|l| l.0)
+        }
+
+        /// Argumentos, código de salida y los últimos `tail` bytes de stdout (escapados) y stderr.
+        pub(crate) fn report(&self, tail: usize) -> String {
+            let launch = self.launch.lock().unwrap();
+            let Some((_, args, child)) = launch.as_ref() else {
+                return "no se llegó a lanzar".into();
+            };
+            // 1 = lo mató Dayana (o salió con 1).
+            let code = child.wait(Duration::from_secs(5));
+            // El stderr lo vacía otro hilo: un momento para que llegue su final.
+            std::thread::sleep(Duration::from_millis(500));
+            let (out, err) = (self.stdout.lock().unwrap(), self.stderr.lock().unwrap());
+            format!(
+                "argumentos: {args:?}\ncódigo de salida: {code:?}\nstdout ({} bytes): \"{}\"\n\
+                 stderr ({} bytes):\n{}",
+                out.len(),
+                out[out.len().saturating_sub(tail)..].escape_ascii(),
+                err.len(),
+                String::from_utf8_lossy(&err[err.len().saturating_sub(tail)..]),
+            )
+        }
+    }
+
+    /// Copia en `copy` todo lo que se lee.
+    struct Tee {
+        inner: Box<dyn Read + Send>,
+        copy: Bytes,
+    }
+
+    impl Read for Tee {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.copy.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    /// Los `Mutex` solo hacen `Sync` a las tuberías.
+    type Slot<T> = Mutex<Option<Box<T>>>;
+
+    fn take<T: ?Sized>(slot: &mut Slot<T>) -> Option<Box<T>> {
+        slot.get_mut().unwrap().take()
+    }
+
+    pub(crate) struct TapChild {
+        child: Arc<BarrierChild>,
+        stdin: Slot<dyn Write + Send>,
+        stdout: Slot<dyn Read + Send>,
+        stderr: Slot<dyn Read + Send>,
+    }
+
+    impl HelperChild for TapChild {
+        fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+            take(&mut self.stdin)
+        }
+
+        fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+            take(&mut self.stdout)
+        }
+
+        fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+            take(&mut self.stderr)
+        }
+
+        fn wait(&self, timeout: Duration) -> io::Result<u32> {
+            self.child.wait(timeout)
+        }
+
+        fn kill(&self) -> io::Result<()> {
+            self.child.kill()
+        }
+    }
+
+    pub(crate) struct TapLauncher {
+        pub(crate) log: Arc<Log>,
+        /// Argumento que se quita antes de lanzar (diagnóstico).
+        dropped: Option<&'static str>,
+    }
+
+    impl TapLauncher {
+        pub(crate) fn new(dropped: Option<&'static str>) -> TapLauncher {
+            TapLauncher {
+                log: Arc::default(),
+                dropped,
+            }
+        }
+    }
+
+    impl Launcher for TapLauncher {
+        type Child = TapChild;
+
+        fn launch(&self, request: &Request) -> io::Result<TapChild> {
+            let mut request = request.clone();
+            request.args.retain(|a| self.dropped.is_none_or(|d| a != d));
+            let at = Instant::now();
+            let mut child = BarrierLauncher.launch(&request)?;
+            let tee = |inner, copy: &Bytes| {
+                Box::new(Tee {
+                    inner,
+                    copy: Arc::clone(copy),
+                }) as Box<dyn Read + Send>
+            };
+            let stdin = HelperChild::take_stdin(&mut child);
+            let stdout = HelperChild::take_stdout(&mut child).map(|r| tee(r, &self.log.stdout));
+            let stderr = HelperChild::take_stderr(&mut child).map(|r| tee(r, &self.log.stderr));
+            let child = Arc::new(child);
+            *self.log.launch.lock().unwrap() = Some((at, request.args, Arc::clone(&child)));
+            Ok(TapChild {
+                child,
+                stdin: Mutex::new(stdin),
+                stdout: Mutex::new(stdout),
+                stderr: Mutex::new(stderr),
+            })
+        }
+    }
+}

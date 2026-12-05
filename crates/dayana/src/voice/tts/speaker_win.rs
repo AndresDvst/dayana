@@ -6,6 +6,7 @@
 //! retienen mientras el hijo vive. Todo fallo es cerrado. El texto entra por stdin (una frase por
 //! línea) y el audio sale por stdout (`--output_file -`, un WAV por línea): nunca por archivos (N1).
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ pub const MAX_WAV_BYTES: u32 = 8 << 20;
 /// WAVs leídos por delante de lo que suena: una respuesta hablada entera (800 caracteres), para que
 /// Piper no se quede bloqueado en stdout y siga leyendo su stdin.
 const WAVS_AHEAD: usize = 16;
+/// Plazo para el `\n` de una pareja `\r\n` partida entre dos lecturas.
+const PAIR_WAIT: Duration = Duration::from_millis(500);
 
 /// El audio de una frase: PCM i16 little-endian mono.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +98,80 @@ pub fn read_wav(reader: &mut dyn Read) -> io::Result<Option<Wav>> {
         pcm,
         sample_rate: rate,
     }))
+}
+
+/// El stdout de `piper.exe` sin la traducción del modo texto: la 2023.11.14-2 escribe el WAV de
+/// `--output_file -` por `std::cout`, y en Windows cada 0x0A sale como 0x0D 0x0A. Quita ese 0x0D; un
+/// 0x0A sin él es `InvalidData`. Un 0x0D al final de lo recibido solo se distingue por el byte
+/// siguiente, así que se lee en un hilo aparte: si no llega en [`PAIR_WAIT`], era un dato (el final de
+/// un WAV) y no se espera a la frase siguiente. Un `\n` aún más tardío queda suelto: falla cerrado.
+struct TextModeStdout {
+    chunks: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    raw: VecDeque<u8>,
+}
+
+impl TextModeStdout {
+    fn new(mut stdout: Box<dyn Read + Send>) -> TextModeStdout {
+        let (tx, chunks) = std::sync::mpsc::sync_channel(4);
+        // Acaba con la muerte del hijo o cuando ya nadie lee.
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                let chunk = match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    read => read.map(|n| buf[..n].to_vec()),
+                };
+                let failed = chunk.is_err();
+                if tx.send(chunk).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        TextModeStdout {
+            chunks,
+            raw: VecDeque::new(),
+        }
+    }
+}
+
+impl Read for TextModeStdout {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut n = 0;
+        while n < out.len() {
+            let (byte, used) = match (self.raw.front(), self.raw.get(1)) {
+                (Some(b'\r'), Some(b'\n')) => (b'\n', 2),
+                // Con algo ya entregado no se espera ni se falla: queda para la próxima llamada.
+                (Some(b'\n'), _) | (Some(b'\r'), None) | (None, _) if n > 0 => break,
+                (Some(b'\n'), _) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "salida de piper corrupta: un salto de línea sin retorno de carro",
+                    ));
+                }
+                (Some(b'\r'), None) => match self.chunks.recv_timeout(PAIR_WAIT) {
+                    Ok(chunk) => {
+                        self.raw.extend(chunk?);
+                        continue;
+                    }
+                    // No llega nada más (o la salida acabó): el 0x0D era un dato.
+                    Err(_) => (b'\r', 1),
+                },
+                (Some(&byte), _) => (byte, 1),
+                (None, _) => match self.chunks.recv() {
+                    Ok(chunk) => {
+                        self.raw.extend(chunk?);
+                        continue;
+                    }
+                    // El hilo lector terminó: fin de la salida.
+                    Err(_) => break,
+                },
+            };
+            self.raw.drain(..used);
+            out[n] = byte;
+            n += 1;
+        }
+        Ok(n)
+    }
 }
 
 /// Un audio preparado para sonar.
@@ -381,8 +458,9 @@ async fn play_all<C: HelperChild, O: AudioOutput>(
 }
 
 /// Pasa los WAV de stdout al canal hasta su fin, el primer fallo o que nadie los espere.
-fn read_wavs(mut stdout: Box<dyn Read + Send>, wavs: mpsc::Sender<io::Result<Wav>>) {
-    while let Some(item) = read_wav(&mut *stdout).transpose() {
+fn read_wavs(stdout: Box<dyn Read + Send>, wavs: mpsc::Sender<io::Result<Wav>>) {
+    let mut stdout = TextModeStdout::new(stdout);
+    while let Some(item) = read_wav(&mut stdout).transpose() {
         let failed = item.is_err();
         if wavs.blocking_send(item).is_err() || failed {
             break;

@@ -184,6 +184,112 @@ fn el_parser_distingue_el_fin_limpio_del_fin_a_medias() {
     }
 }
 
+// ---- modo texto de Windows ----
+
+/// Lo que hace la CRT de `piper.exe` con su stdout: cada 0x0A sale como 0x0D 0x0A.
+fn text_mode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in bytes {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Un WAV cuyos datos llevan 0x0D, 0x0A y 0x0D 0x0A, y acaban en `last`.
+fn wav_with_newlines(last: u8) -> Vec<u8> {
+    let data = [1, 0x0D, 2, 0x0A, 0x0D, 0x0A, 0x0A, 0x0D, 0x0D, 3, 4, last];
+    let mut wav = header(data.len() as u32);
+    wav.extend(data);
+    wav
+}
+
+/// `first` y `second` llegan en lecturas distintas.
+fn decoder(first: &[u8], second: &[u8]) -> TextModeStdout {
+    use std::io::Cursor;
+    TextModeStdout::new(Box::new(
+        Cursor::new(first.to_vec()).chain(Cursor::new(second.to_vec())),
+    ))
+}
+
+#[test]
+fn el_modo_texto_se_deshace_aunque_se_corte_en_cualquier_sitio() {
+    for last in [0, 0x0D, 0x0A] {
+        let wav = wav_with_newlines(last);
+        let both = [wav.clone(), wav.clone()].concat();
+        let sent = text_mode(&both);
+        assert!(sent.len() > both.len(), "la prueba no ejercita nada");
+        for cut in 0..=sent.len() {
+            let mut r = decoder(&sent[..cut], &sent[cut..]);
+            for _ in 0..2 {
+                assert_eq!(
+                    read_wav(&mut r).expect("wav"),
+                    Some(audio_of(&wav, RATE)),
+                    "último {last}, corte {cut}"
+                );
+            }
+            assert_eq!(read_wav(&mut r).expect("fin"), None);
+        }
+    }
+}
+
+#[test]
+fn un_salto_de_linea_sin_retorno_de_carro_es_salida_corrupta() {
+    // Binario sin traducir: o esta no es la CRT que se esperaba, o la salida está rota.
+    let raw = wav_with_newlines(0);
+    for cut in [0, 44, 47, raw.len()] {
+        let mut r = decoder(&raw[..cut], &raw[cut..]);
+        assert_eq!(
+            kind_of(read_wav(&mut r)),
+            io::ErrorKind::InvalidData,
+            "{cut}"
+        );
+    }
+}
+
+/// Una tubería abierta: entrega lo enviado y bloquea hasta que llegue más o se cierre.
+struct OpenPipe(std::sync::mpsc::Receiver<Vec<u8>>, VecDeque<u8>);
+
+impl Read for OpenPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1.is_empty() {
+            match self.0.recv_timeout(STUCK) {
+                Ok(more) => self.1.extend(more),
+                Err(_) => return Ok(0),
+            }
+        }
+        self.1.read(buf)
+    }
+}
+
+#[test]
+fn un_wav_que_acaba_en_0d_no_espera_a_la_frase_siguiente() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wav = wav_with_newlines(0x0D);
+    tx.send(text_mode(&wav)).expect("enviar");
+    let mut r = TextModeStdout::new(Box::new(OpenPipe(rx, VecDeque::new())));
+    let start = Instant::now();
+    assert_eq!(read_wav(&mut r).expect("wav"), Some(audio_of(&wav, RATE)));
+    assert!(start.elapsed() < STUCK, "esperó a la frase siguiente");
+    // Y la siguiente se lee bien cuando llega.
+    tx.send(text_mode(&wav)).expect("enviar");
+    assert_eq!(read_wav(&mut r).expect("otro"), Some(audio_of(&wav, RATE)));
+}
+
+#[tokio::test]
+async fn el_audio_con_saltos_de_linea_suena_igual_que_salio_de_piper() {
+    let rig = Rig::new();
+    let (mut voice, mut events) = rig.speaker();
+    voice.speak(words(&["Uno."])).await.expect("speak");
+    let wav = wav_with_newlines(0);
+    rig.log.child(0).emit(&wav);
+    assert_eq!(event(&mut events).await, SpeakEvent::SentenceStarted(0));
+    assert_eq!(event(&mut events).await, SpeakEvent::Done);
+    assert_eq!(rig.speakers.heard(), [audio_of(&wav, RATE)]);
+}
+
 // ---- doble del hijo ----
 
 #[derive(Default)]
@@ -229,8 +335,9 @@ impl Proc {
         }
     }
 
+    /// Lo que `piper.exe` escribe en Windows: en modo texto.
     fn emit(&self, bytes: &[u8]) {
-        self.update(|s| s.stdout.extend(bytes));
+        self.update(|s| s.stdout.extend(text_mode(bytes)));
     }
 
     fn die(&self) {
@@ -1202,7 +1309,8 @@ async fn un_sonido_colgado_se_corta_a_su_plazo() {
 // ---- PC real ----
 
 /// Sin sonido: la salida es el doble. Comprueba la barrera, la verificación de los archivos reales y
-/// que `--output_file -` da WAV binarios seguidos (sin traducir `\n` a `\r\n`).
+/// que de `--output_file -`, deshecho el modo texto, salen WAV seguidos. Si falla, el mensaje lleva el
+/// código de salida y la cola de stdout y stderr de `piper.exe`.
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "PC real: pide DAYANA_PIPER_DIR y DAYANA_MODELS_DIR con Piper y la voz fijados"]
@@ -1214,27 +1322,35 @@ async fn piper_real_con_la_barrera_da_un_wav_por_frase() {
     )
     .expect("tabla");
     let speakers = Arc::<Speakers>::default();
+    let tap = crate::voice::helper::tap::TapLauncher::new(None);
+    let log = Arc::clone(&tap.log);
     let (mut voice, mut events) = WinSpeaker::new(
-        crate::voice::helper::BarrierLauncher,
+        tap,
         FakeOutput(Arc::clone(&speakers)),
         files,
         VoiceConfig::default(),
     );
-    voice
-        .speak(words(&["Hola.", "¿Qué tal estás?"]))
-        .await
-        .expect("speak");
+    if let Err(e) = voice.speak(words(&["Hola.", "¿Qué tal estás?"])).await {
+        panic!("speak: {e}\n{}", log.report(2048));
+    }
     for want in [
         SpeakEvent::SentenceStarted(0),
         SpeakEvent::SentenceStarted(1),
         SpeakEvent::Done,
     ] {
         let got = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
-        assert_eq!(got.expect("plazo"), Some(want));
+        if !matches!(&got, Ok(Some(event)) if *event == want) {
+            panic!("se esperaba {want:?} y llegó {got:?}\n{}", log.report(2048));
+        }
     }
     for audio in speakers.heard() {
         assert_eq!(audio.sample_rate, RATE);
-        assert!(audio.pcm.len() > RATE as usize / 5, "audio demasiado corto");
+        assert!(
+            audio.pcm.len() > RATE as usize / 5,
+            "audio demasiado corto: {} bytes\n{}",
+            audio.pcm.len(),
+            log.report(2048)
+        );
     }
     voice.release().await;
 }

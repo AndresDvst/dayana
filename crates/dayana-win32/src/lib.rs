@@ -5236,23 +5236,64 @@ mod tests {
         drop(out.recv_timeout(Duration::from_secs(10)));
     }
 
+    /// Lo que el hijo `echo_stdin` escribe antes de copiar: lo anterior es de `libtest`.
+    const ECHO_MARK: &[u8] = b"<<eco>>";
+
+    /// Hija: copia su stdin a su stdout, byte a byte.
+    fn probe_echo_stdin() -> i32 {
+        use std::io::Write;
+        let mut out = io::stdout().lock();
+        let copied = out
+            .write_all(ECHO_MARK)
+            .and_then(|()| io::copy(&mut io::stdin().lock(), &mut out))
+            .and_then(|_| out.flush());
+        match copied {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("no se pudo copiar stdin: {e}");
+                PROBE_BROKEN
+            }
+        }
+    }
+
     #[test]
     #[ignore = "ida y vuelta de 1 MB binario: en el PC (G3-E1) y lenta"]
     fn barrier_spawn_piped_round_trips_a_megabyte() {
-        // 1 MB binario por la tubería sin pérdidas: la tubería es byte a byte, sin conversión de texto.
+        // 1 MB binario por las dos tuberías sin pérdidas ni conversión de texto. El hijo es este mismo
+        // binario: `sort` de cmd no sirve para datos binarios.
         let input: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut child = barrier_spawn_piped(&cmd_spec(&["sort"], dir.path()), 64 * 1024 * 1024)
-            .expect("barrier_spawn_piped");
-        let out = read_in_thread(child.take_stdout().expect("stdout"));
-        {
+        let spec = probe_spec("echo_stdin", "", dir.path());
+        let mut child = barrier_spawn_piped(&spec, 64 * 1024 * 1024).expect("barrier_spawn_piped");
+        let mut stdout = child.take_stdout().expect("stdout");
+        let (tx, out) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            // Si el receptor ya no está, nadie espera la salida.
+            tx.send(stdout.read_to_end(&mut bytes).map(|_| bytes)).ok();
+        });
+        let err = read_in_thread(child.take_stderr().expect("stderr"));
+        let written = {
             use std::io::Write;
             let mut stdin = child.take_stdin().expect("stdin");
-            stdin.write_all(&input).expect("escribir 1 MB");
-        }
-        let _ = child.wait(Duration::from_secs(60)).expect("wait");
-        let text = out.recv_timeout(Duration::from_secs(60)).expect("salida");
-        assert!(!text.is_empty(), "no volvió nada");
+            stdin.write_all(&input)
+        };
+        let code = child.wait(Duration::from_secs(60)).expect("wait");
+        let limit = Duration::from_secs(60);
+        let err = err.recv_timeout(limit).expect("stderr hasta el final");
+        written.unwrap_or_else(|e| panic!("escribir 1 MB: {e}; código {code:#x}; {err}"));
+        assert_eq!(code, 0, "stderr: {err}");
+        let out = out
+            .recv_timeout(limit)
+            .expect("stdout hasta el final")
+            .expect("leer stdout");
+        let at = out
+            .windows(ECHO_MARK.len())
+            .position(|w| w == ECHO_MARK)
+            .expect("la marca del hijo");
+        let back = &out[at + ECHO_MARK.len()..];
+        assert_eq!(back.len(), input.len(), "longitud; stderr: {err}");
+        assert!(back == input, "el contenido cambió");
     }
 
     #[test]
@@ -6574,6 +6615,7 @@ mod tests {
             "user32" => probe_user32(),
             "read_file" => probe_read_file(&arg),
             "n1_input" => probe_n1_input(&arg),
+            "echo_stdin" => probe_echo_stdin(),
             other => {
                 eprintln!("modo de sonda desconocido: {other:?}");
                 3
