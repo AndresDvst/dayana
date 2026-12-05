@@ -10,7 +10,7 @@
 
 use crate::exec::ToolOutput;
 use crate::policy::Authorized;
-use crate::tools::validate::clean_field;
+use crate::tools::validate::{clean_field, player_tool_text};
 use crate::tools::{Action, CANCELLED, DesktopAction, done};
 use crate::voice::paused::{Order, PausedSet, PlaybackStatus, Players, Snapshot};
 use dayana_common::db::Outcome;
@@ -328,7 +328,12 @@ pub(crate) async fn run(
             None => done(Outcome::Cancelled, CANCELLED),
             Some(Ok(meta)) => {
                 let (title, artists) = track(&meta);
-                let text = status_text(&name, player.status, title.as_deref(), &artists);
+                let text = player_tool_text(status_text(
+                    &name,
+                    player.status,
+                    title.as_deref(),
+                    &artists,
+                ));
                 done(Outcome::Ok, with_skipped(text, skipped))
             }
             Some(Err(text)) => done(Outcome::Error, text),

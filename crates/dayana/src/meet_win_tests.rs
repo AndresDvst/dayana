@@ -133,9 +133,34 @@ fn onedrive_is_detected_by_the_prefix_of_a_component() {
         ("/home/u/Documents/Reuniones", false),
         // Solo cuenta el prefijo de un componente, no una coincidencia a mitad.
         ("/home/u/MiOneDrive/Reuniones", false),
+        ("/home/u/ONEDRIVE/Reuniones", true),
+        ("/home/u/OneDriveBackup/x", false),
+        ("Reuniones", false),
     ] {
         assert_eq!(under_onedrive(Path::new(path)), expected, "{path}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_onedrive_marker_is_private_and_a_symlink_counts_as_existing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker = tmp.path().join("onedrive-avisado");
+    assert!(show_onedrive_notice(&marker, Path::new(ONEDRIVE_DIR), |_| {}).expect("ok"));
+    let mode = std::fs::symlink_metadata(&marker)
+        .expect("meta")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "marcador privado");
+    let link = tmp.path().join("marcador-enlace");
+    std::os::unix::fs::symlink(&marker, &link).expect("enlace");
+    assert!(!show_onedrive_notice(&link, Path::new(ONEDRIVE_DIR), |_| panic!("no")).expect("ok"));
+    let dangling = tmp.path().join("no-existe");
+    let bad = tmp.path().join("enlace-colgante");
+    std::os::unix::fs::symlink(&dangling, &bad).expect("enlace colgante");
+    assert!(!show_onedrive_notice(&bad, Path::new(ONEDRIVE_DIR), |_| panic!("no")).expect("ok"));
 }
 
 #[cfg(windows)]

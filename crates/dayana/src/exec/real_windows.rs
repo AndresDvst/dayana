@@ -231,7 +231,7 @@ mod tests {
         assert!(out.stdout.is_empty() && out.exit_code.is_none());
     }
 
-    /// El plazo mata el árbol entero, nieto incluido. `cmd` (el hijo) lanza `ping` (el nieto, unos 4 s)
+    /// El plazo mata el árbol entero, nieto incluido. `cmd` (el hijo) lanza `ping` (el nieto, ~7 s)
     /// con la salida a un archivo. Un nieto vivo acaba de escribir (o de volcar lo que tuviera en
     /// búfer, como en Wine) tras el plazo y el archivo cambia de tamaño; uno muerto lo deja como está.
     /// Matar solo al hijo no basta, y `PIPE_GRACE` suelta los lectores aunque el nieto viva.
@@ -245,13 +245,16 @@ mod tests {
             "/c".into(),
             "ping".into(),
             "-n".into(),
-            "5".into(),
+            "8".into(),
             "127.0.0.1".into(),
             ">".into(),
             "grandchild.txt".into(),
         ];
         s.workdir = dir.path().to_path_buf();
-        s.timeout = Duration::from_millis(500);
+        // Holgado para que el nieto abra el archivo aunque la máquina vaya cargada. El `ping` vive
+        // más que el plazo, pero acaba durante la espera posterior si `kill` no hace nada (Wine
+        // suele volcar el búfer al salir, no línea a línea).
+        s.timeout = Duration::from_secs(2);
         let started = std::time::Instant::now();
         let out = RealRunner.run(s, &CancellationToken::new()).await;
         assert!(out.timed_out, "{out:?}");
@@ -259,11 +262,18 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(15));
 
         let size = || std::fs::metadata(dir.path().join("grandchild.txt")).map(|m| m.len());
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let after_kill =
-            size().unwrap_or_else(|e| panic!("el nieto nunca llegó a abrir la salida: {e}"));
-        // Más de lo que le queda al `ping` para acabar.
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        let give_up = std::time::Instant::now() + Duration::from_secs(2);
+        let after_kill = loop {
+            match size() {
+                Ok(n) => break n,
+                Err(e) if std::time::Instant::now() >= give_up => {
+                    panic!("el nieto nunca llegó a abrir la salida: {e}")
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        // Más de lo que le queda al `ping` para acabar (~5 s) si nadie lo mató.
+        tokio::time::sleep(Duration::from_secs(8)).await;
         assert_eq!(
             size().ok(),
             Some(after_kill),

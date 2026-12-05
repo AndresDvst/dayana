@@ -332,7 +332,7 @@ type WindowLister = fn() -> io::Result<Vec<(u32, String)>>;
 fn open_windows() -> io::Result<Vec<(u32, String)>> {
     let windows = window_list::visible_windows()?
         .into_iter()
-        .map(|w| (w.pid, w.title))
+        .map(|w| (w.pid, dayana_common::window_title(&w.title)))
         .collect();
     Ok(without_shell(windows, window_list::is_shell_process))
 }

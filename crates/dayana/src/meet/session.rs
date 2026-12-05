@@ -915,23 +915,13 @@ fn file_names(stem: &str) -> impl Iterator<Item = String> {
     })
 }
 
-/// `AAAA-MM-DD_HHMM.md` nuevo dentro de `dir`; si existe, `_2` … `_99`. Nunca abre un archivo que
-/// ya exista ni escribe a través de un enlace (`CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT`). Hereda
-/// la DACL de la carpeta.
+/// `AAAA-MM-DD_HHMM.md` nuevo dentro de `dir`; si existe, `_2` … `_99`. Con DACL privada al crear
+/// (`create_private_file_named`), aunque la carpeta `Reuniones` ya existiera con permisos amplios.
 #[cfg(windows)]
 fn create_file(dir: &Path, stamp: &str) -> Result<(NewFile, PathBuf, File), MeetError> {
-    use std::os::windows::fs::OpenOptionsExt;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT`.
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     for name in file_names(&file_stem(stamp)?) {
-        let path = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(&path)
-        {
-            Ok(file) => {
+        match dayana_win32::create_private_file_named(dir, &name) {
+            Ok((file, path)) => {
                 let new = NewFile {
                     path: path.clone(),
                     keep: false,
