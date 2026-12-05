@@ -26,6 +26,15 @@ const NOT_PREPARED: &str = "no se pudo preparar `pdftotext`";
 const NO_COPY: &str = "No se pudo copiar el PDF para leerlo";
 const TOO_BIG: &str = "El PDF pasa de 20 MiB";
 
+/// Añade `-eol unix` antes de `--`: Xpdf en Windows saca CRLF si no se pide Unix.
+fn pdf_argv_windows(prog: String, pdf: String) -> Vec<String> {
+    let mut argv = pdf_argv(prog, pdf);
+    if let Some(sep) = argv.iter().position(|a| a == "--") {
+        argv.splice(sep..sep, ["-eol".to_owned(), "unix".to_owned()]);
+    }
+    argv
+}
+
 /// Lee el adjunto de `path` con la política instalada (bloqueante: va en `spawn_blocking`).
 pub(crate) fn read_attachment(
     path: &Path,
@@ -154,7 +163,7 @@ async fn extract_in<R: CommandRunner>(
         return Err(PdfError::Refused(NO_COPY));
     };
     let spec = CmdSpec {
-        argv: pdf_argv(exe, pdf.to_owned()),
+        argv: pdf_argv_windows(exe, pdf.to_owned()),
         arg0: None,
         pipe: Vec::new(),
         // El entorno mínimo y el confinamiento los pone la barrera del *runner* (ADR-67).
@@ -396,6 +405,8 @@ pub(super) mod tests {
             "-nopgbrk",
             "-l",
             "20",
+            "-eol",
+            "unix",
             "--",
             c.copy.to_str().expect("utf8"),
             "-",
@@ -834,6 +845,24 @@ pub(super) mod tests {
         let root = TempDir::new().expect("TempDir");
         let wp = policy(root.path(), Box::new(RealResolver));
         let path = put(root.path(), &[".ssh", "a.pdf"], PDF);
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::PdfProtected);
+    }
+
+    #[test]
+    fn a_non_pdf_in_a_protected_folder_is_unsupported_without_pdftotext() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(root.path(), &[".ssh", "notas.txt"], b"secreto");
+        // Por extensión, antes de abrir y de `pdftotext`.
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::Unsupported);
+    }
+
+    #[test]
+    fn an_uppercase_pdf_in_a_protected_folder_is_pdf_protected_without_pdftotext() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(root.path(), &[".ssh", "INFORME.PDF"], PDF);
+        // `.PDF` cuenta igual; no se llega a `pdftotext`.
         assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::PdfProtected);
     }
 

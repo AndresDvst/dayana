@@ -1,11 +1,14 @@
-//! `fs.list` y `fs.read` en Windows (#131; RF-05, ADR-68 M2): la ruta se abre UNA vez con el resolutor
-//! de la política, se clasifica lo abierto y se lee o se recorre con ese mismo *handle*; nunca se vuelve
-//! a abrir por la ruta (TOCTOU). `search`, `mkdir`, `move`, `copy` y `write` todavía no se ejecutan.
+//! `fs.list`, `fs.read` y `fs.search` en Windows (#131; RF-05, ADR-68 M2): la ruta se abre UNA vez con
+//! el resolutor de la política, se clasifica lo abierto y se lee o se recorre con ese mismo *handle*;
+//! nunca se vuelve a abrir por la ruta (TOCTOU). `search` abre cada subcarpeta relativa al *handle* de
+//! su madre, no sigue ningún enlace y salta todo lo que no sea libre, como en Linux. `mkdir`, `move`,
+//! `copy` y `write` todavía no se ejecutan.
 
+use super::search::{Search, Stop};
 use super::text::{CHANGED, Listing, NOT_TEXT, TextError, bytes, clean, io_fail, read_text};
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::paths::{Access, Protection};
-use crate::policy::windows::paths::{norm, protection_windows};
+use crate::policy::windows::paths::{Resolved, norm, protection_windows, text_check};
 use crate::policy::windows::wiring::{self, WinPolicy, openable};
 use crate::policy::{Authorized, Clearance};
 use crate::tools::{Action, CANCELLED, FsAction, Halted, blocking, done};
@@ -56,8 +59,8 @@ fn work(
     let result = match action {
         FsAction::Read { path } => read(path, wp, approved),
         FsAction::List { path } => list(path, wp, approved, cancel),
-        FsAction::Search { .. }
-        | FsAction::Mkdir { .. }
+        FsAction::Search { path, query } => search(path, query, wp, approved, cancel),
+        FsAction::Mkdir { .. }
         | FsAction::Move { .. }
         | FsAction::Copy { .. }
         | FsAction::Write { .. }
@@ -69,6 +72,14 @@ fn work(
     }
 }
 
+/// La política; sin ella, nada se abre (fallo cerrado).
+fn loaded(wp: Option<&WinPolicy>) -> Result<&WinPolicy, ToolOutput> {
+    wp.ok_or_else(|| {
+        tracing::error!("fs: la política de Windows no está cargada");
+        done(Outcome::NotExecuted, NO_POLICY)
+    })
+}
+
 /// Abre `path` con el resolutor y comprueba que lo abierto puede usarse con `access`. Devuelve el
 /// *handle* (con el que hay que leer) y la ruta final. Sin política, falla cerrado.
 fn open_checked(
@@ -77,10 +88,7 @@ fn open_checked(
     wp: Option<&WinPolicy>,
     approved: bool,
 ) -> Result<(File, PathBuf), ToolOutput> {
-    let Some(wp) = wp else {
-        tracing::error!("fs: la política de Windows no está cargada");
-        return Err(done(Outcome::NotExecuted, NO_POLICY));
-    };
+    let wp = loaded(wp)?;
     // El texto decide antes de abrir: abrir una UNC conecta por SMB y filtra NTLM.
     let Some(input) = openable(path) else {
         tracing::warn!(?path, "fs: ruta no admitida");
@@ -175,6 +183,158 @@ fn line(entry: &DirEntry) -> String {
     }
 }
 
+fn search(
+    path: &Path,
+    query: &str,
+    wp: Option<&WinPolicy>,
+    approved: bool,
+    cancel: &CancellationToken,
+) -> Result<String, ToolOutput> {
+    let wp = loaded(wp)?;
+    let (dir, real) = open_checked(path, Access::Search, Some(wp), approved)?;
+    let meta = dir
+        .metadata()
+        .map_err(io_fail(&real, "no se pudo leer la carpeta"))?;
+    if !meta.is_dir() {
+        return Err(done(Outcome::Error, "no es una carpeta"));
+    }
+    let mut walk = Walk {
+        wp,
+        cancel,
+        found: Search::new(query),
+    };
+    let end = walk.dir(&dir, &real, 1);
+    walk.found.finish(end)
+}
+
+struct Walk<'a> {
+    wp: &'a WinPolicy,
+    cancel: &'a CancellationToken,
+    found: Search,
+}
+
+impl Walk<'_> {
+    /// Recorre `dir`, cuya ruta final es `path`; sus entradas son del nivel `depth`. Quedan abiertos
+    /// a la vez, como mucho, los *handles* de un nivel por cada profundidad.
+    fn dir(&mut self, dir: &File, path: &Path, depth: usize) -> Result<(), Stop> {
+        let mut end = Ok(());
+        let listed = dayana_win32::list_dir(dir, |entry| {
+            end = self.entry(dir, path, depth, &entry);
+            if end.is_ok() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
+        // Se sigue con lo demás, como en Linux, y se avisa al final.
+        if let Err(e) = listed {
+            tracing::warn!(?path, error = %e, "fs.search: no se pudo leer la carpeta");
+            self.found.unreadable += 1;
+        }
+        end
+    }
+
+    fn entry(
+        &mut self,
+        dir: &File,
+        path: &Path,
+        depth: usize,
+        entry: &DirEntry,
+    ) -> Result<(), Stop> {
+        if self.cancel.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        self.found.visit()?;
+        let link = entry.is_link();
+        let hit = self.found.matches(&entry.name.to_string_lossy());
+        let enter = self.found.enter(entry.is_dir() && !link, depth);
+        if !(hit || enter) {
+            return Ok(());
+        }
+        let child = path.join(&entry.name);
+        let Some(text) = classifiable(&child) else {
+            tracing::warn!(path = ?child, "fs.search: nombre que no se puede clasificar");
+            self.found.unchecked += 1;
+            return Ok(());
+        };
+        // Antes de abrirla: lo protegido ni se abre ni se nombra.
+        if !self.free(text) {
+            return Ok(());
+        }
+        // Adónde lleva un enlace solo se sabe abriendo otra ruta: ni se sigue ni se da por libre.
+        if link {
+            if hit {
+                self.found.unchecked += 1;
+            }
+            return Ok(());
+        }
+        if hit {
+            self.found.hit(text)?;
+        }
+        if enter {
+            self.sub(dir, &child, entry, depth)?;
+        }
+        Ok(())
+    }
+
+    /// Entra en la subcarpeta `entry` de `dir`, que está en `child`.
+    fn sub(
+        &mut self,
+        dir: &File,
+        child: &Path,
+        entry: &DirEntry,
+        depth: usize,
+    ) -> Result<(), Stop> {
+        match dayana_win32::open_child_dir(dir, &entry.name) {
+            // Se clasifica otra vez lo abierto: por su ruta final real, no por la que se esperaba.
+            Ok((sub, real)) => match classifiable(&real) {
+                Some(text) if self.free(text) => return self.dir(&sub, &real, depth + 1),
+                Some(_) => {
+                    tracing::warn!(path = ?child, ?real, "fs.search: lo abierto es protegido")
+                }
+                None => {
+                    tracing::warn!(path = ?child, ?real, "fs.search: ruta que no se puede clasificar");
+                    self.found.unchecked += 1;
+                }
+            },
+            // Ya no está, o ya no es una carpeta (pasó a ser un enlace): no queda nada que leer.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                tracing::debug!(path = ?child, error = %e, "fs.search: no es una carpeta");
+            }
+            Err(e) => {
+                tracing::warn!(path = ?child, error = %e, "fs.search: no se pudo abrir la carpeta");
+                self.found.unreadable += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// La ruta final `path` puede nombrarse y recorrerse sin preguntar. Como en Linux, aunque se
+    /// aprobara la búsqueda.
+    fn free(&self, path: &str) -> bool {
+        // `links` 1: la búsqueda solo mira nombres, así que, como en Linux, un enlace duro se nombra;
+        // leerlo sí pide aprobación.
+        let resolved = Resolved {
+            final_path: path.to_owned(),
+            links: 1,
+            handle: None,
+        };
+        protection_windows(path, &resolved, Access::Read, self.wp.kf(), self.wp.paths())
+            == Protection::Free
+    }
+}
+
+/// El texto de `path` si la política puede clasificarlo: Unicode y sin nada que Win32 lea como otra
+/// ruta (punto o espacio final, nombre reservado).
+fn classifiable(path: &Path) -> Option<&str> {
+    path.to_str().filter(|t| text_check(t).is_none())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
@@ -238,6 +398,13 @@ mod tests {
         }
     }
 
+    fn search(path: &Path, query: &str) -> FsAction {
+        FsAction::Search {
+            path: path.to_path_buf(),
+            query: query.to_owned(),
+        }
+    }
+
     fn list(path: &Path) -> FsAction {
         FsAction::List {
             path: path.to_path_buf(),
@@ -287,7 +454,7 @@ mod tests {
     fn without_a_policy_nothing_is_opened() {
         let f = fx();
         let file = f.put(&["a.txt"], b"SECRETO");
-        for action in [read(&file), list(&f.root)] {
+        for action in [read(&file), list(&f.root), search(&f.root, "a")] {
             for approved in [false, true] {
                 let out = work(&action, None, approved, &CancellationToken::new());
                 denied(&out);
@@ -313,22 +480,18 @@ mod tests {
             PathBuf::from(lone),
         ];
         for input in &inputs {
-            for action in [read(input), list(input)] {
+            for action in [read(input), list(input), search(input, "a")] {
                 denied(&f.go(action, true));
             }
         }
     }
 
     #[test]
-    fn what_is_not_read_or_list_still_does_not_run() {
+    fn what_writes_still_does_not_run() {
         let f = fx_with(|_| Box::new(Forbidden));
         let a = f.root.join("a");
         let b = f.root.join("b");
         for action in [
-            FsAction::Search {
-                path: a.clone(),
-                query: "x".to_owned(),
-            },
             FsAction::Mkdir { path: a.clone() },
             FsAction::Move {
                 path: a.clone(),
@@ -634,6 +797,373 @@ mod tests {
                 "{attributes:#x} {tag:#x}"
             );
         }
+    }
+
+    // ---- search ----
+
+    /// Las líneas que son rutas (las demás son avisos).
+    fn hits<'a>(out: &'a ToolOutput, root: &Path) -> Vec<&'a str> {
+        let root = root.to_str().expect("utf8");
+        out.content
+            .lines()
+            .filter(|l| l.starts_with(root))
+            .collect()
+    }
+
+    #[track_caller]
+    fn found(out: &ToolOutput, want: &[&Path]) {
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        let mut got: Vec<&str> = out.content.lines().collect();
+        got.sort_unstable();
+        let mut want: Vec<&str> = want.iter().map(|p| p.to_str().expect("utf8")).collect();
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn search_matches_without_case_in_unicode_and_returns_full_paths() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let deep = f.put(&["docs", "sub", "Informe-ÁRBOL.TXT"], b"x");
+        let top = f.put(&["docs", "árbol.md"], b"x");
+        f.put(&["docs", "otro.txt"], b"x");
+        let folder = f.dir(r"docs\Árboles");
+        for query in ["árbol", "ÁRBOL"] {
+            found(&f.go(search(&docs, query), false), &[&deep, &top, &folder]);
+        }
+        let none = f.go(search(&docs, "zzz"), false);
+        assert_eq!(
+            (none.outcome, none.content.as_str()),
+            (Outcome::Ok, "no hay resultados")
+        );
+    }
+
+    #[test]
+    fn search_goes_down_five_levels_and_says_so() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let mut parts = vec!["docs"];
+        for (level, dir) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            f.put(
+                &[&parts[..], &[&format!("hit{}", level + 1)]].concat(),
+                b"x",
+            );
+            parts.push(dir);
+        }
+        let out = f.go(search(&docs, "hit"), false);
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(hits(&out, &docs).len(), 5, "{}", out.content);
+        assert!(!out.content.contains("hit6"), "{}", out.content);
+        assert_eq!(
+            out.content.lines().last(),
+            Some("(no se bajó de 5 niveles)")
+        );
+    }
+
+    #[test]
+    fn search_stops_at_50_results_and_says_so() {
+        let f = fx();
+        let docs = f.dir("docs");
+        for i in 0..60 {
+            f.put(&["docs", &format!("m{i:02}")], b"");
+        }
+        let out = f.go(search(&docs, "m"), false);
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(hits(&out, &docs).len(), 50, "{}", out.content);
+        assert_eq!(
+            out.content.lines().last(),
+            Some("(hay más de 50 resultados; afina la búsqueda)")
+        );
+    }
+
+    #[test]
+    fn search_stops_after_10000_entries_and_says_so() {
+        let f = fx();
+        let docs = f.dir("docs");
+        // Repartidas en dos niveles: el tope cuenta todo el recorrido, no cada carpeta.
+        for d in 0..2 {
+            for i in 0..5_010 {
+                f.put(&["docs", &format!("d{d}"), &format!("n{i}")], b"");
+            }
+        }
+        let out = f.go(search(&docs, "zzz"), false);
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(
+            out.content,
+            "no hay resultados\n(se paró tras mirar 10000 entradas; busca en una carpeta más concreta)"
+        );
+    }
+
+    #[test]
+    fn search_from_the_approved_home_never_shows_nor_enters_what_is_protected() {
+        let f = fx();
+        let home = f.root.join("home");
+        f.put(&[".ssh", "token-ssh"], b"SECRETO");
+        f.put(&[".env.token"], b"SECRETO");
+        f.put(&["AppData", "Local", "Dayana", "token-dayana"], b"SECRETO");
+        f.put(&["AppData", "Local", "Dayana", "secrets.bin"], b"SECRETO");
+        f.put(
+            &["AppData", "Roaming", "gcloud", "token-gcloud"],
+            b"SECRETO",
+        );
+        f.put(&["docs", "id_token"], b"SECRETO");
+        let free = f.put(&["docs", "token-docs"], b"x");
+        // El `home` contiene raíces protegidas: sin aprobación no se recorre.
+        denied(&f.go(search(&home, "token"), false));
+        found(&f.go(search(&home, "token"), true), &[&free]);
+        for query in ["ssh", "env", "dayana", "secrets", "gcloud"] {
+            let out = f.go(search(&home, query), true);
+            assert_eq!(
+                (out.outcome, out.content.as_str()),
+                (Outcome::Ok, "no hay resultados"),
+                "{query}"
+            );
+        }
+        // Como en Linux: ni aprobada la carpeta protegida se muestra lo que cuelga de ella.
+        let ssh = home.join(".ssh");
+        denied(&f.go(search(&ssh, "token"), false));
+        let out = f.go(search(&ssh, "token"), true);
+        assert_eq!(out.content, "no hay resultados", "{:?}", out.outcome);
+    }
+
+    /// Como en Linux, la búsqueda solo mira nombres: un enlace duro se nombra; leerlo pide aprobación.
+    #[test]
+    fn search_names_a_hard_link_like_linux_and_reading_it_still_asks() {
+        let f = fx();
+        let key = f.put(&[".ssh", "config"], b"SECRETO");
+        let docs = f.dir("docs");
+        let alias = docs.join("alias.txt");
+        std::fs::hard_link(&key, &alias).expect("enlace duro");
+        found(&f.go(search(&docs, "alias"), false), &[&alias]);
+        denied(&f.go(read(&alias), false));
+    }
+
+    /// La raíz es el *handle* entregado y las hijas se abren desde él: la ruta pedida no se vuelve a
+    /// usar para abrir nada.
+    #[test]
+    fn search_walks_the_handle_it_was_given_not_the_path() {
+        let tmp = TempDir::new().expect("TempDir");
+        let root = dayana_win32::final_path(tmp.path()).expect("final_path");
+        put(&root, &["pedida", "sub", "dato-por-la-ruta"], b"");
+        put(&root, &["entregada", "sub", "dato-por-el-handle"], b"");
+        let home = root.join("home");
+        let wp = policy(
+            &root,
+            Box::new(Swap {
+                open: home.join("entregada"),
+                keep: true,
+            }),
+        );
+        let out = work(
+            &search(&home.join("pedida"), "dato"),
+            Some(&wp),
+            false,
+            &CancellationToken::new(),
+        );
+        found(&out, &[&home.join(r"entregada\sub\dato-por-el-handle")]);
+    }
+
+    /// Cada hija abierta se vuelve a clasificar por su ruta final: aquí el nombre bajo la ruta pedida
+    /// parece libre, pero lo abierto es `.ssh`.
+    #[test]
+    fn search_classifies_the_real_path_of_each_opened_folder() {
+        let tmp = TempDir::new().expect("TempDir");
+        let root = dayana_win32::final_path(tmp.path()).expect("final_path");
+        put(&root, &[".ssh", "dato-secreto"], b"SECRETO");
+        let home = root.join("home");
+        let wp = policy(
+            &root,
+            Box::new(Swap {
+                open: home.clone(),
+                keep: true,
+            }),
+        );
+        let out = work(
+            &search(&home.join("libre"), "dato"),
+            Some(&wp),
+            false,
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            (out.outcome, out.content.as_str()),
+            (Outcome::Ok, "no hay resultados")
+        );
+    }
+
+    #[test]
+    fn search_says_how_many_folders_it_could_not_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let f = fx();
+        let docs = f.dir("docs");
+        let hit = f.put(&["docs", "abierta", "dentro.txt"], b"x");
+        f.put(&["docs", "cerrada", "dentro.txt"], b"x");
+        // Abierta sin compartir: nadie más puede abrirla.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(docs.join("cerrada"))
+            .expect("bloquear");
+        let out = f.go(search(&docs, "dentro"), false);
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(
+            out.content,
+            format!(
+                "{}\n1 carpeta no se pudo leer; el resultado puede estar incompleto",
+                hit.display()
+            )
+        );
+    }
+
+    /// Un enlace no se sigue ni se resuelve: si su nombre casa, se cuenta; lo protegido ni eso.
+    #[test]
+    fn a_link_is_never_followed_and_a_matching_one_is_announced() {
+        let f = fx();
+        let docs = f.dir("docs");
+        f.put(&["docs", "x", "dentro"], b"");
+        let (handle, _, _) = dayana_win32::open_final(&docs).expect("open_final");
+        let link = |name: &str| dayana_win32::DirEntry {
+            name: OsString::from(name),
+            attributes: 0x400 | 0x10,
+            reparse_tag: 0xA000_0003,
+            size: 0,
+        };
+        let cancel = CancellationToken::new();
+        let go = |query: &str, name: &str| {
+            let mut walk = Walk {
+                wp: &f.wp,
+                cancel: &cancel,
+                found: Search::new(query),
+            };
+            let end = walk.entry(&handle, &docs, 1, &link(name));
+            walk.found.finish(end).expect("sin cancelar")
+        };
+        assert_eq!(go("dentro", "x"), "no hay resultados");
+        assert_eq!(
+            go("x", "x"),
+            "no hay resultados\n1 entrada no se comprobó (enlace o nombre no admitido); \
+             el resultado puede estar incompleto"
+        );
+        assert_eq!(go("env", ".env"), "no hay resultados");
+    }
+
+    /// Win32 leería `raro.` como otra ruta: no se clasifica ni se recorre, y se dice.
+    #[test]
+    fn search_announces_a_name_that_cannot_be_classified() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let odd = PathBuf::from(format!(r"\\?\{}\raro.", docs.display()));
+        std::fs::create_dir(&odd).expect("carpeta rara");
+        std::fs::write(odd.join("dentro"), b"x").expect("archivo");
+        let out = f.go(search(&docs, "dentro"), false);
+        std::fs::remove_dir_all(&odd).expect("limpiar");
+        assert_eq!(
+            out.content,
+            "no hay resultados\n1 entrada no se comprobó (enlace o nombre no admitido); \
+             el resultado puede estar incompleto",
+            "{:?}",
+            out.outcome
+        );
+    }
+
+    #[test]
+    fn search_of_a_missing_path_or_a_file_is_an_error() {
+        let f = fx();
+        let file = f.put(&["a.txt"], b"x");
+        is(
+            &f.go(search(&file, "a"), false),
+            Outcome::Error,
+            "no es una carpeta",
+        );
+        is(
+            &f.go(search(&f.root.join("home").join("no-esta"), "a"), false),
+            Outcome::Error,
+            "no existe",
+        );
+    }
+
+    #[test]
+    fn search_looks_at_the_token_on_every_entry() {
+        let f = fx();
+        f.put(&["docs", "a"], b"");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = work(
+            &search(&f.root.join("home").join("docs"), "a"),
+            Some(&f.wp),
+            false,
+            &cancel,
+        );
+        assert_eq!(
+            (out.outcome, out.content.as_str()),
+            (Outcome::Cancelled, CANCELLED)
+        );
+    }
+
+    // ---- PC: solo sobre carpetas temporales propias ----
+
+    #[track_caller]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba, no `run_command`
+    fn junction(at: &Path, to: &Path) {
+        let done = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(at)
+            .arg(to)
+            .status()
+            .expect("cmd");
+        assert!(done.success(), "mklink /J: {done}");
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn search_never_walks_a_junction_to_secrets() {
+        let f = fx();
+        let key = f.put(&[".ssh", "dato-clave"], b"SECRETO");
+        f.put(&["otra", "dato-fuera"], b"x");
+        let docs = f.dir("docs");
+        let free = f.put(&["docs", "dato-libre"], b"x");
+        junction(&docs.join("secretos"), key.parent().expect("padre"));
+        junction(&docs.join("fuera"), &f.root.join("home").join("otra"));
+        junction(&docs.join("dato-union"), key.parent().expect("padre"));
+        for approved in [false, true] {
+            let out = f.go(search(&docs, "dato"), approved);
+            assert_eq!(
+                out.content,
+                format!(
+                    "{}\n1 entrada no se comprobó (enlace o nombre no admitido); el resultado \
+                     puede estar incompleto",
+                    free.display()
+                ),
+                "{:?}",
+                out.outcome
+            );
+        }
+        // Como raíz, la unión lleva a `.ssh`: sin aprobación, nada; y aprobada tampoco (otra ruta).
+        for approved in [false, true] {
+            denied(&f.go(search(&docs.join("secretos"), "dato"), approved));
+        }
+    }
+
+    #[test]
+    #[ignore = "PC real: enlace duro de NTFS y búsqueda repetida en el mismo hilo y en hilos nuevos"]
+    fn search_with_a_real_hard_link_repeats_on_the_same_thread_and_on_new_ones() {
+        let f = fx();
+        let key = f.put(&[".ssh", "config"], b"SECRETO");
+        let docs = f.dir("docs");
+        let alias = docs.join("alias.txt");
+        std::fs::hard_link(&key, &alias).expect("enlace duro");
+        let deep = f.put(&["docs", "a", "b", "alias-hondo"], b"x");
+        let once = || found(&f.go(search(&docs, "alias"), false), &[&alias, &deep]);
+        for _ in 0..20 {
+            once();
+        }
+        for _ in 0..20 {
+            std::thread::scope(|s| {
+                s.spawn(once).join().expect("hilo");
+            });
+        }
+        denied(&f.go(read(&alias), false));
     }
 
     // ---- PC: solo sobre carpetas temporales propias ----

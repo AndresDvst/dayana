@@ -12,10 +12,6 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Resultados de `search`.
-const SEARCH_HITS: usize = 50;
-/// Niveles que baja `search`; los hijos directos de la raíz son el nivel 1.
-const SEARCH_DEPTH: usize = 5;
 /// Niveles que baja `copy`; los hijos directos de la carpeta copiada son el nivel 1.
 const COPY_DEPTH: usize = 32;
 /// `gio trash` en el mismo disco es un `rename` y una nota: debería acabar enseguida.
