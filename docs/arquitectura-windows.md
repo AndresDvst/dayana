@@ -377,6 +377,12 @@
       - los patrones `*.kdbx`, `*.pfx`, `*.p12`, `id_*` y `.env*`;
       - toda ruta UNC (`\\…`, fuga de NTLM).
     - **Escritura que pide confirmación:** las carpetas Startup (del usuario y comunes), `profile.ps1` (los perfiles de PowerShell), `%ProgramFiles%\Dayana`, `LocalAppData\Dayana-models`, `HKCU\…\Run` y `HKCU\Environment`.
+    - **Escritura protegida como en Linux (#129).** Además de lo anterior, escribir pide confirmación en:
+      - la lista de escritura de Linux (`CONFIRM_WRITE`) bajo `%USERPROFILE%` (`.gitconfig`, `.config\git`, `.cargo` con `config` y `config.toml`, `.bashrc` y demás perfiles de *shell*, `.local\bin`, `.claude`…);
+      - sus equivalentes de Windows: `.claude.json`, `Documents\PowerShell`, `Documents\WindowsPowerShell`, `_vimrc`, `vimfiles`, `%APPDATA%\` `.emacs`, `.emacs.d`, el menú Inicio (usuario y común) y `SendTo`, y `%LOCALAPPDATA%\` `Microsoft\WindowsApps` y `nvim`;
+      - en cualquier carpeta: `.git` entera, `.git\…\hooks`, `.git\…\config`, `.claude\…` y `.mcp.json`;
+      - un **antepasado** de cualquier ruta protegida, cuando es lo que una acción crea, mueve, copia encima o borra (Linux solo cubre los antepasados con nombre y los de la configuración de Dayana). Mover un repositorio entero no pregunta, como en Linux;
+      - un **enlace colgante**: se clasifica el destino recorrido y nunca es libre.
     - **Lectura sobre rutas protegidas** con `type`, `dir /s`, `findstr /s` o `where /r`: se aplica la regla del antepasado de Linux (si el argumento es un antepasado de una ruta protegida y hay búsqueda recursiva, se pide confirmación).
   - **Normalización (M2):**
     - `\\?\` y `\\.\` se rechazan **en la entrada**;

@@ -13,16 +13,19 @@
 //!   nombre abierto no dice adónde apunta el otro nombre, y la DACL de ADR-67 solo cubre lo de Dayana,
 //!   no `.ssh` ni `gcloud`. Lo que toca `WIN_NEVER` por su ruta sigue siendo `Never`.
 //! - Una ruta final rara (vacía, sin unidad, `\\?\C:\…`, UNC) no se da por buena: se normaliza o se pregunta.
-//! - Una ruta que aún no existe (el resolutor da `NotFound`) se clasifica por su carpeta padre resuelta.
+//! - Una ruta que aún no existe (el resolutor da `NotFound`) se clasifica por su carpeta padre resuelta;
+//!   si es porque un enlace lleva a algo que no existe, por ese destino, y nunca es `Free` (#129).
+//! - Al escribir también piden confirmación lo que Linux protege (`CONFIRM_WRITE`, hooks de git y
+//!   configuraciones de agentes) y, en lo que una acción cambia, los antepasados ([`takes_protected`]).
 //! - Si una raíz de `Paths` no tiene unidad, todo pide confirmación (fallo cerrado).
 //! - Antes de abrir, el resolutor real mira los enlaces y uniones sin seguirlos ([`check_links`]): si
 //!   alguno lleva a la red o fuera de un disco con letra, es `Never` (#115).
 
 use super::components;
-use crate::policy::paths::{Access, Protection};
+use crate::policy::paths::{Access, CONFIRM_WRITE, Protection, in_agent_config, in_git_hooks};
 use dayana_common::paths::Paths;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Las carpetas conocidas de Windows, YA resueltas (`SHGetKnownFolderPath`, W-04); nunca salen de
 /// variables de entorno (A8). Cada una lleva unidad (`X:\…`), no es UNC y no acaba en `\`: lo valida
@@ -187,8 +190,9 @@ pub const WIN_CONFIRM_READ: &[(Base, &str)] = &[
     (Base::System32, "config"),
 ];
 
-/// Piden confirmación solo al escribir: las carpetas Startup, `%ProgramFiles%\Dayana` y
-/// `LocalAppData\Dayana-models`.
+/// Piden confirmación solo al escribir: las carpetas Startup, `%ProgramFiles%\Dayana`,
+/// `LocalAppData\Dayana-models` y los equivalentes de Windows de lo que protege Linux (además de la
+/// propia lista de Linux, `CONFIRM_WRITE`, bajo el perfil).
 pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[
     (
         Base::Roaming,
@@ -200,6 +204,23 @@ pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[
     ),
     (Base::ProgramFiles, "Dayana"),
     (Base::Local, "Dayana-models"),
+    // Accesos directos del menú Inicio y «Enviar a»: como `applications` y `nautilus/scripts`.
+    (Base::Roaming, r"Microsoft\Windows\Start Menu"),
+    (Base::ProgramData, r"Microsoft\Windows\Start Menu"),
+    (Base::Roaming, r"Microsoft\Windows\SendTo"),
+    // Programas en el PATH del usuario, como `.local/bin`.
+    (Base::Local, r"Microsoft\WindowsApps"),
+    // Configuración que se ejecuta al abrir PowerShell, Neovim, Vim, Emacs o Claude Code.
+    // shortcut: `Documents` redirigida (OneDrive) solo queda cubierta por el nombre `*profile.ps1`;
+    // añadir la carpeta conocida a `KnownFolders` cuando se habilite escribir.
+    (Base::Profile, r"Documents\PowerShell"),
+    (Base::Profile, r"Documents\WindowsPowerShell"),
+    (Base::Profile, ".claude.json"),
+    (Base::Profile, "_vimrc"),
+    (Base::Profile, "vimfiles"),
+    (Base::Local, "nvim"),
+    (Base::Roaming, ".emacs"),
+    (Base::Roaming, ".emacs.d"),
 ];
 
 /// Patrones de nombre de archivo, en cualquier carpeta y sin distinguir mayúsculas: `*.kdbx`,
@@ -281,13 +302,32 @@ pub(super) fn takes_never(
     paths: &Paths,
     resolver: &dyn PathResolver,
 ) -> bool {
-    if text_check(input).is_some() {
-        return false;
-    }
     let roots: Vec<Vec<String>> = never_roots_windows(paths, kf, true)
         .iter()
         .map(|r| norm(r))
         .collect();
+    at_or_above(input, &roots, resolver)
+}
+
+/// Como [`takes_never`] con TODAS las raíces protegidas: crear, mover o copiar encima de un antepasado
+/// toca lo que cuelga de él (#129). Solo para lo que una acción cambia, no en `protection_windows`: la
+/// ejecución mira con `Write` la carpeta padre, como en Linux. Sin raíces, `false`: ya se pregunta todo.
+pub(super) fn takes_protected(
+    input: &str,
+    kf: &KnownFolders,
+    paths: &Paths,
+    resolver: &dyn PathResolver,
+) -> bool {
+    Roots::new(kf, paths).is_some_and(|r| {
+        let all = [r.never, r.config, r.read, r.write].concat();
+        at_or_above(input, &all, resolver)
+    })
+}
+
+fn at_or_above(input: &str, roots: &[Vec<String>], resolver: &dyn PathResolver) -> bool {
+    if text_check(input).is_some() {
+        return false;
+    }
     let above = |path: &str| {
         let comps = norm(path);
         !comps.is_empty() && roots.iter().any(|r| r.starts_with(&comps))
@@ -295,13 +335,20 @@ pub(super) fn takes_never(
     if above(input) {
         return true;
     }
+    let real = |r: Resolved| above(r.final_path.strip_prefix(r"\\?\").unwrap_or(&r.final_path));
     match resolver.resolve(input) {
-        Ok(r) => above(r.final_path.strip_prefix(r"\\?\").unwrap_or(&r.final_path)),
-        // Sin ruta final queda lo escrito; `path_risk` ya no la da por libre.
-        Err(e) => {
-            tracing::debug!(kind = ?e.kind(), "papelera: sin ruta final que comparar");
-            false
-        }
+        Ok(r) => real(r),
+        Err(e) => match dangling_target(&e) {
+            Some(target) => above(target),
+            None if e.kind() == io::ErrorKind::NotFound => {
+                with_resolved_parent(input, resolver).is_some_and(real)
+            }
+            // Sin ruta final queda lo escrito; `path_risk` ya no la da por libre.
+            None => {
+                tracing::debug!(kind = ?e.kind(), "ruta sin forma final que comparar");
+                false
+            }
+        },
     }
 }
 
@@ -374,6 +421,11 @@ impl Roots {
         read.extend(paths.tmp_dir.as_deref().map(dir));
         let mut write = table(WIN_CONFIRM_WRITE);
         write.push(dir(&paths.models_dir));
+        write.extend(
+            CONFIRM_WRITE
+                .iter()
+                .map(|rel| norm(&format!(r"{}\{rel}", kf.profile))),
+        );
         Some(Roots {
             never,
             config: vec![dir(&paths.config_dir), dir(&paths.config_file)],
@@ -401,6 +453,13 @@ pub(super) fn name_matches(name: &str, patterns: &[&str]) -> bool {
     })
 }
 
+/// Los hooks de git y las configuraciones de agentes de cualquier carpeta: los predicados de Linux
+/// sobre los componentes ya normalizados (en minúsculas y sin la unidad).
+fn runs_on_its_own(comps: &[String]) -> bool {
+    let below: PathBuf = comps.iter().skip(1).collect();
+    in_git_hooks(&below) || in_agent_config(&below)
+}
+
 /// La protección de UNA ruta ya final, sin mirar su texto de entrada.
 fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection {
     let comps = norm(path);
@@ -416,7 +475,9 @@ fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection
         || match access {
             Access::Read => false,
             Access::Write => {
-                under(&comps, &roots.write) || name_matches(name, WRITE_NAME_PATTERNS)
+                under(&comps, &roots.write)
+                    || name_matches(name, WRITE_NAME_PATTERNS)
+                    || runs_on_its_own(&comps)
             }
             // Recorrer un antepasado acaba leyendo lo protegido que cuelga de él.
             Access::Search => {
@@ -584,6 +645,19 @@ pub fn is_off_disk(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<LeadsOffDisk>())
 }
 
+/// Un enlace o unión del camino lleva a algo que no existe: crear ahí crearía el destino.
+#[derive(Debug, thiserror::Error)]
+#[error("un enlace o unión del camino lleva a algo que no existe")]
+struct Dangling(String);
+
+/// El destino, ya recorrido, si `e` es el de un enlace colgante de [`check_links`]. Su clase sigue
+/// siendo `NotFound`.
+fn dangling_target(e: &io::Error) -> Option<&str> {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<Dangling>())
+        .map(|d| d.0.as_str())
+}
+
 /// Enlaces que se siguen como mucho en una ruta.
 const MAX_HOPS: u32 = 40;
 
@@ -591,7 +665,8 @@ const MAX_HOPS: u32 = 40;
 /// una UNC conecta por SMB y filtra NTLM (#115). `link` mira un solo nivel: `Ok(None)` si no es un
 /// enlace ni una unión y `Ok(Some(destino))` si lo es; el destino se sigue como texto. Un texto que
 /// [`text_check`] rechaza, un destino que no es un disco con letra o un bucle dan [`leads_off_disk`].
-/// Lo que no existe corta el recorrido; otro error de `link` se devuelve tal cual.
+/// Lo que no existe corta el recorrido: si es parte del destino de un enlace (colgante), con un error
+/// `NotFound` que lleva la ruta recorrida; si no, `Ok`. Otro error de `link` se devuelve tal cual.
 // shortcut: entre este recorrido y la apertura cabe un cambio del enlace (TOCTOU); cerrarlo abriendo
 // nivel a nivel con `NtCreateFile` en `dayana-win32` si el modelo llega a poder crear enlaces.
 // shortcut: un destino `\carpeta` de la raíz de la unidad o un volumen montado (`\\?\Volume{…}`) también
@@ -601,6 +676,8 @@ pub fn check_links(
     link: &dyn Fn(&str) -> io::Result<Option<String>>,
 ) -> io::Result<()> {
     let mut path = input.replace('/', "\\");
+    // Cuántos componentes del final no salen del destino de ningún enlace; `None`: sin enlaces.
+    let mut tail: Option<usize> = None;
     for _ in 0..MAX_HOPS {
         if text_check(&path).is_some() {
             return Err(leads_off_disk());
@@ -618,10 +695,19 @@ pub fn check_links(
             match link(&level) {
                 Ok(None) => {}
                 Ok(Some(target)) => {
-                    next = Some(redirect(&parent, &target, &below[i + 1..])?);
+                    let rest = &below[i + 1..];
+                    tail = Some(tail.map_or(rest.len(), |t| t.min(rest.len())));
+                    next = Some(redirect(&parent, &target, rest)?);
                     break;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return match tail {
+                        Some(t) if i + t < below.len() => {
+                            Err(io::Error::new(io::ErrorKind::NotFound, Dangling(path)))
+                        }
+                        _ => Ok(()),
+                    };
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -659,6 +745,7 @@ fn redirect(parent: &str, target: &str, rest: &[&str]) -> io::Result<String> {
 /// llegan al resolutor); después `resolver`, y `protection_windows` con lo que devuelva. Si el
 /// resolutor falla, `Confirm` (falla cerrado): sin saber adónde lleva, nunca `Free`. Si la ruta no
 /// existe (`NotFound`), se resuelve su carpeta padre una vez y vale lo que valga el nombre bajo ella.
+/// Tras un enlace colgante vale su destino, con `Confirm` como mínimo.
 pub fn protection_via(
     input: &str,
     access: Access,
@@ -671,13 +758,22 @@ pub fn protection_via(
     }
     match resolver.resolve(input) {
         Ok(resolved) => protection_windows(input, &resolved, access, kf, paths),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match dangling_target(&e) {
+            // Se crearía el destino: se clasifica (con su carpeta resuelta, por los 8.3) y se pregunta.
+            Some(target) => {
+                tracing::warn!(path = ?input, ?target, "enlace colgante");
+                let seen = with_resolved_parent(target, resolver).unwrap_or_else(|| as_is(target));
+                worst(
+                    Protection::Confirm,
+                    protection_windows(input, &seen, access, kf, paths),
+                )
+            }
             // Un archivo que aún no existe (se va a crear): vale lo que valga su carpeta padre.
-            match with_resolved_parent(input, resolver) {
+            None => match with_resolved_parent(input, resolver) {
                 Some(parent) => protection_windows(input, &parent, access, kf, paths),
                 None => closed(input, access, kf, paths),
-            }
-        }
+            },
+        },
         Err(e) if is_off_disk(&e) => {
             tracing::warn!(path = ?input, error = %e, "ruta negada");
             Protection::Never
@@ -692,15 +788,19 @@ pub fn protection_via(
 
 /// Sin poder resolver la ruta: `Confirm` como mínimo, y lo de «nunca» por el texto sigue ganando.
 fn closed(input: &str, access: Access, kf: &KnownFolders, paths: &Paths) -> Protection {
-    let same = Resolved {
-        final_path: input.to_string(),
-        links: 1,
-        handle: None,
-    };
     worst(
         Protection::Confirm,
-        protection_windows(input, &same, access, kf, paths),
+        protection_windows(input, &as_is(input), access, kf, paths),
     )
+}
+
+/// `path` tal como está escrita, sin abrir.
+fn as_is(path: &str) -> Resolved {
+    Resolved {
+        final_path: path.to_string(),
+        links: 1,
+        handle: None,
+    }
 }
 
 /// Nombre reservado de DOS (`CON`, `NUL`, `COM1`…, también con extensión o `¹ ² ³`).
@@ -1705,6 +1805,225 @@ mod tests {
                 "{access:?}"
             );
         }
+    }
+
+    // ---- Paridad de escritura con Linux (#129) ----
+
+    #[test]
+    fn git_hooks_y_git_config_se_protegen_en_cualquier_sitio_solo_al_escribir() {
+        for p in [
+            format!(r"{U}\repo\.git\hooks\pre-commit"),
+            format!(r"{U}\repo\.git\hooks"),
+            r"D:\a\b\.git\config".to_string(),
+            r"D:\A\B\.GIT\Config".to_string(),
+            "D:/repo/.git/modules/x/hooks/pre-commit".to_string(),
+            // La propia `.git`: moverla o copiarla entera trae sus hooks.
+            r"D:\repo\.git".to_string(),
+        ] {
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+        for p in [r"D:\repo\.git\HEAD", r"D:\repo\hooks\a", r"D:\repo"] {
+            assert_eq!(prot(p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
+    #[test]
+    fn la_configuracion_de_un_agente_en_un_proyecto_se_protege_solo_al_escribir() {
+        for rel in [
+            r".claude\settings.json",
+            r".claude\settings.local.json",
+            r".claude\hooks\pre.sh",
+            r".claude\hooks",
+            r".mcp.json",
+            r".MCP.JSON",
+            r".claude",
+            r".Claude\commands\x.md",
+            r".claude\skills\s\SKILL.md",
+            r".claude\agents\a.md",
+            r".claude\CLAUDE.md",
+            r"sub\.claude\otra\cosa.txt",
+        ] {
+            let p = format!(r"D:\repo\{rel}");
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+        for rel in [
+            r"claude\hooks\x",
+            r"settings.json",
+            r".claude-x\settings.json",
+            r".claude-x",
+            r"x.claude\a.md",
+            r"mcp.json",
+            r".mcp.json.bak",
+        ] {
+            let p = format!(r"D:\repo\{rel}");
+            assert_eq!(prot(&p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
+    #[test]
+    fn la_lista_de_escritura_de_linux_y_sus_equivalentes_piden_confirmacion_solo_al_escribir() {
+        let mut all: Vec<String> = crate::policy::paths::CONFIRM_WRITE
+            .iter()
+            .map(|rel| format!(r"{U}\{}", rel.replace('/', "\\")))
+            // `.claude` ya es de lectura protegida en Windows.
+            .filter(|p| !p.ends_with(r"\.claude"))
+            .collect();
+        all.extend(
+            [
+                r".gitconfig",
+                r".cargo\config",
+                r".cargo\config.toml",
+                r".config\git\config",
+                r".bashrc",
+                r".claude.json",
+                r"_vimrc",
+                r"vimfiles\plugin\a.vim",
+                r"Documents\PowerShell\Modules\m\m.psm1",
+                r"Documents\WindowsPowerShell\Modules\m.psm1",
+            ]
+            .map(|rel| format!(r"{U}\{rel}")),
+        );
+        all.extend(
+            [
+                r"Microsoft\Windows\Start Menu\Programs\atajo.lnk",
+                r"Microsoft\Windows\SendTo\a.cmd",
+                r".emacs",
+                r".emacs.d\init.el",
+            ]
+            .map(|rel| format!(r"{ROAM}\{rel}")),
+        );
+        all.extend(
+            [r"Microsoft\WindowsApps\git.exe", r"nvim\init.lua"]
+                .map(|rel| format!(r"{LOCAL}\{rel}")),
+        );
+        all.push(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\a.lnk".to_string());
+        for p in all {
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+    }
+
+    // ---- Enlaces colgantes (#129) ----
+
+    /// Como el resolutor real sobre un disco de mentira: [`check_links`] con estos enlaces y, si la ruta
+    /// o algo por encima de ella falta, `NotFound`.
+    struct Disk {
+        links: Vec<(String, String)>,
+        missing: Vec<String>,
+    }
+
+    impl Disk {
+        fn gone(&self, level: &str) -> bool {
+            let level = norm(level);
+            self.missing.iter().any(|m| level.starts_with(&norm(m)))
+        }
+    }
+
+    impl PathResolver for Disk {
+        fn resolve(&self, input: &str) -> io::Result<Resolved> {
+            let mut path = input.to_string();
+            check_links(input, &|level| {
+                if self.gone(level) {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                Ok(self
+                    .links
+                    .iter()
+                    .find(|(from, _)| from.eq_ignore_ascii_case(level))
+                    .map(|(_, to)| to.clone()))
+            })?;
+            for (from, to) in &self.links {
+                if let Some(rest) = path.strip_prefix(from.as_str()) {
+                    path = format!("{to}{rest}");
+                }
+            }
+            if self.gone(&path) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(Resolved {
+                final_path: path,
+                links: 1,
+                handle: None,
+            })
+        }
+    }
+
+    const LINK: &str = r"C:\Users\x\Documents\union";
+
+    /// Un enlace en [`LINK`] hacia `target`, que no existe.
+    fn dangling(target: &str) -> Disk {
+        Disk {
+            links: vec![(LINK.to_string(), target.to_string())],
+            missing: vec![target.to_string()],
+        }
+    }
+
+    fn on_disk(input: &str, access: Access, disk: &Disk) -> Protection {
+        protection_via(input, access, &kf(), &paths(), disk)
+    }
+
+    #[test]
+    fn un_enlace_colgante_se_clasifica_por_su_destino_y_nunca_es_libre() {
+        let free = dangling(r"D:\ido");
+        for input in [
+            LINK.to_string(),
+            format!(r"{LINK}\a"),
+            format!(r"{LINK}\a\b"),
+        ] {
+            for access in [Access::Read, Access::Write, Access::Search] {
+                assert_eq!(
+                    on_disk(&input, access, &free),
+                    Protection::Confirm,
+                    "{input} {access:?}"
+                );
+            }
+        }
+        let gcloud = dangling(&format!(r"{ROAM}\gcloud\nuevo"));
+        for input in [
+            LINK.to_string(),
+            format!(r"{LINK}\a"),
+            format!(r"{LINK}\a\b"),
+        ] {
+            assert_eq!(
+                on_disk(&input, Access::Write, &gcloud),
+                Protection::Never,
+                "{input}"
+            );
+        }
+        let config = dangling(&format!(r"{ROAM}\Dayana\config.toml"));
+        assert_eq!(on_disk(LINK, Access::Write, &config), Protection::Never);
+    }
+
+    #[test]
+    fn una_union_buena_con_un_archivo_nuevo_sigue_libre() {
+        let disk = Disk {
+            links: vec![(LINK.to_string(), r"D:\real".to_string())],
+            missing: vec![r"D:\real\nuevo".to_string()],
+        };
+        for input in [format!(r"{LINK}\nuevo"), LINK.to_string()] {
+            assert_eq!(
+                on_disk(&input, Access::Write, &disk),
+                Protection::Free,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn un_enlace_colgante_tras_una_union_buena_tambien_cuenta() {
+        let disk = Disk {
+            links: vec![
+                (LINK.to_string(), r"D:\real".to_string()),
+                (r"D:\real\roto".to_string(), format!(r"{ROAM}\gcloud")),
+            ],
+            missing: vec![format!(r"{ROAM}\gcloud")],
+        };
+        assert_eq!(
+            on_disk(&format!(r"{LINK}\roto"), Access::Write, &disk),
+            Protection::Never
+        );
     }
 
     #[test]

@@ -14,7 +14,9 @@
 //! usuario); instalar, actualizar y desinstalar van por UAC (`tools::sudo_windows`).
 
 use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
-use super::paths::{KnownFolders, PathResolver, protection_via, takes_never, text_check};
+use super::paths::{
+    KnownFolders, PathResolver, protection_via, takes_never, takes_protected, text_check,
+};
 use crate::exec::{CmdEnv, CmdMode, CmdSpec};
 use crate::policy::blacklist::word_off;
 use crate::policy::paths::{Access, Protection};
@@ -114,13 +116,19 @@ pub fn path_risk(path: &str, access: Access, wp: Option<&WinPolicy>) -> Risk {
     }
 }
 
-/// Riesgo de mandar `path` a la papelera: el de escribir en ella y, además, `Deny` si con ella se iría
-/// algo que no se toca nunca (la configuración de Dayana, `secrets.bin` o `gcloud`). Sin política, `Deny`.
+/// Riesgo de crear, escribir, mover o mandar a la papelera `path`: el de escribir en ella; `Deny` si
+/// con ella se iría algo que no se toca nunca (la configuración de Dayana, `secrets.bin` o `gcloud`) y,
+/// si es antepasado de algo protegido, confirmación (#129). Sin política, `Deny`.
 pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
     if wp.is_some_and(|wp| takes_never(path, wp.kf(), wp.paths(), wp.resolver())) {
         return Risk::Deny("ruta prohibida");
     }
-    path_risk(path, Access::Write, wp)
+    let risk = path_risk(path, Access::Write, wp);
+    if wp.is_some_and(|wp| takes_protected(path, wp.kf(), wp.paths(), wp.resolver())) {
+        risk.worst(Risk::Confirm(Reason::ProtectedPath))
+    } else {
+        risk
+    }
 }
 
 /// El texto de la ruta de una acción, solo si se puede llegar a abrir: Unicode, sin caracteres de control
@@ -996,6 +1004,46 @@ mod tests {
             trash_risk(r"C:\Users\x\a.txt", None),
             Risk::Deny(NO_POLICY_PATH)
         );
+    }
+
+    /// #129: crear, mover o copiar sobre un antepasado de lo protegido toca lo que cuelga; leerlo, no.
+    #[test]
+    fn writing_an_ancestor_of_what_is_protected_asks_and_reading_it_does_not() {
+        let junction = r"C:\Users\x\atajo";
+        let fresh = r"C:\Users\x\atajo2\Microsoft";
+        let wp = wp_with(
+            FakeResolver::identity()
+                .map(junction, r"C:\ProgramData\Microsoft", 1)
+                .missing(fresh)
+                .map(r"C:\Users\x\atajo2", r"C:\ProgramData", 1),
+        );
+        for path in [
+            r"C:\Users\x\AppData\Roaming\Microsoft\Windows",
+            r"C:\ProgramData",
+            r"c:\programdata\microsoft\windows",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+            r"C:\Windows",
+            r"C:\Users\x\Documents",
+            r"C:\Users\x\.config",
+            junction,
+            fresh,
+        ] {
+            let text = Path::new(path);
+            assert_eq!(
+                action_target_risk(text, Some(&wp)),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{path}"
+            );
+            assert_eq!(
+                path_risk(path, Access::Read, Some(&wp)),
+                Risk::Allow,
+                "{path} al leer"
+            );
+        }
+        for path in [r"C:\ProgramData2", r"C:\Program Files\Otra", r"D:\"] {
+            assert_eq!(trash_risk(path, Some(&wp)), Risk::Allow, "{path}");
+        }
     }
 
     #[test]

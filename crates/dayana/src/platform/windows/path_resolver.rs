@@ -60,7 +60,9 @@ fn link_target(level: &str) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::windows::paths::is_off_disk;
+    use crate::policy::paths::{Access, Protection};
+    use crate::policy::windows::paths::{KnownFolders, is_off_disk, protection_via};
+    use dayana_common::paths::Paths;
 
     /// Real (Windows o Wine): un archivo normal da un solo enlace, su ruta final y un *handle* abierto.
     #[test]
@@ -122,6 +124,54 @@ mod tests {
             "{}",
             r.final_path
         );
+    }
+
+    /// PC real (#129): una unión cuyo destino se borró se clasifica por ese destino y nunca es libre.
+    /// Sin elevar y solo en su carpeta temporal: las carpetas conocidas de la prueba cuelgan de ella.
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba, no `run_command`
+    fn a_dangling_junction_is_classified_by_its_target() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("sin carpeta temporal: {e}"));
+        // La ruta larga: `%TEMP%` puede venir en 8.3.
+        let base = RealResolver
+            .resolve(&dir.path().to_string_lossy())
+            .unwrap_or_else(|e| panic!("no resolvió: {e}"))
+            .final_path;
+        let sub = |name: &str| format!(r"{base}\{name}");
+        let kf = KnownFolders::new(
+            &base,
+            &sub("roam"),
+            &sub("local"),
+            &sub("pd"),
+            &sub("pf"),
+            &sub("sys"),
+        )
+        .unwrap_or_else(|e| panic!("carpetas: {e}"));
+        let paths = Paths::resolve_windows(
+            Path::new(&base),
+            Path::new(&sub("roam")),
+            Path::new(&sub("local")),
+        );
+        for (name, target, want) in [
+            ("a", sub("libre"), Protection::Confirm),
+            ("b", sub(r"roam\gcloud"), Protection::Never),
+        ] {
+            std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("sin carpeta: {e}"));
+            let junction = sub(name);
+            let done = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target)
+                .status()
+                .unwrap_or_else(|e| panic!("sin cmd: {e}"));
+            assert!(done.success(), "mklink /J: {done}");
+            std::fs::remove_dir(&target).unwrap_or_else(|e| panic!("no se borró: {e}"));
+            for input in [junction.clone(), format!(r"{junction}\nuevo.txt")] {
+                let got = protection_via(&input, Access::Write, &kf, &paths, &RealResolver);
+                assert_eq!(got, want, "{input}");
+            }
+        }
     }
 
     /// PC real (#115): un enlace local hacia una UNC se rechaza sin abrirlo. Crear el enlace necesita
