@@ -1,63 +1,51 @@
 # Tablero de Dayana
 
-> Se muestra **al final de cada mensaje** al usuario. **Solo tiene lo que está abierto**, una fila por issue de GitHub (`#n`). Si no coinciden, manda el issue (CLAUDE.md §13).
-> - Cuando un issue se cierra, su fila sale del tablero.
-> - Lo anterior al 2026-12-04 está en [`tablero-historico.md`](tablero-historico.md).
+> Se muestra **al final de cada mensaje** al usuario (formato elegido por Andrés el 2026-12-05).
+> - **Arriba:** lo que falta para cerrar Windows, una fila por issue.
+> - **Debajo:** la deuda MEDIO/BAJO en una línea por área, con su recuento, y Linux y código abierto en una línea cada uno.
+> - Cada issue abierto sale una vez (si no coinciden, manda el issue, CLAUDE.md §13). Cuando se cierra, sale del tablero. Lo anterior al 2026-12-04, en [`tablero-historico.md`](tablero-historico.md).
 > - Estados: ⬜ pendiente · 🔄 en curso · ⏸ esperando a Andrés · ❌ bloqueado.
 
-| Issue | Qué | Prioridad | Tú | Estado |
-|---|---|---|---|---|
-| **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #105 G3-E1 | G3 de la entrega 1 de Windows en el PC | alta | Por la mañana: instalar con `install.ps1` (UAC) y los puntos a mano de la guía | 🔄 Esta noche: S1 ✅ (con registro, #106), S2 ✅, S3 ✅, S13 ✅ (misma sesión) y RAM ✅ 38 MB; **#104 y #106 ✅ en main** (sin consolas, clave Run con `--pipe`) (`docs/guias/resultados-PC-2026-12-05.md`). S8, S10, S12 y S14, tras las partes 2-4 de W-08a |
-| #130 | Windows: las instrucciones del modelo dicen «PC con Linux» (órdenes y rutas de Linux) | alta | — | 🔄 E6 (encontrado en la G3) |
-| #131 | Windows: la herramienta de archivos solo tiene papelera y abrir (listar, leer, buscar, escribir… faltan) | alta | — | 🔄 tandas 1 y 2 ✅ en main (listar, leer y buscar; PC 5+6+39+1). Sigue la escritura (E7), con el #129 |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A, B1 y **A2** ✅ en main (A2: la ventana vuelve al frente al pulsar la isla, abierta, tapada o minimizada, y la isla pegada al borde; PC 17/17, 11/11, 2/2, 1/1 y clics simulados 3/3). **B2** ✅ en main (personaje, acento y animaciones; PC: capturas de los 10 estados, reposo 31 ms de CPU en 30 s, isla 31,6 MB + demonio 20,8 MB). **C** ✅ en main (aprobaciones desde la isla: 1,5 s, foco en «Cancelar», el clic inyectado en «Aprobar» se rechaza con aviso, sudo solo avisa; PC 21/21 e isla real 1/1 con capturas). Queda para Andrés: aprobar con el ratón de verdad, Narrador, 125/150 %. Siguen W-10d y W-11a (E6) |
-| #111 | Windows: aprobar por voz sin `no_speech` de whisper-cli (hoy falla cerrado: solo con clic) | media | Decidir: sin voz, otro dato de whisper-cli o whisper-rs con msvc | ⏸ |
-| #114 | Notas «sobre ti»: ¿pedir aprobación para crearlas? (entran en todas las instrucciones) | media | Decidir: así o con aprobación | ⏸ |
-| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | 🔄 E6 (T1 procesos y #126 taskkill) |
-| #46 W-11a | Ventana: historial y notas | media | Mañana: historial real, nota con acentos y aviso, X con nota sin guardar, Narrador | 🔄 ✅ en main (historial y notas; PC: Slint 4/4 y zona horaria 4/4 y 2/2; L 5803/0, Wine 1947/0 y common 516/0, gjs 6/6); falta lo de a mano |
-| #120 | W-11b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #121 | #119: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
-| #118 | W-09c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #116 | W-10d: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #113 | W-11a: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #112 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ (el primero va en W-09c) |
-| #110 | #104: hallazgos MEDIO y BAJO de la G2 | media | `--text` en una terminal: ¿lanzador `dayana.com`? | ⬜ |
-| #109 | W-12c: hallazgos MEDIO y BAJO de la G2 | baja | — | 🔄 `-eol unix` y 2 pruebas ✅ en main (hechos con Grok Build; PC: 0 CR) |
-| #107 | W-08a parte 1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ |
-| #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |
-| #80 | W-09a: hallazgos MEDIO y BAJO de la G2 (parte 2a) | media | — | ⬜ |
-| #81 | W-08c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #82 | W-07b: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
-| #83 | W-10b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
-| #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 parte en main (Refs, 28/28 en el PC); quedan hallazgos |
-| #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | — | ⬜ Esta noche (E7) si da tiempo; primero la sonda en el PC |
-| #86 | W-09a 2b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #87 | W-12b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
-| #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #91 | W-08b: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 parte en main (Refs); quedan hallazgos |
-| #93 | W-13b-1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #94 | W-06b tanda C: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #95 | Prueba intermitente en Wine: the_real_ram_has_a_total_and_the_available_fits_in_it | baja | — | ⬜ |
-| #100 | W-10a: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
-| #101 | W-12a: hallazgos MEDIO y BAJO de la G2 (tanda A) | media | — | ⬜ |
-| #102 | #77: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
-| **ARREGLOS DE LA G3** | **Del 2026-11-27** (`docs/guias/resultados-PC-2026-11-27.md`) | | | |
-| #10 AR-04 | DeepSeek pone los datos en el campo equivocado (reabierto) | alta | Lanzar la sonda (orden en el #10) | ⏸ fusionado (34ff86b); falta la sonda real |
-| #11 AR-16 | La isla deja avisos al desactivarla y activarla (resto) | media | Comprobarlo cuando haya Linux | ⬜ |
-| #12 AR-18 | Medir si la RAM vuelve a reposo tras hablar | media | Medirlo cuando haya Linux | ⬜ |
-| #13 AR-01 | Meet sin micrófono: aplicar el `.conf` y una llamada real | alta | Cuando haya Linux | ⏸ |
-| #15 | G3 de Linux en el PC (en pausa) | media | Cuando haya Linux | ⏸ |
-| **CÓDIGO ABIERTO** | **Reglas para contribuir** (`docs/planes/codigo-abierto.md`) | | | |
-| #96 | Publicar Dayana como código abierto en `AndresDvst/dayana`: historia completa limpiada (filter-repo), CLA, el público pasa a principal | alta | — | 🔄 **PÚBLICO** ✅ · issues migrados (43) ✅ · 7 avisos privados ✅ · Codex solicitado ✅ · falta: CLA obligatorio, archivar el privado y cambiar los origin |
-| #99 | README público: presentación, instalación con un comando (`curl`/`irm`), redes y donaciones | media | — | ✅ en main (falta solo la URL del instalador y las capturas reales) |
-| **LINUX · FASE 6** | **Instalador de Linux** (`docs/planes/fase-6.md`), rehecho en el #18 y **aprobado en el G0 (#54)** | | | |
-| #55 F6-U01 | `dayana --check`, unidad de systemd y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #56 F6-U02a | install.sh: estructura, apt, compilación y binarios | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #57 F6-U02b | install.sh: preguntas y secretos en 600 | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #58 F6-U03a | install.sh: descargas con sha256 y Piper en `/opt` | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #59 F6-U02c | install.sh: escritorio, GNOME 48 y RAM con `dayana --detect` | media | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #60 F6-U03b | install.sh: PipeWire, servicio, extensión de la isla y README | alta | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #61 F6-U04 | install.sh --uninstall | media | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
-| #62 F6-cierre | Cierre de la fase 6 y G3 en el PC con Linux | media | — | ⬜ (G0 ✅; tras Windows o cuando haya hueco) |
+## Windows · lo que falta para cerrarlo
+
+**Plan W: 32 de 35 unidades cerradas (91 %).** Las 3 abiertas solo esperan lo de a mano o una LISTA. Lo demás salió de la G3 en el PC.
+
+| Issue | Qué | Quién | Estado |
+|---|---|---|---|
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 instalado con UAC; S1, S2, S3, S13 y RAM ✅. Falta lo de a mano y reinstalar con el paquete nuevo |
+| #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
+| #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
+| #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 hechas (`w-10c-a`, G2 y G1 en curso); T4-T5 a medias |
+| #130 | El modelo creía estar «en Linux» | Orquestadora | 🔄 PC ✅; se fusiona tras la G1 en curso |
+| #131 | Archivos: listar, leer, buscar, escribir, mover, copiar | E7 | 🔄 2 de 3 tandas en main; la de escritura, con la sonda del PC ✅ |
+| #129 | Proteger hooks, configuraciones de agentes y enlaces colgantes | E7 | 🔄 |
+| #137 | Lista de lectura sensible más corta que en Linux | E7 | ⬜ tras el #129 |
+| #85 | Órdenes sin aprobación a integridad Baja | E8 | 🔄 PC ✅; entra después de W-10c T1-T3 |
+| #118 | Aviso cuando una grabación de «Dayana» no vale | Orquestadora | 🔄 fusionado en local; G1: Linux 5983/0 ✅, Wine en curso |
+| #135 | Visual C++ Redistributable en `install.ps1` | E8 | ⬜ decidido: instalarlo con aprobación (tras el #85) |
+| #128 | `gpupdate /boot`, `/logoff` y `tsdiscon` sin aprobación | E6 | ⬜ tras W-10c |
+| #133 | La descripción de `run_command` habla de «~» y de fs write | E6 | ⬜ tras el #130 |
+| #111 | Aprobar por voz en Windows (hoy solo con clic) | **Tú decides** | ⏸ |
+| #114 | Notas «sobre ti»: ¿con aprobación? | **Tú decides** | ⏸ |
+| #110 | `--text` en una terminal: ¿lanzador `dayana.com`? (y sus hallazgos) | **Tú decides** | ⏸ |
+
+**Funciones de Windows para después de la entrega 1:** #117 (Ajustes: cuentas de Google y voces), #123 (abrir, cerrar y listar apps), #124 (firma de `claude.exe`), #125 (sesiones de Claude Code). ⬜
+
+## Deuda MEDIO/BAJO (no bloquea)
+
+| Área | Issues | Cuántos | Estado |
+|---|---|---|---|
+| Barrera y política | #70, #79, #84, #107 | 4 | 🔄 #84 a medias |
+| Voz | #80, #86, #89, #112, #121 | 5 | ⬜ E8, tras el #85 |
+| Isla y ventana | #94, #100, #113, #116, #120, #127, #134 | 7 | ⬜ E6, tras W-10c |
+| Instalador y arranque | #81, #91 | 2 | 🔄 #91 a medias |
+| Herramientas, Meet y PDF | #83, #101, #132 | 3 | ⬜ |
+| Otros | #103 | 1 | ⬜ |
+
+**Cola E9 (Grok)**, no entran en la tabla de arriba: 🔄 trabajando en #109, #102 y #82 · ⬜ #87, #93, #95, #136.
+
+## Linux · fase 6 y G3 de Linux
+#55-#62 (instalador de Linux, G0 aprobado) ⬜ tras Windows · #10 AR-04 ⏸ **tú:** lanzar la sonda · #11, #12, #13 y #15 ⏸ cuando haya Linux.
+
+## Código abierto
+#96 🔄 **público** ✅; faltan el CLA obligatorio, archivar el privado y cambiar los origin · #99 🔄 README en main; faltan la URL del instalador y las capturas.
