@@ -217,6 +217,76 @@ pub fn pivot(layer: &str) -> (f32, f32) {
     }
 }
 
+/// Una capa ya colocada para pintarla en un fotograma: dónde y de qué tamaño va (en píxeles de la
+/// isla), su opacidad y su giro. Sale de [`sprite`] combinando el fotograma de la capa con el de
+/// `root` (que mueve o escala toda la postura) y con el parpadeo de los ojos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sprite {
+    /// Esquina izquierda, en píxeles desde el borde de la caja del personaje.
+    pub x: f32,
+    /// Esquina superior, en píxeles desde el borde de la caja del personaje.
+    pub y: f32,
+    /// Ancho en píxeles.
+    pub w: f32,
+    /// Alto en píxeles.
+    pub h: f32,
+    /// Opacidad, de 0 a 1.
+    pub opacity: f32,
+    /// Giro en grados.
+    pub angle: f32,
+}
+
+/// Dónde queda una capa de tamaño `side` al escalarla `s` alrededor de `pivot` y desplazarla `d`
+/// fracciones del lado, en un eje: `(esquina, tamaño)` en píxeles. La escala encoge o estira desde
+/// el pivote, así que el punto del pivote no se mueve.
+fn placed(pivot: f32, scale: f32, shift: f32, side: f32) -> (f32, f32) {
+    let size = side * scale;
+    (pivot * side * (1.0 - scale) + shift * side, size)
+}
+
+/// La capa `key` colocada para el instante `t_ms` del estado `state`, en una caja de `side` píxeles.
+/// Combina el fotograma de la capa con el de `root` (traslado y escala de toda la postura) y, en
+/// los ojos (`eyeL`/`eyeR`), el parpadeo `blink_t`. Con `animate` en falso la postura no se mueve:
+/// la capa ocupa toda la caja, opaca y sin giro (el reposo para las animaciones desactivadas).
+pub fn sprite(
+    state: Option<&str>,
+    key: &str,
+    t_ms: u32,
+    blink_t: Option<u32>,
+    animate: bool,
+    side: f32,
+) -> Sprite {
+    if !animate {
+        return Sprite {
+            x: 0.0,
+            y: 0.0,
+            w: side,
+            h: side,
+            opacity: 1.0,
+            angle: 0.0,
+        };
+    }
+    let layer = frame(state, key, t_ms);
+    let root = frame(state, "root", t_ms);
+    // El parpadeo solo cierra los ojos: multiplica su escala vertical.
+    let blink = match (key, blink_t) {
+        ("eyeL" | "eyeR", Some(blink_t)) => blink_scale(blink_t),
+        _ => 1.0,
+    };
+    let (px, py) = pivot(key);
+    let (x, w) = placed(px, root.sx * layer.sx, root.dx + layer.dx, side);
+    // El eje vertical lleva el parpadeo en la escala y el pivote de la capa.
+    let (y, h) = placed(py, root.sy * layer.sy * blink, root.dy + layer.dy, side);
+    Sprite {
+        x,
+        y,
+        w,
+        h,
+        opacity: (root.opacity * layer.opacity).clamp(0.0, 1.0),
+        angle: root.angle + layer.angle,
+    }
+}
+
 /// `pulse` (bucles de escuchar y hablar): la opacidad sube de `from` a 1 y la escala de 1 a `scale`
 /// en `ms` ms, y vuelve, sin parar.
 fn pulse(t: f64, delay: f64, ms: f64, scale: f64, from: f64) -> Frame {

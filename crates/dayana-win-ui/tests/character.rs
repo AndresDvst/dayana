@@ -2,7 +2,7 @@
 //! valores de `character.js` y `model.js` de la isla de GNOME.
 
 use dayana_win_ui::character::{
-    FRAME_REST, Frame, Layer, blink_delay_ms, blink_scale, frame, is_moving, layers, pivot,
+    FRAME_REST, Frame, Layer, blink_delay_ms, blink_scale, frame, is_moving, layers, pivot, sprite,
 };
 
 const EPS: f32 = 1e-4;
@@ -333,4 +333,93 @@ fn a_layer_is_copy_and_eq() {
     assert_eq!(l, copy);
     assert_eq!(l.key, "body");
     assert!(!l.tinted);
+}
+
+// ---- `sprite`: la capa colocada en la caja de la isla ----
+
+/// Sin animaciones la postura no se mueve: la capa ocupa toda la caja, opaca y sin giro.
+#[test]
+fn a_still_sprite_fills_the_box() {
+    for key in ["root", "body", "arcL", "eyeL"] {
+        let s = sprite(Some("thinking"), key, 300, Some(90), false, 18.0);
+        assert_eq!(s.x, 0.0, "{key} x");
+        assert_eq!(s.y, 0.0, "{key} y");
+        assert_eq!(s.w, 18.0, "{key} w");
+        assert_eq!(s.h, 18.0, "{key} h");
+        assert_eq!(s.opacity, 1.0, "{key} opacity");
+        assert_eq!(s.angle, 0.0, "{key} angle");
+    }
+}
+
+/// En reposo (`idle`) la capa ocupa toda la caja: sin desplazamiento ni escala, el pivote da el
+/// mismo borde (0,0) y tamaño `side`.
+#[test]
+fn an_idle_layer_sits_on_the_whole_box() {
+    let s = sprite(Some("idle"), "eyeL", 0, None, true, 18.0);
+    approx(s.x, 0.0, "x");
+    approx(s.y, 0.0, "y");
+    approx(s.w, 18.0, "w");
+    approx(s.h, 18.0, "h");
+    approx(s.opacity, 1.0, "opacity");
+    approx(s.angle, 0.0, "angle");
+}
+
+/// La escala va alrededor del pivote de la capa: al crecer, el pivote no se mueve y la capa crece
+/// hacia los dos lados. `arcL` tiene pivote en (0,08, 0,52).
+#[test]
+fn the_scale_grows_around_the_layer_pivot() {
+    // Escucha, arco izquierdo a media ida (350 ms): escala 1,06 (1 + 0,12·0,5).
+    let s = sprite(Some("listening"), "arcL", 350, None, true, 100.0);
+    let scale = 1.0 + 0.12 * 0.5;
+    approx(s.w, 100.0 * scale, "ancho");
+    approx(s.h, 100.0 * scale, "alto");
+    approx(s.x, 0.08 * 100.0 * (1.0 - scale), "x");
+    approx(s.y, 0.52 * 100.0 * (1.0 - scale), "y");
+}
+
+/// El desplazamiento de `root` mueve la capa; el de la capa se suma al de `root`.
+#[test]
+fn root_and_layer_shifts_add_up() {
+    // `deaf` gira `root` (sway) pero no traslada; usa un estado que traslada `root`: `approval`
+    // salta (root dy) a los 180 ms.
+    let s = sprite(Some("approval"), "body", 180, None, true, 100.0);
+    // jump: dy = -0,1 en el pivote de `body` (0,5, 0,5); sin escala, x/y son solo el desplazamiento.
+    approx(s.x, 0.0, "x");
+    approx(s.y, -0.1 * 100.0, "y con el salto de root");
+    approx(s.w, 100.0, "w");
+    approx(s.h, 100.0, "h");
+}
+
+/// El parpadeo solo cierra los ojos: encoge su escala vertical, no la horizontal ni otras capas.
+#[test]
+fn the_blink_only_squashes_the_eyes_vertically() {
+    let open = sprite(Some("idle"), "eyeL", 0, None, true, 100.0);
+    let closed = sprite(Some("idle"), "eyeL", 0, Some(90), true, 100.0);
+    approx(open.h, 100.0, "ojo abierto alto");
+    approx(closed.h, 10.0, "ojo cerrado alto (0,1)");
+    approx(closed.w, 100.0, "el ancho no cambia");
+    // El pivote de eyeL es (0,37, 0,5): al encoger por el pivote, la `y` se mueve y la `x` no.
+    approx(closed.y, 0.5 * 100.0 * (1.0 - 0.1), "y del ojo cerrado");
+    approx(closed.x, 0.0, "x del ojo cerrado");
+}
+
+/// El parpadeo no toca a otras capas: el cuerpo no se encoge aunque haya `blink_t`.
+#[test]
+fn the_blink_leaves_other_layers_alone() {
+    let s = sprite(Some("idle"), "body", 0, Some(90), true, 100.0);
+    approx(s.h, 100.0, "el cuerpo no parpadea");
+}
+
+/// El giro de la capa sale del fotograma: `deaf` contonea `root` (±8°).
+#[test]
+fn the_angle_comes_from_the_frame() {
+    let s = sprite(Some("deaf"), "body", 240, None, true, 100.0);
+    approx(s.angle, 8.0, "giro de sway");
+}
+
+/// La opacidad del pulso baja la del sprite (`listening` arranca en 102/255).
+#[test]
+fn the_opacity_comes_from_the_layer_frame() {
+    let s = sprite(Some("listening"), "arcL", 0, None, true, 100.0);
+    approx(s.opacity, 102.0 / 255.0, "opacidad inicial del arco");
 }
