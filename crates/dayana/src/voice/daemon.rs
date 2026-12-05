@@ -172,6 +172,13 @@ fn alert_text(e: &VoiceError, windows: bool) -> Option<String> {
         (VoiceError::Missing(DETECTOR), true) => {
             Some(dayana_common::ui_text::MISSING_WAKE_RECORDINGS.to_owned())
         }
+        (VoiceError::Detector(WakeError::Folder(_) | WakeError::Reference(_)), true) => {
+            Some(format!(
+                "{} {}",
+                capitalized(&e.to_string()),
+                dayana_common::ui_text::RERECORD_WAKE_HINT
+            ))
+        }
         _ => Some(capitalized(&e.to_string())),
     }
 }
@@ -226,5 +233,30 @@ mod tests {
         let expected = Some("La voz no arrancó: falta el ayudante");
         assert_eq!(alert_text(&err, false).as_deref(), expected);
         assert_eq!(alert_text(&err, true).as_deref(), expected);
+    }
+
+    #[test]
+    fn alert_text_tells_windows_to_rerecord_unusable_wake_clips() {
+        let hint = dayana_common::ui_text::RERECORD_WAKE_HINT;
+        let folder = VoiceError::Detector(WakeError::Folder("número de .wav no admitido".into()));
+        let reference = VoiceError::Detector(WakeError::Reference("«a.wav»: duración".into()));
+        for err in [&folder, &reference] {
+            let text = alert_text(err, true).expect("aviso en Windows");
+            assert_eq!(text, format!("{} {hint}", capitalized(&err.to_string())));
+        }
+    }
+
+    #[test]
+    fn alert_text_skips_the_rerecord_hint_for_threshold_and_on_linux() {
+        let hint = dayana_common::ui_text::RERECORD_WAKE_HINT;
+        let threshold = VoiceError::Detector(WakeError::Threshold(2.0));
+        let on_windows = alert_text(&threshold, true).expect("aviso en Windows");
+        assert_eq!(on_windows, capitalized(&threshold.to_string()));
+        assert!(!on_windows.contains(hint));
+
+        let folder = VoiceError::Detector(WakeError::Folder("número de .wav no admitido".into()));
+        let on_linux = alert_text(&folder, false).expect("aviso en Linux");
+        assert_eq!(on_linux, capitalized(&folder.to_string()));
+        assert!(!on_linux.contains(hint));
     }
 }

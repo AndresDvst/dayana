@@ -225,6 +225,11 @@ pub const ISLAND_FAILED: &str = "La isla no arranca; Dayana sigue escuchando";
 /// grabaciones y cómo hacerlas. En Linux no se usa: allí basta `voice_off` (O-10).
 pub const MISSING_WAKE_RECORDINGS: &str = "La voz no arrancó: faltan tus grabaciones de «Dayana». Grábalas con dayana.exe --record-wake desde una PowerShell normal.";
 
+/// Cuando las grabaciones existen pero no valen. El umbral no se arregla grabando, así que ese
+/// error no lleva esta pista.
+pub const RERECORD_WAKE_HINT: &str =
+    "Vuelve a grabar tus «Dayana» con dayana.exe --record-wake desde una PowerShell normal.";
+
 /// De qué tipo es la aprobación de una tarjeta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
