@@ -2,7 +2,8 @@
 //! valores de `character.js` y `model.js` de la isla de GNOME.
 
 use dayana_win_ui::character::{
-    FRAME_REST, Frame, Layer, blink_delay_ms, blink_scale, frame, is_moving, layers, pivot, sprite,
+    FRAME_REST, Frame, Layer, blink_delay_ms, blink_random, blink_scale, frame, is_moving, layers,
+    needs_frames, pivot, rotated_svg, sprite,
 };
 
 const EPS: f32 = 1e-4;
@@ -422,4 +423,59 @@ fn the_angle_comes_from_the_frame() {
 fn the_opacity_comes_from_the_layer_frame() {
     let s = sprite(Some("listening"), "arcL", 0, None, true, 100.0);
     approx(s.opacity, 102.0 / 255.0, "opacidad inicial del arco");
+}
+
+/// Los fotogramas solo siguen mientras hay movimiento o un parpadeo a medias (CC-01).
+#[test]
+fn frames_are_only_needed_while_something_moves() {
+    assert!(needs_frames(Some("listening"), 60_000, None));
+    assert!(needs_frames(Some("deaf"), 1199, None));
+    assert!(!needs_frames(Some("deaf"), 1200, None));
+    assert!(!needs_frames(Some("idle"), 0, None));
+    assert!(needs_frames(Some("idle"), 15_000, Some(179)));
+    assert!(!needs_frames(Some("idle"), 15_000, Some(180)));
+}
+
+/// La hora del sistema (menos de 10^9 ns) llega a todo el intervalo del parpadeo.
+#[test]
+fn the_clock_nanos_cover_the_whole_blink_interval() {
+    let delays: Vec<u32> = (0..1000)
+        .map(|i| blink_delay_ms(blink_random(i * 999_900)))
+        .collect();
+    assert!(delays.iter().any(|d| *d < 13_000));
+    assert!(delays.iter().any(|d| *d > 19_000));
+}
+
+/// Todas las capas usan el lienzo de 100×100 y se pueden envolver en el giro.
+#[test]
+fn every_layer_can_be_rotated_around_the_canvas_center() {
+    let states = [
+        None,
+        Some("idle"),
+        Some("listening"),
+        Some("thinking"),
+        Some("speaking"),
+        Some("approval"),
+        Some("muted"),
+        Some("paused_locked"),
+        Some("deaf"),
+        Some("voice_off"),
+    ];
+    for layer in states.into_iter().flat_map(layers) {
+        assert!(layer.svg.contains("viewBox=\"0 0 100 100\""), "{layer:?}");
+        let turned = rotated_svg(layer.svg, -8.0).expect("capa girada");
+        let (head, tail) = turned
+            .split_once("<g transform=\"rotate(-8 50 50)\">")
+            .expect("grupo del giro");
+        assert!(
+            head.trim_end().ends_with('>') && head.contains("<svg"),
+            "{turned}"
+        );
+        assert!(tail.trim_end().ends_with("</g></svg>"), "{turned}");
+        assert_eq!(
+            turned.matches("<path").count(),
+            layer.svg.matches("<path").count()
+        );
+    }
+    assert_eq!(rotated_svg("no es un svg", 8.0), None);
 }

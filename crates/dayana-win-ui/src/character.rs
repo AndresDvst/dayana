@@ -202,6 +202,37 @@ pub fn blink_delay_ms(random: u32) -> u32 {
     12_000 + ((u64::from(random) * 8001) / (u64::from(u32::MAX) + 1)) as u32
 }
 
+/// Lo que dura un parpadeo entero (90 ms de ida y 90 de vuelta).
+const BLINK_MS: u32 = 180;
+
+/// ¿Hay que seguir pintando fotogramas? Mientras el estado se mueve o hay un parpadeo a medias
+/// (`blink_t`, ms desde que empezó). En falso, el temporizador de la isla se para (CC-01).
+pub fn needs_frames(state: Option<&str>, t_ms: u32, blink_t: Option<u32>) -> bool {
+    is_moving(state, t_ms) || blink_t.is_some_and(|t| t < BLINK_MS)
+}
+
+/// Reparte los nanosegundos del reloj (menos de 10^9) por todo `u32`, que es lo que espera
+/// [`blink_delay_ms`]: sin esto la espera nunca pasaría de unos 14 s.
+pub fn blink_random(nanos: u32) -> u32 {
+    nanos.wrapping_mul(0x9E37_79B1)
+}
+
+/// El SVG de una capa girado `angle` grados sobre el centro del lienzo de 100×100: el renderizador
+/// por software de Slint no aplica `transform-rotation`. `None` si no tiene la forma `<svg …>…</svg>`.
+// shortcut: gira sobre el centro del lienzo y se vuelve a leer en cada fotograma; solo gira `root`
+// (mareado, 1,2 s). Con el pivote propio de una capa que gire, pasar `pivot` aquí.
+pub fn rotated_svg(svg: &str, angle: f32) -> Option<String> {
+    let open = svg.find("<svg")?;
+    let body = open + svg[open..].find('>')? + 1;
+    let end = svg.rfind("</svg>").filter(|end| *end >= body)?;
+    Some(format!(
+        "{}<g transform=\"rotate({angle} 50 50)\">{}</g>{}",
+        &svg[..body],
+        &svg[body..end],
+        &svg[end..]
+    ))
+}
+
 /// El centro de giro de la capa, en fracción del lado (`PIVOTS` de `character.js`); una capa sin
 /// centro propio gira sobre el suyo, (0,5, 0,5).
 pub fn pivot(layer: &str) -> (f32, f32) {
