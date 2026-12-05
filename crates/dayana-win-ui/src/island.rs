@@ -1,15 +1,21 @@
 //! W-10a, tanda B1 (#43, RF-06.2, RF-06.3, ADR-64): lo que decide la isla de Windows, sin nada de Windows
 //! para probarlo en Linux. La ventana Slint (`ui_island`) solo pinta lo que sale de aquí.
 
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::{Connector, Event, Link, LinkError};
 use dayana_common::accent::{Accent, Rgb, VIOLET};
 use dayana_common::character::character_color;
-use dayana_common::island::Rect;
+use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::island::{Rect, Size};
 use dayana_common::ui_text::{OPEN_WINDOW_HINT, state_view};
 
 /// Lo que se pinta en la isla: la etiqueta y el nombre accesible (RNF-04, como `island.js`), más el
-/// estado cuando es conocido (`None` si no llegó ninguno o no es de esta versión: nunca lleva texto
-/// de fuera). Así la isla sabe qué postura del personaje pintar.
+/// estado cuando es conocido (`None` si no llegó ninguno: nunca lleva texto de fuera). Un estado
+/// recibido pero desconocido se pinta como el reposo y se guarda como `"idle"`. Así la isla sabe qué
+/// postura del personaje pintar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IslandView {
     pub label: String,
@@ -24,6 +30,35 @@ pub enum IslandUpdate {
     State(IslandView),
     /// El acento tal como llegó; B2 lo valida y lo pinta.
     Accent(String),
+    /// La aprobación pendiente, o `None` si no hay ninguna (W-10a C1).
+    Approval(Option<ApprovalWire>),
+    /// La contestación a una llamada: el `id` que devolvió `approve`, `reject` o `send_text` (W-10a C1).
+    Reply {
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+}
+
+/// La forma de la isla según tenga o no una tarjeta de aprobación (RF-05.11, RF-06.2, ADR-64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IslandShape {
+    /// Tamaño en píxeles lógicos.
+    pub size: Size,
+    /// Sin `WS_EX_NOACTIVATE`: solo con tarjeta, para que se pueda pulsar de verdad en ella.
+    pub activatable: bool,
+    /// Si pulsar el cuerpo (o su acción por defecto de UIA) abre la ventana.
+    pub body_responds: bool,
+}
+
+/// La píldora sin tarjeta; la tarjeta, ancha y alta para título, texto con desplazamiento y botones.
+pub fn island_shape(card: bool) -> IslandShape {
+    let (w, h) = if card { (440, 400) } else { (240, 40) };
+    IslandShape {
+        size: Size { w, h },
+        activatable: card,
+        body_responds: !card,
+    }
 }
 
 /// La etiqueta de reposo: «Dayana» es el estado `idle`, y es también lo que se pinta cuando no hay
@@ -33,15 +68,23 @@ fn resting_label() -> String {
 }
 
 /// Lo que se pinta con el último `State` recibido (`None` si todavía no llegó ninguno). Un valor que no
-/// es de esta versión se pinta como el reposo: nunca lleva texto de fuera. El `state` solo se guarda si
-/// es conocido.
+/// es de esta versión se pinta como el reposo: la etiqueta y el estado son los de `idle`, y nunca lleva
+/// texto de fuera.
 pub fn island_view(state: Option<&str>) -> IslandView {
     let known = state.map(state_view).filter(|view| !view.unknown);
     let label = known.map(|view| view.label).unwrap_or_else(resting_label);
     IslandView {
         accessible_name: format!("{label}. {OPEN_WINDOW_HINT}"),
         label,
-        state: state.filter(|s| !state_view(s).unknown).map(str::to_owned),
+        // Un estado recibido pero desconocido se pinta como el reposo (`idle`); sin ningún estado
+        // sigue `None`.
+        state: state.map(|s| {
+            if state_view(s).unknown {
+                "idle".to_owned()
+            } else {
+                s.to_owned()
+            }
+        }),
     }
 }
 
@@ -57,14 +100,17 @@ pub fn work_area_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
 }
 
 /// Atiende los eventos del demonio hasta que la tubería se cierra o falla, y devuelve ese error: con él
-/// la isla termina y el proceso sale. `State` y `Accent` llegan a `on_update`; lo demás no es de la isla.
+/// la isla termina y el proceso sale. `State`, `Accent`, `Approval` y `Reply` llegan a `on_update`; lo
+/// demás (los mensajes) no es de la isla.
 pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) -> LinkError {
     loop {
         match link.next_event() {
             Ok(Event::State(state)) => on_update(IslandUpdate::State(island_view(Some(&state)))),
             Ok(Event::Accent(accent)) => on_update(IslandUpdate::Accent(accent)),
-            // Mensajes y respuestas no son de la isla: se ignoran sin terminar el bucle.
-            Ok(Event::Message { .. } | Event::Reply { .. } | Event::Approval(_)) => {}
+            Ok(Event::Approval(approval)) => on_update(IslandUpdate::Approval(approval)),
+            Ok(Event::Reply { id, ok, error }) => on_update(IslandUpdate::Reply { id, ok, error }),
+            // Los mensajes no son de la isla: se ignoran sin terminar el bucle.
+            Ok(Event::Message { .. }) => {}
             Err(error) => return error,
         }
     }
@@ -74,6 +120,29 @@ pub fn run_events(link: &mut dyn Link, mut on_update: impl FnMut(IslandUpdate)) 
 /// para que quien llama lo registre; la isla sigue viva y la siguiente pulsación lo reintenta.
 pub fn open_main_window(connector: &dyn Connector) -> Result<(), LinkError> {
     connector.open_window()
+}
+
+/// [`open_main_window`] en otro hilo: la tubería puede tardar segundos, y el hilo de la interfaz tiene
+/// los *hooks* de entrada de la tarjeta, así que bloquearlo retrasaría la entrada de todo el sistema.
+/// Con una petición en curso (`busy`), las siguientes se ignoran.
+pub fn open_main_window_detached(
+    connector: &Arc<dyn Connector + Send + Sync>,
+    busy: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    if busy.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let (connector, done) = (Arc::clone(connector), Arc::clone(busy));
+    std::thread::Builder::new()
+        .name("dayana-abrir".to_owned())
+        .spawn(move || {
+            if let Err(e) = open_main_window(&*connector) {
+                crate::diag!("dayana-win-ui: no se pudo abrir la ventana ({e})");
+            }
+            done.store(false, Ordering::SeqCst);
+        })
+        .map(drop)
+        .inspect_err(|_| busy.store(false, Ordering::SeqCst))
 }
 
 /// El color con el que se tintan las capas de estado (`*-symbolic.svg`) del personaje: el acento del

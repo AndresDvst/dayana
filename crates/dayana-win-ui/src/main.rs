@@ -32,7 +32,7 @@ fn main() -> ExitCode {
 /// Un fallo se muestra sin el *nonce* ni lo recibido y sale con 1.
 #[cfg(windows)]
 fn launch(args: &Args) -> ExitCode {
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     use dayana_win_ui::{
         Launch, LinkError, Mode, NONCE_TIMEOUT, PipeConnector, Start, read_nonce, start, ui,
@@ -41,7 +41,7 @@ fn launch(args: &Args) -> ExitCode {
 
     let run = || -> Result<(), LinkError> {
         let sid = dayana_win32::current_user_sid().map_err(|_| LinkError::Closed)?;
-        let connector = Rc::new(PipeConnector::named(&dayana_common::pipe::pipe_name(&sid)));
+        let connector = Arc::new(PipeConnector::named(&dayana_common::pipe::pipe_name(&sid)));
         let launch = match &args.launch {
             Some(l) => {
                 let handle =

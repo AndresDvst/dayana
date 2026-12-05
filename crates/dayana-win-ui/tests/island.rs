@@ -9,12 +9,17 @@
 //! - `open_main_window(&dyn Connector) -> Result<(), LinkError>`: pulsar la isla = `open_window()`, una vez.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 use dayana_common::accent::{Rgb, contrast};
+use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::island::Size;
 use dayana_win_ui::{
-    Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
-    open_main_window, run_events, tint, work_area_rect,
+    Connector, Event, IslandShape, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole,
+    island_shape, island_view, open_main_window, open_main_window_detached, run_events, tint,
+    work_area_rect,
 };
 
 const OPEN_HINT: &str = "Abrir la ventana de Dayana";
@@ -75,7 +80,7 @@ fn an_unknown_state_is_painted_as_rest_without_outside_text() {
         "日本語🗑",
     ] {
         let got = island_view(Some(state));
-        assert_eq!(got, view("Dayana"), "{state:?}");
+        assert_eq!(got, from_state(Some("idle"), "Dayana"), "{state:?}");
         assert!(!got.label.contains("desconocido"), "{state:?}: {got:?}");
         if !state.is_empty() {
             assert!(
@@ -86,13 +91,35 @@ fn an_unknown_state_is_painted_as_rest_without_outside_text() {
     }
 }
 
+/// El personaje está casi invisible con un estado desconocido: debe verse como en reposo («idle»),
+/// con las mismas capas que `idle`. Sin ningún estado sigue `None`.
 #[test]
-fn a_known_state_is_kept_and_an_unknown_one_is_not() {
+fn an_unknown_state_shows_the_rest_layers() {
+    use dayana_win_ui::character::layers;
+    let rest = layers(Some("idle"));
+    assert!(!rest.is_empty(), "idle tiene capas");
+    for state in ["levitating", "IDLE", "<b>hola</b>"] {
+        let got = island_view(Some(state));
+        assert_eq!(
+            layers(got.state.as_deref()),
+            rest,
+            "{state:?} debía verse como el reposo"
+        );
+    }
+    assert_eq!(island_view(None).state, None);
+}
+
+#[test]
+fn a_known_state_is_kept_and_an_unknown_one_falls_to_idle() {
     for state in ["idle", "thinking", "paused_locked"] {
         assert_eq!(island_view(Some(state)).state.as_deref(), Some(state));
     }
     for state in ["levitating", "", "IDLE", "<b>hola</b>"] {
-        assert_eq!(island_view(Some(state)).state, None, "{state:?}");
+        assert_eq!(
+            island_view(Some(state)).state.as_deref(),
+            Some("idle"),
+            "{state:?}"
+        );
     }
     assert_eq!(island_view(None).state, None);
 }
@@ -174,8 +201,8 @@ fn state_and_accent_become_updates_in_order_and_eof_ends_the_loop() {
         [
             IslandUpdate::State(from_state(Some("thinking"), "Pensando")),
             IslandUpdate::Accent("#A78BFA".to_owned()),
-            // Un estado desconocido llega pintado como el reposo.
-            IslandUpdate::State(view("Dayana")),
+            // Un estado desconocido llega pintado como el reposo, con el estado `idle`.
+            IslandUpdate::State(from_state(Some("idle"), "Dayana")),
             // `idle` sí es conocido: misma etiqueta, pero conserva el estado.
             IslandUpdate::State(from_state(Some("idle"), "Dayana")),
         ]
@@ -218,7 +245,7 @@ fn a_read_error_ends_the_loop_and_is_returned() {
     }
 }
 
-/// Lo que no es de la isla (mensajes y respuestas) ni cambia nada ni la termina.
+/// Lo que no es de la isla (mensajes) ni cambia nada ni la termina.
 #[test]
 fn what_is_not_for_the_island_is_skipped_without_ending_it() {
     let mut link = scripted([
@@ -226,17 +253,48 @@ fn what_is_not_for_the_island_is_skipped_without_ending_it() {
             role: MessageRole::Assistant,
             text: "hola".to_owned(),
         }),
-        Ok(Event::Reply {
-            id: 1,
-            ok: true,
-            error: None,
-        }),
         Ok(Event::State("muted".to_owned())),
     ]);
     let (seen, ended) = updates_until_the_end(&mut link);
     assert_eq!(
         seen,
         [IslandUpdate::State(from_state(Some("muted"), "Silenciada"))]
+    );
+    assert_eq!(ended, LinkError::Closed);
+}
+
+/// Una aprobación y una respuesta llegan a `on_update` sin terminar el bucle (W-10a C1).
+#[test]
+fn approval_and_reply_reach_the_island() {
+    let wire = ApprovalWire {
+        id: 3,
+        kind: "normal".to_owned(),
+        title: "Borrar".to_owned(),
+        detail: "detalle".to_owned(),
+        expires_at: 0,
+        voice_ok: true,
+    };
+    let mut link = scripted([
+        Ok(Event::Approval(Some(wire.clone()))),
+        Ok(Event::Approval(None)),
+        Ok(Event::Reply {
+            id: 9,
+            ok: false,
+            error: Some("nope".to_owned()),
+        }),
+    ]);
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!(
+        seen,
+        [
+            IslandUpdate::Approval(Some(wire)),
+            IslandUpdate::Approval(None),
+            IslandUpdate::Reply {
+                id: 9,
+                ok: false,
+                error: Some("nope".to_owned()),
+            },
+        ]
     );
     assert_eq!(ended, LinkError::Closed);
 }
@@ -301,4 +359,84 @@ fn a_failed_open_returns_the_error_and_the_next_click_tries_again() {
     // La isla sigue viva: otra pulsación lo vuelve a intentar.
     assert_eq!(open_main_window(&connector), Err(LinkError::Closed));
     assert_eq!(connector.opened(), 2);
+}
+
+// ---- W-10a C4: la forma de la isla y abrir la ventana sin bloquear ----
+
+/// Sin tarjeta, la píldora: 240x40, no activable y pulsable. Con tarjeta crece, se puede activar y el
+/// cuerpo no responde (RF-05.11).
+#[test]
+fn the_shape_follows_the_card() {
+    assert_eq!(
+        island_shape(false),
+        IslandShape {
+            size: Size { w: 240, h: 40 },
+            activatable: false,
+            body_responds: true,
+        }
+    );
+    assert_eq!(
+        island_shape(true),
+        IslandShape {
+            size: Size { w: 440, h: 400 },
+            activatable: true,
+            body_responds: false,
+        }
+    );
+}
+
+/// Una tubería que no contesta hasta que se le deja.
+struct SlowConnector {
+    started: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Connector for SlowConnector {
+    fn connect(&self, _launch: &Launch) -> Result<Box<dyn Link>, LinkError> {
+        Err(LinkError::Closed)
+    }
+
+    fn open_window(&self) -> Result<(), LinkError> {
+        let started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        started.send(()).map_err(|_| LinkError::Closed)?;
+        let release = self.release.lock().unwrap_or_else(PoisonError::into_inner);
+        release
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| LinkError::Timeout)
+    }
+}
+
+/// Pedir la ventana vuelve enseguida aunque la tubería tarde; con una petición en curso no se lanza
+/// otra, y al acabar se puede volver a pedir.
+#[test]
+fn opening_the_window_never_blocks_the_caller_nor_piles_up() {
+    const WAIT: Duration = Duration::from_secs(5);
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let connector: Arc<dyn Connector + Send + Sync> = Arc::new(SlowConnector {
+        started: Mutex::new(started_tx),
+        release: Mutex::new(release_rx),
+    });
+    let busy = Arc::new(AtomicBool::new(false));
+    let open = || assert!(open_main_window_detached(&connector, &busy).is_ok());
+
+    open();
+    assert!(started.recv_timeout(WAIT).is_ok(), "se pidió");
+    open();
+    assert!(
+        started.recv_timeout(Duration::from_millis(200)).is_err(),
+        "con una en curso no se pide otra"
+    );
+    assert!(release.send(()).is_ok());
+    let deadline = std::time::Instant::now() + WAIT;
+    while busy.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "no se liberó");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    open();
+    assert!(
+        started.recv_timeout(WAIT).is_ok(),
+        "se puede volver a pedir"
+    );
+    assert!(release.send(()).is_ok());
 }
