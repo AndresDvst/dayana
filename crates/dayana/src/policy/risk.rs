@@ -216,7 +216,14 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             | DesktopAction::Youtube { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
+            #[cfg(not(windows))]
             DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
+            // En Windows, rutas de Windows (ADR-68), y una UNC se niega sin tocarla.
+            #[cfg(windows)]
+            DesktopAction::Wallpaper { path } => super::windows::wiring::wallpaper_risk(
+                &path.to_string_lossy(),
+                super::windows::wiring::get(),
+            ),
             // Abrir lo que no es un dato conocido puede ejecutarlo o instalarlo (CC-11.6). `opens_as`
             // hace E/S síncrona como `on_path`: `turn::gate` llama a `classify` dentro de `blocking`.
             // shortcut: un `metadata` en un FUSE o NFS colgado bloquea ese hilo de `blocking` (no el runtime); el turno lo abandona al parar.

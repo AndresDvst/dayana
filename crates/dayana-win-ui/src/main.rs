@@ -68,6 +68,7 @@ fn shell_op(op_handle: std::num::NonZeroU64) -> ExitCode {
         op,
         dayana_win32::elevate::recycle,
         dayana_win32::elevate::shell_open,
+        dayana_win32::wallpaper::set_wallpaper,
     ))
 }
 

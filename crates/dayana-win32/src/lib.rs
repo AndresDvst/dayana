@@ -20,6 +20,7 @@ pub mod power;
 pub mod process;
 pub mod session_lock;
 pub mod synthetic_input;
+pub mod wallpaper;
 pub mod window_list;
 pub mod window_style;
 pub mod work_area;

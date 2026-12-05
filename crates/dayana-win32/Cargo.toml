@@ -111,7 +111,8 @@ windows = { version = "0.62", default-features = false, features = [
     "UI_Notifications",
     # XmlDocument: el XML del toast (W-08b).
     "Data_Xml_Dom",
-    # IFileOperation, IShellItem y SHCreateItemFromParsingName: la papelera (`elevate::recycle`, W-08a).
+    # IFileOperation, IShellItem y SHCreateItemFromParsingName: la papelera (`elevate::recycle`, W-08a);
+    # IDesktopWallpaper: el fondo de pantalla (`wallpaper`, W-10c).
     "Win32_UI_Shell",
     # Tipos comunes del shell que exigen las firmas de IFileOperation (W-08a).
     "Win32_UI_Shell_Common",

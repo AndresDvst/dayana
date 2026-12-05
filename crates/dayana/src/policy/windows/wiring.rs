@@ -123,6 +123,15 @@ pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
     path_risk(path, Access::Write, wp)
 }
 
+/// Riesgo de poner `path` de fondo: el de leerlo, salvo que una UNC aquí no se pregunta sino que se
+/// niega (la abriría el shell y filtraría NTLM). El texto decide antes de tocar el disco.
+pub fn wallpaper_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
+    if path.chars().any(char::is_control) || path.replace('/', "\\").starts_with(r"\\") {
+        return Risk::Deny("ruta prohibida");
+    }
+    path_risk(path, Access::Read, wp)
+}
+
 /// Las palabras de `line`, partida por ` ` y por tab como lo hace `cmd` (sin vacías).
 fn words(line: &str) -> impl Iterator<Item = &str> {
     line.split([' ', '\t']).filter(|w| !w.is_empty())
@@ -444,6 +453,59 @@ mod tests {
         let p = wp();
         assert_eq!(p.system_path_dirs(), system_path_dirs(&kf()).as_slice());
         assert_eq!(p.kf(), &kf());
+    }
+
+    // ---- wallpaper_risk ----
+
+    /// Una UNC se niega por el texto: ni se resuelve (abrirla filtraría NTLM).
+    #[test]
+    fn el_fondo_desde_una_unc_o_un_dispositivo_se_niega_sin_tocarlo() {
+        let seen = std::sync::Arc::new(FakeResolver::identity());
+        struct Shared(std::sync::Arc<FakeResolver>);
+        impl super::super::paths::PathResolver for Shared {
+            fn resolve(&self, input: &str) -> std::io::Result<super::super::paths::Resolved> {
+                self.0.resolve(input)
+            }
+        }
+        let wp = WinPolicy::new(kf(), paths(), Box::new(Shared(seen.clone())));
+        for bad in [
+            r"\\srv\x\a.png",
+            "//srv/x/a.png",
+            r"\/localhost\c$\a.png",
+            r"\\?\C:\a.png",
+            r"\??\UNC\srv\a.png",
+            "a.png",
+            r"C:\a.png:ads",
+            "C:\\a\n.png",
+        ] {
+            assert!(
+                matches!(wallpaper_risk(bad, Some(&wp)), Risk::Deny(_)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(seen.calls(), 0, "nada de esto llega al disco");
+    }
+
+    #[test]
+    fn el_fondo_sigue_las_rutas_protegidas() {
+        let wp = wp();
+        let risk = |p: &str| wallpaper_risk(p, Some(&wp));
+        assert_eq!(risk(r"C:\Users\x\Pictures\a.png"), Risk::Allow);
+        for protected in [r"C:\Users\x\.ssh\a.png", r"C:\Users\x\Pictures\.env.png"] {
+            assert_eq!(
+                risk(protected),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{protected}"
+            );
+        }
+        assert!(matches!(
+            risk(r"C:\Users\x\AppData\Local\Dayana\secrets.bin"),
+            Risk::Deny(_)
+        ));
+        assert_eq!(
+            wallpaper_risk(r"C:\Users\x\a.png", None),
+            Risk::Deny(NO_POLICY_PATH)
+        );
     }
 
     // ---- plan_for ----

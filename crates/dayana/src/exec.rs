@@ -735,9 +735,11 @@ impl<R: CommandRunner> Executor<R> {
             Action::System(_) => system::run(self.os.as_ref(), &a, cancel).await,
             #[cfg(windows)]
             Action::Fs(FsAction::Trash { .. })
-            | Action::Desktop(DesktopAction::OpenPath { .. } | DesktopAction::OpenUrl { .. }) => {
-                shell_windows::run(self.shell_op.clone(), &a, cancel).await
-            }
+            | Action::Desktop(
+                DesktopAction::Wallpaper { .. }
+                | DesktopAction::OpenPath { .. }
+                | DesktopAction::OpenUrl { .. },
+            ) => shell_windows::run(self.shell_op.clone(), &a, cancel).await,
             // Todo esto lanza procesos o toca el escritorio, y en Windows todavía no se puede.
             #[cfg(windows)]
             Action::Fs(_) | Action::Desktop(_) | Action::ClaudeCode(_) => unavailable(),

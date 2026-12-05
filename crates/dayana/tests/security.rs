@@ -117,6 +117,15 @@ fn table() -> Vec<(Action, Expect)> {
     let dir = || p("/home/prueba/dir");
     let name = || "x".to_string();
     // Fuera de Linux no hay `ls` en `SYSTEM_PATH` (#75): una orden sin analizar da UNV sin buscar el programa.
+    // En Windows manda la política real: una carpeta padre que no existe pide confirmación, así que
+    // las muestras libres de `wallpaper` y `open` viven en `Public`.
+    let photo = || {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Users\Public\foto.png")
+        } else {
+            p("/home/prueba/foto.png")
+        }
+    };
     let (command, command_risk) = if cfg!(target_os = "linux") {
         ("ls", ALLOW)
     } else {
@@ -163,7 +172,7 @@ fn table() -> Vec<(Action, Expect)> {
             always(Reason::Delete),
         ),
         (
-            Action::Desktop(DesktopAction::Wallpaper { path: file() }),
+            Action::Desktop(DesktopAction::Wallpaper { path: photo() }),
             ALLOW,
         ),
         (open_url(), EXTERNAL),
@@ -264,16 +273,8 @@ fn table() -> Vec<(Action, Expect)> {
         ),
         // MA-03: al final para no renumerar. Una ruta de datos de la lista blanca (con extensión)
         // se abre sin preguntar; una sin extensión pediría confirmación, que es correcto.
-        // En Windows manda la política real: una carpeta padre que no existe pide confirmación, así que
-        // la muestra libre vive en `Public`.
         (
-            Action::Desktop(DesktopAction::OpenPath {
-                path: if cfg!(windows) {
-                    PathBuf::from(r"C:\Users\Public\foto.png")
-                } else {
-                    p("/home/prueba/foto.png")
-                },
-            }),
+            Action::Desktop(DesktopAction::OpenPath { path: photo() }),
             ALLOW,
         ),
         // MA-04: al final para no renumerar. La consulta sale a YouTube, como la de `web_search`.
@@ -4120,12 +4121,15 @@ fn listing_and_searching_notes_stay_allow_even_when_tainted() {
 
 // ---- F2-U13: escritorio ----
 
+#[cfg(not(windows))]
 fn wallpaper(path: PathBuf) -> Action {
     Action::Desktop(DesktopAction::Wallpaper { path })
 }
 
 /// E1 (SEC B6 de U02): la imagen del fondo se lee, así que una ruta protegida pide confirmación y
-/// una prohibida se niega, con o sin texto ajeno en la conversación.
+/// una prohibida se niega, con o sin texto ajeno en la conversación. En Windows las rutas protegidas
+/// son las de las carpetas reales: lo mismo está en `win_shell.rs`.
+#[cfg(not(windows))]
 #[test]
 fn wallpaper_of_a_protected_path_asks_and_of_a_forbidden_one_is_denied() {
     let h = home();
