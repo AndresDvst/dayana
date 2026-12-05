@@ -5,10 +5,27 @@
 use std::path::PathBuf;
 
 use dayana_common::AttachKind;
-use dayana_common::db::ShownTurn;
-use dayana_common::ui_views::NoteForm;
+use dayana_common::db::{
+    Db, DbError, HISTORY_SHOWN, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, Page,
+    SessionRow, ShownRole, ShownTurn, StoredNote,
+};
+use dayana_common::ui_text::{one_line, strip_unsafe};
+use dayana_common::ui_views::{
+    ABOUT_USER_NOTICE, CONTINUES_EARLIER, HISTORY_EMPTY, HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ,
+    HISTORY_PICK, NO_PREVIEW, NOTE_ALREADY_GONE, NOTE_DELETE_BODY, NOTE_DELETE_TITLE, NOTE_DELETED,
+    NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE, NOTE_SAVED, NOTE_UNTITLED, NOTES_EMPTY,
+    NoteForm, Unread, bubble_attachments, bubble_visible, channel_label, cleaned_notice,
+    continues_from_text, editable_text, form_changed, more_text, note_error_text, note_subtitle,
+    note_too_long, open_db, open_with, reminder_input, reminder_line, sendable, skipped_text,
+    tool_line, turn_time,
+};
 
 use crate::Focus;
+
+/// Texto de la BD en una línea y sin caracteres invisibles.
+fn clean(text: &str) -> String {
+    one_line(&strip_unsafe(text))
+}
 
 /// Una fila de la lista del Historial, con sus textos ya limpios.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +58,31 @@ pub struct Bubble {
 }
 
 /// El turno tal como se pinta; `today` es `AAAA-MM-DD`.
-pub fn turn_view(_turn: &ShownTurn, _today: &str) -> TurnView {
-    todo!("W-11a")
+pub fn turn_view(turn: &ShownTurn, today: &str) -> TurnView {
+    TurnView {
+        bubble: bubble_visible(turn).then(|| bubble(turn, today)),
+        tools: turn.calls.iter().map(tool_line).collect(),
+    }
+}
+
+fn bubble(turn: &ShownTurn, today: &str) -> Bubble {
+    let from_user = turn.role == ShownRole::User;
+    let who = if from_user { "Tú" } else { "Dayana" };
+    let head = if turn.at_local.is_empty() {
+        who.to_owned()
+    } else {
+        format!("{who} · {}", clean(&turn_time(&turn.at_local, today)))
+    };
+    // shortcut: las respuestas salen en texto plano, con las marcas de Markdown a la vista; pasar a
+    // texto con negrita y código cuando la ventana de Windows tenga cómo pintarlo.
+    let (attachments, text) = bubble_attachments(turn.role, &strip_unsafe(&turn.text));
+    Bubble {
+        from_user,
+        head,
+        attachments,
+        text,
+        skipped: skipped_text(turn.skipped),
+    }
 }
 
 /// Lo que hay a la derecha en el Historial.
@@ -58,44 +98,129 @@ pub enum Reading {
 }
 
 /// La página Historial. Solo lee la BD. «Retomar» queda fuera de W-11a.
-pub struct History {}
+pub struct History {
+    db_path: Option<PathBuf>,
+    rows: Vec<SessionItem>,
+    list_notice: Option<String>,
+    more: Option<String>,
+    selected: Option<i64>,
+    reading: Reading,
+}
 
 impl History {
     /// Vacía hasta el primer [`Self::reload`]. `None`: no se sabe dónde está la base.
-    pub fn new(_db_path: Option<PathBuf>) -> History {
-        todo!("W-11a")
+    pub fn new(db_path: Option<PathBuf>) -> History {
+        History {
+            db_path,
+            rows: Vec::new(),
+            list_notice: None,
+            more: None,
+            selected: None,
+            reading: Reading::Notice(HISTORY_PICK.to_owned()),
+        }
     }
 
     /// Relee la lista y, si sigue en ella, la sesión elegida.
-    pub fn reload(&mut self, _today: &str) {
-        todo!("W-11a")
+    pub fn reload(&mut self, today: &str) {
+        let page =
+            open_db(self.db_path.as_deref()).and_then(|db| db.history_page().map_err(Unread::from));
+        match page {
+            Ok(page) => {
+                self.list_notice = page.rows.is_empty().then(|| HISTORY_EMPTY.to_owned());
+                self.more = page.more.then(|| more_text(HISTORY_SHOWN));
+                self.rows = page
+                    .rows
+                    .iter()
+                    .map(|row| session_item(row, &page.rows))
+                    .collect();
+                match self.selected.filter(|id| self.listed(*id)) {
+                    Some(id) => self.show(id, today),
+                    None => self.unselect(HISTORY_PICK),
+                }
+            }
+            Err(e) => {
+                // Sin lista no queda ninguna elegida: tampoco a la derecha.
+                self.rows.clear();
+                self.more = None;
+                self.list_notice = Some(e.text("el historial"));
+                self.unselect(HISTORY_NOTHING_TO_READ);
+            }
+        }
     }
 
     /// Elige una sesión de la lista y lee sus turnos y los de las que continúa.
-    pub fn select(&mut self, _id: i64, _today: &str) {
-        todo!("W-11a")
+    pub fn select(&mut self, id: i64, today: &str) {
+        if self.listed(id) {
+            self.selected = Some(id);
+            self.show(id, today);
+        }
+    }
+
+    fn listed(&self, id: i64) -> bool {
+        self.rows.iter().any(|r| r.id == id)
+    }
+
+    fn unselect(&mut self, message: &str) {
+        self.selected = None;
+        self.reading = Reading::Notice(message.to_owned());
+    }
+
+    fn show(&mut self, id: i64, today: &str) {
+        let turns = open_db(self.db_path.as_deref())
+            .and_then(|db| db.conversation_chain(id).map_err(Unread::from));
+        self.reading = match turns {
+            Ok(page) if page.rows.is_empty() => Reading::Notice(HISTORY_NO_TURNS.to_owned()),
+            Ok(page) => Reading::Turns {
+                more: page.more.then(|| more_text(HISTORY_SHOWN)),
+                turns: page.rows.iter().map(|t| turn_view(t, today)).collect(),
+            },
+            Err(e) => Reading::Notice(e.text("la conversación")),
+        };
     }
 
     pub fn rows(&self) -> &[SessionItem] {
-        todo!("W-11a")
+        &self.rows
     }
 
     /// El aviso de la lista cuando no tiene filas.
     pub fn list_notice(&self) -> Option<&str> {
-        todo!("W-11a")
+        self.list_notice.as_deref()
     }
 
     /// La fila final: hay sesiones más antiguas.
     pub fn more(&self) -> Option<&str> {
-        todo!("W-11a")
+        self.more.as_deref()
     }
 
     pub fn selected(&self) -> Option<i64> {
-        todo!("W-11a")
+        self.selected
     }
 
     pub fn reading(&self) -> &Reading {
-        todo!("W-11a")
+        &self.reading
+    }
+}
+
+fn session_item(row: &SessionRow, all: &[SessionRow]) -> SessionItem {
+    let preview = clean(&row.preview);
+    SessionItem {
+        id: row.id,
+        title: format!(
+            "{} · {}",
+            clean(&row.started_local),
+            channel_label(&row.channel)
+        ),
+        preview: if preview.is_empty() {
+            NO_PREVIEW.to_owned()
+        } else {
+            preview
+        },
+        continues: row.compacted_from.map(|from| {
+            all.iter().find(|r| r.id == from).map_or_else(
+                || CONTINUES_EARLIER.to_owned(),
+                |r| continues_from_text(&clean(&r.started_local)),
+            )
+        }),
     }
 }
 
@@ -118,94 +243,362 @@ pub struct Confirm {
     pub focus: Focus,
 }
 
+/// Lo que se hará si se acepta la pregunta abierta.
+enum Pending {
+    Load(StoredNote),
+    New,
+    Delete(i64),
+}
+
 /// La página Notas: la lista, el editor (el aviso de la nota es el recordatorio) y el próximo
 /// recordatorio. Si una escritura falla, lo escrito sigue en el formulario. Con una pregunta
 /// abierta, solo [`Self::answer`] (y releer) hacen algo.
-pub struct Notes {}
+pub struct Notes {
+    db_path: Option<PathBuf>,
+    /// Las notas de la lista, en su orden, tal como están en la BD.
+    notes: Vec<StoredNote>,
+    rows: Vec<NoteItem>,
+    list_notice: Option<String>,
+    more: Option<String>,
+    form: NoteForm,
+    /// Lo que se cargó en el formulario (o se guardó), para saber si hay cambios sin guardar.
+    loaded: NoteForm,
+    /// La nota que se edita; `None` es una nueva.
+    editing: Option<i64>,
+    pending: Option<Pending>,
+    status: String,
+    next_reminder: String,
+}
 
 impl Notes {
     /// Vacía hasta el primer [`Self::reload`].
-    pub fn new(_db_path: Option<PathBuf>) -> Notes {
-        todo!("W-11a")
+    pub fn new(db_path: Option<PathBuf>) -> Notes {
+        Notes {
+            db_path,
+            notes: Vec::new(),
+            rows: Vec::new(),
+            list_notice: None,
+            more: None,
+            form: NoteForm::default(),
+            loaded: NoteForm::default(),
+            editing: None,
+            pending: None,
+            status: String::new(),
+            next_reminder: String::new(),
+        }
     }
 
     /// Relee la lista y el próximo recordatorio. No pisa el formulario.
     pub fn reload(&mut self) {
-        todo!("W-11a")
+        self.read_next_reminder();
+        let page =
+            open_db(self.db_path.as_deref()).and_then(|db| db.window_notes().map_err(Unread::from));
+        match page {
+            Ok(page) => self.show_list(page),
+            Err(e) => {
+                self.notes.clear();
+                self.rows.clear();
+                self.more = None;
+                self.list_notice = Some(e.text("las notas"));
+            }
+        }
+    }
+
+    fn show_list(&mut self, page: Page<StoredNote>) {
+        self.list_notice = page.rows.is_empty().then(|| NOTES_EMPTY.to_owned());
+        self.more = page.more.then(|| more_text(NOTES_WINDOW_SHOWN));
+        self.rows = page.rows.iter().map(note_item).collect();
+        // Otro la borró: solo se sabe si la lista está entera.
+        if let Some(id) = self.editing
+            && !page.more
+            && !page.rows.iter().any(|n| n.id == id)
+        {
+            self.lost();
+        }
+        self.notes = page.rows;
+    }
+
+    fn read_next_reminder(&mut self) {
+        let next = open_db(self.db_path.as_deref()).and_then(|db| {
+            let now = db.utc_now()?;
+            Ok(db.next_reminder(&now)?)
+        });
+        self.next_reminder = match next {
+            Ok(next) => reminder_line(
+                next.as_ref()
+                    .map(|r| (r.remind_local.as_str(), r.title.as_str())),
+            ),
+            Err(e) => {
+                let said = e.text("el próximo recordatorio");
+                // Sin BD todavía no es un fallo: la página ya lo dice.
+                if let Unread::Failed(_) = e {
+                    crate::diag!("dayana-win-ui: {said}");
+                }
+                said
+            }
+        };
     }
 
     /// Elige una nota de la lista; con cambios sin guardar, pregunta antes.
-    pub fn select(&mut self, _id: i64) {
-        todo!("W-11a")
+    pub fn select(&mut self, id: i64) {
+        if self.pending.is_some() || self.editing == Some(id) {
+            return;
+        }
+        if let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() {
+            if self.has_unsaved() {
+                self.pending = Some(Pending::Load(note));
+            } else {
+                self.load(&note);
+            }
+        }
     }
 
     /// «Nueva nota»; con cambios sin guardar, pregunta antes.
     pub fn new_note(&mut self) {
-        todo!("W-11a")
+        if self.pending.is_some() {
+            return;
+        }
+        if self.has_unsaved() {
+            self.pending = Some(Pending::New);
+        } else {
+            self.clear_form();
+        }
     }
 
     /// Lo que el usuario tiene escrito ahora.
-    pub fn edit(&mut self, _form: NoteForm) {
-        todo!("W-11a")
+    pub fn edit(&mut self, form: NoteForm) {
+        if self.pending.is_none() {
+            self.form = form;
+        }
     }
 
+    /// Guarda lo del formulario: crea una nota nueva o cambia la que se edita. Si falla, lo
+    /// escrito no se borra.
     pub fn save(&mut self) {
-        todo!("W-11a")
+        if self.pending.is_some() {
+            return;
+        }
+        let form = self.form.clone();
+        let Some(title) = sendable(&form.title) else {
+            self.status = NOTE_NEEDS_TITLE.to_owned();
+            return;
+        };
+        if let Some(why) = note_too_long(title, &form.body) {
+            self.status = why;
+            return;
+        }
+        let remind = match reminder_input(&form.remind) {
+            Ok(remind) => remind,
+            Err(why) => {
+                self.status = why.to_owned();
+                return;
+            }
+        };
+        let (body, about_user) = (form.body.as_str(), form.about_user);
+        let Some(db) = self.writer("guardar") else {
+            return;
+        };
+        let saved = db.local_now().and_then(|now| match self.editing {
+            Some(id) => db
+                .update_note(id, title, body, remind, about_user, &now)
+                .map(|found| found.then_some(id)),
+            None => db
+                .insert_note(&NewNote {
+                    created_at: &now,
+                    title,
+                    body,
+                    remind_local: remind,
+                    source: NoteSource::Window,
+                    about_user,
+                })
+                .map(Some),
+        });
+        match saved {
+            Ok(Some(id)) => {
+                self.editing = Some(id);
+                self.loaded = form;
+                self.reload();
+                self.status = NOTE_SAVED.to_owned();
+            }
+            // Otro la borró: lo escrito se queda y, si se guarda, será una nota nueva.
+            Ok(None) => {
+                self.lost();
+                self.reload();
+            }
+            Err(e) => self.failed(&e, "guardar"),
+        }
     }
 
     /// «Borrar»: solo pregunta.
     pub fn request_delete(&mut self) {
-        todo!("W-11a")
+        if self.pending.is_none() {
+            self.pending = self.editing.map(Pending::Delete);
+        }
     }
 
     /// La respuesta a [`Self::confirm`]; `false` es Cancelar (también cerrar el diálogo).
-    pub fn answer(&mut self, _accept: bool) {
-        todo!("W-11a")
+    pub fn answer(&mut self, accept: bool) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if !accept {
+            return;
+        }
+        match pending {
+            Pending::Load(note) => self.load(&note),
+            Pending::New => self.clear_form(),
+            Pending::Delete(id) => self.delete(id),
+        }
     }
 
     pub fn confirm(&self) -> Option<Confirm> {
-        todo!("W-11a")
+        // Textos fijos: la pregunta no muestra nada de la nota.
+        let (title, body, accept) = match self.pending.as_ref()? {
+            Pending::Load(_) | Pending::New => {
+                ("¿Descartar los cambios?", NOTE_DISCARD_BODY, "Descartar")
+            }
+            Pending::Delete(_) => (NOTE_DELETE_TITLE, NOTE_DELETE_BODY, "Borrar"),
+        };
+        Some(Confirm {
+            title,
+            body,
+            cancel: "Cancelar",
+            accept,
+            focus: Focus::Cancel,
+        })
     }
 
     pub fn rows(&self) -> &[NoteItem] {
-        todo!("W-11a")
+        &self.rows
     }
 
     /// El aviso de la lista cuando no tiene filas.
     pub fn list_notice(&self) -> Option<&str> {
-        todo!("W-11a")
+        self.list_notice.as_deref()
     }
 
     /// La fila final: hay notas más antiguas.
     pub fn more(&self) -> Option<&str> {
-        todo!("W-11a")
+        self.more.as_deref()
     }
 
     pub fn form(&self) -> &NoteForm {
-        todo!("W-11a")
+        &self.form
     }
 
     /// La nota que se edita; `None` es una nueva (y no hay nada que borrar).
     pub fn editing(&self) -> Option<i64> {
-        todo!("W-11a")
+        self.editing
     }
 
     pub fn has_unsaved(&self) -> bool {
-        todo!("W-11a")
+        form_changed(&self.loaded, &self.form)
     }
 
     /// El mensaje del editor; vacío si no hay.
     pub fn status(&self) -> &str {
-        todo!("W-11a")
+        &self.status
     }
 
     /// El aviso de CC-07.5 mientras «Sobre ti» está marcado.
     pub fn about_notice(&self) -> Option<&'static str> {
-        todo!("W-11a")
+        self.form.about_user.then_some(ABOUT_USER_NOTICE)
     }
 
     /// La línea «Próximo recordatorio».
     pub fn next_reminder(&self) -> &str {
-        todo!("W-11a")
+        &self.next_reminder
+    }
+
+    /// Carga la nota en el editor tal cual; solo se quitan los controles C0, y se avisa.
+    fn load(&mut self, note: &StoredNote) {
+        let (title, in_title) = editable_text(&note.title);
+        let (body, in_body) = editable_text(&note.body);
+        self.form = NoteForm {
+            title,
+            body,
+            // Sale de `strftime` en la BD: siempre `AAAA-MM-DD HH:MM` o nada.
+            remind: note.remind_local.clone().unwrap_or_default(),
+            about_user: note.about_user,
+        };
+        self.loaded = self.form.clone();
+        self.editing = Some(note.id);
+        self.status = cleaned_notice(in_title + in_body).unwrap_or_default();
+    }
+
+    fn clear_form(&mut self) {
+        self.form = NoteForm::default();
+        self.loaded = NoteForm::default();
+        self.editing = None;
+        self.status.clear();
+    }
+
+    /// La nota que se editaba ya no está. Lo escrito sigue en el formulario y cuenta como cambio
+    /// sin guardar: cambiar de nota preguntará antes de descartarlo.
+    fn lost(&mut self) {
+        self.editing = None;
+        self.loaded = NoteForm::default();
+        self.status = NOTE_GONE.to_owned();
+    }
+
+    fn delete(&mut self, id: i64) {
+        let Some(db) = self.writer("borrar") else {
+            return;
+        };
+        match db.delete_note(id) {
+            Ok(found) => {
+                if self.editing == Some(id) {
+                    self.clear_form();
+                }
+                self.reload();
+                self.status = if found {
+                    NOTE_DELETED
+                } else {
+                    NOTE_ALREADY_GONE
+                }
+                .to_owned();
+            }
+            Err(e) => self.failed(&e, "borrar"),
+        }
+    }
+
+    /// Dice por qué falló `what`. Un `Denied` no debería pasar nunca (C6): queda en el registro.
+    fn failed(&mut self, e: &DbError, what: &str) {
+        let failure = NoteFailure::from(e);
+        if failure == NoteFailure::Denied {
+            crate::diag!(
+                "dayana-win-ui: el autorizador de notas negó una sentencia al {what}: {e}"
+            );
+        }
+        self.status = note_error_text(&failure, what);
+    }
+
+    /// La conexión que escribe, abierta para `what` («guardar», «borrar»); si no se puede, lo dice.
+    fn writer(&mut self, what: &str) -> Option<Db> {
+        match open_with(self.db_path.as_deref(), Db::open_notes_writer) {
+            Ok(db) => Some(db),
+            // Falló al abrir para escribir: no es una lectura.
+            Err(Unread::Failed(why)) => {
+                self.status = note_error_text(&NoteFailure::Other(why), what);
+                None
+            }
+            Err(missing) => {
+                self.status = missing.text("las notas");
+                None
+            }
+        }
+    }
+}
+
+fn note_item(note: &StoredNote) -> NoteItem {
+    let title = clean(&note.title);
+    NoteItem {
+        id: note.id,
+        title: if title.is_empty() {
+            NOTE_UNTITLED.to_owned()
+        } else {
+            title
+        },
+        subtitle: note_subtitle(note),
     }
 }

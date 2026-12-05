@@ -1,7 +1,9 @@
 //! Lógica pura y textos de las vistas de historial y notas, que comparten la ventana de GTK y la
 //! de Windows (W-11a). Movidos de `dayana-ui` sin cambiar la conducta.
 
-use crate::db::{ShownRole, ShownTool, ShownTurn};
+use std::path::{Path, PathBuf};
+
+use crate::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
 use crate::ui_text::{one_line, strip_unsafe};
 use crate::{AttachKind, cut_chars, parse_attach_line};
 
@@ -23,6 +25,60 @@ pub fn skipped_text(skipped: usize) -> Option<String> {
 /// Los resúmenes de Meet y las compactaciones no se retoman.
 pub fn resume_offered(channel: &str) -> bool {
     matches!(channel, "text" | "voice")
+}
+
+// ---------- Abrir la BD desde una página ----------
+
+/// Por qué una página no pudo leer la BD.
+pub enum Unread {
+    /// No existe donde se buscó: el demonio aún no la creó, o la ventana mira en otra ruta.
+    Missing(PathBuf),
+    Failed(String),
+}
+
+impl From<DbError> for Unread {
+    fn from(e: DbError) -> Unread {
+        Unread::Failed(e.to_string())
+    }
+}
+
+impl Unread {
+    /// El aviso para la página, ya limpio. `what` es lo que no se pudo leer.
+    pub fn text(&self, what: &str) -> String {
+        match self {
+            Unread::Missing(path) => format!(
+                "Todavía no existe la base de datos de Dayana ({})",
+                one_line(&strip_unsafe(&path.display().to_string()))
+            ),
+            Unread::Failed(e) => {
+                format!("No se pudo leer {what}: {}", one_line(&strip_unsafe(e)))
+            }
+        }
+    }
+}
+
+/// Abre la BD para leer (solo lectura), sin crear nada.
+pub fn open_db(path: Option<&Path>) -> Result<Db, Unread> {
+    open_with(path, Db::open_existing)
+}
+
+/// Abre la BD con `open` (`Db::open_existing` o `Db::open_notes_writer`), sin crear nada.
+pub fn open_with(
+    path: Option<&Path>,
+    open: fn(&Path) -> Result<Db, DbError>,
+) -> Result<Db, Unread> {
+    let Some(path) = path else {
+        return Err(Unread::Failed(
+            "no se sabe dónde está la base de datos (falta HOME)".to_owned(),
+        ));
+    };
+    match open(path) {
+        Ok(db) => Ok(db),
+        Err(DbError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(Unread::Missing(path.to_path_buf()))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------- Historial: textos de usuario ----------

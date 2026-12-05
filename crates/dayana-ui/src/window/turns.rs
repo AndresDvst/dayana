@@ -1,10 +1,8 @@
 //! Lo que comparten las páginas que leen la BD (F4-U05b, F4-U06): abrirla sin crear nada y
 //! dibujar un turno igual en Conversación y en Historial.
 
-use std::path::{Path, PathBuf};
-
 use adw::prelude::*;
-use dayana_common::db::{Db, DbError, ShownRole, ShownTool, ShownTurn};
+use dayana_common::db::{ShownRole, ShownTool, ShownTurn};
 use dayana_ui::{
     AttachKind, BubbleSide, attach_a11y, attach_icon, attach_line, bubble_attachments, bubble_side,
     bubble_visible, markdown_markup, more_text, one_line, skipped_text, strip_unsafe, tool_line,
@@ -14,57 +12,8 @@ use dayana_ui::{
 use super::character::avatar;
 use super::text;
 
-/// Por qué una página no pudo leer la BD.
-pub enum Unread {
-    /// No existe donde se buscó: el demonio aún no la creó, o la ventana mira en otra ruta.
-    Missing(PathBuf),
-    Failed(String),
-}
-
-impl From<DbError> for Unread {
-    fn from(e: DbError) -> Unread {
-        Unread::Failed(e.to_string())
-    }
-}
-
-impl Unread {
-    /// El aviso para la página, ya limpio. `what` es lo que no se pudo leer.
-    pub fn text(&self, what: &str) -> String {
-        match self {
-            Unread::Missing(path) => format!(
-                "Todavía no existe la base de datos de Dayana ({})",
-                one_line(&strip_unsafe(&path.display().to_string()))
-            ),
-            Unread::Failed(e) => {
-                format!("No se pudo leer {what}: {}", one_line(&strip_unsafe(e)))
-            }
-        }
-    }
-}
-
-/// Abre la BD para leer (solo lectura), sin crear nada.
-pub fn open_db(path: Option<&Path>) -> Result<Db, Unread> {
-    open_with(path, Db::open_existing)
-}
-
-/// Abre la BD con `open` (`Db::open_existing` o `Db::open_notes_writer`), sin crear nada.
-pub fn open_with(
-    path: Option<&Path>,
-    open: fn(&Path) -> Result<Db, DbError>,
-) -> Result<Db, Unread> {
-    let Some(path) = path else {
-        return Err(Unread::Failed(
-            "no se sabe dónde está la base de datos (falta HOME)".to_owned(),
-        ));
-    };
-    match open(path) {
-        Ok(db) => Ok(db),
-        Err(DbError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            Err(Unread::Missing(path.to_path_buf()))
-        }
-        Err(e) => Err(e.into()),
-    }
-}
+// Movidos a `dayana-common` (W-11a): los comparte la ventana de Windows.
+pub use dayana_common::ui_views::{Unread, open_db, open_with};
 
 /// La fila final de una lista con tope: hay más antiguas que no se muestran.
 pub fn more_note(shown: i64) -> gtk::Label {
