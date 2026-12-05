@@ -11,11 +11,11 @@ use std::time::Duration;
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, unlinkat};
 use rustix::io::Errno;
 
-use dayana_common::config::{LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, VoiceConfig};
+use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
 
 use super::super::capture::{RecordCommand, find_program};
-use super::{PLAY_TIMEOUT, TtsError};
+use super::{PLAY_TIMEOUT, TtsError, voice_args};
 use crate::policy::blacklist::SYSTEM_PATH;
 
 /// Dónde está todo. En producción sale de [`PiperConfig::system`]; las pruebas ponen scripts falsos.
@@ -77,23 +77,7 @@ impl PiperConfig {
     /// Argumentos `--length_scale`, `--noise_scale` y `--noise_w` de los que estén puestos. Un valor
     /// no finito o fuera de rango se omite con un aviso: no llega a Piper.
     pub(super) fn voice_args(&self) -> Vec<OsString> {
-        let params = [
-            ("--length_scale", self.length_scale, &LENGTH_SCALE_RANGE),
-            ("--noise_scale", self.noise_scale, &NOISE_SCALE_RANGE),
-            ("--noise_w", self.noise_w, &NOISE_W_RANGE),
-        ];
-        let mut args = Vec::new();
-        for (flag, value, range) in params {
-            let Some(v) = value else { continue };
-            // `contains` ya rechaza NaN; `is_finite` deja la intención explícita.
-            if v.is_finite() && range.contains(&v) {
-                args.push(OsString::from(flag));
-                args.push(OsString::from(format!("{v}")));
-            } else {
-                tracing::warn!("voz: {flag} fuera de rango o no finito; no se pasa a Piper");
-            }
-        }
-        args
+        voice_args(self.length_scale, self.noise_scale, self.noise_w)
     }
 }
 

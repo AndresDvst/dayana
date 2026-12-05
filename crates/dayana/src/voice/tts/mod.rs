@@ -5,6 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use dayana_common::config::{LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE};
 use crate::daemon::VoiceSample;
 use crate::voice::text::normalize;
 
@@ -129,6 +130,58 @@ fn is_line_break(c: char) -> bool {
         c,
         '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
     )
+}
+
+/// Argumentos `--length_scale`, `--noise_scale` y `--noise_w` de los que estén puestos. Un valor no
+/// finito o fuera de rango se omite con un aviso: no llega a Piper.
+pub(super) fn voice_args(
+    length_scale: Option<f32>,
+    noise_scale: Option<f32>,
+    noise_w: Option<f32>,
+) -> Vec<std::ffi::OsString> {
+    let params = [
+        ("--length_scale", length_scale, &LENGTH_SCALE_RANGE),
+        ("--noise_scale", noise_scale, &NOISE_SCALE_RANGE),
+        ("--noise_w", noise_w, &NOISE_W_RANGE),
+    ];
+    let mut args = Vec::new();
+    for (flag, value, range) in params {
+        let Some(v) = value else { continue };
+        // `contains` ya rechaza NaN; `is_finite` deja la intención explícita.
+        if v.is_finite() && range.contains(&v) {
+            args.push(std::ffi::OsString::from(flag));
+            args.push(std::ffi::OsString::from(format!("{v}")));
+        } else {
+            tracing::warn!("voz: {flag} fuera de rango o no finito; no se pasa a Piper");
+        }
+    }
+    args
+}
+
+/// Sanea cada frase a una sola línea (un salto dentro descuadraría las rutas con las frases), la
+/// recorta a [`MAX_SENTENCE_CHARS`] y descarta las que quedan vacías. Devuelve los índices que
+/// sobreviven y el texto ya unido (una frase por línea), porque el trait no obliga a pasar por
+/// [`sentences`].
+pub(super) fn sanitized_lines(sentences: &[String]) -> (Vec<usize>, String) {
+    let mut wanted = Vec::new();
+    let mut text = String::new();
+    for (i, s) in sentences.iter().enumerate() {
+        let line: String = s
+            .chars()
+            .filter_map(|c| match c {
+                c if c.is_whitespace() => Some(' '),
+                c if dayana_common::is_unsafe_char(c) => None,
+                c => Some(c),
+            })
+            .take(MAX_SENTENCE_CHARS)
+            .collect();
+        if !line.trim().is_empty() {
+            wanted.push(i);
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    (wanted, text)
 }
 
 /// Cierra la frase en curso: espacios simples, fuera si no tiene letras ni cifras, y partida en

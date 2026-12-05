@@ -6,18 +6,21 @@
 //! retienen mientras el hijo vive. Todo fallo es cerrado. El texto entra por stdin (una frase por
 //! línea) y el audio sale por stdout (`--output_file -`, un WAV por línea): nunca por archivos (N1).
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dayana_common::config::VoiceConfig;
 use dayana_voice::audio::player::PlayOutcome;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use super::{Cue, Fut, SpeakEvent, Speaker, TtsError};
+use super::{CUE_PLAY_TIMEOUT, Cue, Fut, LINE_TIMEOUT, PLAY_TIMEOUT, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT, cue_wav, sanitized_lines, voice_args};
 use crate::daemon::VoiceSample;
-use crate::voice::helper::Launcher;
-use crate::voice::verified::{Pinned, VerifyError};
+use crate::voice::helper::{HelperChild, KillGuard, Launcher, Request, drain};
+use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, verify};
 
 /// El ejecutable de Piper.
 pub const PIPER_EXE: &str = "piper.exe";
@@ -39,8 +42,53 @@ pub struct Wav {
 /// # Errors
 /// `InvalidData` si la cabecera no es esa o los datos pasan de [`MAX_WAV_BYTES`] (sin reservarlos);
 /// `UnexpectedEof` si el fin llega a medias.
-pub fn read_wav(_reader: &mut dyn Read) -> io::Result<Option<Wav>> {
-    Err(io::Error::other("sin implementar (W-09b T4)"))
+pub fn read_wav(reader: &mut dyn Read) -> io::Result<Option<Wav>> {
+    let mut header = [0u8; 44];
+    let mut filled = 0;
+    while filled < header.len() {
+        match reader.read(&mut header[filled..])? {
+            0 if filled == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => filled += n,
+        }
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap_or([0; 4]));
+    let u16_at = |at: usize| u16::from_le_bytes(header[at..at + 2].try_into().unwrap_or([0; 2]));
+    let data = u32_at(40);
+    let rate = u32_at(24);
+    let bad = header[0..4] != *b"RIFF"
+        || header[8..12] != *b"WAVE"
+        || header[12..16] != *b"fmt "
+        || header[36..40] != *b"data"
+        || u32_at(4) != 36u32.wrapping_add(data)
+        || u32_at(16) != 16
+        || u16_at(20) != 1
+        || u16_at(22) != 1
+        || u16_at(34) != 16
+        || u32_at(28) != rate.saturating_mul(2)
+        || u16_at(32) != 2
+        || !(8_000..=48_000).contains(&rate)
+        || data > MAX_WAV_BYTES
+        || data % 2 != 0;
+    if bad {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "la cabecera no es la de piper",
+        ));
+    }
+    // Se valida antes de reservar: un tamaño enorme se rechaza sin leer sus datos.
+    let mut pcm = vec![0u8; data as usize];
+    let mut got = 0;
+    while got < pcm.len() {
+        match reader.read(&mut pcm[got..])? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    Ok(Some(Wav {
+        pcm,
+        sample_rate: rate,
+    }))
 }
 
 /// Un audio preparado para sonar.
@@ -98,16 +146,50 @@ impl PiperFiles {
     ///
     /// # Errors
     /// [`VerifyError::Unknown`] si falta alguno en la tabla.
-    pub fn pinned(_bin_dir: PathBuf, _model_dir: PathBuf) -> Result<PiperFiles, VerifyError> {
-        Err(VerifyError::Unknown("sin implementar (W-09b T4)".into()))
+    pub fn pinned(bin_dir: PathBuf, model_dir: PathBuf) -> Result<PiperFiles, VerifyError> {
+        const BINARIES: &[&str] = &[
+            PIPER_EXE,
+            "espeak-ng.dll",
+            "libtashkeel_model.ort",
+            "onnxruntime.dll",
+            "onnxruntime_providers_shared.dll",
+            "piper_phonemize.dll",
+        ];
+        let row = |name: &str| {
+            PINNED
+                .iter()
+                .find(|p| p.name == name)
+                .copied()
+                .ok_or_else(|| VerifyError::Unknown(name.to_owned()))
+        };
+        let mut binaries = Vec::with_capacity(BINARIES.len());
+        for name in BINARIES {
+            binaries.push(row(name)?);
+        }
+        Ok(PiperFiles {
+            bin_dir,
+            binaries,
+            model_dir,
+            voices: PINNED,
+        })
     }
 
     /// Las filas de `<name>.onnx` y `<name>.onnx.json`.
     ///
     /// # Errors
     /// [`VerifyError::Unknown`] con el nombre del archivo que no está en `voices`: no se carga.
-    pub fn voice(&self, _name: &str) -> Result<[Pinned; 2], VerifyError> {
-        Err(VerifyError::Unknown("sin implementar (W-09b T4)".into()))
+    pub fn voice(&self, name: &str) -> Result<[Pinned; 2], VerifyError> {
+        let row = |file: &str| {
+            self.voices
+                .iter()
+                .find(|p| p.name == file)
+                .copied()
+                .ok_or_else(|| VerifyError::Unknown(file.to_owned()))
+        };
+        Ok([
+            row(&format!("{name}.onnx"))?,
+            row(&format!("{name}.onnx.json"))?,
+        ])
     }
 }
 
@@ -118,7 +200,82 @@ pub struct WinSpeaker<L: Launcher, O: AudioOutput> {
     files: PiperFiles,
     voice: VoiceConfig,
     events: mpsc::Sender<SpeakEvent>,
+    /// La muestra con la que va el Piper vivo (MB-07b); `None` = la configuración.
+    sample: Option<VoiceSample>,
+    /// Piper vivo; `None` hasta el primer uso y tras `stop`/`release`/muerte.
+    piper: Option<Piper<L::Child>>,
+    /// La tanda que está sonando.
+    job: Option<Job>,
+    /// Lo comparten las tandas encadenadas; `stop` lo cancela y pone uno nuevo.
+    cancel: CancellationToken,
+    /// El audio que suena ahora (o el sonido de escucha), para cortarlo desde `stop`.
+    playing: Arc<Playing<O::Playback>>,
 }
+
+/// La salida bloqueante del hijo: WAVs ya parseados, o el fallo de lectura.
+type Wavs = mpsc::Receiver<io::Result<Option<Wav>>>;
+
+/// Piper vivo: su hijo (con la barrera), su stdin, el canal de WAVs y los archivos verificados que
+/// se retienen mientras vive.
+struct Piper<C: HelperChild> {
+    child: Arc<C>,
+    stdin: Box<dyn Write + Send>,
+    _held: Vec<Verified>,
+    // El guardia mata el árbol al soltarse (stop, release o relanzar).
+    _guard: KillGuard<C>,
+}
+
+/// Una tanda sonando. Devuelve el canal de WAVs para la siguiente, o `None` si Piper murió, se
+/// colgó o la tanda falló.
+struct Job {
+    task: JoinHandle<Option<Wavs>>,
+    /// El token con el que se lanzó: si ya está cortado, la tanda es de un `stop` a medias.
+    cancel: CancellationToken,
+}
+
+/// El deslizador del audio en curso, compartido para poder cortarlo desde `stop`.
+#[derive(Default)]
+struct Playing<P> {
+    current: Mutex<Option<Arc<P>>>,
+}
+
+impl<P: Playback> Playing<P> {
+    fn set(&self, playback: Arc<P>) {
+        match self.current.lock() {
+            Ok(mut slot) => *slot = Some(playback),
+            Err(e) => tracing::warn!("voz: no se pudo guardar el audio en curso: {e}"),
+        }
+    }
+
+    /// Corta el audio en curso y lo olvida.
+    fn stop(&self) {
+        match self.current.lock() {
+            Ok(mut slot) => {
+                if let Some(p) = slot.take() {
+                    p.stop();
+                }
+            }
+            Err(e) => tracing::warn!("voz: no se pudo cortar el audio en curso: {e}"),
+        }
+    }
+
+    /// Olvida el audio en curso, ya terminado.
+    fn clear(&self) {
+        match self.current.lock() {
+            Ok(mut slot) => *slot = None,
+            Err(e) => tracing::warn!("voz: no se pudo soltar el audio en curso: {e}"),
+        }
+    }
+}
+</｜DSML｜ parameter><parameter name="oldString">/// La voz de Windows. Los eventos llegan por el canal que da [`WinSpeaker::new`].
+pub struct WinSpeaker<L: Launcher, O: AudioOutput> {
+    launcher: Arc<L>,
+    output: Arc<O>,
+    files: PiperFiles,
+    voice: VoiceConfig,
+    events: mpsc::Sender<SpeakEvent>,
+}
+</parameter><parameter name="path">crates/dayana/src/voice/tts/speaker_win.rs</parameter>
 
 impl<L: Launcher, O: AudioOutput> WinSpeaker<L, O> {
     #[must_use]
