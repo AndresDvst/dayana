@@ -18,6 +18,7 @@ use dayana_common::secrets::Secrets;
 use super::*;
 
 const KEY: &str = "fake-key-0123456789";
+const OLD_KEY: &str = "fake-previa-9876543210";
 
 /// Un stdin que no debe leerse: pánico si alguien lo intenta.
 struct NeverRead;
@@ -482,6 +483,45 @@ fn key_stdin(text: &str) -> &[u8] {
     text.as_bytes()
 }
 
+/// Nombres de entradas en `dir`, ordenados (sin recursión).
+fn entry_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn setup_error_shown(e: &SetupError) -> String {
+    format!("{e} | {e:?}")
+}
+
+/// Deja un `secrets` inválido que aun así incluye `OLD_KEY` en claro (sellado con DPAPI en Windows).
+fn write_corrupt_secrets_with_old_key(paths: &Paths) -> Vec<u8> {
+    // Comilla sin cerrar: la carga falla sin reescribir el archivo.
+    let plain = format!("groq = \"{OLD_KEY}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&paths.secrets_file, &plain).expect("escribir");
+        std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        std::fs::read(&paths.secrets_file).expect("leer")
+    }
+    #[cfg(windows)]
+    {
+        let sealed = dayana_win32::dpapi_protect(plain.as_bytes()).expect("sellar");
+        std::fs::write(&paths.secrets_file, &sealed).expect("escribir");
+        sealed
+    }
+}
+
 #[test]
 fn set_key_saves_the_key_and_keeps_the_others() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -561,7 +601,7 @@ fn set_key_when_elevated_refuses_without_reading_or_writing() {
 fn set_key_write_failure_exits_2_and_does_not_leak_the_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
-    // Una carpeta donde va el archivo de secretos: la carga o la escritura fallan.
+    // Carpeta donde iría el archivo: falla por E/S al escribir; no hay contenido previo que filtrar.
     std::fs::create_dir(&paths.secrets_file).expect("carpeta");
     let e = set_key(
         &paths,
@@ -573,6 +613,56 @@ fn set_key_write_failure_exits_2_and_does_not_leak_the_key() {
     assert_eq!(code(&e), 2, "{e}");
     assert!(!e.to_string().contains(KEY), "{e}");
     assert!(!format!("{e:?}").contains(KEY), "{e:?}");
+}
+
+#[test]
+fn set_key_with_corrupt_secrets_exits_2_without_leaking_keys_or_touching_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let before = write_corrupt_secrets_with_old_key(&paths);
+    let secret_name = paths
+        .secrets_file
+        .file_name()
+        .expect("nombre")
+        .to_string_lossy()
+        .into_owned();
+    let parent = paths.secrets_file.parent().expect("carpeta del secreto");
+    assert_eq!(
+        entry_names(parent),
+        [secret_name.as_str()],
+        "sin .bak ni temporal"
+    );
+
+    let e = set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin(&format!("{KEY}\n")),
+        false,
+    )
+    .expect_err("secrets inválido");
+    assert_eq!(code(&e), 2, "{e}");
+    let shown = setup_error_shown(&e);
+    for leaked in [KEY, OLD_KEY] {
+        assert!(!shown.contains(leaked), "{shown}");
+    }
+    assert_eq!(
+        std::fs::read(&paths.secrets_file).expect("leer"),
+        before,
+        "el archivo no debe cambiar"
+    );
+    assert_eq!(
+        entry_names(parent),
+        [secret_name.as_str()],
+        "sin .bak ni temporal tras el fallo"
+    );
+    for file in files(dir.path()) {
+        let bytes = std::fs::read(&file).expect("leer");
+        for leaked in [KEY.as_bytes(), OLD_KEY.as_bytes()] {
+            let in_file = bytes.windows(leaked.len()).any(|w| w == leaked);
+            let allowed = cfg!(unix) && file == paths.secrets_file && leaked == OLD_KEY.as_bytes();
+            assert!(!in_file || allowed, "clave filtrada en {}", file.display());
+        }
+    }
 }
 
 #[test]
