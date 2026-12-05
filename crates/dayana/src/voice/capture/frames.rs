@@ -40,7 +40,7 @@ impl<R: Read> FrameReader<R> {
 
     /// Una lectura y, si completa una trama, la devuelve. Los errores de E/S (salvo `WouldBlock` e
     /// `Interrupted`, que dan `Pending`) se propagan.
-    pub(crate) fn next_frame(&mut self) -> io::Result<Next> {
+    pub fn next_frame(&mut self) -> io::Result<Next> {
         let have = self.buf.len();
         self.buf.resize(FRAME_BYTES, 0);
         let read = self.inner.read(&mut self.buf[have..]);

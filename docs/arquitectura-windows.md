@@ -409,10 +409,10 @@
     - además, el demonio lee el `.onnx` a memoria, calcula su **SHA-256** (BCrypt, `dayana-win32`) y lo compara con una constante del binario (el modelo tiene una versión fija). Después se lo pasa a `ort` desde esos bytes, no desde la ruta, para que no haya carrera entre comprobar y cargar;
     - si no coincide, la voz no arranca y se dice «el modelo de voz está dañado: reinstálalo». No hay vuelta silenciosa;
     - en Linux no cambia.
-  - **Whisper local:** como en Linux (ADR-21), `dayana-stt.exe` es un hijo bajo demanda que muere al acabar. Si `whisper-rs` no compila con mingw (R-136), se usa `whisper-cli.exe` con el sha256 fijado.
-  - **Piper:** el binario de Windows de **`piper1-gpl`**, el sucesor del repositorio archivado `rhasspy/piper` (M12). La versión, la URL de la *release* y el sha256 se fijan en el instalador. **A confirmar:** que haya una *release* de Windows, y en ese caso el sha256 se calcula sobre ella y se apunta en `deny`/el instalador. La salida, por `Speaker` (WASAPI), y «para» corta al momento.
+  - **Whisper local:** un hijo bajo demanda que muere al acabar, como en Linux (ADR-21). **(W-09b, 2026-12-05)** `whisper-rs` no compila con mingw (R-136: ggml deja vacío `CMAKE_STATIC_LIBRARY_PREFIX`), así que en Windows se usa `whisper-cli.exe` de `whisper-bin-x64.zip` (`ggml-org/whisper.cpp` b5907), con el sha256 fijado. No da `no_speech`: en Windows no hay aprobación por voz (falla cerrado, solo clic; #111).
+  - **Piper:** `piper.exe` de `piper_windows_amd64.zip` (`rhasspy/piper` 2023.11.14-2). **(W-09b, 2026-12-05)** El sucesor `piper1-gpl` (M12) solo publica ruedas de Python para Windows (R-146). Versión y sha256 fijados en el binario (`voice/verified.rs`); la URL está en la bitácora W-09b. La salida, por `Speaker` (WASAPI), y «para» corta al momento.
   - **Barrera (A7):**
-    - `dayana-stt.exe`, `whisper-cli.exe`, `piper.exe` y `pdftotext.exe` se lanzan con la barrera de ADR-67 (job, token restringido y marcador). **Si no se puede aplicar, no se lanzan.**
+    - `whisper-cli.exe`, `piper.exe` y `pdftotext.exe` se lanzan con la barrera de ADR-67 (job, token restringido y marcador). **Si no se puede aplicar, no se lanzan.**
     - Leen sus modelos de `Dayana-models` (solo lectura para el marcador). El audio y el texto entran y salen por tuberías anónimas heredadas (`HANDLE_LIST`). No necesitan el escritorio privado.
   - **Entrada de `pdftotext` (N1):**
     - el demonio abre el adjunto con las reglas de ADR-68 (*handle* único y rutas protegidas) y lo copia a `LocalAppData\Dayana-tmp\<aleatorio>\in.pdf`, con la DACL de solo lectura para el marcador (ADR-67);
@@ -423,7 +423,7 @@
     - **(W-12c) dónde está:** `pdftotext.exe` va en la carpeta de binarios del demonio y se lanza por ruta absoluta. La ACL de esa carpeta la comprueba el arranque (D-95) y el sha256 lo fija el instalador (W-13b). Si falta, el adjunto se rechaza con un mensaje claro, sin lanzar nada;
     - **(W-12c) quién borra:** la unidad borra su propia copia siempre (también tras un error o al vencer el plazo). Vaciar `Dayana-tmp` al arrancar es del demonio (ADR-67, W-07b T3);
     - Whisper no necesita copia: recibe el audio por la tubería.
-  - **Otros modelos (B3):** los de Whisper y las voces de Piper solo los leen los hijos con barrera, así que comprobar su sha256 es opcional `[planner]`. El del VAD es obligatorio (arriba).
+  - **Otros modelos (B3):** los de Whisper y las voces de Piper solo los leen los hijos con barrera, así que comprobar su sha256 era opcional `[planner]`; **desde W-09b se comprueba**, con los binarios, antes de cada lanzamiento. El del VAD es obligatorio (arriba).
   - **Meet:**
     - el micrófono, más `new_application_loopback_client(pid, true)` para la app que elija el usuario (Windows 10 20348 o posterior; LTSC 2024 cumple);
     - si no se puede, *loopback* de todo el sistema, avisando al usuario;
@@ -576,9 +576,9 @@
 **Lo demás:**
 - **No se añaden:** `keyring`, `cpal`, `rappct` (D-80), `notify-rust`, `egui`, `tauri`/`wry`, WebView2 ni un crate de SHA-256 (se usa BCrypt).
 - **Binarios de terceros** (sha256 fijado y verificado sobre la copia ya protegida, M8):
-  - `piper.exe` de `piper1-gpl` (*a confirmar*, ADR-69);
+  - `piper.exe` de `rhasspy/piper` 2023.11.14-2 (ADR-69);
   - `onnxruntime.dll` de la *release* oficial de Microsoft;
-  - `whisper-cli.exe` si R-136 se cumple;
+  - `whisper-cli.exe` de `whisper.cpp` b5907 (R-136, ADR-69);
   - `pdftotext.exe` (D-81).
 
 ---
@@ -671,7 +671,7 @@
 | R-133 | El proceso elevado queda fuera del *job* | se guarda el *handle* y se termina al vencer |
 | R-134 | Código malicioso aprobado persiste (tareas, WMI, Run, servicios) | **aceptado (D-91)**; aprobación, lista negra y registro |
 | R-135 | `cmd`, `git` o `winget` fallan con el token restringido | se ajusta la lista de SID; **nunca se quita la restricción** |
-| R-136 | `whisper-rs` u `ort` no compilan con mingw | `whisper-cli.exe` o msvc con `cargo-xwin` |
+| R-136 | `whisper-rs` u `ort` no compilan con mingw | **ocurrió con `whisper-rs` (W-09b):** `whisper-cli.exe`. Para `ort`, msvc con `cargo-xwin` |
 | R-137 | `wasapi` tiene un solo mantenedor | acotado tras los traits |
 | R-138 | Slint pesa más de lo estimado | medir en la entrega 1 |
 | R-139 | Wine da falsos resultados | solo lógica y protocolo; la seguridad, en el PC |
@@ -681,7 +681,7 @@
 | R-143 | ~~La isla bajo demanda cambia RF-06.2~~ | **resuelto en el G0:** la isla está siempre visible (D-79 = no) |
 | R-144 | El *hook* contra la entrada inyectada no cubre UI Automation | escritorio privado para `run_command` (D-90 = sí) y retraso de 1,5 s |
 | R-145 | El escritorio privado rompe comandos que necesitan ventanas | se aprueban igualmente, pero sin interfaz visible; se prueba en el PC |
-| R-146 | `piper1-gpl` sin *release* de Windows | compilarlo o mantener la última `rhasspy/piper` con su sha256 |
+| R-146 | `piper1-gpl` sin *release* de Windows | **resuelto (W-09b):** la última `rhasspy/piper` con su sha256 |
 | R-147 | Superficie de dependencias de Slint (winit, resvg, fuentes) | reglas de `deny.toml` y `cargo tree -d` (D-94) |
 | R-148 | Reuniones en una carpeta de OneDrive | aviso (B2) |
 | R-149 | Las bibliotecas de importación precompiladas de `windows-rs` | versión fijada en `Cargo.lock` |

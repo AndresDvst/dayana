@@ -1,189 +1,28 @@
 //! Voz del demonio (fase 3). Transcripción (U01d), captura (U02/U03), voz de Dayana (U05), textos (U06a), bucle (U06b)
 //! controlador (U07b) y pausa con la pantalla bloqueada (U08).
+//!
+//! En Windows (W-09b) solo compila la parte portable: la captura (`capture`), la transcripción
+//! (`stt`) que no dependen de PipeWire, `pw-record` ni del Whisper local, la barrera de integridad
+//! (`verified`), los textos (`text`) y la voz de Piper (`tts`, con su `speaker_win`). El resto
+//! (detección, controlador y bucle) es de Linux por ahora.
 
 pub mod capture;
+#[cfg(any(windows, test))]
+pub mod helper;
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::voice::lock;
+#[cfg(target_os = "linux")]
 pub mod start;
 pub mod stt;
 pub mod text;
 pub mod tts;
+pub mod verified;
+#[cfg(target_os = "linux")]
 pub mod voice_loop;
 
+#[cfg(target_os = "linux")]
 mod controller;
-
-use std::convert::Infallible;
-use std::future::{Future, pending};
-use std::io;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
-
-use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
-
-use crate::alerts::{AlertStore, Level};
-use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
-use crate::policy::approval::Approvals;
-use capture::{AudioConfig, Launcher, Pieces};
-use dayana_common::dbus_api::WireMood;
-use dayana_voice::wake::WakeError;
-use stt::fallback::Fallback;
-use tts::{SpeakEvent, Speaker, TtsError};
-use voice_loop::{LockState, Phase};
-
-/// Cada `CloseMic` / `OpenMic` pide un `Launcher` nuevo a la fábrica.
-pub type LauncherFactory = Box<dyn FnMut() -> Launcher + Send>;
-
-/// Cada cuánto llega `Tick` al bucle, y solo cuando `needs_tick` (CC-01).
-pub const TICK: Duration = Duration::from_millis(200);
-
-/// Por qué la voz no arranca o se detiene.
-#[derive(Debug, thiserror::Error)]
-pub enum VoiceError {
-    /// Falta una pieza fija (§0.2.13); el texto es el que va al registro.
-    #[error("la voz no arrancó: falta {0}")]
-    Missing(&'static str),
-    /// Falta la voz de Piper de `[voice] piper_voice`: un nombre de archivo ya validado, no una ruta.
-    #[error(
-        "la voz no arrancó: falta la voz de Piper «{0}» (.onnx y .onnx.json en models/); instálala o elige otra en [voice] piper_voice"
-    )]
-    PiperVoice(String),
-    #[error("la voz no arrancó: no se pudo lanzar el hilo de audio: {0}")]
-    Audio(#[source] io::Error),
-    /// Piper no se puede preparar (p. ej. sin `XDG_RUNTIME_DIR`); el texto no lleva rutas.
-    #[error("la voz no arrancó: piper: {0}")]
-    Speaker(#[source] TtsError),
-    /// El detector de «Dayana» no carga (referencias o umbral); `WakeError` no lleva rutas.
-    #[error("la voz no arrancó: detector: {0}")]
-    Detector(#[source] WakeError),
-}
-
-type MediaFut<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
-
-/// Pausa y reanuda la música al salir y al volver al reposo (RF-08.14, ADR-41). No pasa por la
-/// política ni por aprobaciones: solo manda `Pause`/`Play` a reproductores MPRIS.
-pub trait MediaPauser: Send + Sync {
-    /// Pausa los reproductores que suenan. `meet`: hay una reunión de Meet (D-33).
-    fn pause_playing(&self, meet: bool) -> MediaFut<'_>;
-    /// Reanuda solo los que Dayana pausó y siguen en pausa.
-    fn resume_paused(&self) -> MediaFut<'_>;
-}
-
-/// El controlador de voz con todo lo que usa inyectado (F3-U07b).
-pub struct Controller {
-    pub launcher: LauncherFactory,
-    pub pieces: Pieces,
-    pub audio: AudioConfig,
-    /// Sin remoto (`stt = local` o sin su clave), «Dayana» arranca el ayudante (`StartHelper`).
-    pub stt: Fallback,
-    pub speaker: Box<dyn Speaker>,
-    /// El receptor que dio el constructor de ESTE `speaker` (p. ej. `PiperSpeaker::new`): con otro,
-    /// `StopSpeaking` no vaciaría sus eventos y un `Done` viejo daría por oída una pregunta.
-    pub speak_events: mpsc::Receiver<SpeakEvent>,
-    pub link: Arc<VoiceLink>,
-    pub approvals: Arc<Approvals>,
-    pub queue: mpsc::Sender<Request>,
-    pub slot: Arc<TurnSlot>,
-    pub shutdown: CancellationToken,
-    /// Fuente de bloqueo (U08): empieza en `Unknown`; la mueve `lock::feed`.
-    pub lock: watch::Receiver<LockState>,
-    /// Avisos para decir en voz alta (F5-U03b): los manda `AlertStore::with_announcer`.
-    pub announce: mpsc::Receiver<String>,
-    /// ¿Hay una reunión en curso? Entonces los avisos solo se ven (P-28).
-    pub meet: watch::Receiver<bool>,
-    /// La música que se pausa al oír «Dayana» (MA-06); `None` si no hay bus de sesión.
-    pub media: Option<Arc<dyn MediaPauser>>,
-    /// Las emociones hacia la señal `Mood` (MB-16): aquí, el guiño de «¿estás ahí?».
-    pub mood: mpsc::Sender<WireMood>,
-}
-
-impl Controller {
-    /// Corre hasta que se cancele `shutdown`. `Err` solo si no puede arrancar el hilo de audio.
-    pub async fn run(self) -> Result<(), VoiceError> {
-        controller::run(self).await
-    }
-}
-
-/// `Phase` → `VoiceState` (decisiones de U07b). Sin `_`: una fase nueva obliga a decidir.
-#[must_use]
-pub fn voice_state(phase: Phase) -> VoiceState {
-    match phase {
-        Phase::Idle => VoiceState::Idle,
-        Phase::Listening | Phase::Transcribing | Phase::FollowUp => VoiceState::Listening,
-        // El «pensando» lo pone el turno, vía `combined`.
-        Phase::Thinking => VoiceState::Idle,
-        Phase::Speaking => VoiceState::Speaking,
-        Phase::Muted => VoiceState::Muted,
-        Phase::Deaf => VoiceState::Deaf,
-        Phase::PausedLocked => VoiceState::PausedLocked,
-    }
-}
-
-/// ¿Hace falta `Tick` en esta fase? No en reposo, silenciada ni en la pausa por bloqueo (CC-01).
-#[must_use]
-pub fn needs_tick(phase: Phase) -> bool {
-    match phase {
-        Phase::Idle | Phase::Muted | Phase::Deaf | Phase::PausedLocked => false,
-        Phase::Listening
-        | Phase::Transcribing
-        | Phase::Thinking
-        | Phase::Speaking
-        | Phase::FollowUp => true,
-    }
-}
-
-/// La rama de `serve` (un futuro más del `select!`): con `Err` registra el error («la voz no arrancó:
-/// falta …») y queda inerte; con `Ok` corre el controlador y, cuando éste termina (con o sin error,
-/// registrado), también queda inerte. NO TERMINA NUNCA: que la voz falle no puede acabar el `select!`.
-/// Al quedar inerte cancela `stopped`: ya no hay hilo de audio, ayudante ni piper (F4-U10). Si la
-/// voz no arrancó, publica `VoiceState::Off` en `link` (R-30): la isla no dice «Dayana». `Off` es
-/// terminal: nada lo quita hasta un `ReloadConfig` o reiniciar el demonio. El error también va a la
-/// isla como aviso (F3.6), salvo si solo falta el detector: `voice_off` ya lo dice (O-10).
-pub async fn run_branch(
-    controller: Result<Controller, VoiceError>,
-    stopped: CancellationToken,
-    link: Arc<VoiceLink>,
-    alerts: Arc<AlertStore>,
-) -> Infallible {
-    let ran = match controller {
-        Ok(c) => c.run().await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = ran {
-        tracing::error!("{e}");
-        link.set_state(VoiceState::Off);
-        if !matches!(e, VoiceError::Missing(piece) if piece == start::DETECTOR) {
-            alerts.push(Level::Warn, &capitalized(&e.to_string()));
-        }
-    }
-    stopped.cancel();
-    pending().await
-}
-
-/// `text` con la inicial en mayúscula: el registro dice «la voz…» y la isla, «La voz…».
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// El cierre ordenado de la voz antes de salir o del re-exec (F4-U10): con `shutdown` ya cancelado,
-/// sigue moviendo `branch` (la de [`run_branch`]) hasta que el controlador cierra (micrófono parado
-/// y recogido, ayudante y piper soltados) o vence `grace`. `true` si cerró a tiempo; si no, quien
-/// llama suelta `branch` y el `Drop` del controlador para el hilo de audio.
-pub async fn wait_stopped(
-    branch: Pin<&mut impl Future<Output = Infallible>>,
-    stopped: &CancellationToken,
-    grace: Duration,
-) -> bool {
-    let stop = async {
-        tokio::select! {
-            never = branch => match never {},
-            () = stopped.cancelled() => {}
-        }
-    };
-    tokio::time::timeout(grace, stop).await.is_ok()
-}
+#[cfg(target_os = "linux")]
+mod daemon;
+#[cfg(target_os = "linux")]
+pub use daemon::*;

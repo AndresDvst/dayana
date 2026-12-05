@@ -9,7 +9,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dayana_common::ram::{RamInfo, enough_for_whisper};
+use dayana_common::ram::RamInfo;
 use dayana_voice::stt_wire::{
     self, EXIT_PROTOCOL, EXIT_SETUP, MAX_SAMPLES, READY, RESPONSE_HEADER, Status,
 };
@@ -20,29 +20,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{Heard, SttError, Transcriber, understood};
+use super::{Heard, SttError, Transcriber, acquire_slot, check_ram, understood};
+// Compartidos con el `whisper-cli.exe` de Windows (W-09b); siguen visibles desde aquí.
+pub use super::{READY_TIMEOUT, REQUEST_TIMEOUT_MAX, REQUEST_TIMEOUT_MIN, request_timeout};
 use crate::reaper::{self, Own};
-
-/// Plazo hasta que el ayudante escribe «listo».
-pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Suelo del plazo por petición.
-pub const REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(15);
-/// Tope del plazo por petición: con el remoto (8 s) y el arranque (10 s) cabe en `TRANSCRIBE_WINDOW`.
-pub const REQUEST_TIMEOUT_MAX: Duration = Duration::from_secs(25);
-
-/// Plazo por petición (AR-06): 10 s más el doble de lo que dura el audio a 16 kHz, entre
-/// [`REQUEST_TIMEOUT_MIN`] y [`REQUEST_TIMEOUT_MAX`].
-pub fn request_timeout(samples: usize) -> Duration {
-    // 2 s por cada 16 000 muestras son 125 µs por muestra.
-    let audio = Duration::from_micros(
-        u64::try_from(samples)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(125),
-    );
-    Duration::from_secs(10)
-        .saturating_add(audio)
-        .clamp(REQUEST_TIMEOUT_MIN, REQUEST_TIMEOUT_MAX)
-}
 
 /// Espera de `release` antes de SIGKILL.
 pub const RELEASE_GRACE: Duration = Duration::from_secs(1);
@@ -130,31 +111,9 @@ impl LocalTranscriber {
     /// Mira la RAM, pide la ranura, lanza el ayudante y espera su «listo». La ranura se pide antes
     /// del `spawn`: mientras otro tenga su ayudante, este no lanza nada (ADR-37).
     async fn launch(&self, cancel: &CancellationToken) -> Result<Live, SttError> {
-        // Antes de la ranura: sin memoria no se espera a nadie. Si no se puede leer, se sigue:
-        // no saber la RAM no impide transcribir.
-        match (self.ram)() {
-            Ok(ram) if !enough_for_whisper(ram.avail_mb) => {
-                tracing::warn!(
-                    avail_mb = ram.avail_mb,
-                    "voz: sin memoria para el Whisper local"
-                );
-                return Err(SttError::NoMemory);
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("voz: no se pudo leer la RAM, se lanza Whisper igual: {e}"),
-        }
-        let slot = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(SttError::Cancelled),
-            () = tokio::time::sleep(READY_TIMEOUT) => {
-                tracing::warn!("voz: el Whisper local sigue ocupado por otra transcripción");
-                return Err(SttError::Busy);
-            }
-            permit = Arc::clone(&self.slot).acquire_owned() => permit.map_err(|_| {
-                // Nadie cierra el semáforo; si pasara, mejor un error que un segundo Whisper.
-                SttError::Helper("la ranura del Whisper local está cerrada".into())
-            })?,
-        };
+        // Antes de la ranura: sin memoria no se espera a nadie.
+        check_ram(self.ram)?;
+        let slot = acquire_slot(&self.slot, cancel).await?;
         let mut cmd = Command::new(&self.helper);
         cmd.current_dir("/")
             .arg("--model")

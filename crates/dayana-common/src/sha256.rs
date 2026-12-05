@@ -46,6 +46,102 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// SHA-256 por trozos, para verificar un archivo grande (un modelo de 190 MB) sin leerlo entero a
+/// memoria (CC-01). El resultado es idéntico al de [`sha256`] sobre la concatenación de los trozos:
+/// lo cubren los vectores de NIST en `tests/sha256.rs` con cortes arbitrarios.
+#[derive(Clone)]
+pub struct Sha256 {
+    h: [u32; 8],
+    /// Bytes del bloque incompleto a la espera de completar 64 (0..64).
+    buf: [u8; 64],
+    buflen: usize,
+    /// Total de bytes ya absorbidos; hace falta para la longitud en bits del relleno.
+    total: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Sha256 {
+        Sha256::new()
+    }
+}
+
+impl Sha256 {
+    /// Estado inicial de FIPS 180-4 (constantes `H0`..`H7`).
+    #[must_use]
+    pub fn new() -> Sha256 {
+        Sha256 {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buflen: 0,
+            total: 0,
+        }
+    }
+
+    /// Absorbe `data`. Se puede llamar las veces que haga falta; el orden define el mensaje.
+    pub fn update(&mut self, data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        let mut rest = data;
+        // Primero completar el bloque pendiente.
+        if self.buflen > 0 {
+            let take = (64 - self.buflen).min(rest.len());
+            self.buf[self.buflen..self.buflen + take].copy_from_slice(&rest[..take]);
+            self.buflen += take;
+            rest = &rest[take..];
+            if self.buflen == 64 {
+                let block = self.buf;
+                sha256_block(&mut self.h, &block);
+                self.buflen = 0;
+            }
+        }
+        // Bloques completos directamente.
+        let (blocks, tail) = rest.as_chunks::<64>();
+        for block in blocks {
+            sha256_block(&mut self.h, block);
+        }
+        if !tail.is_empty() {
+            self.buf[..tail.len()].copy_from_slice(tail);
+            self.buflen = tail.len();
+        }
+    }
+
+    /// Cierra el hash y devuelve el digest. Consume el estado: tras esto no se puede seguir.
+    #[must_use]
+    pub fn finish(self) -> [u8; 32] {
+        let Sha256 {
+            mut h,
+            buf,
+            buflen,
+            total,
+        } = self;
+        // Relleno de FIPS 180-4 §5.1.1 sobre el mensaje completo. La cola puede pedir dos bloques
+        // (55 o más bytes pendientes), así que se copia a un búfer de 128.
+        let bits = total.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..buflen].copy_from_slice(&buf[..buflen]);
+        tail[buflen] = 0x80;
+        let end = if buflen < 56 { 64 } else { 128 };
+        // Los bytes entre `buflen + 1` y `end - 8` ya son cero; solo hace falta la longitud.
+        tail[end - 8..end].copy_from_slice(&bits.to_be_bytes());
+        for block in tail[..end].as_chunks::<64>().0 {
+            sha256_block(&mut h, block);
+        }
+        let mut out = [0u8; 32];
+        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+            *dst = word.to_be_bytes();
+        }
+        out
+    }
+
+    /// Digest en hexadecimal minúscula, como [`sha256_hex`].
+    #[must_use]
+    pub fn finish_hex(self) -> String {
+        self.finish().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 /// Compresión de un bloque de 64 bytes (FIPS 180-4, §6.2.2).
 fn sha256_block(h: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];

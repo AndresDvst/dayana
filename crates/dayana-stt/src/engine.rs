@@ -1,6 +1,7 @@
 //! Motor real sobre `whisper-rs`, solo con su API segura (revisión SEC previa de F3-U01a).
 
 use crate::{Engine, Segment};
+pub(crate) use dayana_common::audio_ctx_for;
 use std::path::Path;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -8,14 +9,6 @@ use whisper_rs::{
 
 /// Valor por defecto de whisper.cpp: por encima, el segmento se trata como silencio.
 const NO_SPEECH_THOLD: f32 = 0.6;
-
-/// Contexto del codificador (AR-06): una trama cada 320 muestras más 150 de margen (3 s), entre
-/// 384 (7,7 s) y 1500 (los 30 s, tope de whisper.cpp). Así una orden corta no paga los 30 s enteros.
-pub(crate) fn audio_ctx_for(samples: usize) -> i32 {
-    let ctx = samples.div_ceil(320).saturating_add(150).clamp(384, 1500);
-    // Inalcanzable tras el `clamp`: `ctx` queda en 384..=1500 y siempre cabe en `i32`.
-    i32::try_from(ctx).unwrap_or(1500)
-}
 
 /// Motor real sobre `whisper-rs`. El estado guarda su propio `Arc` del contexto.
 pub(crate) struct WhisperEngine {

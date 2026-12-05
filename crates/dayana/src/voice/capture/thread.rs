@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::frames::{FrameReader, Next};
-use super::record::Source;
+use super::source::Source;
 use super::watchdog::{VadReport, Verdict, Watchdog, WatchdogTiming};
 use super::{LONG_FROM, POLL_MAX, POLL_MIN, VAD_FAIL_FRAMES};
 
