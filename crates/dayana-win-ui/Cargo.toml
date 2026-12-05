@@ -41,6 +41,10 @@ raw-window-handle = { version = "0.6", default-features = false }
 # (lo usan dayana y dayana-win32); es una arista nueva del grafo de dayana-win-ui.
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "io-util", "time", "sync"] }
 
+[dev-dependencies]
+# Bases de SQLite de prueba para los modelos de las páginas (W-11a); ya está en el árbol.
+tempfile = "3"
+
 [target.'cfg(windows)'.dev-dependencies]
 # Servidor doble de las pruebas de la tubería (Wine): una tubería real de `dayana-win32` y un runtime.
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "io-util", "time"] }

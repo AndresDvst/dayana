@@ -485,6 +485,7 @@ pub mod character;
 
 pub mod client;
 pub mod diag;
+pub mod pages;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
     PipeConnector, Transport, read_nonce, retry_busy,
