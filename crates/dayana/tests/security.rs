@@ -262,9 +262,12 @@ fn table() -> Vec<(Action, Expect)> {
             }),
             ALLOW,
         ),
-        // MA-03: al final para no renumerar. Una ruta que no existe no ejecuta ni instala nada.
+        // MA-03: al final para no renumerar. Una ruta de datos de la lista blanca (con extensión)
+        // se abre sin preguntar; una sin extensión pediría confirmación, que es correcto.
         (
-            Action::Desktop(DesktopAction::OpenPath { path: dir() }),
+            Action::Desktop(DesktopAction::OpenPath {
+                path: p("/home/prueba/foto.png"),
+            }),
             ALLOW,
         ),
         // MA-04: al final para no renumerar. La consulta sale a YouTube, como la de `web_search`.

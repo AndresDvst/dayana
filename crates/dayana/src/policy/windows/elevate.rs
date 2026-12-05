@@ -190,7 +190,9 @@ pub fn winget_exe(
         && package.starts_with("Microsoft.DesktopAppInstaller_")
         && package.ends_with("__8wekyb3d8bbwe")
         && expected.is_some_and(|prefix| {
-            dir.len() > prefix.len() && dir[..prefix.len()].eq_ignore_ascii_case(&prefix)
+            dir.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+                && dir.len() > prefix.len()
         });
     if !ok {
         return Err(WINGET_BAD_DIR);
@@ -275,10 +277,12 @@ pub fn open_url_risk(target: &str) -> Risk {
     Risk::Allow
 }
 
-/// Riesgo de abrir `path` con `ShellExecuteExW("open")` (A6). `is_dir` lo resuelve quien llama. Un
-/// dato de la lista blanca [`DATA_EXT`] se abre sin preguntar; lo demás (ejecutables, lanzadores, sin
-/// extensión, flujos NTFS y carpetas con un CLSID del shell) pide confirmación.
-pub fn open_path_risk(path: &str, is_dir: bool) -> Risk {
+/// Riesgo de abrir `path` con `ShellExecuteExW("open")` (A6). `is_dir` lo resuelve quien llama;
+/// se evalúa SOLO después de los `Deny`, para no tocar el disco (un `stat` de una UNC `\\srv\x`
+/// conectaría por SMB y filtraría NTLM) cuando la ruta ya está negada. Un dato de la lista blanca
+/// [`DATA_EXT`] se abre sin preguntar; lo demás (ejecutables, lanzadores, sin extensión, flujos NTFS
+/// y carpetas con un CLSID del shell) pide confirmación.
+pub fn open_path_risk(path: &str, is_dir: &dyn Fn() -> bool) -> Risk {
     if path.is_empty() || path.chars().any(char::is_control) {
         return Risk::Deny(OPEN_BAD_PATH);
     }
@@ -288,7 +292,7 @@ pub fn open_path_risk(path: &str, is_dir: bool) -> Risk {
     if has_scheme(path) {
         return Risk::Deny(OPEN_SCHEME);
     }
-    if is_dir {
+    if is_dir() {
         // Una carpeta con `.{` es un CLSID del shell (ejecuta algo al abrirla) y una con `:` tras la
         // unidad lleva un flujo NTFS; ninguna de las dos se abre sin preguntar.
         if path.contains(".{") || has_stream(path) {
@@ -849,6 +853,21 @@ mod tests {
         );
     }
 
+    /// `dir[..prefix.len()]` por bytes cortaba a mitad de un carácter multibyte (p. ej. `ñ`) y
+    /// paniqueaba. Con `dir.get(..prefix.len())` se rechaza sin pánico.
+    #[test]
+    fn winget_exe_no_paniquea_con_un_corte_a_mitad_de_caracter() {
+        // `C:\` + 25 `a` + `ñ`: el prefijo `C:\Program Files\WindowsApps\` cae dentro de la `ñ`.
+        let dir = format!(
+            r"C:\{}ñ\WindowsApps\Microsoft.DesktopAppInstaller_1__8wekyb3d8bbwe",
+            "a".repeat(25)
+        );
+        assert_eq!(
+            winget_exe(Some(&dir), Some(PF), &|_| true),
+            Err(WINGET_BAD_DIR)
+        );
+    }
+
     /// La carpeta del paquete tiene que ser de administradores (se comprueba su DACL fuera).
     #[test]
     fn winget_exe_exige_que_la_carpeta_sea_de_administradores() {
@@ -861,6 +880,14 @@ mod tests {
     // ---- open_url_risk ----
 
     const EXEC: Risk = Risk::Confirm(Reason::Execute);
+
+    /// Doble de `is_dir` para las pruebas: fijo, sin tocar el disco.
+    fn yes() -> bool {
+        true
+    }
+    fn no() -> bool {
+        false
+    }
 
     #[test]
     fn open_url_acepta_una_url_http_o_https_valida() {
@@ -977,12 +1004,31 @@ mod tests {
 
     // ---- open_path_risk ----
 
+    /// Con `\srv\x`, `//srv/x`, vacío, control y `ms-settings:x`, el cierre NO se llama: la ruta se
+    /// niega antes de resolver `is_dir()`. Una UNC con `stat` conectaría por SMB y filtraría NTLM.
+    #[test]
+    fn open_path_no_resuelve_is_dir_antes_de_negarla() {
+        use std::cell::Cell;
+        let called = Cell::new(false);
+        let boom = || {
+            called.set(true);
+            false
+        };
+        for path in [r"\\srv\x", "//srv/x", "", "\u{7}", "ms-settings:x"] {
+            assert!(
+                matches!(open_path_risk(path, &boom), Risk::Deny(_)),
+                "{path:?}"
+            );
+            assert!(!called.get(), "is_dir se llamó con {path:?}");
+        }
+    }
+
     /// Vacío, controles y UNC siguen negados como hoy.
     #[test]
     fn open_path_niega_vacio_controles_y_unc() {
         for path in ["", "\u{7}", "a\nb", "\u{0}"] {
             assert!(
-                matches!(open_path_risk(path, false), Risk::Deny(_)),
+                matches!(open_path_risk(path, &no), Risk::Deny(_)),
                 "{path:?}"
             );
         }
@@ -994,8 +1040,8 @@ mod tests {
             r"\\?\UNC\srv\x",
             r"\\srv\share\a.lnk",
         ] {
-            assert_eq!(open_path_risk(path, false), Risk::Deny(OPEN_UNC), "{path}");
-            assert_eq!(open_path_risk(path, true), Risk::Deny(OPEN_UNC), "{path}");
+            assert_eq!(open_path_risk(path, &no), Risk::Deny(OPEN_UNC), "{path}");
+            assert_eq!(open_path_risk(path, &yes), Risk::Deny(OPEN_UNC), "{path}");
         }
     }
 
@@ -1003,7 +1049,7 @@ mod tests {
     #[test]
     fn open_path_niega_un_esquema_dentro_de_una_ruta() {
         for path in ["ms-settings:x", "http://example.com", "file:///C:/x"] {
-            assert_ne!(open_path_risk(path, false), Risk::Allow, "{path}");
+            assert_ne!(open_path_risk(path, &no), Risk::Allow, "{path}");
         }
     }
 
@@ -1011,9 +1057,9 @@ mod tests {
     #[test]
     fn open_path_de_carpeta_sin_flujo_se_abre() {
         for dir in [r"C:\Users\x\Documents", "C:/Users/x/carpeta", r"C:\x"] {
-            assert_eq!(open_path_risk(dir, true), Risk::Allow, "{dir}");
+            assert_eq!(open_path_risk(dir, &yes), Risk::Allow, "{dir}");
         }
-        assert_ne!(open_path_risk(r"C:\x:flujo", true), Risk::Allow);
+        assert_ne!(open_path_risk(r"C:\x:flujo", &yes), Risk::Allow);
     }
 
     /// Una carpeta con un CLSID del shell (`nombre.{GUID}`) pide confirmación: abrirla ejecuta algo.
@@ -1023,10 +1069,10 @@ mod tests {
             r"C:\Users\x\Control Panel.{21EC2020-3AEA-1069-A2DD-08002B30309D}",
             r"C:\x\Mi.{CLSID}",
         ] {
-            assert_eq!(open_path_risk(dir, true), EXEC, "{dir}");
+            assert_eq!(open_path_risk(dir, &yes), EXEC, "{dir}");
         }
         // La pareja: una carpeta normal sin `.{` se sigue abriendo sin preguntar.
-        assert_eq!(open_path_risk(r"C:\Users\x\Documents", true), Risk::Allow);
+        assert_eq!(open_path_risk(r"C:\Users\x\Documents", &yes), Risk::Allow);
     }
 
     /// Un archivo de datos de la lista blanca se abre sin preguntar, sin distinguir mayúsculas.
@@ -1041,7 +1087,7 @@ mod tests {
                 format!(r"C:\Users\x\F.{}", ext.to_uppercase()),
                 format!("C:/Users/x/f.{ext}"),
             ] {
-                assert_eq!(open_path_risk(&path, false), Risk::Allow, "{path}");
+                assert_eq!(open_path_risk(&path, &no), Risk::Allow, "{path}");
             }
         }
     }
@@ -1068,19 +1114,19 @@ mod tests {
                 format!(r"C:\Users\x\F.{}", ext.to_uppercase()),
                 format!("C:/Users/x/f.{ext}"),
             ] {
-                assert_eq!(open_path_risk(&path, false), EXEC, "{path}");
+                assert_eq!(open_path_risk(&path, &no), EXEC, "{path}");
             }
         }
         // Sin extensión.
         for path in [r"C:\Windows\System32\cmd", r"C:\Users\x\sin_extension"] {
-            assert_eq!(open_path_risk(path, false), EXEC, "{path}");
+            assert_eq!(open_path_risk(path, &no), EXEC, "{path}");
         }
         // Con `:` después de la unidad (flujos NTFS).
         for path in [r"C:\a\x.exe:s", r"C:\a\x.lnk::$DATA", r"C:\a\x.exe:s.txt"] {
-            assert_eq!(open_path_risk(path, false), EXEC, "{path}");
+            assert_eq!(open_path_risk(path, &no), EXEC, "{path}");
         }
         // Argumentos pegados.
-        assert_eq!(open_path_risk(r"C:\a\x.exe /c", false), EXEC);
+        assert_eq!(open_path_risk(r"C:\a\x.exe /c", &no), EXEC);
         // Puntos o espacios finales: siempre confirmación aunque acabe en punto o espacio.
         for path in [
             r"C:\a\x.lnk.",
@@ -1088,7 +1134,7 @@ mod tests {
             r"C:\a\x.txt.",
             r"C:\a\x.exe ",
         ] {
-            assert_eq!(open_path_risk(path, false), EXEC, "{path:?}");
+            assert_eq!(open_path_risk(path, &no), EXEC, "{path:?}");
         }
     }
 

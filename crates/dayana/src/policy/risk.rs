@@ -208,7 +208,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             DesktopAction::OpenPath { path } => {
                 #[cfg(windows)]
                 let opens =
-                    super::windows::elevate::open_path_risk(&path.to_string_lossy(), path.is_dir());
+                    super::windows::elevate::open_path_risk(&path.to_string_lossy(), &|| {
+                        path.is_dir()
+                    });
                 #[cfg(not(windows))]
                 let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)
