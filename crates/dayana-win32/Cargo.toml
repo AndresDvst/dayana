@@ -12,6 +12,7 @@ workspace = true
 [target.'cfg(windows)'.dependencies]
 # `net` da `NamedPipeServer` (firma de `pipe_client_exe`); versión ya fijada en el workspace.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 windows-sys = { version = "0.61", default-features = false, features = [
     # OBJECT_ATTRIBUTES y NtCreateFile: abrir una hija relativa al handle de la madre (`open_child_dir`, #131).
     "Wdk_Foundation",

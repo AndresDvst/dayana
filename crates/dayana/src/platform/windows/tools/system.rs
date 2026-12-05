@@ -42,9 +42,10 @@ pub(crate) async fn run(
     match action {
         SystemAction::VolumeUp => step(os, cancel, VolumeStep::Up).await,
         SystemAction::VolumeDown => step(os, cancel, VolumeStep::Down).await,
-        SystemAction::VolumeSet { value } if *value > 100 => {
-            done(Outcome::Error, "el volumen va de 0 a 100; no se cambió")
-        }
+        SystemAction::VolumeSet { value } if *value > 100 => done(
+            Outcome::NotExecuted,
+            "el volumen va de 0 a 100; no se cambió",
+        ),
         SystemAction::VolumeSet { value } => {
             let value = *value;
             order(

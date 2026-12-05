@@ -35,11 +35,11 @@
 
 | Área | Issues | Cuántos | Estado |
 |---|---|---|---|
-| Barrera y política | #70, #79, #84, #107 | 4 | 🔄 #84 ronda 2 en `main` (d281ac5); sigue abierto |
+| Barrera y política | #70, #79, #84, #107 | 4 | 🔄 #84 r2 y #107 tanda 1 en `main`; siguen abiertos |
 | Voz | #80, #86, #89, #112, #121 | 5 | ⬜ E8, tras el #85 |
 | Isla y ventana | #94, #100, #113, #116, #120, #127, #134 | 7 | ⬜ E6, tras W-10c |
 | Instalador y arranque | #81, #91 | 2 | 🔄 #91 a medias |
-| Herramientas, Meet y PDF | #83, #101, #132 | 3 | ⬜ |
+| Herramientas, Meet y PDF | #83, #101, #132 | 3 | ✅ cerrados 2026-12-05 |
 | Otros | #103 | 1 | ⬜ |
 
 **Cola E9 (Grok)**, no entran en la tabla de arriba: 🔄 trabajando en #109, #102 y #82 · ⬜ #87, #93, #95, #136.
