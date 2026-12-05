@@ -330,3 +330,5 @@
 | I87 | 2026-12-05 | En Windows, sin adaptador Wi-Fi o sin radio Bluetooth el texto dice la verdad, y cancelar durante la confirmación tiene prueba; hecho con Grok Build (composer-2.5) [RF-07] ([I87](I87.md), #87) |
 | I93 | 2026-12-05 | `--init-config` se niega con el token elevado, como `--set-key`, y la prueba de secretos corruptos usa DPAPI de verdad; hecho con Grok Build (composer-2.5) [CC-05, RF-05] ([I93](I93.md), #93) |
 | I136 | 2026-12-05 | La prueba de la carpeta de modelos de Windows pasa tres rutas distintas (home, Roaming y Local); hecho con Grok Build (composer-2.5) [CC-05] ([I136](I136.md), #136) |
+| I84 | 2026-12-05 | La tubería espacia el `error!` de `connect` tras 20 fallos seguidos y esa rama tiene prueba; hecho con Grok Build (composer-2.5), orquestado por E10 [RNF-04, RF-05] ([I84](I84.md), #84) |
+| I107 | 2026-12-05 | `open_path` pide confirmación con carpetas acabadas en punto o espacio, y `winget` solo vale como hijo directo de `WindowsApps`; hecho con Grok Build (composer-2.5); PC: `win_sudo` 11/11 [RF-05] ([I107](I107.md), #107) |
