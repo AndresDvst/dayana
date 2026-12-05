@@ -84,6 +84,11 @@ pub(super) fn on_dictated(lp: &mut VoiceLoop, heard: Result<Heard, SttError>) ->
             tracing::debug!("voz: la transcripción del dictado se canceló");
             Err(DictateError::Cancelled)
         }
+        // ADR-73: sin memoria no se manda el audio a ningún remoto; la ventana pone el texto.
+        Err(SttError::NoMemory) => {
+            tracing::warn!("voz: sin memoria para el Whisper local; el dictado no se transcribe");
+            Err(DictateError::NoMemory)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "la voz no pudo transcribir el dictado");
             Err(DictateError::Failed)
