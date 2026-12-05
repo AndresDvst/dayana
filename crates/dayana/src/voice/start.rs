@@ -27,15 +27,15 @@ use linux as os;
 pub use linux::{CLEAN_SOURCE, launcher, launcher_from, pick_recorder, speaker};
 pub(crate) use os::check_user_dir;
 #[cfg(windows)]
-pub use os::{launcher, speaker, stt};
+pub use os::{launcher, meet_stt, speaker, stt};
 
 #[cfg(target_os = "linux")]
 pub const HELPER: &str = "el ayudante dayana-stt";
 #[cfg(windows)]
 pub const HELPER: &str = "Whisper (whisper-cli.exe)";
-const WHISPER: &str = "el modelo de Whisper";
+pub(crate) const WHISPER: &str = "el modelo de Whisper";
 pub const ORT: &str = "ONNX Runtime";
-const SILERO: &str = "el modelo Silero";
+pub(crate) const SILERO: &str = "el modelo Silero";
 pub(crate) const PIPER: &str = "piper";
 const PIPER_VOICE: &str = "la voz de piper";
 pub const MODELS: &str = "una carpeta de modelos del usuario y sin escritura ajena";

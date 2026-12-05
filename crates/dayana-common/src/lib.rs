@@ -142,6 +142,16 @@ pub fn sanitize_line(text: &str, max: usize) -> String {
     cut_chars(chars, max)
 }
 
+/// Tope del título de una ventana ajena (la lista de apps para Meet).
+pub const WINDOW_TITLE_MAX: usize = 80;
+
+/// El título de una ventana ajena tal como se puede enseñar: [`sanitize_line`] con
+/// [`WINDOW_TITLE_MAX`]. Los títulos nunca van al registro.
+#[must_use]
+pub fn window_title(title: &str) -> String {
+    sanitize_line(title, WINDOW_TITLE_MAX)
+}
+
 /// Principio del aviso de un destinatario que el usuario no escribió (RF-05.12, A12/A12b). Lo pone
 /// el demonio delante de su parte del detalle; la ventana y la isla destacan esas líneas en rojo.
 /// La isla tiene su copia, comprobada con

@@ -65,13 +65,13 @@
 //!   DOS veces en `start`, una por canal; un relanzamiento de «Otros» reutiliza su VAD).
 //! - `pub enum MeetError { NoEdge, TooManyFiles, Dir(..), Create(io::Error), Capture(io::Error), .. }`
 //!   (`Debug`). Solo se prueban `NoEdge` y `TooManyFiles`; el resto, `is_err()`.
-//! - `pub struct SessionDeps<'a, R: CommandRunner>` con campos públicos: `runner: &'a R`,
-//!   `dump: CmdSpec` (la orden de `pw-dump`; la VPS no tiene `pw-dump`, así que la construye quien llama
-//!   con `pw_dump_spec()`), `launch_me: Launcher` (el de `voice::capture`), `launch_others: OthersLauncher`,
+//! - `pub struct SessionDeps<'a, P: Presence>` con campos públicos: `presence: P` (en Linux
+//!   `capture::EdgeDump { runner, spec }`: la VPS no tiene `pw-dump`, así que la orden la construye
+//!   quien llama), `launch_me: Launcher` (el de `voice::capture`), `launch_others: OthersLauncher`,
 //!   `make_vad: VadFactory`, `fallback: Fallback`, `queue: MeetQueue`, `turn: watch::Receiver<TurnState>`,
-//!   `voice: watch::Receiver<VoiceState>`, `db: &'a Db`, `home: PathBuf`, `view: watch::Sender<MeetView>`,
+//!   `voice: watch::Receiver<VoiceState>`, `db: &'a Db`, `dir: PathBuf` (la carpeta `Reuniones`), `view: watch::Sender<MeetView>`,
 //!   `stop: CancellationToken`, `shutdown: CancellationToken`, `wrap_file: Option<WrapFile>`.
-//! - `pub struct Session<'a, R>`: `async fn start(SessionDeps<'a, R>) -> Result<Session<'a, R>, MeetError>`
+//! - `pub struct Session<'a, P>`: `async fn start(SessionDeps<'a, P>) -> Result<Session<'a, P>, MeetError>`
 //!   hace los pasos 1 a 6 del plan (NoEdge ANTES de crear nada; publica `Recording(t, 0)`);
 //!   `fn path(&self) -> &Path`; `async fn run(self) -> MeetEnd` es el bucle y el fin (nota incluida).
 //!
@@ -107,8 +107,8 @@ use common::proc::exists;
 use dayana::daemon::{TurnState, VoiceState};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, RealRunner};
 use dayana::meet::capture::{
-    ChannelThread, EDGE_APP, edge_serial, pw_dump_spec, pw_dump_spec_in, pw_record_target,
-    pw_record_target_with,
+    ChannelThread, EDGE_APP, EdgeDump, edge_serial, pw_dump_spec, pw_dump_spec_in,
+    pw_record_target, pw_record_target_with,
 };
 use dayana::meet::queue::{CAP_BYTES, MeetQueue};
 use dayana::meet::session::{MeetError, NO_EDGE_AFTER, Session, SessionDeps, Sink, WATCH_EVERY};
@@ -1026,7 +1026,7 @@ impl Rig {
         fallback: Fallback,
         me: Option<Feed>,
         others: Option<Feed>,
-    ) -> SessionDeps<'_, DumpRunner> {
+    ) -> SessionDeps<'_, EdgeDump<'_, DumpRunner>> {
         let ranges: Arc<Vec<std::ops::RangeInclusive<usize>>> = Arc::new(
             me.iter()
                 .flat_map(|f| f.voice.iter().map(|&(a, b)| a..=b))
@@ -1044,8 +1044,10 @@ impl Rig {
             self.launches.clone(),
         );
         SessionDeps {
-            runner: &self.dump,
-            dump: self.dump_spec.clone(),
+            presence: EdgeDump {
+                runner: &self.dump,
+                spec: self.dump_spec.clone(),
+            },
             launch_me: Box::new(move || {
                 l_me.me.fetch_add(1, Ordering::SeqCst);
                 let (frames, delay) = me
@@ -1078,7 +1080,7 @@ impl Rig {
             turn: self.turn.subscribe(),
             voice: self.voice.subscribe(),
             db: &self.db,
-            home: self.home().to_path_buf(),
+            dir: self.home().join("Documentos").join("Reuniones"),
             view: self.view_tx.borrow_mut().take().expect("deps solo una vez"),
             stop: self.stop.clone(),
             shutdown: self.shutdown.clone(),

@@ -139,6 +139,13 @@ pub enum CallKind {
     /// Tras un Guardar de Ajustes: el demonio relee SOLO `[ui]` de su `config.toml` y manda el acento y
     /// la posición nuevos (W-11b). Sin argumentos. Solo la clase `Window`.
     ReloadUi,
+    /// Empieza a transcribir la reunión de la app del proceso `pid` (RF-06.5, RF-07.13). Solo la isla.
+    /// El demonio no se fía del PID: lo comprueba contra las ventanas visibles en ese momento.
+    StartMeet {
+        pid: u32,
+    },
+    /// Termina la reunión. Solo la isla.
+    StopMeet,
 }
 
 /// Del servidor al cliente.
@@ -170,6 +177,23 @@ pub enum Prop {
     Accent(String),
     /// `[ui] island_position` (RF-06.12), con el texto de `IslandPosition::as_str`. Solo la ventana y la isla.
     IslandPosition(String),
+    /// En qué está Meet (RF-06.5, RF-07.13). Solo la isla.
+    Meet(MeetProp),
+}
+
+/// Meet, tal como lo ve la isla.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeetProp {
+    /// El texto de `MeetWire`; un valor de otra versión llega igual.
+    pub state: String,
+    /// Inicio de la reunión, en segundos desde 1970; 0 sin reunión.
+    pub started_at: u64,
+    /// Trozos aún sin transcribir.
+    pub pending: u32,
+    /// Lo que la isla tiene que enseñar mientras dure (se graba todo el sonido del equipo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 fn parse<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T, PipeError> {

@@ -556,8 +556,8 @@ impl Session {
                 *self.accent.borrow_mut() = Some(accent);
                 self.repaint();
             }
-            // El estado y la posición son de la isla: la ventana no los pinta y sigue abierta.
-            Event::State(_) | Event::IslandPosition(_) => {}
+            // El estado, la posición y Meet son de la isla: la ventana no los pinta y sigue abierta.
+            Event::State(_) | Event::IslandPosition(_) | Event::Meet(_) => {}
         }
     }
 
@@ -724,6 +724,12 @@ mod tests {
             Err(LinkError::Closed)
         }
         fn reload_ui(&mut self) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn start_meet(&mut self, _pid: u32) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn stop_meet(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
         fn next_event(&mut self) -> Result<Event, LinkError> {
