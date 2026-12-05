@@ -46,7 +46,7 @@ use super::{
 use crate::exec::{Executor, RealRunner, ToolOutput};
 use crate::google::{GoogleApp, GoogleAuth};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted, describe};
-use crate::policy::risk::{PolicyEnv, Risk, classify};
+use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::policy::{Authorized, authorize};
 use crate::tools::fs::PrepareError;
 #[cfg(target_os = "linux")]
@@ -1595,6 +1595,16 @@ fn mutating(s: &Server) -> Vec<Seen> {
 
 // ---------------------------------------------------------------- preparación con red
 
+/// El riesgo con que se pregunta. En Windows la ruta de una bajada pasa por la política de rutas, que
+/// este binario no instala (#115): su nivel lo prueba `tests/win_path_actions.rs`.
+fn asked(a: &Action, e: &PolicyEnv) -> Risk {
+    if cfg!(windows) && matches!(a, Action::Drive(DriveAction::Download { .. })) {
+        Risk::Confirm(Reason::WriteFile)
+    } else {
+        classify(a, e)
+    }
+}
+
 #[tokio::test]
 async fn preparar_pide_los_datos_del_archivo_y_la_aprobacion_enseña_nombre_tipo_tamano_y_dueno() {
     let h = home();
@@ -1629,7 +1639,7 @@ async fn preparar_pide_los_datos_del_archivo_y_la_aprobacion_enseña_nombre_tipo
             gets[0].header("authorization"),
             Some(format!("Bearer {TOKEN_A}").as_str())
         );
-        let risk = classify(&prepared, &h.tainted());
+        let risk = asked(&prepared, &h.tainted());
         assert!(matches!(risk, Risk::Confirm(_)), "{what}: {risk:?}");
         let text = describe(&prepared, &risk, "").unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let detail = text.detail();
@@ -1656,7 +1666,7 @@ async fn la_aprobacion_de_cada_accion_enseña_ademas_lo_suyo() {
         let prepared = ready(&ex, &h, h.act(args_of(what, &dest)))
             .await
             .expect(what);
-        let risk = classify(&prepared, &h.tainted());
+        let risk = asked(&prepared, &h.tainted());
         let text = describe(&prepared, &risk, "").expect(what);
         assert!(
             text.detail().contains(own),
@@ -2806,7 +2816,7 @@ async fn la_aprobacion_de_un_documento_de_google_dice_exportar_a_pdf_y_donde_se_
             let prepared = ready(&s.executor(), h, h.act(args_of("download", &dest)))
                 .await
                 .expect("preparar");
-            let risk = classify(&prepared, &h.tainted());
+            let risk = asked(&prepared, &h.tainted());
             describe(&prepared, &risk, "").expect("describir")
         }
     };

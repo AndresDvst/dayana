@@ -1005,6 +1005,22 @@ fn fs_text(a: &FsAction, s: &Said) -> Result<(&'static str, String), DescribeErr
     })
 }
 
+/// Adónde lleva de verdad lo que se va a abrir.
+#[cfg(not(windows))]
+fn real_target(p: &Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::canonicalize(p)
+}
+
+/// En Windows, por el resolutor de la política: `canonicalize` seguiría un enlace hacia la red (#115).
+#[cfg(windows)]
+fn real_target(p: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let (Some(wp), Some(text)) = (super::windows::wiring::get(), p.to_str()) else {
+        return Err(Error::from(ErrorKind::Unsupported));
+    };
+    Ok(wp.resolver().resolve(text)?.final_path.into())
+}
+
 fn desktop_text(a: &DesktopAction, s: &Said) -> (&'static str, String) {
     match a {
         DesktopAction::Wallpaper { path: p } => (
@@ -1015,8 +1031,8 @@ fn desktop_text(a: &DesktopAction, s: &Said) -> (&'static str, String) {
             let mut detail = format!("Ruta: {}", s.path(p));
             // Un enlace: el usuario ve también lo que se abrirá de verdad (SF-M1, SEC-M2). Si no se
             // resuelve no hay destino que enseñar; el ejecutor lo repite y no abre nada.
-            // shortcut: `canonicalize` síncrono fuera de `blocking` (`turn::approve`); un FUSE colgado bloquea aquí. Moverlo a `gate` si pasa.
-            if let Ok(real) = std::fs::canonicalize(p)
+            // shortcut: `real_target` es síncrono y va fuera de `blocking` (`turn::approve`); un FUSE colgado bloquea aquí. Moverlo a `gate` si pasa.
+            if let Ok(real) = real_target(p)
                 && real != *p
             {
                 detail.push_str(&format!("\nDestino: {}", s.path(&real)));

@@ -1,8 +1,9 @@
 //! Riesgo de cada acción (RF-05), calculado siempre sobre la `Action` ya analizada.
 //!
-//! `classify` no es pura: para las rutas lee el sistema de archivos (`lstat` y `readlink`, en
-//! `paths::protection`), así que la misma `Action` puede dar otro riesgo si cambian las carpetas o
-//! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
+//! `classify` no es pura: para las rutas lee el sistema de archivos (en Linux, `lstat` y `readlink` en
+//! `paths::protection`; en Windows, el resolutor de `windows::wiring`), así que la misma `Action` puede
+//! dar otro riesgo si cambian las carpetas o los enlaces. Un error al leerlos da `Confirm`, y una ruta
+//! relativa `Deny`; nunca `Allow`.
 
 #[cfg(not(windows))]
 use super::opens::opens_as;
@@ -166,42 +167,26 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         #[cfg(not(windows))]
         Action::Command(c) => super::blacklist::classify_command(&c.command, env),
         Action::Fs(f) => match f {
-            FsAction::Search { path, .. } => on_path(path, Access::Search, env),
-            FsAction::Read { path } | FsAction::List { path } => on_path(path, Access::Read, env),
+            FsAction::Search { path, .. } => action_path(path, Access::Search, env),
+            FsAction::Read { path } | FsAction::List { path } => {
+                action_path(path, Access::Read, env)
+            }
             // `mkdir/move/copy` nunca sobrescriben (§7): solo cuenta la ruta.
             FsAction::Mkdir { path } => on_target(path, env),
             // El origen se mira como una búsqueda: copiar o mover una carpeta se lleva lo protegido que
             // cuelga de ella, que luego se leería en su sitio nuevo (SEC A1). El destino basta con
             // Write: los antepasados de los destinos protegidos están en la lista (SEC M1).
             FsAction::Copy { path, dest } => {
-                on_path(path, Access::Search, env).worst(on_target(dest, env))
+                action_path(path, Access::Search, env).worst(on_target(dest, env))
             }
             // Mover además quita el origen de su sitio: cuenta como escribirlo.
-            FsAction::Move { path, dest } => on_path(path, Access::Search, env)
+            FsAction::Move { path, dest } => action_path(path, Access::Search, env)
                 .worst(on_target(path, env))
                 .worst(on_target(dest, env)),
             FsAction::Write { path, .. } => {
                 Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
-            #[cfg(not(windows))]
             FsAction::Trash { path } => Risk::Confirm(Reason::Delete).worst(on_target(path, env)),
-            // En Windows, rutas de Windows (ADR-68). El texto va primero: `touches_config` mira el
-            // disco, y un `stat` de una UNC filtra NTLM.
-            #[cfg(windows)]
-            FsAction::Trash { path } => {
-                let text = path.to_string_lossy();
-                if text.chars().any(char::is_control)
-                    || super::windows::paths::text_check(&text).is_some()
-                    || paths::touches_config(path, env, false)
-                {
-                    Risk::Deny("ruta prohibida")
-                } else {
-                    Risk::Confirm(Reason::Delete).worst(super::windows::wiring::trash_risk(
-                        &text,
-                        super::windows::wiring::get(),
-                    ))
-                }
-            }
         },
         Action::Desktop(d) => match d {
             // En Windows, además, `open` solo abre sin preguntar una URL http(s) válida (A6, W-08a).
@@ -216,7 +201,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             | DesktopAction::Youtube { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
-            DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
+            DesktopAction::Wallpaper { path } => action_path(path, Access::Read, env),
             // Abrir lo que no es un dato conocido puede ejecutarlo o instalarlo (CC-11.6). `opens_as`
             // hace E/S síncrona como `on_path`: `turn::gate` llama a `classify` dentro de `blocking`.
             // shortcut: un `metadata` en un FUSE o NFS colgado bloquea ese hilo de `blocking` (no el runtime); el turno lo abandona al parar.
@@ -226,17 +211,17 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             DesktopAction::OpenPath { path } => {
                 #[cfg(windows)]
                 {
-                    let text = path.to_string_lossy();
-                    // `is_dir` hace un `stat`: nunca sobre lo que el texto ya rechaza (`\\??\UNC\…`).
                     let is_dir =
-                        || super::windows::paths::text_check(&text).is_none() && path.is_dir();
-                    match super::windows::elevate::open_path_risk(&text, &is_dir) {
-                        deny @ Risk::Deny(_) => deny,
-                        opens => opens.worst(super::windows::wiring::path_risk(
-                            &text,
-                            Access::Read,
-                            super::windows::wiring::get(),
-                        )),
+                        || super::windows::wiring::is_dir(path, super::windows::wiring::get());
+                    // Sin texto fiel (no Unicode) no se mira como otra ruta: `action_path` la niega.
+                    let opens = path.to_str().map_or(Risk::Allow, |text| {
+                        super::windows::elevate::open_path_risk(text, &is_dir)
+                    });
+                    match opens {
+                        Risk::Deny(_) => opens,
+                        Risk::Allow | Risk::Confirm(_) => {
+                            opens.worst(action_path(path, Access::Read, env))
+                        }
                     }
                 }
                 #[cfg(not(windows))]
@@ -332,7 +317,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Action::Drive(d) => match d {
             DriveAction::List { .. } => Risk::Allow,
             DriveAction::Upload { path, .. } => {
-                Risk::Confirm(Reason::External).worst(on_path(path, Access::Read, env))
+                Risk::Confirm(Reason::External).worst(action_path(path, Access::Read, env))
             }
             DriveAction::Download { path, .. } => {
                 Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
@@ -346,11 +331,11 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
     }
 }
 
-/// Como [`on_path`] para la carpeta de Claude Code. Un nombre sin resolver falla cerrado: `resolve`
+/// Como [`action_path`] para la carpeta de Claude Code. Un nombre sin resolver falla cerrado: `resolve`
 /// lo cambia por su ruta antes de clasificar (F2-U17, D1).
 fn on_folder(folder: &FolderRef, access: Access, env: &PolicyEnv) -> Risk {
     match folder {
-        FolderRef::Path(p) => on_path(p, access, env),
+        FolderRef::Path(p) => action_path(p, access, env),
         FolderRef::Name(_) => Risk::Deny(UNRESOLVED_FOLDER),
     }
 }
@@ -358,7 +343,8 @@ fn on_folder(folder: &FolderRef, access: Access, env: &PolicyEnv) -> Risk {
 /// Motivo del `Deny` de una carpeta de Claude Code que sigue siendo un nombre.
 pub(crate) const UNRESOLVED_FOLDER: &str = "carpeta sin resolver";
 
-/// Riesgo de usar `path` con ese acceso: lo protegido pide confirmación y lo prohibido se niega.
+/// Riesgo de usar `path` con ese acceso: lo protegido pide confirmación y lo prohibido se niega. Son las
+/// reglas de Linux; la lista negra las usa sobre los operandos de una orden.
 pub(super) fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
     match paths::protection(path, access, env) {
         Protection::Free => Risk::Allow,
@@ -367,15 +353,35 @@ pub(super) fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
     }
 }
 
-/// La ruta que escribe una acción de `fs`. Además de `on_path`, un antepasado de la configuración de
+/// La ruta de una acción: toda `classify` pasa por aquí o por [`on_target`].
+#[cfg(not(windows))]
+fn action_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
+    on_path(path, access, env)
+}
+
+/// En Windows, las rutas de Windows (ADR-68, #115): `on_path` no conoce lo protegido de aquí y tocaría
+/// una UNC en el disco.
+#[cfg(windows)]
+fn action_path(path: &Path, access: Access, _: &PolicyEnv) -> Risk {
+    super::windows::wiring::action_path_risk(path, access, super::windows::wiring::get())
+}
+
+/// La ruta que escribe una acción. Además de [`on_path`], un antepasado de la configuración de
 /// Dayana (`~/.config`, `~`, `/`) se niega (ADR-43): borrarlo, moverlo o llenarlo la cambia. Solo
 /// aquí, donde la ruta es la que se escribe; un comando pasa sus operandos con `Write` aunque los lea.
+#[cfg(not(windows))]
 fn on_target(path: &Path, env: &PolicyEnv) -> Risk {
     if paths::touches_config(path, env, false) {
         Risk::Deny("ruta prohibida")
     } else {
         on_path(path, Access::Write, env)
     }
+}
+
+/// En Windows, lo mismo con las rutas de Windows.
+#[cfg(windows)]
+fn on_target(path: &Path, _: &PolicyEnv) -> Risk {
+    super::windows::wiring::action_target_risk(path, super::windows::wiring::get())
 }
 
 #[cfg(test)]
@@ -535,11 +541,14 @@ mod tests {
     #[test]
     fn lo_critico_se_clasifica_igual_en_todas_las_plataformas() {
         use crate::tools::SystemAction;
-        // En Windows, borrar sin la política instalada (en este binario nadie la instala) se niega.
+        // En Windows, borrar o escribir sin la política instalada (en este binario nadie la instala) se niega.
         #[cfg(windows)]
-        let trash = Risk::Deny(NO_POLICY_PATH);
+        let (trash, write) = (Risk::Deny(NO_POLICY_PATH), Risk::Deny(NO_POLICY_PATH));
         #[cfg(not(windows))]
-        let trash = Risk::Confirm(Reason::Delete);
+        let (trash, write) = (
+            Risk::Confirm(Reason::Delete),
+            Risk::Confirm(Reason::WriteFile),
+        );
         let home = tempfile::tempdir().expect("tempdir de pruebas");
         let env = PolicyEnv::for_tests(home.path(), 4242);
         let file = home.path().join("a.txt");
@@ -557,10 +566,7 @@ mod tests {
                 Risk::Confirm(Reason::Power),
             ),
             (Action::Fs(FsAction::Trash { path: file.clone() }), trash),
-            (
-                Action::Fs(FsAction::write(file, "x")),
-                Risk::Confirm(Reason::WriteFile),
-            ),
+            (Action::Fs(FsAction::write(file, "x")), write),
         ];
         for (action, want) in cases {
             assert_eq!(classify(&action, &env), want, "{action:?}");
