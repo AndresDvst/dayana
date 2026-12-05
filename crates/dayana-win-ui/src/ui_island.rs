@@ -246,7 +246,7 @@ impl Panel {
 
     fn open_window(&self) {
         if let Err(e) = open_main_window_detached(&self.connector, &self.opening) {
-            eprintln!("dayana-win-ui: no se pudo abrir la ventana ({e})");
+            crate::diag!("dayana-win-ui: no se pudo abrir la ventana ({e})");
         }
     }
 
@@ -270,7 +270,7 @@ impl Panel {
             ApprovalAction::ShowAgain(wire, error) => self.show(&wire, Some(&error)),
             // La píldora no tiene dónde enseñarlo (p. ej. un «Cancelar» que llegó tarde).
             ApprovalAction::Error(error) => {
-                eprintln!("dayana-win-ui: Dayana no aceptó la petición ({error})");
+                crate::diag!("dayana-win-ui: Dayana no aceptó la petición ({error})");
             }
             ApprovalAction::Ignore | ApprovalAction::Show(_) | ApprovalAction::Hide => {}
         }
@@ -333,7 +333,7 @@ impl Panel {
         let sent = self.link.borrow_mut().approve(id, digest);
         match sent {
             Ok(call) => self.approvals.borrow_mut().note_approve_sent(call, id),
-            Err(e) => eprintln!("dayana-win-ui: no se pudo enviar la aprobación ({e})"),
+            Err(e) => crate::diag!("dayana-win-ui: no se pudo enviar la aprobación ({e})"),
         }
     }
 
@@ -343,7 +343,7 @@ impl Panel {
         if let Some(id) = id {
             let sent = self.link.borrow_mut().reject(id);
             if let Err(e) = sent {
-                eprintln!("dayana-win-ui: no se pudo enviar el rechazo ({e})");
+                crate::diag!("dayana-win-ui: no se pudo enviar el rechazo ({e})");
             }
         }
     }
@@ -591,14 +591,14 @@ impl Stage {
 /// Si Windows tiene las animaciones activadas; si no se puede saber, el personaje se queda quieto.
 fn animations() -> bool {
     window_style::animations_enabled().unwrap_or_else(|e| {
-        eprintln!("dayana-win-ui: no se sabe si hay animaciones, la isla queda quieta ({e})");
+        crate::diag!("dayana-win-ui: no se sabe si hay animaciones, la isla queda quieta ({e})");
         false
     })
 }
 
 fn load_svg(key: &str, svg: &str) -> Option<Image> {
     Image::load_from_svg_data(svg.as_bytes())
-        .inspect_err(|e| eprintln!("dayana-win-ui: no se pudo leer la capa {key} ({e})"))
+        .inspect_err(|e| crate::diag!("dayana-win-ui: no se pudo leer la capa {key} ({e})"))
         .ok()
 }
 
@@ -626,7 +626,7 @@ fn spawn_reader(
                         settle_when_ready(window.as_weak(), SETTLE_TRIES);
                     });
                     if let Err(e) = delivered {
-                        eprintln!("dayana-win-ui: no se pudo pintar el estado ({e})");
+                        crate::diag!("dayana-win-ui: no se pudo pintar el estado ({e})");
                     }
                 }
                 IslandUpdate::Accent(accent) => {
@@ -634,21 +634,21 @@ fn spawn_reader(
                         window.invoke_accent_changed(accent.into());
                     });
                     if let Err(e) = delivered {
-                        eprintln!("dayana-win-ui: no se pudo pintar el acento ({e})");
+                        crate::diag!("dayana-win-ui: no se pudo pintar el acento ({e})");
                     }
                 }
                 IslandUpdate::Approval(wire) => {
                     if let Err(e) = to_panel(move |panel| panel.on_approval(wire)) {
-                        eprintln!("dayana-win-ui: no se pudo mostrar la aprobación ({e})");
+                        crate::diag!("dayana-win-ui: no se pudo mostrar la aprobación ({e})");
                     }
                 }
                 IslandUpdate::Reply { id, ok, error } => {
                     if let Err(e) = to_panel(move |panel| panel.on_reply(id, ok, error)) {
-                        eprintln!("dayana-win-ui: no se pudo atender la respuesta ({e})");
+                        crate::diag!("dayana-win-ui: no se pudo atender la respuesta ({e})");
                     }
                 }
             });
-            eprintln!("dayana-win-ui: {error}; la isla se cierra");
+            crate::diag!("dayana-win-ui: {error}; la isla se cierra");
             // El bucle de la interfaz aún no arranca cuando este hilo empieza, y `quit_event_loop`
             // desde fuera ignora un Exit de una generación anterior: hay que pedirlo DENTRO del bucle
             // o la isla quedaría viva y muda. Si ni eso se puede, no se deja viva.
@@ -657,10 +657,10 @@ fn spawn_reader(
                     panel.on_closed();
                 }
                 if let Err(e) = slint::quit_event_loop() {
-                    eprintln!("dayana-win-ui: no se pudo cerrar la isla ({e})");
+                    crate::diag!("dayana-win-ui: no se pudo cerrar la isla ({e})");
                 }
             }) {
-                eprintln!("dayana-win-ui: no se pudo cerrar la isla ({e})");
+                crate::diag!("dayana-win-ui: no se pudo cerrar la isla ({e})");
                 std::process::exit(1);
             }
         })
@@ -685,7 +685,7 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
                 // Se lee ahora y no al pedirlo: así nunca se repone `NOACTIVATE` con una tarjeta puesta
                 // ni se olvida al quitarla.
                 if let Err(e) = dock(hwnd, shape_of(&strong).activatable) {
-                    eprintln!("dayana-win-ui: no se pudo preparar la isla ({e})");
+                    crate::diag!("dayana-win-ui: no se pudo preparar la isla ({e})");
                 }
                 // Quita el botón de la barra de tareas que Windows pudo crear al mostrarla con
                 // `APPWINDOW`: cambiar el estilo de una ventana visible no siempre lo retira.
@@ -694,7 +694,7 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
                     .with_winit_window(|native| native.set_skip_taskbar(true));
             }
             None if tries_left > 0 => settle_when_ready(window, tries_left - 1),
-            None => eprintln!("dayana-win-ui: sin HWND, la isla queda sin sus estilos"),
+            None => crate::diag!("dayana-win-ui: sin HWND, la isla queda sin sus estilos"),
         }
     });
 }

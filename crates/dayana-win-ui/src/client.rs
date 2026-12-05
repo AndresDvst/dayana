@@ -196,7 +196,7 @@ impl<O: Opener> Connector for PipeConnector<O> {
     fn open_window(&self) -> Result<(), LinkError> {
         let mut transport = self.open()?;
         if let Err(e) = transport.allow_foreground() {
-            eprintln!(
+            crate::diag!(
                 "dayana-win-ui: no se pudo ceder el primer plano ({:?})",
                 e.kind()
             );

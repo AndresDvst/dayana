@@ -277,14 +277,14 @@ fn apply_backdrop_when_ready(window: Weak<MainWindow>, tries_left: u32) {
     match hwnd_of(strong.window()) {
         Some(hwnd) => match window_style::set_backdrop(hwnd, strong.get_dark()) {
             Ok(()) => strong.set_backdrop_active(true),
-            Err(error) => eprintln!("dayana-win-ui: sin Mica, queda el color sólido ({error})"),
+            Err(error) => crate::diag!("dayana-win-ui: sin Mica, queda el color sólido ({error})"),
         },
         None if tries_left > 0 => {
             Timer::single_shot(Duration::from_millis(25), move || {
                 apply_backdrop_when_ready(window, tries_left - 1);
             });
         }
-        None => eprintln!("dayana-win-ui: sin HWND, queda el color sólido"),
+        None => crate::diag!("dayana-win-ui: sin HWND, queda el color sólido"),
     }
 }
 
@@ -439,7 +439,7 @@ fn spawn_reader(mut reader: Box<dyn Link + Send>) {
             }
         });
     if let Err(e) = spawned {
-        eprintln!("dayana-win-ui: no se pudo lanzar el hilo de eventos ({e})");
+        crate::diag!("dayana-win-ui: no se pudo lanzar el hilo de eventos ({e})");
     }
 }
 

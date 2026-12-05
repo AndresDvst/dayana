@@ -84,7 +84,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, NonceTable,
-    Transport, WRITE_LIMIT, digest_matches, handle_connection, next_backoff, should_log_failure,
+    Transport, WRITE_LIMIT, digest_matches, handle_connection, log_closed, next_backoff,
+    should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceState, combined};
@@ -1318,6 +1319,35 @@ fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
         .with_ansi(false)
         .finish();
     (log, tracing::subscriber::set_default(sub))
+}
+
+/// El cierre de la conexión: `Rejected` y `Protocol` (cliente hostil o fallo) con `warn!`; el resto
+/// (atendida, cierre limpio, inactividad) solo con `debug!`. Nunca se registra lo recibido.
+#[test]
+fn rejected_and_protocol_closes_are_warned_and_the_rest_are_debug() {
+    let (log, _guard) = capture_log();
+    for closed in [Closed::Rejected, Closed::Protocol] {
+        log.0.lock().expect("candado").clear();
+        log_closed(closed);
+        let text = log.text();
+        assert!(
+            text.contains("WARN"),
+            "{closed:?} debía ser warn, salió:\n{text}"
+        );
+    }
+    for closed in [Closed::Done, Closed::Eof, Closed::Idle] {
+        log.0.lock().expect("candado").clear();
+        log_closed(closed);
+        let text = log.text();
+        assert!(
+            text.contains("DEBUG"),
+            "{closed:?} debía ser debug, salió:\n{text}"
+        );
+        assert!(
+            !text.contains("WARN"),
+            "{closed:?} no debía ser warn:\n{text}"
+        );
+    }
 }
 
 // -- #84: plazo de escritura --

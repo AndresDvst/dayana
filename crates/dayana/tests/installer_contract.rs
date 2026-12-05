@@ -155,3 +155,58 @@ fn build_checks_the_icon_against_its_sha256() {
         "build-windows.sh debe comprobar el icono contra su línea `ico` de `data/icons/{sha_ico}`"
     );
 }
+
+/// El paquete se lanza con `dayana.exe` sin argumentos por la clave Run: en Windows el demonio sin
+/// argumentos no sabe qué hacer (solo `--text` o `--pipe`). La Run tiene que llevar `--pipe` para que
+/// arranque la tubería con la ventana.
+#[test]
+fn run_key_starts_the_pipe() {
+    let install = function_body(INSTALL_PS1, "Install-Dayana");
+    let pipe_arg = concat!("--", "pipe");
+    assert!(
+        install
+            .lines()
+            .any(|l| l.contains("$command") && l.contains("$installedExe") && l.contains(pipe_arg)),
+        "Install-Dayana debe armar `$command` como la ruta del exe instalado más `{pipe_arg}`"
+    );
+    assert!(
+        install.contains("Set-HkcuValue $RunKey 'Dayana' $command"),
+        "Install-Dayana debe escribir ese `$command` en la clave Run"
+    );
+}
+
+/// `Get-DetectedSids` no puede llamar al exe con `& $Exe`: así no captura el stderr ni distingue el
+/// código de salida de un fallo de arranque. Tiene que usar un `ProcessStartInfo` redirigido.
+#[test]
+fn detect_uses_a_redirected_process() {
+    let detect = function_body(INSTALL_PS1, "Get-DetectedSids");
+    let bad = concat!("& $Exe", " '--detect'");
+    assert!(
+        !detect.contains(bad),
+        "Get-DetectedSids no debe invocar `{bad}` (no captura el stderr)"
+    );
+    assert!(
+        detect.contains("ProcessStartInfo") && detect.contains("RedirectStandardError"),
+        "Get-DetectedSids debe lanzar el exe con `ProcessStartInfo` y redirigir el stderr"
+    );
+}
+
+/// Los dos binarios con interfaz gráfica tienen que declarar el subsistema `windows`: sin él, al
+/// arrancarlos se abre una consola. Se arma la cadena con `concat!` para no casar con el propio literal.
+#[test]
+fn gui_binaries_declare_the_windows_subsystem() {
+    let attr = concat!("windows_subsystem", " = \"windows\"");
+    let sources = [
+        ("crates/dayana/src/main.rs", include_str!("../src/main.rs")),
+        (
+            "crates/dayana-win-ui/src/main.rs",
+            include_str!("../../dayana-win-ui/src/main.rs"),
+        ),
+    ];
+    for (name, src) in sources {
+        assert!(
+            src.contains(attr),
+            "{name} debe declarar `{attr}` (si no, al arrancar se abre una consola)"
+        );
+    }
+}

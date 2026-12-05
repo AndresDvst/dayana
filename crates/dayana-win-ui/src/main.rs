@@ -1,20 +1,27 @@
 //! Punto de entrada de la ventana de Windows (W-06b).
 
+// Sin ventana de consola (ADR-77).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
-use dayana_win_ui::{Args, parse_args, supported};
+use dayana_win_ui::{Args, diag, parse_args, supported};
 
 fn main() -> ExitCode {
+    // Sin consola (subsistema GUI), el pánico por defecto se pierde: se manda por `diag`.
+    std::panic::set_hook(Box::new(|info| {
+        diag::diag(&format!("dayana-win-ui: pánico: {info}"))
+    }));
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("dayana-win-ui: {e}");
+            diag!("dayana-win-ui: {e}");
             return ExitCode::from(2);
         }
     };
     // 1 = argumentos válidos pero modo sin implementar; 2 = argumentos mal.
     if let Err(e) = supported(&args.mode) {
-        eprintln!("dayana-win-ui: {e}");
+        diag!("dayana-win-ui: {e}");
         return ExitCode::from(1);
     }
     launch(&args)
@@ -56,7 +63,7 @@ fn launch(args: &Args) -> ExitCode {
                 _ => ui::run_session(link),
             }
             .map_err(|e| {
-                eprintln!("dayana-win-ui: {e}");
+                diag!("dayana-win-ui: {e}");
                 LinkError::Closed
             }),
             Start::Exit => Ok(()),
@@ -65,7 +72,7 @@ fn launch(args: &Args) -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("dayana-win-ui: {e}");
+            diag!("dayana-win-ui: {e}");
             ExitCode::from(1)
         }
     }
@@ -73,6 +80,6 @@ fn launch(args: &Args) -> ExitCode {
 
 #[cfg(not(windows))]
 fn launch(_args: &Args) -> ExitCode {
-    eprintln!("dayana-win-ui: la ventana solo existe en Windows");
+    diag!("dayana-win-ui: la ventana solo existe en Windows");
     ExitCode::from(1)
 }

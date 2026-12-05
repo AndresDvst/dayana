@@ -41,6 +41,8 @@ $ErrorActionPreference = 'Stop'
 # Las funciones comunes no ven $PSCmdlet de forma fiable: se guarda aquí.
 $script:Cmdlet = $PSCmdlet
 $script:Access = [System.Security.AccessControl.AccessControlSections]::Access
+# El stderr de la última ejecución de Invoke-DayanaStdin; se añade a los errores para no perder la causa.
+$script:LastDayanaStderr = ''
 
 # Plantilla de la DACL de las carpetas privadas: {0} = marcador, {1} = usuario. Idéntica a la del demonio
 # (una prueba de dayana-win32 las compara). La ACE OW con READ_CONTROL deja al dueño implícito sin
@@ -334,14 +336,31 @@ function Assert-FileHash {
 }
 
 # Ejecuta "dayana.exe --detect" y devuelve los SID y la RAM ya validados (frontera de confianza: los SID entran en un SDDL).
+# Con ProcessStartInfo y sin shell: el `& $Exe` de PowerShell no captura el stderr ni distingue su código de salida de un fallo de arranque.
 function Get-DetectedSids {
     param([string]$Exe)
-    $out = & $Exe '--detect'
-    if ($LASTEXITCODE -ne 0) { throw "dayana.exe --detect falló (código $LASTEXITCODE)." }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo $Exe, '--detect'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    # Una sola lectura asíncrona por flujo: leerlos en serie con ReadToEnd puede bloquearse si el hijo llena el otro búfer.
+    $readOut = $proc.StandardOutput.ReadToEndAsync()
+    $readErr = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit(30000)) {
+        try { $proc.Kill() } catch [System.InvalidOperationException] { }   # terminó justo ahora
+        throw "dayana.exe --detect no terminó en 30 segundos."
+    }
+    if ($proc.ExitCode -ne 0) {
+        $stderr = ([string]$readErr.Result).Trim()
+        if ($stderr) { throw "dayana.exe --detect falló (código $($proc.ExitCode)): $stderr" }
+        throw "dayana.exe --detect falló (código $($proc.ExitCode))."
+    }
     $values = @{}
-    foreach ($line in @($out)) {
-        $i = ([string]$line).IndexOf('=')
-        if ($i -gt 0) { $values[([string]$line).Substring(0, $i)] = ([string]$line).Substring($i + 1).Trim() }
+    foreach ($line in @(([string]$readOut.Result) -split "`r?`n")) {
+        $i = $line.IndexOf('=')
+        if ($i -gt 0) { $values[$line.Substring(0, $i)] = $line.Substring($i + 1).Trim() }
     }
     foreach ($key in 'marker_sid', 'user_sid') {
         if (-not $values.ContainsKey($key)) { throw "dayana.exe --detect no dio $key." }
@@ -681,16 +700,20 @@ function Get-InstallAnswers {
 # ---------------------------------------------------------------------------------------------
 
 # Lanza $Exe con $Arguments, le escribe $Data y un salto de línea por stdin como bytes (sin la codificación de la
-# consola ni BOM) y devuelve su código de salida. Si no termina en 30 s mata ESE proceso y falla.
+# consola ni BOM) y devuelve su código de salida. Si no termina en 30 s mata ESE proceso y falla. El stderr se
+# recoge para poder mostrarlo con el error, sin repetir los datos que viajaron por stdin.
 function Invoke-DayanaStdin {
     param([string]$Exe, [string]$Arguments, [byte[]]$Data)
     $psi = New-Object System.Diagnostics.ProcessStartInfo $Exe, $Arguments
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
     # Sin Dispose() del proceso: cerraría el StreamWriter de StandardInput, que con una consola UTF-8 escribiría un BOM.
     $proc = [System.Diagnostics.Process]::Start($psi)
+    # Se lee el stderr en paralelo: si el hijo llena su búfer mientras se escribe el stdin, no se bloquea.
     $stdin = $proc.StandardInput.BaseStream
+    $readErr = $proc.StandardError.ReadToEndAsync()
     try {
         $stdin.Write($Data, 0, $Data.Length)
         $stdin.WriteByte(10)
@@ -702,6 +725,7 @@ function Invoke-DayanaStdin {
         try { $proc.Kill() } catch [System.InvalidOperationException] { }   # terminó justo ahora
         throw "$Arguments no terminó en 30 segundos."
     }
+    $script:LastDayanaStderr = ([string]$readErr.Result).Trim()
     return [int]$proc.ExitCode
 }
 
@@ -716,14 +740,14 @@ function Save-InstallAnswers {
         try { $code = Invoke-DayanaStdin $Exe "--set-key $($entry.Name)" $bytes } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
         $entry.Secure.Dispose()
         if ($code -eq 4) { throw "Dayana no aceptó la clave de $($entry.Name) (no es válida)." }
-        if ($code -ne 0) { throw "dayana.exe --set-key $($entry.Name) falló (código $code)." }
+        if ($code -ne 0) { throw "dayana.exe --set-key $($entry.Name) falló (código $code).$script:LastDayanaStderr" }
         Write-Host "  Clave de $($entry.Name) guardada."
     }
     if ($null -ne $Answers.ConfigText) {
         $code = Invoke-DayanaStdin $Exe '--init-config' ([Text.Encoding]::ASCII.GetBytes($Answers.ConfigText))
         if ($code -eq 3) { Write-Host '  La configuración ya existía: no se toca.' }
         elseif ($code -eq 4) { throw 'dayana.exe --init-config no aceptó las respuestas (es un fallo del instalador, no tuyo).' }
-        elseif ($code -ne 0) { throw "dayana.exe --init-config falló (código $code)." }
+        elseif ($code -ne 0) { throw "dayana.exe --init-config falló (código $code).$script:LastDayanaStderr" }
         else { Write-Host '  Configuración guardada.' }
     }
 }
@@ -851,7 +875,8 @@ function Install-Dayana {
     $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe'] $hashes['dayana.ico']
     if ($installed -or $WhatIfPreference) {
         $installedExe = Join-Path (Get-InstallDir) 'dayana.exe'
-        $command = '"' + $installedExe + '"'
+        # Sin argumentos el demonio en Windows no sabe qué hacer; --pipe lanza la tubería con la ventana.
+        $command = '"' + $installedExe + '" --pipe'
         $current = Get-RegistryValue $RunKey 'Dayana'
         if (-not $answers.Autostart) {
             if (($null -ne $current) -and $script:Cmdlet.ShouldProcess("$RunKey\Dayana", 'Quitar el valor (no arrancar con la sesión)')) {

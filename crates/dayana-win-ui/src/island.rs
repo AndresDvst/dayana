@@ -137,7 +137,7 @@ pub fn open_main_window_detached(
         .name("dayana-abrir".to_owned())
         .spawn(move || {
             if let Err(e) = open_main_window(&*connector) {
-                eprintln!("dayana-win-ui: no se pudo abrir la ventana ({e})");
+                crate::diag!("dayana-win-ui: no se pudo abrir la ventana ({e})");
             }
             done.store(false, Ordering::SeqCst);
         })

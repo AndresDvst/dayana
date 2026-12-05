@@ -235,13 +235,13 @@ async fn write_lines(mut write: WriteHalf<NamedPipeClient>, mut queue: Unbounded
             Ok(Ok(())) => {}
             // Solo el tipo de fallo: la línea puede llevar el *nonce* o texto del usuario.
             Ok(Err(e)) => {
-                return eprintln!(
+                return crate::diag!(
                     "dayana-win-ui: no se pudo escribir en la tubería ({:?})",
                     e.kind()
                 );
             }
             Err(_) => {
-                return eprintln!("dayana-win-ui: la tubería no aceptó la escritura a tiempo");
+                return crate::diag!("dayana-win-ui: la tubería no aceptó la escritura a tiempo");
             }
         }
     }

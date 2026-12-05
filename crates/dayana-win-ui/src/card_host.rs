@@ -204,7 +204,9 @@ impl<W: CardWindow + 'static> CardHost<W> {
         let (x, y, w, h) = geometry;
         let measured = window_style::client_to_screen(hwnd, 0, 0)
             .and_then(|origin| window_style::window_rect(hwnd).map(|rect| (origin, rect)))
-            .inspect_err(|error| eprintln!("dayana-win-ui: no se pudo medir la ventana ({error})"))
+            .inspect_err(|error| {
+                crate::diag!("dayana-win-ui: no se pudo medir la ventana ({error})")
+            })
             .ok()
             .and_then(|(origin, rect)| {
                 ScreenRect::from_logical(
@@ -333,7 +335,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
                     }
                     Err(error) => {
                         card.guard_failed = true;
-                        eprintln!(
+                        crate::diag!(
                             "dayana-win-ui: sin guardián de entrada, «Aprobar» desactivado ({error})"
                         );
                     }
@@ -348,7 +350,7 @@ impl<W: CardWindow + 'static> CardHost<W> {
             .is_some_and(|since| now.saturating_duration_since(since) > NO_HWND_GRACE);
         if no_hwnd && !card.no_hwnd_logged {
             card.no_hwnd_logged = true;
-            eprintln!("dayana-win-ui: la ventana no tiene HWND, «Aprobar» desactivado");
+            crate::diag!("dayana-win-ui: la ventana no tiene HWND, «Aprobar» desactivado");
         }
 
         // Ventana quieta: el mismo rectángulo que en el tick anterior (A3). Un salto reinicia los dos

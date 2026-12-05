@@ -10,6 +10,7 @@ pub mod detect;
 pub mod fsutil;
 pub mod island;
 pub mod localtime;
+pub mod log_file;
 pub mod paths;
 pub mod pipe;
 #[cfg(unix)]
