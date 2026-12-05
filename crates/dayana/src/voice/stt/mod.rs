@@ -1,6 +1,7 @@
 //! Transcripción de voz a texto (RF-02.1, ADR-21, ADR-23).
 
 pub mod fallback;
+#[cfg(target_os = "linux")]
 pub mod local;
 pub mod openai;
 pub mod riva;
