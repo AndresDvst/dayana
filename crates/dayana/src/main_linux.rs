@@ -68,6 +68,7 @@ pub(crate) fn main() -> ExitCode {
         Ok(DaemonMode::GoogleLogin { json, apps }) => {
             return run_google_login(json.as_deref(), &apps);
         }
+        Ok(DaemonMode::RecordWake { takes }) => return run_record_wake(takes),
         // El modo texto y la tubería son de Windows: aquí se rechazan igual que un argumento desconocido.
         Ok(DaemonMode::Text | DaemonMode::Pipe) => {
             eprintln!("dayana: {}", daemon::UsageError);
@@ -153,6 +154,41 @@ fn reexec_command(exe: &Path, muted: bool) -> Command {
         command.arg("--muted");
     }
     command
+}
+
+/// `dayana --record-wake [N]` (#119): las referencias de «Dayana», por la misma entrada que usará la
+/// voz. Sin D-Bus ni registro.
+fn run_record_wake(takes: usize) -> ExitCode {
+    match record_wake(takes) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dayana: {e}");
+            ExitCode::from(daemon::START_FAILED)
+        }
+    }
+}
+
+fn record_wake(takes: usize) -> Result<(), String> {
+    let paths = user_paths().map_err(|e| e.to_string())?;
+    let base = pw_record_system().map_err(|e| format!("no se pudo preparar pw-record: {e}"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("no se pudo iniciar tokio: {e}"))?;
+    // La misma entrada que la voz: el «Micrófono limpio» si existe (guía P-20).
+    let command = runtime.block_on(start::pick_recorder(
+        &RealRunner,
+        &CancellationToken::new(),
+        pw_dump_spec(),
+        base,
+    ));
+    let mut launchers = start::launcher_from(command);
+    voice::record_wake::record_wake(
+        &paths.models_dir,
+        takes,
+        &mut launchers(),
+        &mut std::io::stdout(),
+    )
 }
 
 /// `dayana --google-login [<ruta>] [calendar] [gmail]` (MB-10a, ADR-49, MC-02): el consentimiento de Google en la

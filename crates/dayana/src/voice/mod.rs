@@ -10,6 +10,7 @@ pub mod capture;
 #[cfg(any(windows, test))]
 pub mod helper;
 pub(crate) mod paused;
+pub mod record_wake;
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::voice::lock;
 pub mod start;

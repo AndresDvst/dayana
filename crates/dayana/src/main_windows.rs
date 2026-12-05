@@ -1,6 +1,7 @@
 //! Demonio de Windows (W-04c y W-05). `dayana --text` lee líneas de la consola y contesta por ella; lo
 //! crítico se deniega siempre, porque no hay canal de aprobación. `dayana --pipe` atiende la tubería con
 //! nombre (ADR-65), con aprobaciones de verdad, la bandeja (W-08b) y la voz (W-09c). Sin D-Bus ni Meet.
+//! `dayana --record-wake` (#119) solo graba las referencias de «Dayana» y sale.
 //! Todo lo de D-95, DLL, token y DPAPI falla cerrado: si no se puede comprobar, no
 //! arranca y sale con `START_FAILED`.
 
@@ -31,7 +32,7 @@ use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
 use dayana::policy::windows::paths::KnownFolders;
 use dayana::policy::windows::wiring::{self, WinPolicy};
-use dayana::voice;
+use dayana::voice::{self, record_wake};
 use dayana_common::accent::Accent;
 use dayana_common::db::Db;
 use dayana_common::island::IslandPosition;
@@ -46,7 +47,7 @@ mod tray_ui;
 #[path = "main_windows_voice.rs"]
 mod voice_ui;
 
-const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe`.";
+const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe` (y `dayana --record-wake [1-8]` graba las referencias de «Dayana»).";
 
 /// Un fallo anterior al registro: solo stderr, sin identificadores internos. Si `log` es `Some` y no
 /// tiene stderr (subsistema GUI sin consola), el aviso también queda en ese archivo (ADR-77).
@@ -87,12 +88,20 @@ pub(crate) fn main() -> ExitCode {
             early_log().as_deref(),
         );
     }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let parsed = daemon::parse_daemon_args(&args);
     // Antes de tocar ninguna carpeta (C8).
     if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
-        return fail(&e, None);
+        return match parsed {
+            Ok(DaemonMode::RecordWake { .. }) => {
+                fail(&format!("{e} {}", record_wake::ELEVATED), None)
+            }
+            _ => fail(&e, None),
+        };
     }
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let mode = match daemon::parse_daemon_args(&args) {
+    let mode = match parsed {
+        // Sin configuración, registro ni hijos: solo graba y sale (#119).
+        Ok(DaemonMode::RecordWake { takes }) => return run_record_wake(takes),
         Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
         _ => {
             eprintln!("{MODES_ONLY}");
@@ -145,6 +154,25 @@ pub(crate) fn main() -> ExitCode {
             tracing::error!(error = %e, "Dayana termina con error");
             ExitCode::from(e.exit_code())
         }
+    }
+}
+
+/// `dayana --record-wake [N]` (#119): las referencias de «Dayana», por el micrófono que usará la voz.
+fn run_record_wake(takes: usize) -> ExitCode {
+    let done = crate::setup_env()
+        .map_err(|e| e.to_string())
+        .and_then(|(paths, _)| {
+            let mut launchers = voice::start::launcher();
+            record_wake::record_wake(
+                &paths.models_dir,
+                takes,
+                &mut launchers(),
+                &mut std::io::stdout(),
+            )
+        });
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e, None),
     }
 }
 
@@ -545,6 +573,22 @@ mod tests {
         until(State::VoiceOff).await;
         shutdown.cancel();
         publishing.await.expect("termina");
+    }
+
+    /// #119 (C8): un proceso elevado no llega a grabar. Prueba de texto, como la del orden del arranque.
+    #[test]
+    fn recording_references_comes_after_refusing_an_elevated_process() {
+        let source = include_str!("main_windows.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .unwrap_or(source);
+        let refused = production.find(concat!("refuse_", "elevated("));
+        let recorded = production.find(concat!("return run_", "record_wake("));
+        assert!(
+            matches!((refused, recorded), (Some(a), Some(b)) if a < b),
+            "{refused:?} {recorded:?}"
+        );
     }
 
     /// W-10d (RF-06.12): sin esta línea la isla iría siempre arriba, aunque `[ui] island_position` diga
