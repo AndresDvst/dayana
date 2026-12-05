@@ -143,6 +143,16 @@
 
 ## 3. IPC y RNF-04
 
+### ADR-77 · Ejecutables sin ventana de consola (#104)
+
+- **Contexto.** `dayana.exe` y `dayana-win-ui.exe` se compilaban como programas de consola (CUI). La clave `Run` arranca el demonio al iniciar sesión, y Windows le abría una ventana de consola negra. Los modos `--text`, `--detect`, `--set-key` e `--init-config`, que usa `install.ps1`, sí necesitan consola.
+- **Decisión (mantenedor, 2026-12-05): un solo exe sin consola.**
+  - `dayana.exe` y `dayana-win-ui.exe` pasan al subsistema GUI (`windows_subsystem = "windows"`, solo en Windows).
+  - En los modos de consola, `dayana.exe` se engancha a la consola de quien lo lanzó (`AttachConsole(ATTACH_PARENT_PROCESS)`). Si stdin o stdout llegan redirigidos (como en `install.ps1`), se usan esos y no se toca la consola.
+  - El demonio (`--pipe`) no abre ni engancha ninguna consola; lo que antes iba a stderr va al registro.
+- **Riesgos que se prueban en el PC:** PowerShell no siempre espera a un programa GUI. `install.ps1` tiene que seguir leyendo la salida y `$LASTEXITCODE` de `--detect`, `--set-key` e `--init-config`, y `dayana.exe --text` tiene que funcionar en una terminal.
+- **Descartadas:** dos exe (`dayana-daemon.exe`), y soltar la consola al arrancar, que deja un parpadeo negro.
+
 ### ADR-65 · Una tubería con nombre: DACL mínima, comprobación mutua, *nonce* y *digest*
 
 - **Contexto.**
@@ -454,7 +464,11 @@
 - **`ShellExecuteExW("open")` es una forma de ejecutar (A6):**
   - sin preguntar, solo una URL `http(s)://` validada, de 256 caracteres como mucho;
   - se rechazan `file:`, `ms-*:`, `search-ms:` y UNC;
-  - abrir un archivo con extensión ejecutable (`.exe .bat .cmd .com .pif .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación.
+  - ~~abrir un archivo con extensión ejecutable (`.exe .bat .cmd .com .pif .ps1 .lnk .scr .hta .vbs .js .msi .jar .url .cpl .library-ms`) pide confirmación.~~
+  - **Lista blanca de datos (decisión del mantenedor, 2026-12-05, #38; sustituye a la lista negra de extensiones de A6):**
+    - sin preguntar se abren solo las carpetas y los archivos de datos `txt md pdf png jpg jpeg gif webp bmp mp3 flac wav ogg mp4 mkv webm csv json log`;
+    - todo lo demás pide confirmación: cualquier otra extensión, un archivo sin extensión, una ruta con `:` después de la unidad (flujos NTFS) o con argumentos pegados;
+    - motivo: con una lista negra, cualquier extensión nueva con programa asociado (`.wsf`, `.chm`, `.appref-ms`…) se ejecutaría sin preguntar.
 - **Hijo corto (M5):**
   - `IFileOperation` (papelera), `ShellExecuteExW` e `IDesktopWallpaper` se ejecutan en un hijo bajo demanda (`dayana-win-ui --shell-op`), no en el demonio. Así las extensiones de shell de terceros no se cargan en el demonio ni le suman RAM;
   - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza. Borrar es mandar a la papelera.
