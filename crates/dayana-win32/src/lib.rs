@@ -65,7 +65,8 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
-    TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenLogonSid, TokenUser,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation,
+    TokenIntegrityLevel, TokenLogonSid, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
@@ -1976,13 +1977,67 @@ struct RealSys {
     /// escritorio `Default`. `false` solo lo usan las sondas del PC (W-07b), que miden si se puede quitar:
     /// el SID queda entonces como de solo denegar (`SidsToDisable`).
     logon_restricting: bool,
+    /// ¿Baja el token restringido a integridad Baja (#85)? En producción no (el hijo sigue en Media);
+    /// por ahora solo lo activa la sonda del PC.
+    low_integrity: bool,
+    /// ¿Nacen la estación y el escritorio privados con etiqueta de integridad Baja? Sin ella son Media y
+    /// un hijo Bajo no puede escribir en ellos. La sonda del #85 mide las dos cosas.
+    // shortcut: la estación sin nombre se comparte por sesión de inicio y conserva la etiqueta de quien
+    // la creó; antes de conectar la integridad Baja al producto hay que cubrir hijos Media y Baja a la vez.
+    low_window_objects: bool,
 }
 
 impl RealSys {
-    /// La configuración de producción: los 7 SID restrictivos.
+    /// La configuración de producción: los 7 SID restrictivos e integridad Media (la de Dayana).
     const PRODUCTION: Self = Self {
         logon_restricting: true,
+        low_integrity: false,
+        low_window_objects: false,
     };
+
+    /// Parte SACL del SDDL de la estación y del escritorio: vacía salvo que se pida la etiqueta Baja.
+    fn window_label(&self) -> &'static str {
+        if self.low_window_objects {
+            "S:(ML;;NW;;;LW)"
+        } else {
+            ""
+        }
+    }
+}
+
+/// SID de la integridad Baja.
+const LOW_INTEGRITY_SID: &str = "S-1-16-4096";
+
+/// `SE_GROUP_INTEGRITY` (en `windows-sys` vive en otra *feature*, solo por esta constante).
+const INTEGRITY_ATTRIBUTE: u32 = 0x20;
+
+/// Baja `token` (con `TOKEN_ADJUST_DEFAULT`) a integridad Baja. Fallo cerrado.
+fn set_token_low_integrity(token: &OwnedHandle) -> io::Result<()> {
+    let sid = text_to_sid(LOW_INTEGRITY_SID)?;
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: sid.0,
+            Attributes: INTEGRITY_ATTRIBUTE,
+        },
+    };
+    // SAFETY: `sid` es un SID válido recién convertido y sigue vivo.
+    let sid_len = unsafe { GetLengthSid(sid.0) };
+    let size = to_u32(std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + sid_len as usize)?;
+    // SAFETY: `token` es un handle de token con `TOKEN_ADJUST_DEFAULT`; `label` es un
+    // `TOKEN_MANDATORY_LABEL` cuyo SID vive (por `sid`) durante la llamada; `size` es el de la
+    // estructura más el SID, como pide la documentación (Windows lo copia).
+    let ok = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            ptr::from_ref(&label).cast::<c_void>(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("SetTokenInformation(TokenIntegrityLevel)"));
+    }
+    Ok(())
 }
 
 /// Un SID en texto convertido a `PSID`; el `LocalMem` lo libera al soltarlo. Un SID nulo es un error.
@@ -2077,6 +2132,9 @@ impl BarrierSys for RealSys {
         // (`protect_own_process`): con ella los objetos que el hijo crea al arrancar le niegan el acceso
         // a sí mismo y `user32` muere con 0xC0000142. Se sustituye por una sin el marcador.
         set_token_default_dacl(&restricted, &child_default_dacl_sddl(&user, &logon))?;
+        if self.low_integrity {
+            set_token_low_integrity(&restricted)?;
+        }
         Ok(restricted)
     }
 
@@ -3212,8 +3270,9 @@ impl FullSys for RealSys {
         // token restringido se comprueba contra sus SID restrictivos y el usuario es también el normal.
         let token = open_own_token(TOKEN_QUERY)?;
         let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
+        let label = self.window_label();
         let sd = sddl_to_descriptor(&format!(
-            "D:(A;;{STATION_USER_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon})"
+            "D:(A;;{STATION_USER_RIGHTS:#x};;;{user})(A;;{STATION_RIGHTS:#x};;;SY)(A;;{STATION_RIGHTS:#x};;;{logon}){label}"
         ))
         .map_err(station_error)?;
         let attrs = SECURITY_ATTRIBUTES {
@@ -3254,8 +3313,9 @@ impl FullSys for RealSys {
         // necesita para conectar el hilo del hijo a `user32` (si falta, 0xC0000142).
         let token = open_own_token(TOKEN_QUERY)?;
         let (user, logon) = (current_user_sid()?, logon_sid(&token)?);
+        let label = self.window_label();
         let sd = sddl_to_descriptor(&format!(
-            "D:(A;;{DESKTOP_RIGHTS:#x};;;{user})(A;;{DESKTOP_RIGHTS:#x};;;SY)(A;;{DESKTOP_RIGHTS:#x};;;{logon})"
+            "D:(A;;{DESKTOP_RIGHTS:#x};;;{user})(A;;{DESKTOP_RIGHTS:#x};;;SY)(A;;{DESKTOP_RIGHTS:#x};;;{logon}){label}"
         ))?;
         let attrs = SECURITY_ATTRIBUTES {
             nLength: to_u32(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
@@ -5749,7 +5809,7 @@ mod tests {
         DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, GetThreadDesktop, OpenDesktopW,
         OpenInputDesktop, OpenWindowStationW,
     };
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, PROCESS_VM_WRITE};
 
     /// `MAXIMUM_ALLOWED`: lo máximo que la DACL deje (`Win32_System_SystemServices` no está activada).
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -6361,6 +6421,7 @@ mod tests {
         fn sys(self) -> RealSys {
             RealSys {
                 logon_restricting: matches!(self, Self::SevenSids),
+                ..RealSys::PRODUCTION
             }
         }
 
@@ -6917,6 +6978,7 @@ mod tests {
             "write_dac" => probe_dac_rights(&arg, WRITE_DAC, true),
             "read_control" => probe_dac_rights(&arg, READ_CONTROL, false),
             "user32" => probe_user32(),
+            "vm_write" => probe_vm_write(&arg),
             "read_file" => probe_read_file(&arg),
             "n1_input" => probe_n1_input(&arg),
             "echo_stdin" => probe_echo_stdin(),
@@ -7475,6 +7537,274 @@ mod tests {
             failures.push("las DACL de ventana de después no son las de antes".to_owned());
         }
         assert!(failures.is_empty(), "falló: {failures:?}");
+    }
+
+    // --- #85: la barrera a integridad Baja ---
+
+    /// Barrera de producción con el token y las ventanas privadas a integridad Baja.
+    const LOW: RealSys = RealSys {
+        low_integrity: true,
+        low_window_objects: true,
+        ..RealSys::PRODUCTION
+    };
+
+    /// SID de integridad (`S-1-16-…`) de un token con `TOKEN_QUERY`.
+    fn integrity_sid(token: &OwnedHandle) -> String {
+        let buf = token_info(token, TokenIntegrityLevel).expect("TokenIntegrityLevel");
+        // SAFETY: `buf` lo rellenó `GetTokenInformation` con esa clase y está alineado.
+        let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid };
+        sid_to_string(sid).expect("SID de integridad")
+    }
+
+    #[test]
+    fn production_barrier_keeps_the_integrity() {
+        let own = integrity_sid(&open_own_token(TOKEN_QUERY).expect("token propio"));
+        let production = RealSys::PRODUCTION.restricted_token().expect("producción");
+        assert_eq!(integrity_sid(&production), own, "producción no la cambia");
+        assert_eq!(RealSys::PRODUCTION.window_label(), "");
+    }
+
+    #[test]
+    #[ignore = "PC real: sonda #85, Wine 10 no aplica `TokenIntegrityLevel`"]
+    fn real_low_integrity_token_is_low_85() {
+        let low = LOW.restricted_token().expect("Baja");
+        assert_eq!(integrity_sid(&low), LOW_INTEGRITY_SID);
+    }
+
+    /// Sonda `vm_write` (hija): abrir el proceso `arg` con `PROCESS_VM_WRITE`.
+    fn probe_vm_write(arg: &str) -> i32 {
+        let Ok(pid) = arg.parse::<u32>() else {
+            eprintln!("PID mal formado: {arg:?}");
+            return PROBE_BROKEN;
+        };
+        // SAFETY: abrir un proceso por PID; el handle se cierra al soltar el `OwnedHandle`.
+        let raw = unsafe { OpenProcess(PROCESS_VM_WRITE, 0, pid) };
+        match owned_handle(raw) {
+            Ok(_process) => {
+                eprintln!("OpenProcess(PROCESS_VM_WRITE) SE ABRIÓ");
+                PROBE_ALLOWED
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
+                eprintln!("OpenProcess(PROCESS_VM_WRITE) denegado: {e}");
+                PROBE_DENIED
+            }
+            Err(e) => {
+                eprintln!("OpenProcess falló por otra causa: {e}");
+                PROBE_BROKEN
+            }
+        }
+    }
+
+    /// Un proceso normal del usuario (como `explorer` o el navegador), que espera en stdin.
+    struct Victim(std::process::Child);
+
+    impl Victim {
+        // Una prueba: se mata y se recoge en el `Drop`, sin `reaper`.
+        #[allow(clippy::disallowed_methods)]
+        fn spawn() -> Self {
+            let findstr = system_dir().expect("system_dir").join("findstr.exe");
+            let child = std::process::Command::new(findstr)
+                .arg("nada")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("lanzar la víctima");
+            Self(child)
+        }
+    }
+
+    impl Drop for Victim {
+        fn drop(&mut self) {
+            if let Err(e) = self.0.kill().and_then(|()| self.0.wait().map(drop)) {
+                eprintln!("no se pudo terminar la víctima {}: {e}", self.0.id());
+            }
+        }
+    }
+
+    /// `git.exe` del PATH del usuario o de `%ProgramFiles%\Git`.
+    fn find_git() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let program_files = known_folder(KnownFolder::ProgramFiles)
+            .expect("ProgramFiles")
+            .join(r"Git\cmd");
+        std::env::split_paths(&path)
+            .chain([program_files])
+            .map(|dir| dir.join("git.exe"))
+            .find(|git| git.is_absolute() && git.is_file())
+    }
+
+    /// Lanza `spec` con `sys`, imprime la fila (código, stderr y stdout) y devuelve código y stdout.
+    fn probe_row(
+        sys: &RealSys,
+        label: &str,
+        name: &str,
+        spec: &BarrierSpec,
+    ) -> Option<(u32, String)> {
+        let run = || -> io::Result<(u32, String, String)> {
+            let mut child = spawn_barrier_child(sys, spec)?;
+            let out = read_in_thread(child.take_stdout().expect("stdout"));
+            let err = read_in_thread(child.take_stderr().expect("stderr"));
+            let code = child.wait(Duration::from_secs(120));
+            // Antes de esperar a los lectores: un nieto puede tener las tuberías abiertas.
+            child.kill()?;
+            let limit = Duration::from_secs(10);
+            let out = out.recv_timeout(limit).map_err(io::Error::other)?;
+            let err = err.recv_timeout(limit).map_err(io::Error::other)?;
+            Ok((code?, out, err))
+        };
+        let first_lines = |stream: &str, text: &str| {
+            for line in text.lines().filter(|l| !l.trim().is_empty()).take(5) {
+                eprintln!("      {stream}| {}", line.trim_end());
+            }
+        };
+        let result = run();
+        // El hijo anterior suelta su estación antes de crear la siguiente (se comparte por sesión).
+        std::thread::sleep(Duration::from_secs(1));
+        match result {
+            Ok((code, out, err)) => {
+                eprintln!("{label:<18} | {name:<22} | código {code} ({code:#x})");
+                first_lines("stderr", &err);
+                first_lines("stdout", &out);
+                Some((code, out))
+            }
+            Err(e) => {
+                eprintln!("{label:<18} | {name:<22} | no se pudo lanzar o esperar: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "PC real: sonda #85, lanza git, cmd, findstr, where, whoami y winget (con red) en la barrera a integridad Baja y Media; sesión normal sin elevar"]
+    fn real_barrier_probe_low_integrity_85() {
+        if !in_clean_process() {
+            return assert_clean_run_passes("tests::real_barrier_probe_low_integrity_85");
+        }
+        // ANTES de `protect_own_process`: la víctima es otro programa del usuario, sin la denegación al
+        // marcador en su DACL.
+        let victim = Victim::spawn();
+        protect_own_process().expect("protect_own_process");
+        let own = integrity_sid(&open_own_token(TOKEN_QUERY).expect("token propio"));
+        eprintln!("integridad de la prueba y de la víctima: {own} (Media = S-1-16-8192)");
+        if own != "S-1-16-8192" {
+            eprintln!(
+                "AVISO: la prueba NO corre en integridad Media (¿elevada?): el control no vale"
+            );
+        }
+
+        let profile = known_folder(KnownFolder::Profile).expect("perfil");
+        let dir = tempfile::Builder::new()
+            .prefix("dayana-sonda85-")
+            .tempdir_in(profile)
+            .expect("carpeta de prueba en el perfil");
+        std::fs::write(dir.path().join("perfil.txt"), "hola desde el perfil\r\n")
+            .expect("escribir");
+        let system32 = system_dir().expect("system_dir");
+        let tool = |exe: &str, args: &[&str]| BarrierSpec {
+            exe: system32.join(exe),
+            args: args.iter().map(OsString::from).collect(),
+            env: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+        };
+        let mut commands = Vec::new();
+        match find_git() {
+            None => eprintln!("git status: git.exe no está; se omite"),
+            Some(git) => {
+                // Sin la barrera: solo prepara el repositorio de la prueba.
+                #[allow(clippy::disallowed_methods)]
+                let init = std::process::Command::new(&git)
+                    .args(["init", "-q"])
+                    .current_dir(dir.path())
+                    .status();
+                eprintln!("git init (sin barrera) con {}: {init:?}", git.display());
+                let mut spec = cmd_spec(&[], dir.path());
+                spec.exe = git;
+                spec.args = vec![OsString::from("status")];
+                commands.push(("git status", spec));
+            }
+        }
+        commands.push(("dir", cmd_spec(&["dir"], dir.path())));
+        commands.push(("dir del perfil", cmd_spec(&["dir", ".."], dir.path())));
+        commands.push(("type", cmd_spec(&["type", "perfil.txt"], dir.path())));
+        commands.push(("findstr", tool("findstr.exe", &["hola", "perfil.txt"])));
+        commands.push(("where", tool("where.exe", &["cmd"])));
+        let local = known_folder(KnownFolder::LocalAppData).expect("LocalAppData");
+        let alias = local.join(r"Microsoft\WindowsApps\winget.exe");
+        let mut winget = cmd_spec(&[], dir.path());
+        winget.args.push(alias.into_os_string());
+        winget.args.extend(
+            [
+                "list",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ]
+            .map(OsString::from),
+        );
+        // winget necesita saber dónde está el perfil; el entorno mínimo no lo lleva.
+        winget
+            .env
+            .push(("LOCALAPPDATA".into(), local.into_os_string()));
+        winget.env.push((
+            "USERPROFILE".into(),
+            known_folder(KnownFolder::Profile)
+                .expect("perfil")
+                .into_os_string(),
+        ));
+        commands.push(("winget list", winget));
+
+        let pid = victim.0.id().to_string();
+        let user32 = probe_spec("user32", "", dir.path());
+        let vm_write = probe_spec("vm_write", &pid, dir.path());
+        let whoami = tool("whoami.exe", &["/groups"]);
+        // La primera, para que ninguna estación etiquetada anterior la favorezca. Solo informa.
+        let unlabeled = RealSys {
+            low_window_objects: false,
+            ..LOW
+        };
+        probe_row(&unlabeled, "Baja sin etiqueta", "user32", &user32);
+
+        let mut failures = Vec::new();
+        for (label, sys, expected) in [
+            ("Baja", LOW, LOW_INTEGRITY_SID),
+            ("Media (control)", RealSys::PRODUCTION, "S-1-16-8192"),
+        ] {
+            let low = sys.low_integrity;
+            let groups = probe_row(&sys, label, "whoami /groups", &whoami);
+            let is_expected = groups.is_some_and(|(_, out)| out.contains(expected));
+            eprintln!("{label}: whoami muestra {expected}: {is_expected}");
+            if low && !is_expected {
+                failures.push("no se pudo demostrar que el hijo es de integridad Baja");
+            }
+            probe_row(&sys, label, "user32", &user32);
+            let opened = probe_row(&sys, label, "OpenProcess VM_WRITE", &vm_write);
+            // Sin «running 1 test» la hija no corrió y su código no dice nada.
+            let verdict = opened
+                .filter(|(_, out)| out.contains("running 1 test"))
+                .map(|(code, _)| code.cast_signed());
+            match verdict {
+                Some(PROBE_DENIED) => eprintln!("{label}: OpenProcess DENEGADO"),
+                Some(PROBE_ALLOWED) => eprintln!("{label}: OpenProcess ABIERTO"),
+                other => eprintln!("{label}: OpenProcess NO MEDIDO ({other:?})"),
+            }
+            if low && verdict != Some(PROBE_DENIED) {
+                failures.push("OpenProcess(PROCESS_VM_WRITE) a Baja no dio acceso denegado");
+            }
+            if !low && verdict != Some(PROBE_ALLOWED) {
+                eprintln!(
+                    "AVISO: en Media TAMPOCO se pudo: la denegación a Baja no demuestra nada"
+                );
+            }
+            for (name, spec) in &commands {
+                probe_row(&sys, label, name, spec);
+            }
+        }
+
+        drop(victim);
+        if let Err(e) = dir.close() {
+            eprintln!("AVISO: no se pudo borrar la carpeta de prueba: {e}");
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     /// La configuración B (solo sondas) también lanza: sin el SID de inicio de sesión como restrictivo
