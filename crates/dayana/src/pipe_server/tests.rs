@@ -58,10 +58,11 @@
 //!   5. un `Call` con un *digest* o un id mal formados nunca llega a `answer`;
 //!   6. una línea que no se entiende cierra con `Protocol`; el cierre del otro lado, con `Eof`;
 //!      W-10a: tras la `Approval`, a `Window` e `Island` (no a `SudoWindow`) el servidor les manda
-//!      `Prop::State(<texto de WireState de ctx.state>)` y `Prop::Accent(<ctx.accent.as_config_str()>)`, y
+//!      `Prop::State(<texto de WireState de ctx.state>)`, `Prop::Accent(<ctx.accent.as_config_str()>)` y
+//!      (W-10d, RF-06.12) `Prop::IslandPosition(<ctx.island_position.as_str()>)`, y
 //!      después un `Prop::State` cada vez que `ctx.state` cambia de valor (no si se repite).
-//!      `Ctx` gana `state: &watch::Receiver<State>` y `accent: Accent`. `Peer::recv` salta esos dos
-//!      `Prop` (las pruebas viejas no los miran); `Peer::recv_raw` los entrega.
+//!      `Ctx` gana `state: &watch::Receiver<State>`, `accent: Accent` e `island_position: IslandPosition`.
+//!      `Peer::recv` salta esos tres `Prop` (las pruebas viejas no los miran); `Peer::recv_raw` los entrega.
 //!   7. pasados `IDLE_LIMIT` sin mensajes cierra con `Idle`, salvo `Window` e `Island` (no cierran
 //!      nunca por inactividad). La cuenta empieza al aceptar (también antes del primer mensaje) y se
 //!      reinicia con cada línea recibida.
@@ -74,6 +75,7 @@ use std::time::Duration;
 use dayana_common::accent::{Accent, VIOLET};
 use dayana_common::callers::{ApprovalId, CallerClass};
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
     Call, CallKind, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
 };
@@ -100,6 +102,8 @@ const BORN: u64 = 133_000_000_000_000_000;
 /// El acento de las pruebas y su texto en el cable.
 const ACCENT: Accent = Accent::Color(VIOLET);
 const ACCENT_TEXT: &str = "#A78BFA";
+/// La posición de las pruebas: no es la de por defecto, así que solo puede salir de `ctx` (RF-06.12).
+const POSITION: IslandPosition = IslandPosition::Left;
 
 fn id(n: u64) -> ApprovalId {
     ApprovalId::new(n).expect("el id de prueba no es 0")
@@ -286,12 +290,12 @@ impl Peer {
         self.tx = None;
     }
 
-    /// El siguiente mensaje que no es `Prop::State` ni `Prop::Accent` (W-10a): esos dos no cambian lo que
-    /// miran las pruebas de aprobaciones y de llamadas.
+    /// El siguiente mensaje que no es `Prop::State`, `Prop::Accent` ni `Prop::IslandPosition` (W-10a y
+    /// W-10d): no cambian lo que miran las pruebas de aprobaciones y de llamadas.
     async fn recv(&mut self) -> ServerMsg {
         loop {
             match self.recv_raw().await {
-                ServerMsg::Prop(Prop::State(_) | Prop::Accent(_)) => {}
+                ServerMsg::Prop(Prop::State(_) | Prop::Accent(_) | Prop::IslandPosition(_)) => {}
                 other => return other,
             }
         }
@@ -442,6 +446,7 @@ impl Env {
             slot: &self.slot,
             state: &self.state_rx,
             accent: ACCENT,
+            island_position: POSITION,
             open_window: &open,
         };
         // Con el reloj pausado, una conexión que no cierra cuando debía se quedaría esperando para
@@ -492,6 +497,10 @@ fn state_prop(text: &str) -> ServerMsg {
 
 fn accent_prop() -> ServerMsg {
     ServerMsg::Prop(Prop::Accent(ACCENT_TEXT.to_owned()))
+}
+
+fn position_prop() -> ServerMsg {
+    ServerMsg::Prop(Prop::IslandPosition("left".to_owned()))
 }
 
 fn ok_reply(id: u64) -> ServerMsg {
@@ -699,6 +708,7 @@ async fn an_oversize_line_from_the_transport_closes_with_protocol() {
         slot: &env.slot,
         state: &env.state_rx,
         accent: ACCENT,
+        island_position: POSITION,
         open_window: &open,
     };
     let closed = handle_connection(&mut TooLong, client(), &ctx).await;
@@ -1091,8 +1101,8 @@ async fn settle() {
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
-/// La ventana y la isla reciben, tras la `Approval`, el estado y el acento; después, un `State` por cada
-/// cambio y ninguno si el estado se repite.
+/// La ventana y la isla reciben, tras la `Approval`, el estado, el acento y la posición de la isla
+/// (RF-06.12); después, un `State` por cada cambio y ninguno si el estado se repite.
 #[tokio::test(start_paused = true)]
 async fn window_and_island_get_state_and_accent_first_and_then_only_the_changes() {
     for role in [NonceRole::Window, NonceRole::Island] {
@@ -1104,6 +1114,7 @@ async fn window_and_island_get_state_and_accent_first_and_then_only_the_changes(
                 assert_eq!(peer.recv_raw().await, no_approval(), "{role:?}");
                 assert_eq!(peer.recv_raw().await, state_prop("idle"), "{role:?}");
                 assert_eq!(peer.recv_raw().await, accent_prop(), "{role:?}");
+                assert_eq!(peer.recv_raw().await, position_prop(), "{role:?}");
                 env.set_state(TurnState::Thinking, VoiceState::Idle);
                 assert_eq!(peer.recv_raw().await, state_prop("thinking"), "{role:?}");
                 // El mismo estado otra vez no se manda; el siguiente distinto, sí, y es el que sigue.
@@ -1129,6 +1140,7 @@ async fn the_state_at_connect_time_is_the_one_sent_first() {
         assert_eq!(peer.recv_raw().await, no_approval());
         assert_eq!(peer.recv_raw().await, state_prop("thinking"));
         assert_eq!(peer.recv_raw().await, accent_prop());
+        assert_eq!(peer.recv_raw().await, position_prop());
         peer.close();
     })
     .await;
@@ -1158,6 +1170,7 @@ async fn the_state_sent_is_the_combined_one_as_wire_text() {
         assert_eq!(peer.recv_raw().await, no_approval());
         assert_eq!(peer.recv_raw().await, state_prop("idle"));
         assert_eq!(peer.recv_raw().await, accent_prop());
+        assert_eq!(peer.recv_raw().await, position_prop());
         for (turn, voice, want) in table {
             env.set_state(turn, voice);
             assert_eq!(
@@ -1171,8 +1184,8 @@ async fn the_state_sent_is_the_combined_one_as_wire_text() {
     .await;
 }
 
-/// RF-05: la tubería manda a cada clase lo que le toca. La ventana de `sudo` no recibe ni el estado ni el
-/// acento: lo siguiente que le llega, tras la `Approval`, es la respuesta a su llamada.
+/// RF-05: la tubería manda a cada clase lo que le toca. La ventana de `sudo` no recibe ni el estado, ni el
+/// acento, ni la posición de la isla: lo siguiente que le llega, tras la `Approval`, es la respuesta a su llamada.
 #[tokio::test(start_paused = true)]
 async fn a_sudo_window_gets_neither_the_state_nor_the_accent() {
     let env = Env::new();
@@ -1183,7 +1196,7 @@ async fn a_sudo_window_gets_neither_the_state_nor_the_accent() {
         assert_eq!(peer.recv_raw().await, no_approval());
         env.set_state(TurnState::Idle, VoiceState::Speaking);
         settle().await;
-        // `cancel` no es suyo: solo contesta con el rechazo, sin `State` ni `Accent` por delante.
+        // `cancel` no es suyo: solo contesta con el rechazo, sin `State`, `Accent` ni `IslandPosition` por delante.
         peer.send(&call(1, CallKind::Cancel));
         assert_refused(&peer.recv_raw().await, 1);
         peer.close();
@@ -1393,6 +1406,7 @@ async fn serve_window(
         slot: &env.slot,
         state: &env.state_rx,
         accent: ACCENT,
+        island_position: POSITION,
         open_window: &open,
     };
     tokio::time::timeout(limit, handle_connection(conn, client(), &ctx)).await
@@ -1456,8 +1470,8 @@ async fn a_slow_write_within_the_limit_does_not_close_the_connection() {
         closed.is_err(),
         "se cerró una conexión que iba al día: {closed:?}"
     );
-    // W-10a: la ventana recibe la Approval y, tras ella, el estado y el acento (ADR-64).
-    assert_eq!(writes_done.load(Ordering::SeqCst), 3);
+    // La ventana recibe la Approval y, tras ella, el estado, el acento y la posición (ADR-64, RF-06.12).
+    assert_eq!(writes_done.load(Ordering::SeqCst), 4);
 }
 
 /// El cierre por plazo deja UN `warn!` y nada del contenido (RF-08.3): sin el nonce ni el texto.

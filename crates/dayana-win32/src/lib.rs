@@ -20,6 +20,7 @@ pub mod session_lock;
 pub mod synthetic_input;
 pub mod window_list;
 pub mod window_style;
+pub mod work_area;
 
 pub use com::keep_mta_alive;
 pub use pipe::{
