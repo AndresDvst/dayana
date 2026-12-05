@@ -13,15 +13,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use dayana_win_ui::{
     Connector, Event, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole, island_view,
-    open_main_window, run_events, work_area_rect,
+    open_main_window, run_events, tint, work_area_rect,
 };
 
 const OPEN_HINT: &str = "Abrir la ventana de Dayana";
 
 fn view(label: &str) -> IslandView {
+    from_state(None, label)
+}
+
+fn from_state(state: Option<&str>, label: &str) -> IslandView {
     IslandView {
         label: label.to_owned(),
         accessible_name: format!("{label}. {OPEN_HINT}"),
+        state: state.map(str::to_owned),
     }
 }
 
@@ -42,7 +47,11 @@ fn each_state_is_painted_with_its_label_and_an_accessible_name() {
         ("voice_off", "Voz no disponible"),
     ];
     for (state, label) in table {
-        assert_eq!(island_view(Some(state)), view(label), "{state}");
+        assert_eq!(
+            island_view(Some(state)),
+            from_state(Some(state), label),
+            "{state}"
+        );
     }
 }
 
@@ -76,7 +85,40 @@ fn an_unknown_state_is_painted_as_rest_without_outside_text() {
     }
 }
 
-// ---- el bucle de eventos ----
+#[test]
+fn a_known_state_is_kept_and_an_unknown_one_is_not() {
+    for state in ["idle", "thinking", "paused_locked"] {
+        assert_eq!(island_view(Some(state)).state.as_deref(), Some(state));
+    }
+    for state in ["levitating", "", "IDLE", "<b>hola</b>"] {
+        assert_eq!(island_view(Some(state)).state, None, "{state:?}");
+    }
+    assert_eq!(island_view(None).state, None);
+}
+
+// ---- el tinte del personaje ----
+
+/// El tinte con acento válido sale tal cual en los estados activos; con acento ausente, inválido o
+/// `"system"` da el violeta de Dayana (el del sistema llega con W-11b).
+#[test]
+fn tint_resolves_the_accent_and_falls_back_to_the_violet() {
+    let violet = dayana_common::accent::VIOLET;
+    // Un acento válido se pinta en un estado activo.
+    let custom = tint(Some("listening"), Some("#123456"));
+    assert_eq!(custom.to_hex(), "#123456", "acento válido");
+    // Ausente, inválido o `system` caen al violeta.
+    for accent in [None, Some(""), Some("rojo"), Some("system")] {
+        assert_eq!(tint(Some("listening"), accent), violet, "{accent:?}");
+    }
+}
+
+/// En un estado de color propio (`approval`, ámbar) el acento no cambia el resultado.
+#[test]
+fn tint_does_not_change_a_fixed_state_color() {
+    let amber = dayana_common::accent::Rgb::parse_hex("#F5B547");
+    let with_accent = tint(Some("approval"), Some("#123456"));
+    assert_eq!(with_accent, amber.unwrap(), "approval ignora el acento");
+}
 
 /// Un `Link` con los eventos ya escritos; cuando se acaban, el demonio cierra (EOF = `Closed`).
 struct ScriptedLink {
@@ -125,7 +167,7 @@ fn state_and_accent_become_updates_in_order_and_eof_ends_the_loop() {
     assert_eq!(
         seen,
         [
-            IslandUpdate::State(view("Pensando")),
+            IslandUpdate::State(from_state(Some("thinking"), "Pensando")),
             IslandUpdate::Accent("#A78BFA".to_owned()),
             // Un estado desconocido llega pintado como el reposo.
             IslandUpdate::State(view("Dayana")),
@@ -157,7 +199,14 @@ fn a_read_error_ends_the_loop_and_is_returned() {
             Ok(Event::State("speaking".to_owned())),
         ]);
         let (seen, ended) = updates_until_the_end(&mut link);
-        assert_eq!(seen, [IslandUpdate::State(view("Escuchando"))], "{error:?}");
+        assert_eq!(
+            seen,
+            [IslandUpdate::State(from_state(
+                Some("listening"),
+                "Escuchando"
+            ))],
+            "{error:?}"
+        );
         assert_eq!(ended, error);
         assert_eq!(link.reads, 2, "{error:?}");
     }
@@ -179,7 +228,10 @@ fn what_is_not_for_the_island_is_skipped_without_ending_it() {
         Ok(Event::State("muted".to_owned())),
     ]);
     let (seen, ended) = updates_until_the_end(&mut link);
-    assert_eq!(seen, [IslandUpdate::State(view("Silenciada"))]);
+    assert_eq!(
+        seen,
+        [IslandUpdate::State(from_state(Some("muted"), "Silenciada"))]
+    );
     assert_eq!(ended, LinkError::Closed);
 }
 

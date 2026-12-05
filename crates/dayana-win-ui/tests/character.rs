@@ -2,7 +2,7 @@
 //! valores de `character.js` y `model.js` de la isla de GNOME.
 
 use dayana_win_ui::character::{
-    FRAME_REST, Frame, blink_delay_ms, blink_scale, frame, is_moving, pivot,
+    FRAME_REST, Frame, Layer, blink_delay_ms, blink_scale, frame, is_moving, layers, pivot,
 };
 
 const EPS: f32 = 1e-4;
@@ -259,4 +259,78 @@ fn pivot_de_las_capas() {
     assert_eq!(pivot("root"), (0.5, 0.5));
     assert_eq!(pivot("z"), (0.5, 0.5));
     assert_eq!(pivot("inventada"), (0.5, 0.5));
+}
+
+/// Las claves y el orden de cada estado son los de `CHARACTER_LAYERS`/`POSES` de `model.js`. `root`
+/// no es una capa: nunca sale.
+#[test]
+fn layers_keys_and_order_per_state() {
+    let cases: &[(Option<&str>, &[&str])] = &[
+        (Some("idle"), &["body", "eyeL", "eyeR"]),
+        (Some("listening"), &["arcL", "arcR", "body", "eyeL", "eyeR"]),
+        (
+            Some("thinking"),
+            &["body", "eyeL", "eyeR", "dot1", "dot2", "dot3"],
+        ),
+        (Some("speaking"), &["arcL", "arcR", "body", "eyeL", "eyeR"]),
+        (Some("approval"), &["body", "eyeL", "eyeR", "badge"]),
+        (Some("muted"), &["body", "eyeL", "eyeR", "badge"]),
+        (
+            Some("paused_locked"),
+            &["body", "eyeL", "eyeR", "badge", "z"],
+        ),
+        (Some("deaf"), &["body", "eyeL", "eyeR", "badge"]),
+        (Some("voice_off"), &["body", "eyeL", "eyeR"]),
+        (None, &["body", "eyeL", "eyeR"]),
+    ];
+    for (state, want) in cases {
+        let got: Vec<&str> = layers(*state).iter().map(|l| l.key).collect();
+        assert_eq!(got, *want, "{state:?}");
+        assert!(!got.contains(&"root"), "{state:?}: root no es capa");
+    }
+}
+
+/// Cada capa lleva su SVG no vacío y `tinted` según si el fichero es `*-symbolic.svg`.
+#[test]
+fn layers_carry_a_svg_and_the_tint_flag() {
+    for (state, tinted_keys) in [
+        (Some("idle"), &[][..]),
+        (Some("listening"), &["arcL", "arcR"][..]),
+        (Some("thinking"), &["dot1", "dot2", "dot3"][..]),
+        (Some("approval"), &["badge"][..]),
+        (Some("paused_locked"), &["badge", "z"][..]),
+    ] {
+        for layer in layers(state) {
+            assert!(!layer.svg.is_empty(), "{state:?}/{} sin svg", layer.key);
+            assert_eq!(
+                layer.tinted,
+                tinted_keys.contains(&layer.key),
+                "{state:?}/{} tinted",
+                layer.key
+            );
+        }
+    }
+}
+
+/// Un estado que esta versión no conoce no pinta el estado: sale la postura desconectada, como `None`.
+#[test]
+fn an_unknown_state_gives_the_disconnected_layers() {
+    for state in [None, Some(""), Some("levitating")] {
+        let got: Vec<&str> = layers(state).iter().map(|l| l.key).collect();
+        assert_eq!(got, ["body", "eyeL", "eyeR"], "{state:?}");
+        assert!(
+            layers(state).iter().all(|l| !l.tinted),
+            "{state:?}: la postura desconectada no se tiñe"
+        );
+    }
+}
+
+/// `Layer` es copiable y comparable: la isla puede pasarla por valor sin clonar el SVG.
+#[test]
+fn a_layer_is_copy_and_eq() {
+    let l: Layer = layers(Some("idle"))[0];
+    let copy = l;
+    assert_eq!(l, copy);
+    assert_eq!(l.key, "body");
+    assert!(!l.tinted);
 }

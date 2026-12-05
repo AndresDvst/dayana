@@ -2,6 +2,36 @@
 //! para la isla de Windows, sin Slint ni nada de Windows. Copia las duraciones, retardos y amplitudes
 //! de `character.js` y `model.js` de la isla de GNOME. `t_ms` cuenta desde que se entró en el estado.
 
+use dayana_common::character::layer_svg;
+use dayana_common::ui_text::character_layers;
+
+/// Una capa del personaje para pintarla: su clave lógica (la que entiende [`frame`]), el SVG y si es
+/// recoloreable (`*-symbolic.svg`: solo esas las tinta `St`). `root` no es una capa: [`frame`] con
+/// `"root"` afecta a todas, así que no sale de [`layers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layer {
+    pub key: &'static str,
+    pub svg: &'static str,
+    pub tinted: bool,
+}
+
+/// La clave lógica de una capa a partir del nombre de su fichero (`CHARACTER_LAYERS` de `model.js`).
+fn layer_key(file: &str) -> Option<&'static str> {
+    match file {
+        "arc-left-symbolic.svg" => Some("arcL"),
+        "arc-right-symbolic.svg" => Some("arcR"),
+        f if f.starts_with("eye-l-") => Some("eyeL"),
+        f if f.starts_with("eye-r-") => Some("eyeR"),
+        "dot-1-symbolic.svg" => Some("dot1"),
+        "dot-2-symbolic.svg" => Some("dot2"),
+        "dot-3-symbolic.svg" => Some("dot3"),
+        f if f.starts_with("badge-") => Some("badge"),
+        "z-symbolic.svg" => Some("z"),
+        f if f.starts_with("body") => Some("body"),
+        _ => None,
+    }
+}
+
 /// Un fotograma del personaje para una capa y un instante.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
@@ -28,6 +58,23 @@ pub const FRAME_REST: Frame = Frame {
     opacity: 1.0,
     angle: 0.0,
 };
+
+/// Las capas de [`character_layers`] del estado `state` en su orden, con su clave lógica, su SVG y si
+/// se recolorea. `root` no está: [`frame`] con `"root"` se aplica a todas.
+pub fn layers(state: Option<&str>) -> Vec<Layer> {
+    character_layers(state)
+        .into_iter()
+        .filter_map(|file| {
+            let key = layer_key(file)?;
+            let svg = layer_svg(file)?;
+            Some(Layer {
+                key,
+                svg,
+                tinted: file.ends_with("-symbolic.svg"),
+            })
+        })
+        .collect()
+}
 
 /// `EASE_IN_OUT_SINE` de Clutter (`IO` en `character.js`).
 fn ease_io(p: f64) -> f64 {
