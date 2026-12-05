@@ -11,10 +11,13 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONULL, MonitorFromWindow};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromWindow,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS,
     SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
@@ -161,24 +164,30 @@ pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
     foreground_window() == Some(hwnd)
 }
 
-/// Trae la ventana al frente: si está minimizada la restaura (`SW_RESTORE`) y después la activa
-/// (`SetForegroundWindow`). Un HWND inválido da `Err`. La restauración no falla con una ventana viva;
+/// Trae la ventana al frente: si está minimizada la restaura (`SW_RESTORE`), si quedó sin caber en el
+/// área de trabajo la ajusta ([`fit_to_work_area`], #122) y la activa (`SetForegroundWindow`). Un
+/// HWND inválido da `Err`. La restauración no falla con una ventana viva;
 /// si `SetForegroundWindow` devuelve 0 es porque Windows no le deja robar el foco (documentación de
 /// Microsoft), y se avisa con un error en vez de fingir que se hizo.
-pub fn bring_to_front(hwnd: NonZeroIsize) -> io::Result<()> {
-    let hwnd = ensure_window(hwnd)?;
+pub fn bring_to_front(raw: NonZeroIsize) -> io::Result<()> {
+    let hwnd = ensure_window(raw)?;
     // SAFETY: `IsIconic` acepta cualquier HWND (con uno inválido devuelve 0).
     if unsafe { IsIconic(hwnd) } != 0 {
         // SAFETY: la ventana ya está validada; `SW_RESTORE` no tiene más precondiciones.
         unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
+    // Mínimo (0, 0): quien llama es otro proceso y el suyo lo impone la propia ventana.
+    // shortcut: el demonio no declara su DPI y con escala trabaja en coordenadas virtualizadas
+    // (±1 px); si se ve, declararlo en su manifiesto.
+    let fitted = fit_to_work_area(raw, (0, 0));
     // SAFETY: la ventana ya está validada; `SetForegroundWindow` no tiene más precondiciones.
     if unsafe { SetForegroundWindow(hwnd) } == 0 {
-        return Err(io::Error::other(
-            "no se pudo poner la ventana en primer plano",
-        ));
+        return Err(io::Error::other(match fitted {
+            Ok(()) => "no se pudo poner la ventana en primer plano".to_owned(),
+            Err(e) => format!("no se pudo poner la ventana en primer plano, ni ajustarla ({e})"),
+        }));
     }
-    Ok(())
+    fitted
 }
 
 /// Cede al proceso `pid` (el demonio) el permiso de poner una ventana en primer plano
@@ -248,8 +257,8 @@ pub fn apply_island_styles(hwnd: NonZeroIsize, activatable: bool) -> io::Result<
         hwnd,
         HWND_TOPMOST,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        0,
-        0,
+        (0, 0),
+        (0, 0),
     )
 }
 
@@ -269,6 +278,68 @@ pub fn primary_work_area() -> io::Result<(i32, i32, i32, i32)> {
         return Err(io::Error::last_os_error());
     }
     Ok((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+/// El rect que debe tener la ventana `window` para caber en el área de trabajo `work` (#122), ambos
+/// como `(left, top, right, bottom)`. Solo encoge lo que no cabe, sin bajar de `min` (ancho y alto
+/// exteriores), y la mueve lo justo. Si ni el mínimo cabe, se pega arriba o a la izquierda para que
+/// el título quede a la vista. Si ya cabe, devuelve `window`.
+pub fn fit_rect(
+    work: (i32, i32, i32, i32),
+    window: (i32, i32, i32, i32),
+    min: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let axis = |low: i32, high: i32, start: i32, end: i32, min: i32| {
+        let len = (end - start).min((high - low).max(min));
+        let start = start.min(high - len).max(low);
+        (start, start + len)
+    };
+    let (left, right) = axis(work.0, work.2, window.0, window.2, min.0);
+    let (top, bottom) = axis(work.1, work.3, window.1, window.3, min.1);
+    (left, top, right, bottom)
+}
+
+/// El área de trabajo (`rcWork`) del monitor donde está la ventana, o del más cercano si está fuera
+/// de todos. Un HWND inválido da `Err`.
+pub fn window_work_area(hwnd: NonZeroIsize) -> io::Result<(i32, i32, i32, i32)> {
+    let hwnd = ensure_window(hwnd)?;
+    // SAFETY: la ventana ya está validada; con `DEFAULTTONEAREST` siempre hay monitor.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    // SAFETY: `MONITORINFO` son solo enteros y rectángulos: todo a cero es un valor válido.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    // SAFETY: `info` es válida, exclusiva y lleva su tamaño en `cbSize`.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err(io::Error::other("GetMonitorInfoW falló"));
+    }
+    let work = info.rcWork;
+    Ok((work.left, work.top, work.right, work.bottom))
+}
+
+/// Si la ventana no cabe en el área de trabajo de su monitor, la encoge y la recoloca ([`fit_rect`])
+/// sin cambiar su orden ni el foco. Maximizada o minimizada no se toca: su sitio lo lleva Windows.
+// shortcut: una ventana acoplada (Aero Snap) sobresale por sus bordes invisibles y se ajusta esos
+// píxeles; si molesta, comparar con `DWMWA_EXTENDED_FRAME_BOUNDS`.
+pub fn fit_to_work_area(hwnd: NonZeroIsize, min: (i32, i32)) -> io::Result<()> {
+    let window = window_rect(hwnd)?;
+    let raw = ensure_window(hwnd)?;
+    // SAFETY: `IsZoomed` acepta cualquier HWND.
+    let zoomed = unsafe { IsZoomed(raw) } != 0;
+    // SAFETY: `IsIconic` acepta cualquier HWND.
+    if zoomed || unsafe { IsIconic(raw) } != 0 {
+        return Ok(());
+    }
+    let new = fit_rect(window_work_area(hwnd)?, window, min);
+    if new == window {
+        return Ok(());
+    }
+    set_window_pos(
+        raw,
+        ptr::null_mut(),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+        (new.0, new.1),
+        (new.2 - new.0, new.3 - new.1),
+    )
 }
 
 /// `true` si el sistema tiene las animaciones de la interfaz activadas
@@ -295,21 +366,21 @@ pub fn move_window(hwnd: NonZeroIsize, x: i32, y: i32) -> io::Result<()> {
         hwnd,
         ptr::null_mut(),
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        x,
-        y,
+        (x, y),
+        (0, 0),
     )
 }
 
-/// `SetWindowPos` sin tamaño (los `flags` deben llevar `SWP_NOSIZE`). La usan [`apply_island_styles`] y [`move_window`].
+/// `SetWindowPos` con el origen y el tamaño dados (con `SWP_NOMOVE` o `SWP_NOSIZE` se ignoran).
 fn set_window_pos(
     hwnd: HWND,
     insert_after: HWND,
     flags: SET_WINDOW_POS_FLAGS,
-    x: i32,
-    y: i32,
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
 ) -> io::Result<()> {
     // SAFETY: `hwnd` ya está validado e `insert_after` es nulo o `HWND_TOPMOST`; no recibe punteros a memoria.
-    let ok = unsafe { SetWindowPos(hwnd, insert_after, x, y, 0, 0, flags) };
+    let ok = unsafe { SetWindowPos(hwnd, insert_after, x, y, width, height, flags) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -407,6 +478,98 @@ mod tests {
                 "conserva los ajenos: {current:#x}"
             );
         }
+    }
+
+    // ---- #122: la ventana cabe en el área de trabajo (puro, corre en Wine) ----
+
+    /// El fallo del PC: 1366×768 con la barra abajo. Cabe de tamaño, así que solo sube.
+    #[test]
+    fn fit_rect_lifts_the_window_that_hangs_below_the_taskbar() {
+        assert_eq!(
+            fit_rect((0, 0, 1366, 736), (130, 130, 586, 809), (336, 399)),
+            (130, 57, 586, 736)
+        );
+    }
+
+    #[test]
+    fn fit_rect_leaves_a_window_that_already_fits() {
+        let work = (0, 0, 1366, 736);
+        for window in [(130, 30, 586, 709), (0, 0, 1366, 736), (910, 57, 1366, 736)] {
+            assert_eq!(fit_rect(work, window, (336, 399)), window);
+        }
+    }
+
+    /// Barra arriba o a la izquierda, y un monitor a la izquierda del principal.
+    #[test]
+    fn fit_rect_respects_a_displaced_work_area() {
+        let min = (336, 399);
+        assert_eq!(
+            fit_rect((0, 40, 1366, 768), (130, 0, 586, 679), min),
+            (130, 40, 586, 719)
+        );
+        assert_eq!(
+            fit_rect((62, 0, 1366, 768), (-8, 10, 448, 689), min),
+            (62, 10, 518, 689)
+        );
+        assert_eq!(
+            fit_rect((-1920, 0, 0, 1040), (-100, 500, 356, 1179), min),
+            (-456, 361, 0, 1040)
+        );
+    }
+
+    #[test]
+    fn fit_rect_shrinks_a_window_larger_than_the_area() {
+        assert_eq!(
+            fit_rect((0, 0, 1366, 736), (-20, 100, 1580, 1000), (336, 399)),
+            (0, 0, 1366, 736)
+        );
+    }
+
+    /// 440×640 lógicos con su marco en 1366×768: al 125 % (área de 708) y al 150 % (área de 696).
+    #[test]
+    fn fit_rect_shrinks_the_scaled_window() {
+        assert_eq!(
+            fit_rect((0, 0, 1366, 708), (130, 130, 698, 978), (418, 498)),
+            (130, 0, 698, 708)
+        );
+        assert_eq!(
+            fit_rect((0, 0, 1366, 696), (130, 130, 812, 1148), (502, 598)),
+            (130, 0, 812, 696)
+        );
+    }
+
+    /// Al 200 % el mínimo no cabe: no se baja de él y el título queda a la vista.
+    #[test]
+    fn fit_rect_keeps_the_minimum_and_pins_the_title_when_it_cannot_fit() {
+        assert_eq!(
+            fit_rect((0, 0, 1366, 672), (130, 130, 1042, 1486), (672, 797)),
+            (130, 0, 1042, 797)
+        );
+    }
+
+    /// PC: una ventana mayor que el área y fuera de ella queda exactamente en `rcWork` (#122).
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn fit_to_work_area_shrinks_a_real_window() {
+        let window = TestWindow::new();
+        set_window_pos(
+            window.0.get() as HWND,
+            ptr::null_mut(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+            (100, 100),
+            (5000, 3000),
+        )
+        .expect("agrandar");
+        fit_to_work_area(window.0, (0, 0)).expect("ajustar");
+        assert_eq!(
+            window_rect(window.0).expect("rect"),
+            window_work_area(window.0).expect("área")
+        );
+    }
+
+    #[test]
+    fn fit_to_work_area_with_invalid_hwnd_is_err() {
+        assert!(fit_to_work_area(FAKE, (0, 0)).is_err());
     }
 
     #[test]

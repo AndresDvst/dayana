@@ -6,6 +6,8 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::io;
+use std::num::NonZeroIsize;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -47,6 +49,9 @@ mod view {
             min-height: 360px;
             preferred-width: 440px;
             preferred-height: 640px;
+            // El mínimo, para ajustar la ventana al área de trabajo sin repetirlo en Rust (#122).
+            out property <length> usable-width: self.min-width;
+            out property <length> usable-height: self.min-height;
             // Con Mica activo el fondo es transparente y DWM pinta el material; si no, o con un tema de
             // contraste, color sólido.
             background: root.backdrop-active && !root.high-contrast ? Colors.transparent : Palette.background;
@@ -418,30 +423,56 @@ impl DayanaWindow {
     pub fn run(&self) -> Result<(), UiError> {
         self.window.show()?;
         // winit crea la ventana de verdad cuando arranca el bucle: el HWND aún no existe aquí.
-        apply_backdrop_when_ready(self.window.as_weak(), 40);
+        prepare_when_ready(self.window.as_weak(), 40);
         slint::run_event_loop()?;
         self.window.hide()?;
         Ok(())
     }
 }
 
-/// Pide Mica en cuanto la ventana nativa existe. Si falla, queda el color sólido (una línea a stderr).
-fn apply_backdrop_when_ready(window: Weak<MainWindow>, tries_left: u32) {
+/// En cuanto la ventana nativa existe (ya con su tamaño y visible), la mete en el área de trabajo y pide
+/// Mica. Cada fallo deja una línea a stderr; sin Mica queda el color sólido.
+fn prepare_when_ready(window: Weak<MainWindow>, tries_left: u32) {
     let Some(strong) = window.upgrade() else {
         return;
     };
     match hwnd_of(strong.window()) {
-        Some(hwnd) => match window_style::set_backdrop(hwnd, strong.get_dark()) {
-            Ok(()) => strong.set_backdrop_active(true),
-            Err(error) => crate::diag!("dayana-win-ui: sin Mica, queda el color sólido ({error})"),
-        },
+        Some(hwnd) => {
+            if let Err(error) = fit_on_screen(&strong, hwnd) {
+                crate::diag!(
+                    "dayana-win-ui: no se pudo ajustar la ventana a la pantalla ({error})"
+                );
+            }
+            match window_style::set_backdrop(hwnd, strong.get_dark()) {
+                Ok(()) => strong.set_backdrop_active(true),
+                Err(error) => {
+                    crate::diag!("dayana-win-ui: sin Mica, queda el color sólido ({error})")
+                }
+            }
+        }
         None if tries_left > 0 => {
             Timer::single_shot(Duration::from_millis(25), move || {
-                apply_backdrop_when_ready(window, tries_left - 1);
+                prepare_when_ready(window, tries_left - 1);
             });
         }
-        None => crate::diag!("dayana-win-ui: sin HWND, queda el color sólido"),
+        None => crate::diag!("dayana-win-ui: sin HWND, queda sin ajustar y con el color sólido"),
     }
+}
+
+/// Si la ventana no cabe en el área de trabajo, la encoge (hasta su mínimo) y la recoloca (#122).
+fn fit_on_screen(window: &MainWindow, hwnd: NonZeroIsize) -> io::Result<()> {
+    let (left, top, right, bottom) = window_style::window_rect(hwnd)?;
+    let client = window.window().size();
+    let scale = window.window().scale_factor();
+    // El mínimo exterior: el del área cliente a esta escala, más el marco y la barra de título.
+    let outer = |min: f32, outer: i32, client: u32| {
+        (min * scale).ceil() as i32 + outer - client.cast_signed()
+    };
+    let min = (
+        outer(window.get_usable_width(), right - left, client.width),
+        outer(window.get_usable_height(), bottom - top, client.height),
+    );
+    window_style::fit_to_work_area(hwnd, min)
 }
 
 /// Todo lo de la sesión con el demonio que vive en el hilo de la interfaz.
@@ -736,6 +767,11 @@ mod tests {
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
         let window = MainWindow::new()?;
+        // El mínimo con el que se ajusta al área de trabajo (#122).
+        assert_eq!(
+            (window.get_usable_width(), window.get_usable_height()),
+            (320.0, 360.0)
+        );
         let log = Rc::new(RefCell::new(Vec::<String>::new()));
         let l = log.clone();
         window.on_reject_clicked(move || l.borrow_mut().push("reject".into()));
