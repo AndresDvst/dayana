@@ -8,26 +8,27 @@
 | Issue | Qué | Prioridad | Tú | Estado |
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
-| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | ⏸ En pausa. Parte 1: la revisión pidió cambios (detalle en privado); parte 2 en RED |
-| #42 W-09b | Whisper y Piper con barrera | alta | — | ⏸ En pausa. Pasos 0-0c hechos, 24/24 en el PC; el paso 1, tras W-10a C; el resto, tras W-07b |
-| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A+B1 ✅ en main (fc0f57f; PC 14/14, 2/2 y 1/1; revisión a mano bien). Siguen: traer la ventana al frente al pulsar la isla, la isla pegada al borde en Windows, B2 (personaje y acento) y C (aprobaciones) |
-| #104 | Windows: Dayana abre ventanas de consola (`dayana.exe` y `dayana-win-ui.exe` son de consola) | alta | — | ⬜ necesita una decisión de diseño corta |
-| #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ (sale de W-10a) |
-| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ |
-| #46 W-11a | Ventana: historial y notas | media | — | ⏸ espera a W-10a |
+| #105 G3-E1 | G3 de la entrega 1 de Windows en el PC | alta | Por la mañana: instalar con `install.ps1` (UAC) y los puntos a mano de la guía | 🔄 Esta noche: S1 ✅ (sin registro, #106), S2 ✅, S3 ✅, S13 ✅ (misma sesión) y RAM ✅ 38 MB (`docs/guias/resultados-PC-2026-12-05.md`). S8, S10, S12 y S14, tras W-08a y #104 |
+| #38 W-08a | --shell-op (papelera y open) y sudo con UAC | alta | — | 🔄 Decidido: lista blanca de datos para `open` (ADR-70). Ronda 1 de arreglos esta noche (E7) |
+| #42 W-09b | Whisper y Piper con barrera | alta | — | 🔄 Esta noche (E8): el paso 1 (voz en Windows) y el resto (Whisper y Piper con barrera). Pasos 0-0c hechos, 24/24 en el PC |
+| #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A, B1 y **A2** ✅ en main (A2: la ventana vuelve al frente al pulsar la isla, abierta, tapada o minimizada, y la isla pegada al borde; PC 17/17, 11/11, 2/2, 1/1 y clics simulados 3/3). Esta noche (E6): B2 (personaje y acento) y C (aprobaciones) |
+| #104 | Windows: Dayana abre ventanas de consola (`dayana.exe` y `dayana-win-ui.exe` son de consola) | alta | — | 🔄 Decidido: un solo exe sin consola (ADR-77). Esta noche (E7): primero la sonda en el PC |
+| #106 | Windows: la tubería no registra los clientes rechazados (G3-E1, S1) | media | — | ⬜ va con el #104 (E7) |
+| #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ Esta noche (E6), tras W-10a |
+| #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ Esta noche (E7), tras W-08a |
+| #46 W-11a | Ventana: historial y notas | media | — | ⬜ Esta noche (E6), en paralelo con W-10a |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
 | #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); la tanda B, tras W-09b y W-10a |
-| #50 W-12c | pdftotext en Windows con barrera | baja | — | ⏸ En pausa. Análisis hecho; la RED al volver |
-| #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | Decidir el origen de Piper (R-146), la versión de ORT y qué hacer si falla una descarga | ⬜ tras W-09b y W-12c |
+| #50 W-12c | pdftotext en Windows con barrera | baja | — | 🔄 Esta noche (E8), tras W-09b. Análisis hecho |
+| #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | — | ⬜ Decidido (Piper fijada de rhasspy si hace falta, ORT la de `ort`, reintentar y parar limpio). E8, tras W-09b y W-12c |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ |
-| #77 | Dictado de la ventana: decir «No hay memoria para entenderte ahora» cuando falta RAM para Whisper local | baja | — | ⏸ Lista: falta la fusión con su G1 (solo Linux) |
 | #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |
 | #80 | W-09a: hallazgos MEDIO y BAJO de la G2 (parte 2a) | media | — | ⬜ |
 | #81 | W-08c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #82 | W-07b: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #83 | W-10b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
 | #84 | W-05: hallazgos MEDIO y BAJO de la G2 | media | — | 🔄 parte en main (Refs, 28/28 en el PC); quedan hallazgos |
-| #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | — | ⬜ ya desbloqueado (W-07b en main); primero la sonda en el PC |
+| #85 | Barrera de Windows: integridad Baja para las órdenes sin aprobación (mixta) | media | — | ⬜ Esta noche (E7) si da tiempo; primero la sonda en el PC |
 | #86 | W-09a 2b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #87 | W-12b: hallazgos MEDIO y BAJO de la G2 (parte 2) | baja | — | ⬜ |
 | #89 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |

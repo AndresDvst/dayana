@@ -807,6 +807,9 @@ fn dictate_error(e: DictateError) -> fdo::Error {
         DictateError::Cancelled => fdo::Error::Disconnected("el dictado se cortó".into()),
         DictateError::Unavailable => fdo::Error::NotSupported("la voz no está disponible".into()),
         DictateError::Failed => fdo::Error::Failed("no se pudo transcribir".into()),
+        DictateError::NoMemory => {
+            fdo::Error::NoMemory("no hay memoria para el Whisper local".into())
+        }
     }
 }
 

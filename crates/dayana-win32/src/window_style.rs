@@ -334,9 +334,13 @@ mod tests {
 
     #[test]
     fn allow_set_foreground_accepts_the_own_process() {
-        // El propio proceso siempre existe: el permiso se concede.
+        // El propio proceso siempre existe; en Windows real el permiso puede negarse (acceso denegado, 5).
         let pid = std::process::id();
-        assert!(allow_set_foreground(pid).is_ok());
+        match allow_set_foreground(pid) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(5) => {}
+            Err(e) => panic!("allow_set_foreground falló: {e}"),
+        }
     }
 
     #[test]
