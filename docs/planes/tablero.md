@@ -16,10 +16,11 @@
 | #114 | Notas «sobre ti»: ¿pedir aprobación para crearlas? (entran en todas las instrucciones) | media | Decidir: así o con aprobación | ⏸ |
 | #97 W-10d | W-10d · Posición de la isla de Windows en Ajustes (PN-8), sacada de W-10a | media | — | ⬜ Esta noche (E6), tras W-10a |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | ⬜ Esta noche (E7), tras W-08a |
-| #46 W-11a | Ventana: historial y notas | media | — | ⬜ Esta noche (E6), en paralelo con W-10a |
+| #46 W-11a | Ventana: historial y notas | media | Mañana: historial real, nota con acentos y aviso, X con nota sin guardar, Narrador | 🔄 ✅ en main (historial y notas; PC: Slint 4/4 y zona horaria 4/4 y 2/2; L 5803/0, Wine 1947/0 y common 516/0, gjs 6/6); falta lo de a mano |
 | #47 W-11b | Ventana: acciones, ajustes, acento, adjuntos y posición de la isla | media | — | ⬜ |
 | #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); la tanda B, tras W-09b y W-10a |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | — | ⬜ Decidido (Piper fijada de rhasspy si hace falta, ORT la de `ort`, reintentar y parar limpio). E8, tras W-09b y W-12c |
+| #113 | W-11a: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #112 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ (el primero va en W-09c) |
 | #110 | #104: hallazgos MEDIO y BAJO de la G2 | media | `--text` en una terminal: ¿lanzador `dayana.com`? | ⬜ |
 | #109 | W-12c: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |

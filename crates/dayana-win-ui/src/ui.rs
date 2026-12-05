@@ -1,10 +1,12 @@
 //! Ventana de Windows de Dayana: conversación y tarjeta de aprobación (W-06b, ADR-63, RF-06.1).
 //!
-//! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43); aquí queda el marco de la ventana
-//! (conversación, Mica y enlace con el demonio).
+//! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43) y las pestañas Historial y Notas, en
+//! `ui_pages` (W-11a, #46); aquí queda el marco de la ventana (conversación, Mica y enlace con el
+//! demonio).
 
 use std::cell::RefCell;
 use std::fmt;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -26,8 +28,10 @@ mod view {
         // compilación no lo cambie.
         #[style = "fluent"]
         #[edition = "1.19"]
-        import { Button, LineEdit, ListView, Palette } from "std-widgets.slint";
+        import { Button, LineEdit, ListView, Palette, TabWidget } from "std-widgets.slint";
         import { ApprovalPanel } from "ui/card.slint";
+        import { ConfirmPanel, HistoryPage, ListRow, NotesPage, PageText, TurnRow } from "ui/pages.slint";
+        export { ListRow, PageText, TurnRow }
 
         export struct Message { from-user: bool, is-error: bool, text: string }
 
@@ -65,6 +69,41 @@ mod view {
             // «Aprobar» ganó (true) o perdió (false) el foco del teclado.
             callback approve-focus-changed(bool);
 
+            // Pestañas (W-11a): 0 Conversación, 1 Historial, 2 Notas.
+            in-out property <int> page;
+            callback page-changed(int);
+            changed page => { root.page-changed(root.page); }
+
+            in property <[ListRow]> history-rows;
+            in property <string> history-notice;
+            in property <string> history-more;
+            in property <string> reading-notice;
+            in property <string> reading-more;
+            in property <[TurnRow]> reading-turns;
+            callback history-picked(int);
+
+            in property <[ListRow]> note-rows;
+            in property <string> notes-notice;
+            in property <string> notes-more;
+            in property <string> notes-status;
+            in property <string> next-reminder;
+            in property <bool> can-delete;
+            in-out property <string> note-title;
+            in-out property <string> note-body;
+            in-out property <string> note-remind;
+            in-out property <bool> note-about;
+            callback note-picked(int);
+            callback note-new();
+            callback note-save();
+            callback note-delete();
+
+            // La pregunta abierta antes de perder algo; sin título no hay pregunta.
+            in property <string> ask-title;
+            in property <string> ask-body;
+            in property <string> ask-cancel;
+            in property <string> ask-accept;
+            callback ask-answered(bool);
+
             function submit() {
                 if (input.text != "") {
                     root.send-text(input.text);
@@ -72,55 +111,113 @@ mod view {
                 }
             }
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+            // Con una tarjeta o una pregunta, lo de debajo se oculta, no solo se tapa: así sale del orden
+            // de Tab, del ratón y de UIA (RF-05), y no pierde lo escrito.
+            Rectangle {
+                visible: !root.card-visible && root.ask-title == "";
 
-                list := ListView {
-                    accessible-label: "Conversación con Dayana";
-                    // Al llegar un mensaje, baja hasta el final.
-                    changed content-height => {
-                        self.content-y = min(0px, self.visible-height - self.content-height);
-                    }
+                TabWidget {
+                    current-index <=> root.page;
 
-                    for m in root.messages : Rectangle {
-                        background: m.from-user ? Palette.control-background : Palette.alternate-background;
-                        border-radius: 6px;
-                        accessible-role: text;
-                        accessible-label: (m.from-user ? "Tú: " : m.is-error ? "Error: " : "Dayana: ") + m.text;
+                    Tab {
+                        title: "Conversación";
 
                         VerticalLayout {
-                            padding: 8px;
-                            Text {
-                                text: (m.from-user ? "Tú: " : m.is-error ? "Error: " : "Dayana: ") + m.text;
-                                wrap: word-wrap;
-                                color: Palette.foreground;
-                                accessible-role: none;
+                            padding: 12px;
+                            spacing: 8px;
+
+                            list := ListView {
+                                accessible-label: "Conversación con Dayana";
+                                // Al llegar un mensaje, baja hasta el final.
+                                changed content-height => {
+                                    self.content-y = min(0px, self.visible-height - self.content-height);
+                                }
+
+                                for m in root.messages : Rectangle {
+                                    background: m.from-user ? Palette.control-background : Palette.alternate-background;
+                                    border-radius: 6px;
+                                    accessible-role: text;
+                                    accessible-label: (m.from-user ? "Tú: " : m.is-error ? "Error: " : "Dayana: ") + m.text;
+
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: (m.from-user ? "Tú: " : m.is-error ? "Error: " : "Dayana: ") + m.text;
+                                            wrap: word-wrap;
+                                            color: Palette.foreground;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                input := LineEdit {
+                                    enabled: !root.card-visible;
+                                    placeholder-text: "Escribe un mensaje";
+                                    accessible-role: text-input;
+                                    accessible-label: "Mensaje para Dayana";
+                                    accepted => { root.submit(); }
+                                }
+
+                                Button {
+                                    text: "Enviar";
+                                    primary: true;
+                                    enabled: !root.card-visible;
+                                    accessible-role: button;
+                                    accessible-label: "Enviar mensaje";
+                                    clicked => { root.submit(); }
+                                }
                             }
                         }
                     }
-                }
 
-                HorizontalLayout {
-                    spacing: 8px;
+                    Tab {
+                        title: "Historial";
 
-                    input := LineEdit {
-                        enabled: !root.card-visible;
-                        placeholder-text: "Escribe un mensaje";
-                        accessible-role: text-input;
-                        accessible-label: "Mensaje para Dayana";
-                        accepted => { root.submit(); }
+                        HistoryPage {
+                            rows: root.history-rows;
+                            list-notice: root.history-notice;
+                            more: root.history-more;
+                            reading-notice: root.reading-notice;
+                            reading-more: root.reading-more;
+                            turns: root.reading-turns;
+                            picked(index) => { root.history-picked(index); }
+                        }
                     }
 
-                    Button {
-                        text: "Enviar";
-                        primary: true;
-                        enabled: !root.card-visible;
-                        accessible-role: button;
-                        accessible-label: "Enviar mensaje";
-                        clicked => { root.submit(); }
+                    Tab {
+                        title: "Notas";
+
+                        NotesPage {
+                            rows: root.note-rows;
+                            list-notice: root.notes-notice;
+                            more: root.notes-more;
+                            status: root.notes-status;
+                            next-reminder: root.next-reminder;
+                            can-delete: root.can-delete;
+                            note-title <=> root.note-title;
+                            note-body <=> root.note-body;
+                            note-remind <=> root.note-remind;
+                            note-about <=> root.note-about;
+                            picked(index) => { root.note-picked(index); }
+                            new-note => { root.note-new(); }
+                            save => { root.note-save(); }
+                            delete-note => { root.note-delete(); }
+                        }
                     }
                 }
+            }
+
+            // Solo existe sin tarjeta: nunca queda encima de ella ni le quita el foco a «Cancelar».
+            if root.ask-title != "" && !root.card-visible : ConfirmPanel {
+                title: root.ask-title;
+                body: root.ask-body;
+                cancel-text: root.ask-cancel;
+                accept-text: root.ask-accept;
+                answered(accept) => { root.ask-answered(accept); }
             }
 
             // Tarjeta de aprobación: tapa la conversación y no deja pulsar nada de debajo.
@@ -141,7 +238,8 @@ mod view {
     }
 }
 
-use view::{MainWindow, Message};
+use view::Message;
+pub(crate) use view::{ListRow, MainWindow, PageText, TurnRow};
 
 /// Quién escribe un mensaje de la conversación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +346,12 @@ impl DayanaWindow {
 
     pub fn hide_card(&self) {
         self.card.hide();
+    }
+
+    /// Une las pestañas Historial y Notas con la base de `db_path`, y la pregunta al cerrar con una
+    /// nota sin guardar (W-11a).
+    pub fn attach_pages(&self, db_path: Option<PathBuf>) {
+        crate::ui_pages::attach(&self.window, db_path);
     }
 
     pub fn push_message(&self, sender: Sender, text: &str) {
@@ -370,6 +474,7 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let initial = link.take_initial_approval();
     let reader = link.reader();
     let window = DayanaWindow::new()?;
+    window.attach_pages(crate::ui_pages::default_db_path());
     let session = Rc::new(Session {
         window,
         link: RefCell::new(link),

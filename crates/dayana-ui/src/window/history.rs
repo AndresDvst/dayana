@@ -7,7 +7,11 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::db::{HISTORY_SHOWN, SessionRow};
-use dayana_ui::{channel_label, one_line, resume_offered, strip_unsafe};
+use dayana_ui::{
+    CONTINUES_EARLIER, HISTORY_EMPTY, HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ, HISTORY_PICK,
+    NO_PREVIEW, RESUME_LABEL, RESUME_TOOLTIP, channel_label, continues_from_text, one_line,
+    resume_offered, strip_unsafe,
+};
 
 use super::text;
 use super::turns::{Unread, clear, clear_list, more_note, open_db, placeholder, turn_widget};
@@ -57,8 +61,8 @@ impl History {
             .margin_end(18)
             .build();
         let resume = gtk::Button::builder()
-            .label("Retomar esta conversación")
-            .tooltip_text("Lo que escribas continúa esta conversación")
+            .label(RESUME_LABEL)
+            .tooltip_text(RESUME_TOOLTIP)
             .css_classes(["suggested-action"])
             .visible(false)
             .build();
@@ -140,13 +144,11 @@ impl History {
                 self.channels.borrow_mut().clear();
                 self.list
                     .set_placeholder(Some(&placeholder(&e.text("el historial"))));
-                self.unselect("No hay ninguna conversación que leer.");
+                self.unselect(HISTORY_NOTHING_TO_READ);
                 return;
             }
         };
-        self.list.set_placeholder(Some(&placeholder(
-            "Todavía no hay conversaciones guardadas.",
-        )));
+        self.list.set_placeholder(Some(&placeholder(HISTORY_EMPTY)));
         *self.ids.borrow_mut() = rows.iter().map(|r| r.id).collect();
         *self.channels.borrow_mut() = rows.iter().map(|r| r.channel.clone()).collect();
         for row in &rows {
@@ -170,7 +172,7 @@ impl History {
             .and_then(|i| self.list.row_at_index(i));
         match keep {
             Some(row) => self.list.select_row(Some(&row)),
-            None => self.unselect("Elige una conversación para leerla."),
+            None => self.unselect(HISTORY_PICK),
         }
     }
 
@@ -191,9 +193,7 @@ impl History {
         match turns {
             Ok(page) => {
                 if page.rows.is_empty() {
-                    self.turns.append(&placeholder(
-                        "Esta conversación no tiene turnos que mostrar.",
-                    ));
+                    self.turns.append(&placeholder(HISTORY_NO_TURNS));
                 } else {
                     if page.more {
                         self.turns.append(&more_note(HISTORY_SHOWN));
@@ -230,7 +230,7 @@ fn session_row(row: &SessionRow, all: &[SessionRow]) -> adw::ActionRow {
             channel_label(&row.channel)
         ))
         .subtitle(if preview.is_empty() {
-            "(sin texto)".to_owned()
+            NO_PREVIEW.to_owned()
         } else {
             preview
         })
@@ -240,8 +240,8 @@ fn session_row(row: &SessionRow, all: &[SessionRow]) -> adw::ActionRow {
         .build();
     if let Some(from) = row.compacted_from {
         let note = all.iter().find(|r| r.id == from).map_or_else(
-            || "continúa de una anterior".to_owned(),
-            |r| format!("continúa de la del {}", clean(&r.started_local)),
+            || CONTINUES_EARLIER.to_owned(),
+            |r| continues_from_text(&clean(&r.started_local)),
         );
         item.add_suffix(&text(&note, &["caption", "dim-label"]));
     }

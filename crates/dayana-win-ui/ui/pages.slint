@@ -1,0 +1,350 @@
+//! Páginas Historial y Notas de la ventana de Windows (W-11a, #46, RF-06.1, RF-08).
+//!
+//! Solo pintan y avisan; lo que se decide está en `pages.rs`. Los textos que comparten con la ventana
+//! de GTK llegan por `PageText` y por las propiedades.
+
+import { Button, CheckBox, LineEdit, ScrollView, TextEdit, Palette } from "std-widgets.slint";
+
+export struct ListRow { title: string, detail: string, selected: bool }
+export struct TurnRow { from-user: bool, head: string, body: string }
+
+export global PageText {
+    in property <string> new-note;
+    in property <string> title-placeholder;
+    in property <string> title-label;
+    in property <string> body-label;
+    in property <string> remind-placeholder;
+    in property <string> remind-label;
+    in property <string> about-label;
+    in property <string> about-notice;
+}
+
+component Wrapped inherits Text {
+    wrap: word-wrap;
+    color: Palette.foreground;
+}
+
+// Una fila que se elige con el ratón, con Intro o Espacio, o desde UIA.
+component Row inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> selected;
+    callback activated();
+
+    background: root.selected ? Palette.control-background : transparent;
+    border-radius: 6px;
+    border-width: scope.has-focus ? 2px : root.selected ? 1px : 0px;
+    border-color: scope.has-focus ? Palette.accent-background : Palette.border;
+    accessible-role: list-item;
+    accessible-label: root.title + ". " + root.detail;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.activated(); }
+
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 6px;
+        Text {
+            text: root.title;
+            font-weight: 700;
+            overflow: elide;
+            color: Palette.foreground;
+            accessible-role: none;
+        }
+        Text {
+            text: root.detail;
+            overflow: elide;
+            color: Palette.foreground;
+            accessible-role: none;
+        }
+    }
+
+    TouchArea {
+        clicked => {
+            scope.focus();
+            root.activated();
+        }
+    }
+}
+
+// shortcut: todas las filas se crean a la vez (como mucho 500) para que Tab llegue a cada una; pasar a
+// ListView con flechas si abrir la pestaña se nota lento en el PC.
+component RowList inherits ScrollView {
+    in property <[ListRow]> rows;
+    in property <string> notice;
+    in property <string> more;
+    in property <string> label;
+    callback picked(int);
+
+    accessible-role: list;
+    accessible-label: root.label;
+
+    VerticalLayout {
+        width: root.visible-width;
+        alignment: start;
+        spacing: 4px;
+
+        if root.notice != "" : Wrapped { text: root.notice; }
+        for row[index] in root.rows : Row {
+            title: row.title;
+            detail: row.detail;
+            selected: row.selected;
+            activated => { root.picked(index); }
+        }
+        if root.more != "" : Wrapped { text: root.more; }
+    }
+}
+
+export component HistoryPage inherits HorizontalLayout {
+    in property <[ListRow]> rows;
+    in property <string> list-notice;
+    in property <string> more;
+    in property <string> reading-notice;
+    in property <string> reading-more;
+    in property <[TurnRow]> turns;
+    callback picked(int);
+
+    padding: 8px;
+    spacing: 8px;
+
+    function scroll-by(delta: length) {
+        reading.content-y = max(min(0px, reading.visible-height - reading.content-height),
+                                min(0px, reading.content-y - delta));
+    }
+
+    RowList {
+        preferred-width: 0px;
+        min-width: 100px;
+        horizontal-stretch: 2;
+        label: "Conversaciones guardadas";
+        rows: root.rows;
+        notice: root.list-notice;
+        more: root.more;
+        picked(index) => {
+            reading.content-y = 0px;
+            root.picked(index);
+        }
+    }
+
+    Rectangle {
+        preferred-width: 0px;
+        horizontal-stretch: 3;
+        border-radius: 6px;
+        border-width: keys.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+        accessible-role: groupbox;
+        accessible-label: "Conversación elegida";
+
+        // La lectura se desplaza también con el teclado.
+        keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) { root.scroll-by(-40px); return accept; }
+                if (event.text == Key.DownArrow) { root.scroll-by(40px); return accept; }
+                if (event.text == Key.PageUp) { root.scroll-by(-reading.visible-height); return accept; }
+                if (event.text == Key.PageDown) { root.scroll-by(reading.visible-height); return accept; }
+                if (event.text == Key.Home) { root.scroll-by(-reading.content-height); return accept; }
+                if (event.text == Key.End) { root.scroll-by(reading.content-height); return accept; }
+                reject
+            }
+
+            reading := ScrollView {
+                VerticalLayout {
+                    width: reading.visible-width;
+                    alignment: start;
+                    padding: 4px;
+                    spacing: 6px;
+
+                    if root.reading-notice != "" : Wrapped { text: root.reading-notice; }
+                    if root.reading-more != "" : Wrapped { text: root.reading-more; }
+                    for turn in root.turns : Rectangle {
+                        background: turn.from-user ? Palette.control-background : Palette.alternate-background;
+                        border-radius: 6px;
+                        accessible-role: text;
+                        accessible-label: turn.head + (turn.head == "" ? "" : ": ") + turn.body;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 4px;
+                            if turn.head != "" : Wrapped {
+                                text: turn.head;
+                                font-weight: 700;
+                                accessible-role: none;
+                            }
+                            Wrapped {
+                                text: turn.body;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component NotesPage inherits VerticalLayout {
+    in property <[ListRow]> rows;
+    in property <string> list-notice;
+    in property <string> more;
+    in property <string> status;
+    in property <string> next-reminder;
+    in property <bool> can-delete;
+    in-out property <string> note-title;
+    in-out property <string> note-body;
+    in-out property <string> note-remind;
+    in-out property <bool> note-about;
+    callback picked(int);
+    callback new-note();
+    callback save();
+    callback delete-note();
+
+    padding: 8px;
+    spacing: 8px;
+
+    Wrapped { text: root.next-reminder; }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            preferred-width: 0px;
+            min-width: 100px;
+            horizontal-stretch: 2;
+            spacing: 4px;
+
+            Button {
+                text: PageText.new-note;
+                accessible-label: PageText.new-note;
+                clicked => { root.new-note(); }
+            }
+            RowList {
+                vertical-stretch: 1;
+                label: "Notas guardadas";
+                rows: root.rows;
+                notice: root.list-notice;
+                more: root.more;
+                picked(index) => { root.picked(index); }
+            }
+        }
+
+        VerticalLayout {
+            preferred-width: 0px;
+            horizontal-stretch: 3;
+            spacing: 4px;
+
+            LineEdit {
+                text <=> root.note-title;
+                placeholder-text: PageText.title-placeholder;
+                accessible-label: PageText.title-label;
+            }
+            TextEdit {
+                text <=> root.note-body;
+                wrap: word-wrap;
+                vertical-stretch: 1;
+                accessible-label: PageText.body-label;
+            }
+            CheckBox {
+                text: PageText.about-label;
+                accessible-label: PageText.about-label;
+                checked <=> root.note-about;
+            }
+            if root.note-about : Wrapped { text: PageText.about-notice; }
+            LineEdit {
+                text <=> root.note-remind;
+                placeholder-text: PageText.remind-placeholder;
+                accessible-label: PageText.remind-label;
+            }
+            if root.status != "" : Wrapped { text: root.status; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Button {
+                    text: "Borrar";
+                    enabled: root.can-delete;
+                    accessible-label: "Borrar la nota";
+                    clicked => { root.delete-note(); }
+                }
+                Button {
+                    text: "Guardar";
+                    primary: true;
+                    accessible-label: "Guardar la nota";
+                    clicked => { root.save(); }
+                }
+            }
+        }
+    }
+}
+
+// La pregunta antes de perder algo. El foco empieza en «Cancelar» y Escape cancela.
+export component ConfirmPanel inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    in property <string> cancel-text;
+    in property <string> accept-text;
+    callback answered(bool);
+
+    background: #00000099;
+    TouchArea { }
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.answered(false);
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: parent.width - 32px;
+            height: min(parent.height - 32px, box.preferred-height);
+            background: Palette.alternate-background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+            accessible-role: groupbox;
+            accessible-label: root.title + " " + root.body;
+
+            box := VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                Wrapped {
+                    text: root.title;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                Wrapped { text: root.body; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: root.cancel-text;
+                        primary: true;
+                        accessible-label: root.cancel-text;
+                        init => { self.focus(); }
+                        clicked => { root.answered(false); }
+                    }
+                    Button {
+                        text: root.accept-text;
+                        accessible-label: root.accept-text;
+                        clicked => { root.answered(true); }
+                    }
+                }
+            }
+        }
+    }
+}
