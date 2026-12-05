@@ -138,14 +138,12 @@ impl<L: SudoUiLauncher> SudoSpawner for SudoNonceSpawner<L> {
 }
 
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
-#[derive(Debug, Clone, Copy)]
-pub struct ClientInfo {
-    /// El ejecutable del cliente es el de Dayana (`pipe_client_exe` + `same_image`).
-    pub exe_ok: bool,
-    /// PID del cliente (`GetNamedPipeClientProcessId`).
-    pub pid: u32,
-    /// Hora de creación de ese proceso (`GetProcessTimes`): un PID reutilizado tiene otra.
-    pub creation_time: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientInfo {
+    /// El ejecutable no es el de Dayana o no se pudo comprobar (no hay PID ni hora fiables).
+    Unverified,
+    /// Ejecutable verificado; el PID y la hora salen del mismo *handle* que la ruta del exe.
+    Verified { pid: u32, creation_time: u64 },
 }
 
 /// La tubería vista como líneas. `read_line` tiene que ser cancelable (lo usa un `select!`): si se
@@ -389,9 +387,13 @@ pub async fn handle_connection<T: Transport>(
     client: ClientInfo,
     ctx: &Ctx<'_>,
 ) -> Closed {
-    if !client.exe_ok {
+    let ClientInfo::Verified {
+        pid: client_pid,
+        creation_time: client_born,
+    } = client
+    else {
         return Closed::Rejected;
-    }
+    };
     // La cuenta empieza al aceptar: ocho conexiones mudas no pueden agotar las plazas.
     let mut deadline = Some(Instant::now() + IDLE_LIMIT);
     let first = match next_line(conn, deadline).await {
@@ -415,8 +417,8 @@ pub async fn handle_connection<T: Transport>(
     };
     let role = lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem(
         &nonce,
-        client.pid,
-        client.creation_time,
+        client_pid,
+        client_born,
     );
     let Access::Class(class) = classify_pipe_client(true, role) else {
         return Closed::Rejected;

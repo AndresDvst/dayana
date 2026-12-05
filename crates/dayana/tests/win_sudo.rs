@@ -367,8 +367,7 @@ impl Rig {
             meet: &meet,
             open_window: &open_window,
         };
-        let info = ClientInfo {
-            exe_ok: true,
+        let info = ClientInfo::Verified {
             pid,
             creation_time: BORN,
         };
