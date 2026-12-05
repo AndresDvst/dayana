@@ -2585,11 +2585,8 @@ trait FullSys: BarrierSys {
     fn create_io(&self) -> io::Result<Self::Io>;
     /// Como `create_io`, pero con una tubería de stdin (extremo de escritura para el padre) en vez del
     /// NUL. La barrera piped necesita alimentar al hijo.
-    // Durante W-09b (RED) solo la llama `barrier_with_piped`, que aún no está implementada.
-    #[allow(dead_code)]
     fn create_io_piped(&self) -> io::Result<Self::Io>;
     /// Como `limit_job`, pero con la memoria pedida (`memory_limit`) en vez de `JOB_MEMORY_LIMIT`.
-    #[allow(dead_code)]
     fn limit_job_with(&self, job: &Self::Job, memory_limit: usize) -> io::Result<()>;
     /// Los 3 *handles* estándar del hijo, `[stdin, stdout, stderr]`, ya heredables.
     fn std_handles(&self, io: &Self::Io) -> io::Result<[usize; 3]>;
@@ -2640,11 +2637,18 @@ fn reject_unc(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Orden fijo: se valida `spec` (sin tocar Win32) → `base_env` → token → *job* → `limit_job` →
+/// Orden fijo: se valida `spec` (sin tocar Win32) → `base_env` → token → *job* → límites →
 /// `restrict_job_ui` → estación de ventanas → escritorio → tuberías → `std_handles` → crear suspendido → `release_child_ends`
 /// → asignar → reanudar. Fallo cerrado: si falla un paso, no se reanuda nada; si el proceso ya existe,
 /// se termina; y todo lo creado se suelta.
-fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<S>> {
+///
+/// `memory_limit` a `None` es el camino de `barrier_spawn`: stdin al NUL y la memoria del *job*
+/// (`JOB_MEMORY_LIMIT`). Con `Some(bytes)` es el camino piped: tubería de stdin y esa memoria.
+fn barrier_with_io<S: FullSys>(
+    sys: &S,
+    spec: &BarrierSpec,
+    memory_limit: Option<usize>,
+) -> io::Result<Launched<S>> {
     // Todo lo malo de `spec` se rechaza antes de tocar Win32.
     reject_unc(&spec.exe)?;
     reject_unc(&spec.cwd)?;
@@ -2659,11 +2663,17 @@ fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<
 
     let token = sys.restricted_token()?;
     let job = sys.create_job()?;
-    sys.limit_job(&job)?;
+    match memory_limit {
+        Some(memory_limit) => sys.limit_job_with(&job, memory_limit)?,
+        None => sys.limit_job(&job)?,
+    }
     sys.restrict_job_ui(&job)?;
     let station = sys.create_window_station()?;
     let desktop = sys.create_desktop(&station)?;
-    let mut io = sys.create_io()?;
+    let mut io = match memory_limit {
+        Some(_) => sys.create_io_piped()?,
+        None => sys.create_io()?,
+    };
     let handles = sys.std_handles(&io)?;
     let process = sys.create_suspended_full(
         &token,
@@ -2693,20 +2703,19 @@ fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<
     })
 }
 
+/// Barrera completa por el camino de stdin al NUL (`barrier_spawn`).
+fn barrier_with<S: FullSys>(sys: &S, spec: &BarrierSpec) -> io::Result<Launched<S>> {
+    barrier_with_io(sys, spec, None)
+}
+
 /// Como `barrier_with`, pero con tubería de stdin (el padre la recibe del `Launched`) y la memoria
-/// pedida en el *job*. RED: sin implementar todavía.
-// Durante W-09b (RED) solo la llaman las pruebas; la implementación de `barrier_spawn_piped` la usará.
-#[allow(dead_code)]
+/// pedida en el *job*.
 fn barrier_with_piped<S: FullSys>(
-    _sys: &S,
-    _spec: &BarrierSpec,
-    _memory_limit: usize,
+    sys: &S,
+    spec: &BarrierSpec,
+    memory_limit: usize,
 ) -> io::Result<Launched<S>> {
-    // RED: la implementación de W-09b la sustituye por el camino real (create_io_piped + limit_job_with).
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "barrier_with_piped aún no implementada (W-09b)",
-    ))
+    barrier_with_io(sys, spec, Some(memory_limit))
 }
 
 /// Derechos del escritorio privado: leer y escribir objetos, crear ventanas y menús y enumerar
@@ -2849,6 +2858,9 @@ struct RealIo {
     stdout_read: OwnedHandle,
     stderr_read: OwnedHandle,
     child_ends: Option<[OwnedHandle; 3]>,
+    /// Extremo de escritura de la tubería de stdin, solo en el camino piped. Se queda en el padre
+    /// (quien escribe) y no se hereda; al soltarlo, el hijo ve el final de la entrada.
+    stdin_write: Option<OwnedHandle>,
 }
 
 /// Una tubería anónima, `(lectura, escritura)`, sin heredar.
@@ -2961,27 +2973,7 @@ impl FullSys for RealSys {
     }
 
     fn limit_job(&self, job: &OwnedHandle) -> io::Result<()> {
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_JOB_MEMORY
-            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-        info.BasicLimitInformation.ActiveProcessLimit = JOB_PROCESS_LIMIT;
-        info.JobMemoryLimit = JOB_MEMORY_LIMIT;
-        let size = to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())?;
-        // SAFETY: `job` es un handle de job abierto; `info` es una estructura inicializada de `size`
-        // bytes que vive durante la llamada.
-        let ok = unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                ptr::from_ref(&info).cast::<c_void>(),
-                size,
-            )
-        };
-        if ok == 0 {
-            return Err(last_error("SetInformationJobObject (límites)"));
-        }
-        Ok(())
+        self.limit_job_with(job, JOB_MEMORY_LIMIT)
     }
 
     fn restrict_job_ui(&self, job: &OwnedHandle) -> io::Result<()> {
@@ -3109,23 +3101,46 @@ impl FullSys for RealSys {
             stdout_read,
             stderr_read,
             child_ends: Some([stdin, stdout_write, stderr_write]),
+            stdin_write: None,
         })
     }
 
     fn create_io_piped(&self) -> io::Result<RealIo> {
-        // RED: la implementación de W-09b la sustituye por una tubería de stdin real.
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "create_io_piped aún no implementada (W-09b)",
-        ))
+        // Igual que `create_io`, pero el stdin del hijo es el extremo de LECTURA de una tubería; el de
+        // escritura se queda en el padre y no se hereda.
+        let (stdin_read, stdin_write) = make_pipe()?;
+        let (stdout_read, stdout_write) = make_pipe()?;
+        let (stderr_read, stderr_write) = make_pipe()?;
+        Ok(RealIo {
+            stdout_read,
+            stderr_read,
+            child_ends: Some([stdin_read, stdout_write, stderr_write]),
+            stdin_write: Some(stdin_write),
+        })
     }
 
-    fn limit_job_with(&self, _job: &OwnedHandle, _memory_limit: usize) -> io::Result<()> {
-        // RED: la implementación de W-09b la sustituye por el límite con la memoria pedida.
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "limit_job_with aún no implementada (W-09b)",
-        ))
+    fn limit_job_with(&self, job: &OwnedHandle, memory_limit: usize) -> io::Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = JOB_PROCESS_LIMIT;
+        info.JobMemoryLimit = memory_limit;
+        let size = to_u32(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())?;
+        // SAFETY: `job` es un handle de job abierto; `info` es una estructura inicializada de `size`
+        // bytes que vive durante la llamada.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&info).cast::<c_void>(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("SetInformationJobObject (límites)"));
+        }
+        Ok(())
     }
 
     fn std_handles(&self, io: &RealIo) -> io::Result<[usize; 3]> {
@@ -3288,12 +3303,7 @@ pub fn barrier_spawn(spec: &BarrierSpec) -> io::Result<BarrierChild> {
 ///
 /// RED: sin implementar todavía. Devuelve `Unsupported` para que las pruebas fallen por la razón correcta.
 pub fn barrier_spawn_piped(spec: &BarrierSpec, memory_limit: usize) -> io::Result<BarrierChild> {
-    let _ = (spec, memory_limit);
-    // RED: la implementación de W-09b la sustituye por el camino real (`spawn_barrier_child_piped`).
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "barrier_spawn_piped aún no implementada (W-09b)",
-    ))
+    spawn_barrier_child_piped(&RealSys::PRODUCTION, spec, memory_limit)
 }
 
 /// `barrier_spawn` con la configuración de `sys` (las sondas del PC prueban otras; el público siempre
@@ -3301,7 +3311,24 @@ pub fn barrier_spawn_piped(spec: &BarrierSpec, memory_limit: usize) -> io::Resul
 fn spawn_barrier_child(sys: &RealSys, spec: &BarrierSpec) -> io::Result<BarrierChild> {
     let _lock = spawn_lock();
     let launched = barrier_with(sys, spec)?;
-    // El *handle* del hilo principal ya no hace falta: el proceso se vigila por el suyo y por el job.
+    Ok(into_child(launched))
+}
+
+/// `barrier_spawn_piped` con la configuración de `sys` (el público usa `RealSys::PRODUCTION`).
+fn spawn_barrier_child_piped(
+    sys: &RealSys,
+    spec: &BarrierSpec,
+    memory_limit: usize,
+) -> io::Result<BarrierChild> {
+    let _lock = spawn_lock();
+    let launched = barrier_with_piped(sys, spec, memory_limit)?;
+    Ok(into_child(launched))
+}
+
+/// Convierte el `Launched` en el `BarrierChild` público: el *job* mata el árbol y el escritorio y la
+/// estación se cierran al soltarlo. El *handle* del hilo principal ya no hace falta. El extremo de
+/// escritura de stdin (si el camino piped lo dejó) pasa al hijo como `stdin`.
+fn into_child(launched: Launched<RealSys>) -> BarrierChild {
     let Launched {
         job,
         desktop,
@@ -3309,15 +3336,15 @@ fn spawn_barrier_child(sys: &RealSys, spec: &BarrierSpec) -> io::Result<BarrierC
         process,
         io,
     } = launched;
-    Ok(BarrierChild {
+    BarrierChild {
         job,
         _desktop: desktop,
         _station: station,
         process: process.process,
         stdout: Some(File::from(io.stdout_read)),
         stderr: Some(File::from(io.stderr_read)),
-        stdin: None,
-    })
+        stdin: io.stdin_write.map(File::from),
+    }
 }
 
 #[cfg(test)]
@@ -4738,6 +4765,7 @@ mod tests {
                 .split(|c| *c == 0)
                 .map(String::from_utf16_lossy)
                 .collect();
+            let previous = self.seen.borrow().piped_memory;
             *self.seen.borrow_mut() = Seen {
                 cmdline: String::from_utf16_lossy(launch.cmdline),
                 env,
@@ -4745,7 +4773,9 @@ mod tests {
                 handles: handles.to_vec(),
                 desktop_alive: self.live.borrow().contains(&"desktop"),
                 station_alive: self.live.borrow().contains(&"station"),
-                piped_memory: 0,
+                // El valor lo puso `limit_job_with`; `create_suspended_full` corre después y no debe
+                // pisarlo, o la comprobación de la memoria pedida no vería nada.
+                piped_memory: previous,
             };
             self.step("create")?;
             Ok(self.obj("proc"))
@@ -5100,8 +5130,10 @@ mod tests {
 
     #[test]
     fn barrier_spawn_piped_finds_stdin() {
-        // `findstr` sin patrón copia stdin a stdout: si la tubería llega, el texto vuelve.
-        let (code, out, err) = run_piped_to_end(&["findstr ."], b"hola\r\n");
+        // `findstr` con un patrón que case copia esa línea de stdin a stdout: si la tubería llega, el
+        // texto vuelve. Se usa un patrón literal (`hola`) y no la regex `findstr .`, que en Wine leyendo
+        // de una tubería sale con código 1 y sin salida aunque la entrada llegue.
+        let (code, out, err) = run_piped_to_end(&["findstr hola"], b"hola\r\n");
         assert_eq!(code, 0, "stderr: {err:?}");
         assert_eq!(out.trim(), "hola");
     }
@@ -5117,7 +5149,7 @@ mod tests {
     fn barrier_spawn_piped_kill_unblocks_the_child() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut child =
-            barrier_spawn_piped(&cmd_spec(&["findstr ."], dir.path()), 64 * 1024 * 1024)
+            barrier_spawn_piped(&cmd_spec(&["findstr zzz"], dir.path()), 64 * 1024 * 1024)
                 .expect("barrier_spawn_piped");
         let out = read_in_thread(child.take_stdout().expect("stdout"));
         // Se deja el escritor abierto y sin datos: el hijo espera en stdin. Matarlo lo desbloquea.
