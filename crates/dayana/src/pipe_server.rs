@@ -12,6 +12,7 @@ use std::time::Duration;
 use dayana_common::accent::Accent;
 use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
     Access, CallKind, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client, encode_line,
     parse_call, parse_opening,
@@ -139,6 +140,8 @@ pub struct Ctx<'a> {
     pub state: &'a watch::Receiver<State>,
     /// `[ui] accent`: se manda a la ventana y a la isla (W-10a).
     pub accent: Accent,
+    /// `[ui] island_position`: se manda a la ventana y a la isla (RF-06.12).
+    pub island_position: IslandPosition,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -270,13 +273,15 @@ pub async fn handle_connection<T: Transport>(
     {
         return Closed::Eof;
     }
-    // El estado y el acento solo son de la ventana y la isla: la ventana de `sudo` no los recibe (RF-05).
+    // El estado, el acento y la posición solo son de la ventana y la isla: la ventana de `sudo` no los
+    // recibe (RF-05).
     let wants_state = keeps_open;
     let mut state = ctx.state.clone();
     let mut last_state = None;
     if wants_state {
         let now = *state.borrow_and_update();
         let accent = ctx.accent.as_config_str();
+        let position = ctx.island_position.as_str().to_owned();
         if send(
             conn,
             &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
@@ -284,6 +289,9 @@ pub async fn handle_connection<T: Transport>(
         .await
         .is_err()
             || send(conn, &ServerMsg::Prop(Prop::Accent(accent)))
+                .await
+                .is_err()
+            || send(conn, &ServerMsg::Prop(Prop::IslandPosition(position)))
                 .await
                 .is_err()
         {
