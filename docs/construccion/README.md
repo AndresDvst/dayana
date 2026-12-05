@@ -320,9 +320,6 @@
 | W-11b | 2026-12-05 | Pestañas Registro y Ajustes (un solo Guardar) en la ventana de Windows: lógica de Ajustes común en `dayana-common`, `ReloadUi` aplica acento y posición de la isla, acento del sistema y alto contraste (ADR-74 parcial); G2 sin CRÍTICO, 2 ALTO cerrados, MEDIO y BAJO en #120, aplazado en #117; `needs real test` [RF-06.7, RF-06.12, RF-08.3, RF-05, ADR-74] (#47) | [W-11b.md](W-11b.md) |
 | I122 | 2026-12-05 | La ventana de Windows cabe en el área de trabajo al abrirse y al reabrirse ([I122](I122.md), #122; #127) |
 | I115 | 2026-12-05 | En Windows, las rutas de `fs`, fondo, Drive, carpetas de Claude Code y `open` se clasifican con las reglas de ADR-68 y ningún enlace hacia la red se sigue; G2 sin CRÍTICO, 2 ALTO de pruebas cerrados; el #129 bloquea habilitar la escritura de `fs` y la bajada de Drive; G1 pendiente [RF-05] ([I115](I115.md), #115) |
-<<<<<<< HEAD
 | W-13b-2 | 2026-12-05 | El instalador de Windows descarga Whisper, Piper, ONNX Runtime, pdftotext y los modelos de voz con tamaño y sha256 fijados, con 3 reintentos; la fase elevada verifica cada zip antes de extraer; G2 sin CRÍTICO, 2 ALTO de pruebas cerrados, MEDIO y BAJO en #136, Visual C++ en #135; G1 en verde; sin probar una instalación real; `needs real test` [CC-05, RF-05] (#88) | [W-13b-2.md](W-13b-2.md) |
 | I131 | 2026-12-05 | En Windows funcionan `fs.list`, `fs.read` y `fs.search`, sobre el mismo *handle* y abriendo cada hija desde su madre (ADR-68); G2 sin CRÍTICO (tanda 1: 3 ALTO de pruebas cerrados; tanda 2: sin ALTO), MEDIO y BAJO en #131; queda la escritura (tanda 3, bloqueada por #129); G1 de la tanda 2 pendiente; `needs real test` [RF-05] (#131) | [I131.md](I131.md) |
-=======
 | I130 | 2026-12-05 | El modelo recibe el sistema real y, en Windows, las carpetas en disco y cómo son las órdenes; G2 sin CRÍTICO ni ALTO, MEDIO y BAJO en #134; `needs real test` [RF-07] ([I130](I130.md), #130) |
->>>>>>> 57894df

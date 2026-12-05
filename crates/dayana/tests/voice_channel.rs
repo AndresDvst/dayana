@@ -19,7 +19,7 @@ use std::time::Duration;
 use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::session::Session;
-use dayana::agent::turn::{Input, SYSTEM_VOICE, close_cut_turn};
+use dayana::agent::turn::{Input, OS_NAME, SYSTEM_VOICE, close_cut_turn, fill};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnChannel};
 use dayana::daemon::{
     EnqueueError, MAX_TRANSCRIPT_CHARS, QUEUE_CAP, Reply, Request, State, TurnSlot, TurnState,
@@ -543,9 +543,8 @@ async fn a_voice_request_opens_a_voice_session_and_text_keeps_its_own() {
     assert_ne!(ids[0], ids[1]);
     assert_eq!(ids[1].get(), voices[0].0);
     // El prompt de voz es el de voz, no el de texto.
-    let (head, tail) = SYSTEM_VOICE
-        .split_once("{fecha_hora}")
-        .expect("lleva la fecha");
+    let base = fill(SYSTEM_VOICE, "{fecha_hora}", OS_NAME, None);
+    let (head, tail) = base.split_once("{fecha_hora}").expect("lleva la fecha");
     assert!(voices[0].1.starts_with(head), "{}", voices[0].1);
     assert!(voices[0].1.contains(tail.trim()), "{}", voices[0].1);
     assert!(
@@ -578,7 +577,7 @@ async fn the_voice_prompt_carries_the_about_user_notes_like_text_does() {
     e.seed_note("nueva", "dos");
     let mut conv = Conversation::new_for(TurnChannel::Voice);
     e.turn(&mut conv, "buenas", false, NOW).await;
-    let base = SYSTEM_VOICE.replace("{fecha_hora}", NOW);
+    let base = fill(SYSTEM_VOICE, NOW, OS_NAME, None);
     let block = format!("{USER_DATA_OPEN}\n- nueva: dos\n- vieja: uno\n{USER_DATA_CLOSE}");
     let prompt = conv.current().expect("sesión").system_prompt().to_owned();
     assert_eq!(prompt, format!("{base}\n{block}"));
@@ -614,9 +613,12 @@ async fn a_voice_session_stays_voice_after_compacting() {
     assert_eq!(voices.len(), 2, "se compactó a otra sesión de voz");
     assert_eq!(voices[1].2, Some(voices[0].0), "continúa la anterior");
     assert!(
-        voices[1]
-            .1
-            .starts_with(SYSTEM_VOICE.split("{fecha_hora}").next().expect("cabeza"))
+        voices[1].1.starts_with(
+            fill(SYSTEM_VOICE, "{fecha_hora}", OS_NAME, None)
+                .split("{fecha_hora}")
+                .next()
+                .expect("cabeza")
+        )
     );
     assert!(
         e.sessions("text").is_empty(),
