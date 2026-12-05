@@ -12,18 +12,16 @@ use dayana_common::db::{
     Db, DbError, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, StoredNote,
 };
 use dayana_ui::{
-    NoteForm, cleaned_notice, editable_text, form_changed, note_error_text, note_subtitle,
-    note_too_long, one_line, reminder_input, sendable, strip_unsafe,
+    ABOUT_USER_LABEL, ABOUT_USER_NOTICE, NOTE_ALREADY_GONE, NOTE_BODY_A11Y, NOTE_DELETE_BODY,
+    NOTE_DELETE_TITLE, NOTE_DELETED, NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE,
+    NOTE_NEW_LABEL, NOTE_REMIND_A11Y, NOTE_REMIND_PLACEHOLDER, NOTE_SAVED, NOTE_TITLE_A11Y,
+    NOTE_TITLE_PLACEHOLDER, NOTE_UNTITLED, NOTES_EMPTY, NoteForm, cleaned_notice, editable_text,
+    form_changed, note_error_text, note_subtitle, note_too_long, one_line, reminder_input,
+    sendable, strip_unsafe,
 };
 
 use super::text;
 use super::turns::{Unread, ask_discard, clear_list, more_note, open_db, open_with, placeholder};
-
-/// La nota que se editaba ya no existe: lo escrito se queda y, si se guarda, será otra.
-const GONE: &str = "Esa nota ya no existe. Si guardas, se creará una nueva con lo escrito.";
-
-/// El aviso de CC-07.5, con las mismas palabras que la aprobación del demonio.
-const ABOUT_USER_NOTICE: &str = "Se leerá en todas tus sesiones futuras";
 
 pub struct Notes {
     pub root: gtk::Paned,
@@ -57,7 +55,7 @@ struct Form {
 impl Notes {
     pub fn new(db_path: Option<PathBuf>) -> Rc<Notes> {
         let new_note = gtk::Button::builder()
-            .label("Nueva nota")
+            .label(NOTE_NEW_LABEL)
             .margin_top(8)
             .margin_start(8)
             .margin_end(8)
@@ -158,7 +156,7 @@ impl Notes {
         let (on_discard, on_cancel) = (Rc::downgrade(self), Rc::downgrade(self));
         ask_discard(
             &self.root,
-            "Lo que escribiste en esta nota y no guardaste se perderá.",
+            NOTE_DISCARD_BODY,
             move || {
                 if let Some(this) = on_discard.upgrade() {
                     discard(&this);
@@ -202,8 +200,7 @@ impl Notes {
             open_db(self.db_path.as_deref()).and_then(|db| db.window_notes().map_err(Unread::from));
         match page {
             Ok(page) => {
-                self.list
-                    .set_placeholder(Some(&placeholder("Todavía no hay notas.")));
+                self.list.set_placeholder(Some(&placeholder(NOTES_EMPTY)));
                 for note in &page.rows {
                     self.list.append(&note_row(note));
                 }
@@ -298,7 +295,7 @@ impl Notes {
     fn save(&self) {
         let form = self.current();
         let Some(title) = sendable(&form.title) else {
-            self.say("La nota necesita un título.");
+            self.say(NOTE_NEEDS_TITLE);
             return;
         };
         if let Some(why) = note_too_long(title, &form.body) {
@@ -334,7 +331,7 @@ impl Notes {
                 self.form.delete.set_sensitive(true);
                 self.reload();
                 self.notify_changed();
-                self.say("Guardada.");
+                self.say(NOTE_SAVED);
             }
             Ok(None) => self.gone(),
             Err(e) => self.failed(&e, "guardar"),
@@ -354,7 +351,7 @@ impl Notes {
         self.editing.set(None);
         *self.loaded.borrow_mut() = NoteForm::default();
         self.form.delete.set_sensitive(false);
-        self.say(GONE);
+        self.say(NOTE_GONE);
     }
 
     /// `f` se llama cada vez que se guarda o se borra una nota.
@@ -378,7 +375,7 @@ impl Notes {
             return;
         };
         // Textos fijos: el diálogo no muestra nada de la nota.
-        let dialog = adw::AlertDialog::new(Some("¿Borrar la nota?"), Some("No se puede deshacer."));
+        let dialog = adw::AlertDialog::new(Some(NOTE_DELETE_TITLE), Some(NOTE_DELETE_BODY));
         dialog.add_responses(&[("cancel", "Cancelar"), ("delete", "Borrar")]);
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         // Intro o Escape sin mirar no borran.
@@ -405,9 +402,9 @@ impl Notes {
                 self.reload();
                 self.notify_changed();
                 self.say(if found {
-                    "Borrada."
+                    NOTE_DELETED
                 } else {
-                    "Esa nota ya no existía."
+                    NOTE_ALREADY_GONE
                 });
             }
             Err(e) => self.failed(&e, "borrar"),
@@ -448,7 +445,7 @@ fn note_row(note: &StoredNote) -> adw::ActionRow {
     // `AdwActionRow` interpreta markup por defecto (O-2), en el título y en el subtítulo.
     adw::ActionRow::builder()
         .title(if title.is_empty() {
-            "(sin título)".to_owned()
+            NOTE_UNTITLED.to_owned()
         } else {
             title
         })
@@ -461,7 +458,7 @@ fn note_row(note: &StoredNote) -> adw::ActionRow {
 
 fn form() -> Form {
     let (title, body, body_box, remind) = text_fields();
-    let about_user = gtk::CheckButton::with_label("Sobre ti");
+    let about_user = gtk::CheckButton::with_label(ABOUT_USER_LABEL);
     let notice = text(ABOUT_USER_NOTICE, &["caption", "warning"]);
     notice.set_visible(false);
     about_user.connect_toggled({
@@ -507,8 +504,10 @@ fn form() -> Form {
 /// al escribir y un lector de pantalla no tendría otro.
 fn text_fields() -> (gtk::Entry, gtk::TextView, gtk::ScrolledWindow, gtk::Entry) {
     use gtk::accessible::Property;
-    let title = gtk::Entry::builder().placeholder_text("Título").build();
-    title.update_property(&[Property::Label("Título de la nota")]);
+    let title = gtk::Entry::builder()
+        .placeholder_text(NOTE_TITLE_PLACEHOLDER)
+        .build();
+    title.update_property(&[Property::Label(NOTE_TITLE_A11Y)]);
     let body = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
         .top_margin(8)
@@ -516,18 +515,16 @@ fn text_fields() -> (gtk::Entry, gtk::TextView, gtk::ScrolledWindow, gtk::Entry)
         .left_margin(8)
         .right_margin(8)
         .build();
-    body.update_property(&[Property::Label("Texto de la nota")]);
+    body.update_property(&[Property::Label(NOTE_BODY_A11Y)]);
     let body_box = gtk::ScrolledWindow::builder()
         .child(&body)
         .vexpand(true)
         .css_classes(["card"])
         .build();
     let remind = gtk::Entry::builder()
-        .placeholder_text("Aviso: AAAA-MM-DD HH:MM (vacío, sin aviso)")
+        .placeholder_text(NOTE_REMIND_PLACEHOLDER)
         .build();
-    remind.update_property(&[Property::Label(
-        "Aviso, como AAAA-MM-DD HH:MM; vacío, sin aviso",
-    )]);
+    remind.update_property(&[Property::Label(NOTE_REMIND_A11Y)]);
     (title, body, body_box, remind)
 }
 

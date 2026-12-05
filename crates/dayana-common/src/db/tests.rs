@@ -1400,10 +1400,6 @@ const TZ_CHILD: &str = "DAYANA_TEST_TZ_CHILD";
 // G2 de F2, PT M-2: la zona del equipo de pruebas (UTC en la VPS) no prueba la conversión. Se
 // vuelve a lanzar este binario con `TZ` y solo esta prueba, que hace la comprobación en `in_zone`.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "el `TZ` con nombres IANA es de glibc; la hora local de Windows va aparte (no es de Wine)"
-)]
 fn reminders_follow_the_time_zone_of_the_process() {
     if std::env::var_os(TZ_CHILD).is_some() {
         return in_zone();
@@ -1414,7 +1410,13 @@ fn reminders_follow_the_time_zone_of_the_process() {
     );
     // `module_path!` lleva el crate delante; el filtro de libtest, no.
     let name = full.split_once("::").map_or(full, |(_, rest)| rest);
-    for zone in ["America/Bogota", "Europe/Madrid"] {
+    // En Windows, `TZ` en formato CRT (W-11a): los nombres IANA son de glibc.
+    let zones = if cfg!(windows) {
+        ["COT5", "UTC0"]
+    } else {
+        ["America/Bogota", "Europe/Madrid"]
+    };
+    for zone in zones {
         // Sin `reaper::spawn_own`: es de `dayana`, y este binario de pruebas no es subreaper.
         #[allow(clippy::disallowed_methods)]
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1434,9 +1436,10 @@ fn reminders_follow_the_time_zone_of_the_process() {
 /// Lo que comprueba el subproceso, en la zona de su `TZ`.
 fn in_zone() {
     let zone = std::env::var("TZ").unwrap();
-    // Bogotá es UTC−5 todo el año; Madrid, en junio, UTC+2.
+    // Bogotá (`COT5`) es UTC−5 todo el año; Madrid, en junio, UTC+2.
     let utc = match zone.as_str() {
-        "America/Bogota" => "2099-06-01T14:30:00Z",
+        "America/Bogota" | "COT5" => "2099-06-01T14:30:00Z",
+        "UTC0" => "2099-06-01T09:30:00Z",
         "Europe/Madrid" => "2099-06-01T07:30:00Z",
         other => panic!("zona inesperada: {other}"),
     };
