@@ -223,3 +223,19 @@ async fn fs_read_and_list_run_through_the_executor() {
     );
     assert!(rec.ops().is_empty(), "leer no lanza ningún hijo");
 }
+
+/// #131: la lectura se autorizó libre; si antes de ejecutar gana un enlace duro, ahora pide una
+/// aprobación que nadie dio.
+#[tokio::test]
+async fn a_free_read_that_became_protected_does_not_run_without_approval() {
+    let (dir, env) = setup();
+    let root = dayana_win32::final_path(dir.path()).expect("final_path");
+    let file = root.join("a.txt");
+    std::fs::write(&file, "SECRETO").expect("archivo");
+    let read = Action::Fs(FsAction::Read { path: file.clone() });
+    let a = authorize(read, &env, None).expect("leer es libre");
+    std::fs::hard_link(&file, root.join("b.txt")).expect("enlace duro");
+    let out = run(&Arc::new(Rec::default()), a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
+    assert!(!out.content.contains("SECRETO"), "{out:?}");
+}

@@ -189,6 +189,8 @@ mod tests {
     use std::io;
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     /// Una carpeta temporal en su forma final (`%TEMP%` puede venir en 8.3, y lo aprobado exige que
@@ -446,6 +448,66 @@ mod tests {
             (out.outcome, out.content.as_str()),
             (Outcome::Ok, "por el handle")
         );
+    }
+
+    #[test]
+    fn it_lists_the_handle_it_was_given_not_the_path() {
+        let tmp = TempDir::new().expect("TempDir");
+        let root = dayana_win32::final_path(tmp.path()).expect("final_path");
+        put(&root, &["pedida", "por-la-ruta.txt"], b"");
+        let file = put(&root, &["entregada", "por-el-handle.txt"], b"x");
+        let wp = policy(
+            &root,
+            Box::new(Swap {
+                open: file.parent().expect("padre").to_path_buf(),
+                keep: true,
+            }),
+        );
+        let asked = root.join("home").join("pedida");
+        let out = work(&list(&asked), Some(&wp), false, &CancellationToken::new());
+        assert_eq!(
+            (out.outcome, out.content.as_str()),
+            (Outcome::Ok, "por-el-handle.txt\tarchivo\t1 byte")
+        );
+    }
+
+    /// A la primera abre `first`; después, lo pedido. Cuenta las llamadas.
+    struct FirstThenAsked {
+        first: PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PathResolver for FirstThenAsked {
+        fn resolve(&self, input: &str) -> io::Result<Resolved> {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => RealResolver.resolve(&self.first.to_string_lossy()),
+                _ => RealResolver.resolve(input),
+            }
+        }
+    }
+
+    /// Se clasifica lo abierto: una segunda resolución podría dar por libre el *handle* de `.ssh`.
+    #[test]
+    fn the_path_is_resolved_only_once_and_what_was_opened_is_classified() {
+        let tmp = TempDir::new().expect("TempDir");
+        let root = dayana_win32::final_path(tmp.path()).expect("final_path");
+        let key = put(&root, &[".ssh", "config"], b"SECRETO");
+        let asked = put(&root, &["libre.txt"], b"libre");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wp = policy(
+            &root,
+            Box::new(FirstThenAsked {
+                first: key,
+                calls: calls.clone(),
+            }),
+        );
+        denied(&work(
+            &read(&asked),
+            Some(&wp),
+            false,
+            &CancellationToken::new(),
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     // ---- read ----
