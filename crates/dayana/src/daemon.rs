@@ -1322,9 +1322,9 @@ pub fn init_logging(
         .with_default(LogLevel::INFO)
         .with_target("dayana", level);
     // En Windows sin consola, stderr no tiene manejador válido: el evento iría a la nada.
-    let writer = match reserve {
-        Some(path) if !stderr_is_usable() => RedactingMakeWriter::to_file(keys, log_file(path)),
-        _ => RedactingMakeWriter::new(keys),
+    let writer = match log_target(reserve, stderr_is_usable()) {
+        Some(path) => RedactingMakeWriter::to_file(keys, log_file(path)),
+        None => RedactingMakeWriter::new(keys),
     };
     tracing_subscriber::fmt()
         .with_writer(writer)
@@ -1334,9 +1334,28 @@ pub fn init_logging(
         .try_init()
 }
 
+/// El destino del registro (ADR-77): al archivo reservado solo si hay reserva Y stderr no sirve.
+/// Con stderr usable (o sin reserva) se registra en stderr, como siempre.
+#[must_use]
+pub fn log_target(reserve: Option<PathBuf>, stderr_usable: bool) -> Option<PathBuf> {
+    match reserve {
+        Some(path) if !stderr_usable => Some(path),
+        _ => None,
+    }
+}
+
 /// El registro de archivo con el tope de tamaño de producción (ADR-77).
 fn log_file(path: PathBuf) -> crate::logging::LogFile {
     crate::logging::LogFile::new(path, crate::logging::LOG_MAX_BYTES)
+}
+
+/// Los avisos de arranque degradado (ADR-36): en `--pipe` no hay consola, así que su texto se pierde
+/// si solo va a stderr; aquí se registran además como `warn!`. En modo texto no se llama (sus avisos
+/// ya salen por stderr, `serve`), para no duplicarlos.
+pub fn log_startup_warnings(warnings: &[String]) {
+    for warning in warnings {
+        tracing::warn!(aviso = %warning, "aviso al arrancar");
+    }
 }
 
 /// Si se puede escribir en stderr. Solo en Windows stderr puede faltar (subsistema GUI): fuera de
@@ -1827,5 +1846,82 @@ mod tests {
         assert!(wants_console(&a(&["--init-config"])));
         assert!(wants_console(&a(&["--pipe", "--text"])));
         assert!(wants_console(&a(&["--pipe", "x"])));
+    }
+
+    /// ADR-77: el archivo reservado se usa solo si hay reserva y stderr no sirve. Los cuatro casos:
+    /// sin reserva y con stderr; sin reserva y sin stderr; con reserva y con stderr; con reserva y sin.
+    #[test]
+    fn log_target_picks_the_file_only_without_stderr() {
+        let path = PathBuf::from("C:\\Dayana\\dayana.log");
+        assert_eq!(log_target(None, true), None, "sin reserva, a stderr");
+        assert_eq!(log_target(None, false), None, "sin reserva no hay dónde");
+        assert_eq!(
+            log_target(Some(path.clone()), true),
+            None,
+            "con stderr, stderr manda"
+        );
+        assert_eq!(
+            log_target(Some(path.clone()), false),
+            Some(path),
+            "sin stderr, al archivo"
+        );
+    }
+
+    /// Los avisos del arranque degradado (ADR-36) se registran como `warn!`: en `--pipe` no hay
+    /// consola, así que el texto no puede quedarse solo en stderr.
+    #[test]
+    fn startup_warnings_go_to_the_log() {
+        let (log, guard) = capture_log();
+        log_startup_warnings(&["no hay proveedores".to_owned(), "faltan apps".to_owned()]);
+        drop(guard);
+        let text = log.text();
+        assert!(text.contains("aviso al arrancar"), "{text}");
+        assert!(text.contains("no hay proveedores"), "{text}");
+        assert!(text.contains("faltan apps"), "{text}");
+    }
+
+    /// Un registro de `tracing` en memoria, solo para este hilo (mismo patrón que `alerts.rs`).
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log")).into_owned()
+        }
+    }
+
+    impl io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+        type Writer = Log;
+        fn make_writer(&self) -> Log {
+            self.clone()
+        }
+    }
+
+    /// Sin un segundo despachador vivo, `tracing-core` cachea el interés del primer `tracing::…!`
+    /// según el hilo que lo toca: la prueba que registra no lo vería (mismo motivo que `alerts.rs`).
+    fn pin_dispatchers() {
+        static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    }
+
+    fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+        pin_dispatchers();
+        let log = Log::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        (log, tracing::subscriber::set_default(sub))
     }
 }
