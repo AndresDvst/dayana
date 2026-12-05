@@ -1088,6 +1088,7 @@ dependencies = [
  "dayana-win32",
  "raw-window-handle",
  "slint",
+ "tempfile",
  "tokio",
 ]
 

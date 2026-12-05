@@ -42,14 +42,17 @@ fn s(a: &str, b: &str) -> (String, String) {
     (a.to_owned(), b.to_owned())
 }
 
+/// En Windows, `TZ` va en formato CRT (`COT5` es UTC−5): los nombres IANA son de glibc. Sin horario
+/// de verano, porque el CRT le aplica las reglas de EE. UU. (W-11a).
+#[cfg(windows)]
+const ZONES: &[&str] = &["COT5", "UTC0"];
+#[cfg(not(windows))]
+const ZONES: &[&str] = &["America/Bogota", "Europe/Madrid", "UTC"];
+
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "el `TZ` con nombres IANA es de glibc; la hora local de Windows va aparte (no es de Wine)"
-)]
 fn local_times_in_three_zones() {
     let exe = std::env::current_exe().expect("exe");
-    for zone in ["America/Bogota", "Europe/Madrid", "UTC"] {
+    for zone in ZONES {
         let out = Command::new(&exe)
             .env("TZ", zone)
             .env(CHILD_ENV, zone)
@@ -77,7 +80,7 @@ fn child_checks() {
         return;
     };
     match zone.as_str() {
-        "America/Bogota" => {
+        "America/Bogota" | "COT5" => {
             assert_eq!(
                 bounds("2026-11-15", "2026-11-15"),
                 s("2026-11-15T05:00:00Z", "2026-11-16T05:00:00Z")
@@ -134,7 +137,7 @@ fn child_checks() {
             let midnight = at("2026-11-15T23:00:00Z").0;
             assert_eq!(next_local_midnight(midnight), Some(midnight + 86_400));
         }
-        "UTC" => {
+        "UTC" | "UTC0" => {
             assert_eq!(
                 bounds("2026-11-15", "2026-11-15"),
                 s("2026-11-15T00:00:00Z", "2026-11-16T00:00:00Z")
