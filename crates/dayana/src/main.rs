@@ -12,6 +12,32 @@ mod imp;
 #[path = "main_windows.rs"]
 mod imp;
 
+/// `true` si stdin o stdout no tienen un manejador válido (subsistema GUI sin consola y sin
+/// redirección, ADR-77): entonces hay que engancharse a la consola padre. `0` es el manejador nulo y
+/// `-1` (`INVALID_HANDLE_VALUE`) el inválido. No se toca nada: solo se mira.
+#[cfg(windows)]
+fn missing_std_handle() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let bad = |h: std::os::windows::io::RawHandle| {
+        let raw = h as isize;
+        raw == 0 || raw == -1
+    };
+    bad(std::io::stdin().as_raw_handle()) || bad(std::io::stdout().as_raw_handle())
+}
+
+/// Lo primero de `main` (ADR-77): un exe del subsistema GUI no tiene consola, así que los modos que
+/// escriben en ella (`--detect`, `--set-key`, `--init-config`, `--text`) se enganchan a la de quien
+/// los lanza. Solo si hace falta (no para `--pipe`, que no muestra nada) y falta un manejador (si
+/// llegan redirigidos, se usan tal cual). Sin consola padre se sigue igual: no es un error.
+#[cfg(windows)]
+fn attach_console_if_needed() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if dayana::daemon::wants_console(&args) && missing_std_handle() {
+        // Se descarta el error a propósito: sin consola padre se arranca igual, sin echar nada de menos.
+        if dayana_win32::attach_parent_console().is_err() {}
+    }
+}
+
 /// `dayana --detect` (W-13a, CC-05): lo que leen los instaladores. Va antes de cualquier ruta o
 /// configuración del usuario, porque se llama recién compilado. Con cualquier otro argumento, `None`.
 fn detect_if_asked() -> Option<std::process::ExitCode> {
@@ -89,6 +115,9 @@ fn setup_if_asked() -> Option<std::process::ExitCode> {
 }
 
 fn main() -> std::process::ExitCode {
+    // Lo primero: los modos de consola se enganchan a la consola padre antes de atender nada (ADR-77).
+    #[cfg(windows)]
+    attach_console_if_needed();
     detect_if_asked()
         .or_else(setup_if_asked)
         .unwrap_or_else(imp::main)

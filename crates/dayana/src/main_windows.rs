@@ -42,45 +42,25 @@ mod tray_ui;
 
 const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe`.";
 
-/// `true` si stdin o stdout no tienen un manejador válido (subsistema GUI sin consola y sin
-/// redirección, ADR-77): entonces hay que engancharse a la consola padre. `0` es el manejador nulo y
-/// `-1` (`INVALID_HANDLE_VALUE`) el inválido. No se toca nada: solo se mira.
-fn missing_std_handle() -> bool {
-    use std::os::windows::io::AsRawHandle;
-    let bad = |h: std::os::windows::io::RawHandle| {
-        let raw = h as isize;
-        raw == 0 || raw == -1
-    };
-    bad(std::io::stdin().as_raw_handle()) || bad(std::io::stdout().as_raw_handle())
-}
-
 /// Un fallo anterior al registro: solo stderr, sin identificadores internos. Si `log` es `Some` y no
 /// tiene stderr (subsistema GUI sin consola), el aviso también queda en ese archivo (ADR-77).
 fn fail(e: &dyn std::fmt::Display, log: Option<&Path>) -> ExitCode {
     let msg = format!("dayana: {e}");
     eprintln!("{msg}");
     // Nota: si stderr no tiene manejador, `eprintln!` no llega a ningún sitio.
-    if let Some(path) = log {
-        if !daemon::stderr_is_usable() {
-            if let Err(write) = logging::append_file(path, msg.as_bytes()) {
-                // Nada más que hacer: no hay canal donde avisar de esto.
-                eprintln!("dayana: no se pudo escribir el aviso en el registro: {write}");
-            }
-        }
+    if let Some(path) = log
+        && !daemon::stderr_is_usable()
+        && let Err(write) = logging::append_file(path, msg.as_bytes())
+    {
+        // Nada más que hacer: no hay canal donde avisar de esto.
+        eprintln!("dayana: no se pudo escribir el aviso en el registro: {write}");
     }
     ExitCode::from(daemon::START_FAILED)
 }
 
 pub(crate) fn main() -> ExitCode {
-    // Lo primero (ADR-77): los modos de consola de un exe del subsistema GUI necesitan engancharse a la
-    // consola de quien los lanza. Solo si hay algo que mostrar (no el demonio `--pipe`) y falta un
-    // manejador de entrada o salida (si llegan redirigidos, se usan tal cual). Si no hay consola padre,
-    // se sigue sin ella: no es un error.
+    // La consola padre ya se enganchó en `main.rs` (ADR-77) antes de llegar aquí.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if daemon::wants_console(&args) && missing_std_handle() {
-        // Se descarta el error a propósito: sin consola padre se arranca igual, sin echar nada de menos.
-        if dayana_win32::attach_parent_console().is_err() {}
-    }
     // Lo primero (M3, R-141): ninguna DLL se carga de fuera de System32 y de la carpeta del exe.
     if let Err(e) = dayana_win32::harden_dll_search() {
         return fail(

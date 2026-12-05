@@ -24,7 +24,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Ctx, NonceTable, Transport, handle_connection, next_backoff, should_log_failure,
+    ClientInfo, Ctx, NonceTable, Transport, handle_connection, log_closed, next_backoff,
+    should_log_failure,
 };
 use crate::daemon::{Request, State, TurnSlot, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -356,7 +357,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
-        tracing::debug!(?closed, "tubería: conexión cerrada");
+        log_closed(closed);
         pipe = transport.into_inner();
         if let Err(e) = disconnect_pipe(&pipe) {
             tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
