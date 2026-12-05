@@ -20,9 +20,10 @@ use dayana_common::ui_views::app_label;
 use dayana_win32::{KnownFolder, known_folder};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::LinkError;
 use crate::settings::{
-    STT_OPTIONS, Screen, SettingsModel, Shown, WINDOWS_APPS, accent_labels, accent_to_index,
-    blank_provider, kind_from_index, kind_index, row_config,
+    PendingUi, STT_OPTIONS, Screen, SettingsModel, Shown, WINDOWS_APPS, accent_labels,
+    accent_to_index, blank_provider, kind_from_index, kind_index, row_config,
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
@@ -30,8 +31,15 @@ use crate::ui_pages::without_card;
 /// Una fila de proveedor: sus campos y la clave tecleada.
 type Row = (ProviderFields, SharedString);
 
+/// Pide a Dayana que relea `[ui]` ([`crate::Link::reload_ui`]); da el `id` de la llamada.
+type Reload = Box<dyn Fn() -> Result<u64, LinkError>>;
+
 pub(crate) struct SettingsView {
     model: RefCell<SettingsModel>,
+    /// `None` sin conexión con Dayana.
+    reload: RefCell<Option<Reload>>,
+    /// El `ReloadUi` sin contestar: su `id` y lo que se dirá.
+    pending: RefCell<Option<(u64, PendingUi)>>,
     apps: Rc<VecModel<AppRow>>,
     repos: Rc<VecModel<SharedString>>,
 }
@@ -59,6 +67,8 @@ pub(crate) fn default_paths() -> Option<Paths> {
 pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsView> {
     let view = Rc::new(SettingsView {
         model: RefCell::new(SettingsModel::new(paths)),
+        reload: RefCell::default(),
+        pending: RefCell::default(),
         apps: Rc::default(),
         repos: Rc::default(),
     });
@@ -261,7 +271,60 @@ impl SettingsView {
             self.paint(window, &shown, &typed);
         }
         form.set_message(report.message.into());
+        // Este Guardar sustituye al que esperaba: sin recargar, queda dicho que es al reiniciar.
+        let older = self.pending.borrow_mut().take().map(|(_, pending)| pending);
+        if let Some(pending) = report.reload {
+            self.apply(window, pending.after(older));
+        }
     }
+
+    /// Por dónde se pide a Dayana que aplique el acento y la posición.
+    pub(crate) fn on_reload_ui(&self, reload: impl Fn() -> Result<u64, LinkError> + 'static) {
+        *self.reload.borrow_mut() = Some(Box::new(reload));
+    }
+
+    fn apply(&self, window: &MainWindow, pending: PendingUi) {
+        let sent = match self.reload.borrow().as_ref() {
+            Some(reload) => reload().map_err(|e| e.to_string()),
+            None => Err("no hay conexión con Dayana".to_owned()),
+        };
+        match sent {
+            Ok(call) => *self.pending.borrow_mut() = Some((call, pending)),
+            Err(why) => say(window, &pending.finished(Err(&why))),
+        }
+    }
+
+    /// La respuesta a la llamada `id`; `false` si no era el `ReloadUi` que se esperaba.
+    pub(crate) fn reload_answered(
+        &self,
+        window: &MainWindow,
+        id: u64,
+        ok: bool,
+        error: Option<&str>,
+    ) -> bool {
+        let ours = self.pending.borrow_mut().take_if(|(call, _)| *call == id);
+        let Some((_, pending)) = ours else {
+            return false;
+        };
+        let result = if ok {
+            Ok(())
+        } else {
+            Err(error.unwrap_or("Dayana no lo aceptó"))
+        };
+        say(window, &pending.finished(result));
+        true
+    }
+
+    /// La tubería se cerró: lo que se esperaba no va a llegar.
+    pub(crate) fn link_closed(&self, window: &MainWindow, why: &str) {
+        if let Some((_, pending)) = self.pending.borrow_mut().take() {
+            say(window, &pending.finished(Err(why)));
+        }
+    }
+}
+
+fn say(window: &MainWindow, message: &str) {
+    window.global::<SettingsForm>().set_message(message.into());
 }
 
 fn texts(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
@@ -371,7 +434,7 @@ mod tests {
         SharedString,
     };
 
-    use crate::settings::{DISCARD_QUESTION, SAVED_NOTE};
+    use crate::settings::{APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, SAVED_NOTE};
     use crate::ui::{MainWindow, SettingsForm};
 
     const SETTINGS_PAGE: i32 = 4;
@@ -453,7 +516,7 @@ accent = "#112233"
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
         let window = MainWindow::new()?;
-        crate::ui_pages::attach(&window, None, Some(paths.clone()));
+        let view = crate::ui_pages::attach(&window, None, Some(paths.clone()));
         screen.set_size(PhysicalSize::new(440, 640));
         window.show()?;
         let mut buffer = vec![Rgb8Pixel::default(); 440 * 640];
@@ -629,6 +692,44 @@ accent = "#112233"
             form.get_message()
         );
         assert_eq!(config.voice().stt.name(), "groq");
+        // W-11b: sin conexión con Dayana no se finge que la posición ya está aplicada.
+        let message = form.get_message();
+        assert!(message.starts_with(SAVED_NOTE), "{message}");
+        assert!(message.contains("No se pudo aplicar"), "{message}");
+        // Con conexión: se pide, se espera y solo la respuesta a ESA llamada cierra el mensaje.
+        let asked = Rc::new(std::cell::Cell::new(0_u64));
+        let count = asked.clone();
+        view.on_reload_ui(move || {
+            count.set(count.get() + 1);
+            Ok(40 + count.get())
+        });
+        let save_position = |position: i32| {
+            form.set_position(position);
+            form.invoke_save();
+        };
+        save_position(1);
+        assert_eq!(asked.get(), 1);
+        assert!(form.get_message().starts_with(APPLYING_NOTE));
+        assert!(
+            !view.reload_answered(&window, 7, true, None),
+            "no es la suya"
+        );
+        assert!(form.get_message().starts_with(APPLYING_NOTE));
+        assert!(view.reload_answered(&window, 41, true, None));
+        assert!(form.get_message().starts_with(APPLIED_NOTE));
+        assert!(!form.get_message().contains("reiniciar"));
+        assert!(!view.reload_answered(&window, 41, true, None), "una vez");
+        save_position(2);
+        assert!(view.reload_answered(&window, 42, false, Some("no permitido")));
+        assert!(form.get_message().contains("no permitido"));
+        assert!(form.get_message().starts_with(SAVED_NOTE));
+        save_position(3);
+        view.link_closed(&window, "la tubería con Dayana se cerró");
+        assert!(form.get_message().contains("se cerró"));
+        // Sin cambios no se pide nada.
+        form.invoke_save();
+        assert_eq!(asked.get(), 3);
+        assert!(form.get_message().starts_with(SAVED_NOTE));
 
         // Al volver a entrar sin cambios se relee el archivo.
         std::fs::write(&paths.config_file, CONFIG)?;

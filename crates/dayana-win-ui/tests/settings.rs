@@ -13,7 +13,8 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_common::ui_settings::{ACCENTS, ISLAND_POSITIONS};
 use dayana_win_ui::settings::{
-    SAVED_NOTE, SettingsModel, Shown, WINDOWS_APPS, accent_labels, accent_to_index, row_config,
+    APPLIED_NOTE, APPLYING_NOTE, SAVED_NOTE, SettingsModel, Shown, WINDOWS_APPS, accent_labels,
+    accent_to_index, row_config,
 };
 use tempfile::TempDir;
 
@@ -184,7 +185,7 @@ fn the_island_selector_writes_only_the_four_values() {
         now.island_position = model.island_from_index(i32::try_from(index).expect("i32"));
         assert_eq!(now.island_position, *position);
         let report = model.save(&now, &no_keys(&shown));
-        assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+        assert!(report.shown.is_some(), "{}", report.message);
         assert_eq!(config(&h).island_position(), *position);
         let text = std::fs::read_to_string(&h.paths.config_file).expect("config");
         let written = text.lines().find(|l| l.starts_with("island_position"));
@@ -459,4 +460,122 @@ fn without_folders_nothing_is_written() {
         report.message
     );
     assert!(report.shown.is_none());
+}
+
+// ---- W-11b: aplicar en caliente el acento y la posición ----
+
+/// Sin cambios, o con cambios que no son de `[ui]`: no se pide recargar y se dice que hace falta
+/// reiniciar.
+#[test]
+fn a_save_that_does_not_touch_ui_asks_for_a_restart_only() {
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    let report = model.save(&shown.screen, &no_keys(&shown));
+    assert!(report.reload.is_none());
+    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    let mut now = shown.screen.clone();
+    now.alerts.disk = false;
+    let report = model.save(&now, &no_keys(&shown));
+    assert!(report.reload.is_none());
+    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+}
+
+/// Solo el acento o solo la posición: se pide recargar, no se finge que ya está y, si sale bien, no se
+/// pide reiniciar. Si falla, se dice y se pide reiniciar.
+#[test]
+fn a_save_of_only_ui_is_applied_without_asking_for_a_restart() {
+    for change_position in [true, false] {
+        let h = home(Some(FULL));
+        let (mut model, shown, _) = loaded(&h);
+        let mut now = shown.screen.clone();
+        if change_position {
+            now.island_position = IslandPosition::Right;
+        } else {
+            now.accent = Accent::System;
+        }
+        let report = model.save(&now, &no_keys(&shown));
+        assert!(
+            report.message.starts_with(APPLYING_NOTE),
+            "{}",
+            report.message
+        );
+        assert!(!report.message.contains("aplicaron"), "{}", report.message);
+        let pending = report.reload.expect("hay que recargar");
+        let done = pending.finished(Ok(()));
+        assert!(done.starts_with(APPLIED_NOTE), "{done}");
+        assert!(!done.contains("reiniciar"), "{done}");
+        let failed = pending.finished(Err("la tubería se cerró"));
+        assert!(failed.starts_with(SAVED_NOTE), "{failed}");
+        assert!(failed.contains("No se pudo aplicar"), "{failed}");
+        assert!(failed.contains("la tubería se cerró"), "{failed}");
+        assert!(!failed.contains("aplicaron"), "{failed}");
+        // Guardar otra vez sin tocar nada ya no pide recargar.
+        let after = report.shown.expect("se vuelve a pintar");
+        assert!(model.save(&after.screen, &no_keys(&after)).reload.is_none());
+    }
+}
+
+/// Junto con otra cosa (o con una clave), lo demás sigue pidiendo reiniciar.
+#[test]
+fn ui_plus_anything_else_still_asks_for_a_restart_for_the_rest() {
+    for with_key in [false, true] {
+        let h = home(Some(FULL));
+        let (mut model, shown, _) = loaded(&h);
+        let mut now = shown.screen.clone();
+        now.island_position = IslandPosition::Bottom;
+        let mut keys = no_keys(&shown);
+        if with_key {
+            keys[0] = KEY;
+        } else {
+            now.alerts.disk = false;
+        }
+        let report = model.save(&now, &keys);
+        let pending = report.reload.expect("hay que recargar");
+        let done = pending.finished(Ok(()));
+        assert!(done.starts_with(APPLIED_NOTE), "{done}");
+        assert!(
+            done.contains("lo demás se aplicará al reiniciar Dayana"),
+            "{done}"
+        );
+        assert!(!done.contains("SECRETA"), "{done}");
+    }
+}
+
+/// Con un `config.toml` ilegible el Guardar lo sustituye entero: aunque en la pantalla solo cambie la
+/// posición, lo demás pide reiniciar. Y un segundo Guardar antes de la respuesta no lo olvida.
+#[test]
+fn a_replaced_or_still_pending_config_still_asks_for_a_restart() {
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    std::fs::write(&h.paths.config_file, "[[[").expect("roto");
+    let mut now = shown.screen.clone();
+    now.island_position = IslandPosition::Bottom;
+    let report = model.save(&now, &no_keys(&shown));
+    let first = report.reload.expect("hay que recargar");
+    assert!(first.finished(Ok(())).contains("lo demás"), "{first:?}");
+    let after = report.shown.expect("se vuelve a pintar");
+    let mut next = after.screen.clone();
+    next.island_position = IslandPosition::Right;
+    let second = model
+        .save(&next, &no_keys(&after))
+        .reload
+        .expect("hay que recargar");
+    assert!(!second.finished(Ok(())).contains("lo demás"), "{second:?}");
+    assert!(
+        second
+            .after(Some(first))
+            .finished(Ok(()))
+            .contains("lo demás")
+    );
+}
+
+/// Un Guardar que no escribe nada no pide recargar.
+#[test]
+fn a_refused_save_asks_for_nothing() {
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    let mut now = shown.screen.clone();
+    now.island_position = IslandPosition::Right;
+    now.providers[0].model.clear();
+    assert!(model.save(&now, &no_keys(&shown)).reload.is_none());
 }

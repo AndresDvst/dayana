@@ -10,6 +10,16 @@ export struct AttachRow { glyph: string, line: string }
 // `spoken` es lo que lee el lector de pantalla del turno entero.
 export struct TurnRow { from-user: bool, head: string, attachments: [AttachRow], body: string, spoken: string }
 
+// El acento de los marcos propios (W-11b, RF-06.9): el de Dayana si Rust lo pone (`look::window_ring`)
+// y, si no, el de Slint. No lo usa la tarjeta de aprobación (RF-05).
+export global AccentRing {
+    in property <bool> custom;
+    in property <color> on-dark;
+    in property <color> on-light;
+    out property <brush> brush: !self.custom ? Palette.accent-background
+        : Palette.color-scheme == ColorScheme.dark ? self.on-dark : self.on-light;
+}
+
 export global PageText {
     in property <string> new-note;
     in property <string> title-placeholder;
@@ -37,7 +47,7 @@ component Row inherits Rectangle {
     background: root.selected ? Palette.control-background : transparent;
     border-radius: 6px;
     border-width: scope.has-focus ? 2px : root.selected ? 1px : 0px;
-    border-color: scope.has-focus ? Palette.accent-background : Palette.border;
+    border-color: scope.has-focus ? AccentRing.brush : Palette.border;
     accessible-role: list-item;
     accessible-label: root.title + ". " + root.detail;
     accessible-item-selectable: true;
@@ -119,7 +129,7 @@ component Reader inherits Rectangle {
 
     border-radius: 6px;
     border-width: keys.has-focus ? 2px : 0px;
-    border-color: Palette.accent-background;
+    border-color: AccentRing.brush;
     accessible-role: groupbox;
     accessible-label: root.label;
 

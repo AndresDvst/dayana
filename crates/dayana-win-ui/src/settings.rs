@@ -27,8 +27,52 @@ use dayana_common::ui_text::{one_line, provider_label, strip_unsafe};
 use crate::Focus;
 use crate::pages::Confirm;
 
-/// Lo primero que se dice tras un Guardar: en Windows todavía no se aplica en caliente.
+/// Lo primero que se dice tras un Guardar de algo que solo se aplica al reiniciar: en Windows, todo
+/// salvo el acento y la posición de la isla.
 pub const SAVED_NOTE: &str = "Guardado; se aplicará al reiniciar Dayana";
+
+/// Lo que se dice mientras Dayana aplica el acento y la posición.
+pub const APPLYING_NOTE: &str = "Guardado; aplicando el acento y la posición de la isla…";
+/// Lo que se dice cuando Dayana confirma que los aplicó.
+pub const APPLIED_NOTE: &str = "Guardado; el acento y la posición de la isla ya se aplicaron";
+
+/// Un Guardar que cambió el acento o la posición y espera que Dayana los aplique.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PendingUi {
+    /// Además cambió algo que solo se aplica al reiniciar.
+    restart_too: bool,
+    notes: Vec<String>,
+}
+
+impl PendingUi {
+    /// Este Guardar, con otro anterior aún sin contestar: lo que aquel dejó para el reinicio sigue ahí.
+    #[must_use]
+    pub fn after(mut self, older: Option<PendingUi>) -> PendingUi {
+        self.restart_too |= older.is_some_and(|o| o.restart_too);
+        self
+    }
+
+    /// Lo que se dice mientras no llega la respuesta.
+    fn waiting(&self) -> String {
+        with_notes(APPLYING_NOTE, &self.notes)
+    }
+
+    /// El mensaje según lo que contestó Dayana (o por qué no se le pudo pedir).
+    #[must_use]
+    pub fn finished(&self, result: Result<(), &str>) -> String {
+        let head = match result {
+            Ok(()) if self.restart_too => {
+                format!("{APPLIED_NOTE}; lo demás se aplicará al reiniciar Dayana.")
+            }
+            Ok(()) => format!("{APPLIED_NOTE}."),
+            Err(why) => format!(
+                "{SAVED_NOTE}. No se pudo aplicar ya el acento ni la posición de la isla: {}.",
+                clean(&why)
+            ),
+        };
+        with_notes(&head, &self.notes)
+    }
+}
 
 /// Las apps que existen en Windows, en el orden de `DISPLAY_ORDER`. Las demás no se muestran y se
 /// conservan como estén al guardar.
@@ -92,6 +136,8 @@ pub struct SaveReport {
     pub saved_keys: Vec<usize>,
     /// `Some` si `config.toml` se escribió: con qué volver a pintar.
     pub shown: Option<Shown>,
+    /// `Some` si cambió el acento o la posición: hay que pedir a Dayana que los aplique.
+    pub reload: Option<PendingUi>,
 }
 
 impl SaveReport {
@@ -100,6 +146,7 @@ impl SaveReport {
             message,
             saved_keys: Vec::new(),
             shown: None,
+            reload: None,
         }
     }
 }
@@ -371,8 +418,21 @@ impl SettingsModel {
         if let Some((_, why)) = missing_model(&models) {
             return SaveReport::refused(why);
         }
+        // Qué se puede aplicar ya (`[ui]`) y si, además, queda algo para el reinicio.
+        let ui_changed = accent_to_save(&self.loaded, &now).is_some()
+            || island_position_to_save(&self.loaded, &now).is_some();
+        let without_ui = SettingsSnapshot {
+            island_position: now.island_position,
+            accent: now.accent,
+            ..self.loaded.clone()
+        };
         // Justo antes de escribir se relee: solo lo que el usuario cambió va encima.
         let read = read_config(Some(&paths));
+        // Un `config.toml` ilegible (al cargar o ahora) se sustituye entero: no es solo `[ui]`.
+        let restart_too = without_ui != now
+            || keys.iter().any(|key| !key.is_empty())
+            || !self.sections_read
+            || read.sections.is_none();
         // Si no se pudo releer, `read.voice` es la de serie: la base es la cargada.
         let fresh_voice = read.sections.is_some().then_some(read.voice);
         let alerts = alerts_merge(
@@ -442,7 +502,8 @@ impl SettingsModel {
                 saved_keys.push(i);
                 Ok(())
             }
-            // shortcut: sin `ReloadConfig` por la tubería, se aplica al reiniciar; la tarea siguiente de W-11b aplica acento y posición en caliente.
+            // Aquí no hay tubería: el acento y la posición se piden después (`SaveReport::reload`) y lo
+            // demás se aplica al reiniciar.
             SaveStep::Reload => Ok(()),
         });
         if let Some((_, why)) = failed.iter().find(|(s, _)| *s == SaveStep::WriteConfig) {
@@ -495,10 +556,17 @@ impl SettingsModel {
         self.mark_loaded(&shown.screen);
         self.load_keys();
         notes.extend(self.keys_note());
+        let (message, reload) = if ui_changed {
+            let pending = PendingUi { restart_too, notes };
+            (pending.waiting(), Some(pending))
+        } else {
+            (with_notes(&format!("{SAVED_NOTE}."), &notes), None)
+        };
         SaveReport {
-            message: with_notes(&format!("{SAVED_NOTE}."), &notes),
+            message,
             saved_keys,
             shown: Some(shown),
+            reload,
         }
     }
 }

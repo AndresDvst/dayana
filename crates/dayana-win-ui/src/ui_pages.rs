@@ -55,7 +55,12 @@ struct Pages {
 }
 
 /// Pone los textos y los avisos de las páginas en `window`. Cada pestaña se relee al entrar en ella.
-pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>, paths: Option<Paths>) {
+/// Da la de Ajustes, que necesita la conexión con Dayana para aplicar lo guardado.
+pub(crate) fn attach(
+    window: &MainWindow,
+    db_path: Option<PathBuf>,
+    paths: Option<Paths>,
+) -> Rc<SettingsView> {
     let text = window.global::<PageText>();
     text.set_new_note(NOTE_NEW_LABEL.into());
     text.set_title_placeholder(NOTE_TITLE_PLACEHOLDER.into());
@@ -85,6 +90,7 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>, paths: Optio
     window.set_action_rows(ModelRc::from(pages.action_rows.clone()));
     pages.paint_history(window);
     pages.paint_notes(window, &pages.notes.borrow());
+    let settings = pages.settings.clone();
 
     let (p, weak) = (pages.clone(), window.as_weak());
     window.on_page_changed(move |page| {
@@ -190,6 +196,7 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>, paths: Optio
             CloseRequestResponse::KeepWindowShown
         }
     });
+    settings
 }
 
 /// La ventana, solo si no hay una tarjeta de aprobación a la vista (RF-05).

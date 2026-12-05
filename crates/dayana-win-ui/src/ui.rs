@@ -10,16 +10,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use dayana_common::accent::Rgb;
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::paths::Paths;
-use dayana_win32::window_style;
+use dayana_win32::notify::MessageLoop;
+use dayana_win32::{window_style, work_area};
 
 use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecModel, Weak};
 
 pub(crate) use crate::card_host::hwnd_of;
 use crate::card_host::{CardHost, impl_card_window};
+use crate::ui_settings::SettingsView;
 use crate::{
     Activation, ApprovalAction, ApprovalState, ApprovalView, Event, Link, LinkError, MessageRole,
+    SystemLook, look, window_ring,
 };
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
@@ -31,9 +35,9 @@ mod view {
         #[edition = "1.19"]
         import { Button, LineEdit, ListView, Palette, TabWidget } from "std-widgets.slint";
         import { ApprovalPanel } from "ui/card.slint";
-        import { ActionsPage, AttachRow, ConfirmPanel, HistoryPage, ListRow, NotesPage, PageText, TurnRow } from "ui/pages.slint";
+        import { AccentRing, ActionsPage, AttachRow, ConfirmPanel, HistoryPage, ListRow, NotesPage, PageText, TurnRow } from "ui/pages.slint";
         import { AppRow, ProviderFields, Range, SettingsForm, SettingsPage } from "ui/settings.slint";
-        export { AppRow, AttachRow, ListRow, PageText, ProviderFields, Range, SettingsForm, TurnRow }
+        export { AccentRing, AppRow, AttachRow, ListRow, PageText, ProviderFields, Range, SettingsForm, TurnRow }
 
         export struct Message { from-user: bool, is-error: bool, text: string }
 
@@ -43,8 +47,10 @@ mod view {
             min-height: 360px;
             preferred-width: 440px;
             preferred-height: 640px;
-            // Con Mica activo el fondo es transparente y DWM pinta el material; si no, color sólido.
-            background: root.backdrop-active ? Colors.transparent : Palette.background;
+            // Con Mica activo el fondo es transparente y DWM pinta el material; si no, o con un tema de
+            // contraste, color sólido.
+            background: root.backdrop-active && !root.high-contrast ? Colors.transparent : Palette.background;
+            in property <bool> high-contrast;
 
             in property <[Message]> messages;
             in property <bool> card-visible;
@@ -268,7 +274,8 @@ mod view {
 
 use view::Message;
 pub(crate) use view::{
-    AppRow, AttachRow, ListRow, MainWindow, PageText, ProviderFields, Range, SettingsForm, TurnRow,
+    AccentRing, AppRow, AttachRow, ListRow, MainWindow, PageText, ProviderFields, Range,
+    SettingsForm, TurnRow,
 };
 
 /// Quién escribe un mensaje de la conversación.
@@ -379,9 +386,24 @@ impl DayanaWindow {
     }
 
     /// Une las pestañas Historial, Notas y Registro con la base de `db_path`, la de Ajustes con los
-    /// archivos de `paths`, y la pregunta al cerrar con algo sin guardar (W-11a, W-11b).
-    pub fn attach_pages(&self, db_path: Option<PathBuf>, paths: Option<Paths>) {
-        crate::ui_pages::attach(&self.window, db_path, paths);
+    /// archivos de `paths`, y la pregunta al cerrar con algo sin guardar (W-11a, W-11b). Da la de
+    /// Ajustes.
+    fn attach_pages(&self, db_path: Option<PathBuf>, paths: Option<Paths>) -> Rc<SettingsView> {
+        crate::ui_pages::attach(&self.window, db_path, paths)
+    }
+
+    /// Pinta el acento de `[ui]` con lo que dice Windows (W-11b, RF-06.9). La tarjeta de aprobación
+    /// no cambia: sus controles son los de Slint.
+    fn paint_accent(&self, accent: Option<&str>, look: &SystemLook) {
+        let global = self.window.global::<AccentRing>();
+        let ring = window_ring(accent, look);
+        global.set_custom(ring.is_some());
+        if let Some(ring) = ring {
+            let color = |c: Rgb| slint::Color::from_rgb_u8(c.r, c.g, c.b);
+            global.set_on_dark(color(ring.on_dark));
+            global.set_on_light(color(ring.on_light));
+        }
+        self.window.set_high_contrast(look.high_contrast.is_some());
     }
 
     pub fn push_message(&self, sender: Sender, text: &str) {
@@ -429,6 +451,9 @@ struct Session {
     /// La aprobación que está en pantalla y los `approve` en vuelo (W-10a C1: lógica pura en
     /// `approval_state`).
     approvals: RefCell<ApprovalState>,
+    settings: Rc<SettingsView>,
+    /// El último `[ui] accent` que mandó Dayana, para repintar cuando Windows cambia.
+    accent: RefCell<Option<String>>,
 }
 
 thread_local! {
@@ -439,6 +464,11 @@ thread_local! {
 impl Session {
     fn error(&self, text: &str) {
         self.window.push_message(Sender::Error, text);
+    }
+
+    fn repaint(&self) {
+        let accent = self.accent.borrow();
+        self.window.paint_accent(accent.as_deref(), &look::read());
     }
 
     fn on_event(&self, event: Event) {
@@ -470,6 +500,12 @@ impl Session {
                 self.window.push_message(sender, &text);
             }
             Event::Reply { id, ok, error } => {
+                if self
+                    .settings
+                    .reload_answered(&self.window.window, id, ok, error.as_deref())
+                {
+                    return;
+                }
                 let action = self.approvals.borrow_mut().on_reply(id, ok, error);
                 match action {
                     // Un `approve` rechazado deja la aprobación pendiente: vuelve con el error.
@@ -485,12 +521,18 @@ impl Session {
                     ApprovalAction::Show(_) | ApprovalAction::Hide => {}
                 }
             }
-            // El estado, el acento y la posición son de la isla: la ventana no los pinta y sigue abierta.
-            Event::State(_) | Event::Accent(_) | Event::IslandPosition(_) => {}
+            Event::Accent(accent) => {
+                *self.accent.borrow_mut() = Some(accent);
+                self.repaint();
+            }
+            // El estado y la posición son de la isla: la ventana no los pinta y sigue abierta.
+            Event::State(_) | Event::IslandPosition(_) => {}
         }
     }
 
     fn on_closed(&self, error: &LinkError) {
+        self.settings
+            .link_closed(&self.window.window, &error.to_string());
         self.window.hide_card();
         self.approvals.borrow_mut().clear();
         self.error(&error.to_string());
@@ -504,7 +546,7 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let initial = link.take_initial_approval();
     let reader = link.reader();
     let window = DayanaWindow::new()?;
-    window.attach_pages(
+    let settings = window.attach_pages(
         crate::ui_pages::default_db_path(),
         crate::ui_settings::default_paths(),
     );
@@ -512,7 +554,16 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
         window,
         link: RefCell::new(link),
         approvals: RefCell::new(ApprovalState::new()),
+        settings,
+        accent: RefCell::default(),
     });
+    // Débil: la sesión es dueña de la vista que guarda este aviso.
+    let weak = Rc::downgrade(&session);
+    session.settings.on_reload_ui(move || match weak.upgrade() {
+        Some(session) => session.link.borrow_mut().reload_ui(),
+        None => Err(LinkError::Closed),
+    });
+    session.repaint();
     if let Some(wire) = initial {
         session.on_event(Event::Approval(Some(wire)));
     }
@@ -544,10 +595,37 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
         Some(reader) => spawn_reader(reader),
         None => session.error("No se pudo esperar a Dayana en segundo plano."),
     }
+    let watcher = watch_settings();
     let result = session.window.run();
+    if let Some(Err(e)) = watcher.map(MessageLoop::stop) {
+        crate::diag!("dayana-win-ui: no se pudo dejar de vigilar los ajustes de Windows ({e})");
+    }
     // El hilo de eventos sigue esperando en la tubería: al terminar el proceso se cierra solo.
     HANDLER.with(|h| *h.borrow_mut() = None);
     result
+}
+
+/// Repinta cuando cambian los ajustes de Windows (acento o tema de contraste). Sin vigilante la
+/// ventana sigue: se repinta con cada acento que mande Dayana.
+fn watch_settings() -> Option<MessageLoop> {
+    let watched = work_area::watch(|| {
+        let delivered = slint::invoke_from_event_loop(|| {
+            // Se clona para no tener el préstamo tomado mientras se pinta.
+            if let Some(session) = HANDLER.with(|h| h.borrow().clone()) {
+                session.repaint();
+            }
+        });
+        if let Err(e) = delivered {
+            crate::diag!("dayana-win-ui: no se pudo repintar la ventana ({e})");
+        }
+    });
+    match watched {
+        Ok(watcher) => Some(watcher),
+        Err(e) => {
+            crate::diag!("dayana-win-ui: no se vigilan los ajustes de Windows ({e})");
+            None
+        }
+    }
 }
 
 /// El hilo que espera eventos. Cada uno pasa al hilo de la interfaz por `invoke_from_event_loop`; un
@@ -591,7 +669,8 @@ mod tests {
     use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
     use slint::{ComponentHandle, PhysicalSize, PlatformError, Rgb8Pixel, SharedString};
 
-    use super::MainWindow;
+    use super::{AccentRing, DayanaWindow, MainWindow, Session};
+    use crate::{ApprovalState, Event, Link, LinkError};
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -599,6 +678,54 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(self.0.clone())
         }
+    }
+
+    struct NoLink;
+
+    impl Link for NoLink {
+        fn approve(&mut self, _id: u64, _digest: [u8; 32]) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn reject(&mut self, _id: u64) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn reload_ui(&mut self) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn next_event(&mut self) -> Result<Event, LinkError> {
+            Err(LinkError::Closed)
+        }
+    }
+
+    /// W-11b (RF-06.9): el acento que manda Dayana llega a los marcos propios de la ventana.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn the_accent_from_dayana_paints_our_frames() -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen)))?;
+        let window = DayanaWindow::new()?;
+        let settings = window.attach_pages(None, None);
+        let session = Session {
+            window,
+            link: RefCell::new(Box::new(NoLink)),
+            approvals: RefCell::new(ApprovalState::new()),
+            settings,
+            accent: RefCell::default(),
+        };
+        let ring = || session.window.window.global::<AccentRing>();
+        assert!(!ring().get_custom(), "sin acento, el de Slint");
+        session.on_event(Event::Accent("#38BDF8".to_owned()));
+        assert!(ring().get_custom());
+        assert_eq!(
+            ring().get_on_dark(),
+            slint::Color::from_rgb_u8(0x38, 0xBD, 0xF8)
+        );
+        session.on_event(Event::Accent("rojo".to_owned()));
+        assert!(!ring().get_custom(), "uno que no se entiende no se pinta");
+        Ok(())
     }
 
     /// RF-05, M10 (#43): el cableado de `ApprovalPanel` con `MainWindow`, sin pantalla: foco inicial

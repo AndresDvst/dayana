@@ -871,6 +871,25 @@ fn the_calls_have_the_wire_format_and_growing_ids() {
     assert!(!String::from_utf8_lossy(reject).contains("digest"));
 }
 
+/// W-11b: `reload_ui` no lleva argumentos y su respuesta vuelve con su `id`.
+#[test]
+fn reload_ui_has_the_wire_format_and_a_new_id() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    let a = link.reject(1).expect("reject");
+    let b = link.reload_ui().expect("reload_ui");
+    assert!(a < b, "ids crecientes: {a} {b}");
+    let writes = rig.writes();
+    let sent = writes.last().expect("la llamada");
+    assert_eq!(
+        call_of(sent),
+        Call {
+            id: b,
+            call: CallKind::ReloadUi
+        }
+    );
+}
+
 #[test]
 fn approve_sends_the_digest_of_the_card_that_was_shown_unicode_included() {
     let view = ApprovalView::new(&wire(), Instant::now()).expect("una tarjeta normal");

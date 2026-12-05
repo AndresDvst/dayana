@@ -8,6 +8,7 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+pub mod appearance;
 pub mod audio;
 mod com;
 pub mod elevate;
