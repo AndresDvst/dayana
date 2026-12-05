@@ -420,7 +420,7 @@ fn unc_protection(unc: &str) -> Protection {
 /// Lo que se ve en el TEXTO de la entrada, antes de abrir nada (M2): un rechazo es `Never`, una UNC
 /// pide confirmación (abrirla conecta por SMB y filtra NTLM; `Never` si nombra `secrets.bin` o
 /// `gcloud`) y el resto sigue (`None`).
-pub(super) fn text_check(input: &str) -> Option<Protection> {
+pub(crate) fn text_check(input: &str) -> Option<Protection> {
     let t = input.replace('/', "\\");
     if [r"\\?\", r"\\.\", r"\??\"].iter().any(|p| t.starts_with(p)) {
         return Some(Protection::Never);
