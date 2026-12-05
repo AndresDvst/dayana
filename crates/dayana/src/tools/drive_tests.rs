@@ -4,12 +4,16 @@
 //! preparación de `upload` (`fs::prepare`), el texto de aprobación y el archivo nuevo de `download`.
 //! Sin red: aquí solo hay disco, dentro de un `TempDir`.
 
+#[cfg(not(windows))]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
+#[cfg(not(windows))]
 use tempfile::TempDir;
 
 use super::{DriveAction, DriveFolder, DriveId, DrivePlan, ShareRole};
@@ -238,17 +242,20 @@ fn las_acciones_que_c1_descarta_no_existen() {
 
 // ---------------------------------------------------------------- escenario de archivos
 
+#[cfg(not(windows))]
 struct Home {
     _tmp: TempDir,
     env: PolicyEnv,
 }
 
+#[cfg(not(windows))]
 fn home() -> Home {
     let tmp = TempDir::new().expect("TempDir");
     let env = PolicyEnv::for_tests(tmp.path(), 4242);
     Home { _tmp: tmp, env }
 }
 
+#[cfg(not(windows))]
 impl Home {
     fn h(&self, rel: &str) -> PathBuf {
         self.env.home.join(rel)
@@ -386,6 +393,8 @@ fn preparar_no_toca_el_archivo() {
 
 // ---------------------------------------------------------------- riesgo de las acciones preparadas
 
+// Reglas de rutas de Linux; las de Windows, en `tests/win_path_actions.rs` (#115).
+#[cfg(not(windows))]
 #[test]
 fn upload_preparado_es_confirm_external_o_peor_y_las_rutas_protegidas_pesan_mas() {
     let h = home();
@@ -413,6 +422,8 @@ fn upload_preparado_es_confirm_external_o_peor_y_las_rutas_protegidas_pesan_mas(
     }
 }
 
+// Reglas de rutas de Linux; las de Windows, en `tests/win_path_actions.rs` (#115).
+#[cfg(not(windows))]
 #[test]
 fn download_es_confirm_writefile_y_un_destino_en_la_configuracion_se_niega() {
     let h = home();

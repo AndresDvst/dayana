@@ -870,6 +870,10 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
             true,
         ),
     ];
+    // En Windows la ruta de una bajada pasa por la política, que este binario no instala (#115).
+    let cases = cases
+        .into_iter()
+        .filter(|(what, ..)| !(cfg!(windows) && *what == "download"));
     for (what, args, tainted) in cases {
         let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args, tainted, Some(true)).await;

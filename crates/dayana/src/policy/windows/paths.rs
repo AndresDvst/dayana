@@ -15,6 +15,8 @@
 //! - Una ruta final rara (vacía, sin unidad, `\\?\C:\…`, UNC) no se da por buena: se normaliza o se pregunta.
 //! - Una ruta que aún no existe (el resolutor da `NotFound`) se clasifica por su carpeta padre resuelta.
 //! - Si una raíz de `Paths` no tiene unidad, todo pide confirmación (fallo cerrado).
+//! - Antes de abrir, el resolutor real mira los enlaces y uniones sin seguirlos ([`check_links`]): si
+//!   alguno lleva a la red o fuera de un disco con letra, es `Never` (#115).
 
 use super::components;
 use crate::policy::paths::{Access, Protection};
@@ -307,7 +309,15 @@ pub(super) fn takes_never(
 // shortcut: minúsculas de Unicode; NTFS usa su propia tabla ($UpCase), no la de Unicode. Usar
 // CompareStringOrdinal en el adaptador real si aparece un caso.
 pub(super) fn norm(path: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    lexical_parts(path)
+        .into_iter()
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Los componentes de `path` con `.` y `..` quitados como texto.
+fn lexical_parts(path: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
     for c in components(path) {
         match c {
             "." => {}
@@ -317,7 +327,7 @@ pub(super) fn norm(path: &str) -> Vec<String> {
                     out.pop();
                 }
             }
-            c => out.push(c.to_lowercase()),
+            c => out.push(c),
         }
     }
     out
@@ -559,6 +569,92 @@ fn with_resolved_parent(input: &str, resolver: &dyn PathResolver) -> Option<Reso
     }
 }
 
+/// Un enlace o unión del camino lleva a la red o fuera de un disco con letra (#115).
+#[derive(Debug, thiserror::Error)]
+#[error("un enlace o unión del camino lleva a la red o fuera de un disco local; no se abre")]
+struct LeadsOffDisk;
+
+/// El error de un resolutor que no abre esa ruta por lo anterior: [`protection_via`] la da por `Never`.
+pub fn leads_off_disk() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, LeadsOffDisk)
+}
+
+/// `e` es el de [`leads_off_disk`].
+pub fn is_off_disk(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<LeadsOffDisk>())
+}
+
+/// Enlaces que se siguen como mucho en una ruta.
+const MAX_HOPS: u32 = 40;
+
+/// Recorre `input` desde la unidad SIN seguir nada, antes de que nadie la abra: abrir un enlace hacia
+/// una UNC conecta por SMB y filtra NTLM (#115). `link` mira un solo nivel: `Ok(None)` si no es un
+/// enlace ni una unión y `Ok(Some(destino))` si lo es; el destino se sigue como texto. Un texto que
+/// [`text_check`] rechaza, un destino que no es un disco con letra o un bucle dan [`leads_off_disk`].
+/// Lo que no existe corta el recorrido; otro error de `link` se devuelve tal cual.
+// shortcut: entre este recorrido y la apertura cabe un cambio del enlace (TOCTOU); cerrarlo abriendo
+// nivel a nivel con `NtCreateFile` en `dayana-win32` si el modelo llega a poder crear enlaces.
+// shortcut: un destino `\carpeta` de la raíz de la unidad o un volumen montado (`\\?\Volume{…}`) también
+// se niegan (no se distinguen con certeza de `\Device\Mup`); admitirlos si estorban.
+pub fn check_links(
+    input: &str,
+    link: &dyn Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<()> {
+    let mut path = input.replace('/', "\\");
+    for _ in 0..MAX_HOPS {
+        if text_check(&path).is_some() {
+            return Err(leads_off_disk());
+        }
+        // `.` y `..` se quitan como texto, como hace Win32 antes de abrir.
+        let parts = lexical_parts(&path);
+        let Some((drive, below)) = parts.split_first() else {
+            return Err(leads_off_disk());
+        };
+        let mut level = (*drive).to_owned();
+        let mut next = None;
+        for (i, part) in below.iter().enumerate() {
+            let parent = level.clone();
+            level = format!(r"{level}\{part}");
+            match link(&level) {
+                Ok(None) => {}
+                Ok(Some(target)) => {
+                    next = Some(redirect(&parent, &target, &below[i + 1..])?);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        match next {
+            Some(followed) => path = followed,
+            None => return Ok(()),
+        }
+    }
+    Err(leads_off_disk())
+}
+
+/// La ruta tras seguir como texto un enlace de la carpeta `parent` hacia `target`, con `rest` detrás.
+fn redirect(parent: &str, target: &str, rest: &[&str]) -> io::Result<String> {
+    let t = target.replace('/', "\\");
+    let base = match t.strip_prefix(r"\\?\") {
+        Some(local) if has_drive(local) => local.to_owned(),
+        _ if has_drive(&t) => t,
+        // UNC, volumen, dispositivo, `\…` (también `\Device\Mup\…`) o vacío.
+        _ if t.is_empty() || t.starts_with('\\') => return Err(leads_off_disk()),
+        _ => format!(r"{parent}\{t}"),
+    };
+    let mut out = base.trim_end_matches('\\').to_owned();
+    for part in rest {
+        out.push('\\');
+        out.push_str(part);
+    }
+    // `D:` solo es la carpeta actual de la unidad: su raíz.
+    if out.ends_with(':') {
+        out.push('\\');
+    }
+    Ok(out)
+}
+
 /// El camino completo: primero el texto, que decide SIN resolver (una UNC o una entrada rechazada no
 /// llegan al resolutor); después `resolver`, y `protection_windows` con lo que devuelva. Si el
 /// resolutor falla, `Confirm` (falla cerrado): sin saber adónde lleva, nunca `Free`. Si la ruta no
@@ -581,6 +677,10 @@ pub fn protection_via(
                 Some(parent) => protection_windows(input, &parent, access, kf, paths),
                 None => closed(input, access, kf, paths),
             }
+        }
+        Err(e) if is_off_disk(&e) => {
+            tracing::warn!(path = ?input, error = %e, "ruta negada");
+            Protection::Never
         }
         Err(e) => {
             // `?input` escapa los saltos de línea y los caracteres de control del registro.
@@ -633,6 +733,7 @@ mod tests {
     use super::super::components;
     use super::super::fakes::{FakeResolver, kf, paths};
     use super::*;
+    use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
     const U: &str = r"C:\Users\x";
@@ -1470,6 +1571,140 @@ mod tests {
             panic!("la identidad no falla");
         };
         assert!(resolved.handle.is_none());
+    }
+
+    // ---- Enlaces y uniones, sin seguirlos (#115) ----
+
+    /// `check_links` con enlaces de mentira (`nivel → destino`): devuelve el resultado y cada nivel mirado.
+    fn walk(input: &str, links: &[(&str, &str)]) -> (io::Result<()>, Vec<String>) {
+        let seen = RefCell::new(Vec::new());
+        let result = check_links(input, &|level| {
+            seen.borrow_mut().push(level.to_string());
+            Ok(links
+                .iter()
+                .find(|(from, _)| from.eq_ignore_ascii_case(level))
+                .map(|(_, to)| (*to).to_string()))
+        });
+        (result, seen.into_inner())
+    }
+
+    fn off_disk(result: &io::Result<()>) -> bool {
+        result.as_ref().is_err_and(is_off_disk)
+    }
+
+    #[test]
+    fn sin_enlaces_se_mira_cada_nivel_de_la_unidad_hacia_abajo() {
+        let (result, seen) = walk(r"C:/Users\x\a.txt", &[]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(seen, [r"C:\Users", r"C:\Users\x", r"C:\Users\x\a.txt"]);
+        assert!(walk(r"C:\", &[]).0.is_ok());
+    }
+
+    #[test]
+    fn un_enlace_hacia_fuera_de_un_disco_local_se_rechaza_sin_seguirlo() {
+        for target in [
+            r"\\srv\share",
+            "//srv/share",
+            r"\\?\UNC\srv\share",
+            r"\??\UNC\srv\share",
+            r"\\?\Volume{0000}\",
+            r"\\.\pipe\x",
+            r"\Device\Mup\srv\share",
+            r"C:srv",
+            r"C:\a\srv.",
+            r"srv\CON",
+            "",
+        ] {
+            let (result, seen) = walk(r"C:\a\red\b\c", &[(r"C:\a\red", target)]);
+            assert!(off_disk(&result), "{target:?}: {result:?}");
+            assert_eq!(seen, [r"C:\a", r"C:\a\red"], "{target:?}: no se sigue");
+        }
+    }
+
+    #[test]
+    fn una_cadena_de_enlaces_locales_que_acaba_en_la_red_tambien_se_rechaza() {
+        for first in [r"C:\b\dos", r"\\?\C:\b\dos", r"..\b\dos"] {
+            let links = [(r"C:\a\uno", first), (r"C:\b\dos", r"\\srv\share")];
+            let (result, seen) = walk(r"C:\a\uno\f", &links);
+            assert!(off_disk(&result), "{first}: {result:?}");
+            assert!(!seen.iter().any(|s| s.contains("srv")), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn un_enlace_local_se_sigue_como_texto_con_lo_que_cuelga_de_el() {
+        for target in [r"D:\destino", r"\\?\D:\destino", "D:/destino/"] {
+            let (result, seen) = walk(r"C:\a\union\f", &[(r"C:\a\union", target)]);
+            assert!(result.is_ok(), "{target}: {result:?}");
+            assert_eq!(seen.last().map(String::as_str), Some(r"D:\destino\f"));
+        }
+        let (result, seen) = walk(r"C:\a\rel\f", &[(r"C:\a\rel", r"..\otro")]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(seen.last().map(String::as_str), Some(r"C:\otro\f"));
+    }
+
+    #[test]
+    fn los_puntos_se_quitan_como_texto_antes_de_mirar() {
+        let (result, seen) = walk(r"C:\a\red\..\b\.\c", &[(r"C:\a\red", r"\\srv\x")]);
+        assert!(result.is_ok(), "Win32 nunca pasa por `red`: {result:?}");
+        assert_eq!(seen, [r"C:\a", r"C:\a\b", r"C:\a\b\c"]);
+    }
+
+    #[test]
+    fn un_texto_que_no_se_abre_no_mira_nada() {
+        for input in [
+            r"\\srv\x",
+            r"\\?\UNC\srv\x",
+            r"\??\UNC\srv\x",
+            "relativa",
+            "",
+        ] {
+            let (result, seen) = walk(input, &[]);
+            assert!(off_disk(&result), "{input:?}: {result:?}");
+            assert!(seen.is_empty(), "{input:?}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn un_bucle_de_enlaces_se_rechaza() {
+        let links = [(r"C:\a", r"C:\b"), (r"C:\b", r"C:\a")];
+        assert!(off_disk(&walk(r"C:\a\f", &links).0));
+    }
+
+    #[test]
+    fn lo_que_no_existe_corta_el_recorrido_y_otro_fallo_se_devuelve() {
+        let missing = check_links(r"C:\a\b", &|_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert!(missing.is_ok(), "{missing:?}");
+        let broken = check_links(r"C:\a\b", &|_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(
+            broken.map_err(|e| e.kind()),
+            Err(io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    /// Un resolutor que, como el real, no abre lo que `check_links` rechaza.
+    struct LinkedToNetwork;
+
+    impl PathResolver for LinkedToNetwork {
+        fn resolve(&self, _: &str) -> io::Result<Resolved> {
+            Err(leads_off_disk())
+        }
+    }
+
+    #[test]
+    fn lo_que_lleva_a_la_red_por_un_enlace_es_never() {
+        for access in [Access::Read, Access::Write, Access::Search] {
+            let p = format!(r"{U}\Documents\a.txt");
+            assert_eq!(
+                protection_via(&p, access, &kf(), &paths(), &LinkedToNetwork),
+                Protection::Never,
+                "{access:?}"
+            );
+        }
     }
 
     #[test]
