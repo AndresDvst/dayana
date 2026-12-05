@@ -1,5 +1,8 @@
 //! Punto de entrada de la ventana de Windows (W-06b).
 
+// Sin ventana de consola (ADR-77).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 use dayana_win_ui::{Args, parse_args, supported};

@@ -237,9 +237,9 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
 /// Mira los argumentos crudos, no el parseo: `--pipe` con cualquier otra cosa NO es el modo pipe.
 /// `args` llega sin el nombre del programa.
 pub fn wants_console(args: &[std::ffi::OsString]) -> bool {
-    // Esqueleto (T1 RED): siempre `true`; la prueba del caso `--pipe` debe fallar.
-    let _ = args;
-    true
+    // Solo el demonio `--pipe` a secas va sin consola: un `--pipe` con más argumentos no es ese modo
+    // (ADR-77), así que sí la abre.
+    !(args.len() == 1 && args[0] == *"--pipe")
 }
 
 /// Lo que comparten el demonio y el controlador de voz (F3-U07a): el estado de la voz, el silencio,
@@ -1305,7 +1305,13 @@ pub fn check_startup_acls(
 
 /// El registro hacia stderr con las claves ocultas (RF-05, CC-03): `DAYANA_DEBUG=1` activa DEBUG solo
 /// para los crates `dayana*`; hyper, reqwest y el resto siguen en INFO. Lo usan los dos `main`.
-pub fn init_logging(keys: impl IntoIterator<Item = String>) -> Result<(), TryInitError> {
+///
+/// `reserve` (ADR-77, solo Windows): si no hay consola donde escribir stderr, el registro va a ese
+/// archivo; en Linux y en Windows con stderr, `None` y se escribe en stderr como siempre.
+pub fn init_logging(
+    keys: impl IntoIterator<Item = String>,
+    reserve: Option<PathBuf>,
+) -> Result<(), TryInitError> {
     let debug = std::env::var_os("DAYANA_DEBUG").is_some_and(|v| v == "1");
     let level = if debug {
         LogLevel::DEBUG
@@ -1315,12 +1321,37 @@ pub fn init_logging(keys: impl IntoIterator<Item = String>) -> Result<(), TryIni
     let targets = Targets::new()
         .with_default(LogLevel::INFO)
         .with_target("dayana", level);
+    // En Windows sin consola, stderr no tiene manejador válido: el evento iría a la nada.
+    let writer = match reserve {
+        Some(path) if !stderr_is_usable() => RedactingMakeWriter::to_file(keys, log_file(path)),
+        _ => RedactingMakeWriter::new(keys),
+    };
     tracing_subscriber::fmt()
-        .with_writer(RedactingMakeWriter::new(keys))
+        .with_writer(writer)
         .with_max_level(level)
         .finish()
         .with(targets)
         .try_init()
+}
+
+/// El registro de archivo con el tope de tamaño de producción (ADR-77).
+fn log_file(path: PathBuf) -> crate::logging::LogFile {
+    crate::logging::LogFile::new(path, crate::logging::LOG_MAX_BYTES)
+}
+
+/// Si se puede escribir en stderr. Solo en Windows stderr puede faltar (subsistema GUI): fuera de
+/// ahí siempre es verdadero y el coste es nulo.
+#[cfg(windows)]
+pub fn stderr_is_usable() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    // `0` es el manejador nulo y `-1` (`INVALID_HANDLE_VALUE`) el inválido: ninguno sirve.
+    let raw = std::io::stderr().as_raw_handle() as isize;
+    raw != 0 && raw != -1
+}
+
+#[cfg(not(windows))]
+fn stderr_is_usable() -> bool {
+    true
 }
 
 /// Rechaza el uid 0.
@@ -1787,11 +1818,7 @@ mod tests {
     /// ADR-77: solo el demonio `--pipe` (él solo) va sin consola; todo lo demás la abre.
     #[test]
     fn wants_console_only_says_no_to_a_lone_pipe() {
-        let a = |list: &[&str]| {
-            list.iter()
-                .map(|s| OsString::from(*s))
-                .collect::<Vec<_>>()
-        };
+        let a = |list: &[&str]| list.iter().map(|s| OsString::from(*s)).collect::<Vec<_>>();
         assert!(!wants_console(&a(&["--pipe"])));
         assert!(wants_console(&a(&[])));
         assert!(wants_console(&a(&["--text"])));

@@ -1,5 +1,6 @@
 //! Registro hacia stderr que cambia cada clave conocida por `***` (CLAUDE.md §3.4).
 
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,6 +59,9 @@ impl<W: Write> Drop for RedactingWriter<W> {
     }
 }
 
+/// Tope de tamaño del registro en producción (ADR-77): al pasar de aquí se rota a `<path>.1`.
+pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
 /// Archivo de registro con rotación por tamaño (ADR-77, solo Windows): cada evento se añade al
 /// final. Si al añadir se pasaría de `max_bytes`, el archivo se renombra a `<path>.1` (se reemplaza
 /// el anterior si lo hubiera) y el evento abre un archivo nuevo. Un evento mayor que `max_bytes`
@@ -75,8 +79,57 @@ impl LogFile {
     /// Añade `data` al final del archivo, rotando antes si hiciera falta.
     /// Si `path` es un enlace simbólico, devuelve error y no escribe nada.
     pub fn append(&self, data: &[u8]) -> io::Result<()> {
-        // Esqueleto (T1 RED): no escribe nada; las pruebas deben fallar.
-        let _ = (&self.path, self.max_bytes, data);
+        // Un enlace simbólico podría apuntar fuera de la carpeta privada (RF-05).
+        // `symlink_metadata` no sigue el enlace; `NotFound` es un archivo que aún no existe.
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other("el registro es un enlace simbólico"));
+            }
+            Ok(meta) => {
+                // El evento más lo que ya hay: si pasaría del tope, se rota antes de escribir.
+                if meta.len() + data.len() as u64 > self.max_bytes {
+                    self.rotate()?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(data)
+    }
+
+    /// Renombra el archivo actual a `<path>.1` (reemplaza el anterior si lo hubiera).
+    fn rotate(&self) -> io::Result<()> {
+        let mut backup = self.path.clone().into_os_string();
+        backup.push(".1");
+        std::fs::rename(&self.path, PathBuf::from(backup))
+    }
+}
+
+/// Añade una línea suelta al registro de archivo (ADR-77), para avisos anteriores al registro:
+/// se rota igual que los eventos, con el tope de producción.
+pub fn append_file(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    LogFile::new(path.to_path_buf(), LOG_MAX_BYTES).append(data)
+}
+
+/// Sumidero de un `RedactingWriter`: la consola (stderr) o el archivo de registro (ADR-77).
+pub enum Sink {
+    Stderr,
+    File(Arc<LogFile>),
+}
+
+impl Write for Sink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Sink::Stderr => io::stderr().write(data),
+            Sink::File(f) => f.append(data).map(|()| data.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -85,6 +138,16 @@ impl LogFile {
 #[derive(Clone)]
 pub struct RedactingMakeWriter {
     keys: Arc<[String]>,
+    sink: Sink,
+}
+
+impl Clone for Sink {
+    fn clone(&self) -> Self {
+        match self {
+            Sink::Stderr => Sink::Stderr,
+            Sink::File(f) => Sink::File(Arc::clone(f)),
+        }
+    }
 }
 
 impl RedactingMakeWriter {
@@ -103,24 +166,25 @@ impl RedactingMakeWriter {
         let mut keys = all;
         // La más larga primero: si una clave contiene a otra, no queda un trozo a la vista.
         keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
-        Self { keys: keys.into() }
+        Self {
+            keys: keys.into(),
+            sink: Sink::Stderr,
+        }
     }
 
     /// Igual que `new`, pero cada evento va entero al archivo `file` con las claves ocultas.
     pub fn to_file(keys: impl IntoIterator<Item = String>, file: LogFile) -> Self {
-        // Esqueleto (T1 RED): se conserva el filtro de claves y el archivo; el writer de archivo
-        // se conecta en la implementación.
-        let me = Self::new(keys);
-        let _ = file;
+        let mut me = Self::new(keys);
+        me.sink = Sink::File(Arc::new(file));
         me
     }
 }
 
 impl<'a> MakeWriter<'a> for RedactingMakeWriter {
-    type Writer = RedactingWriter<io::Stderr>;
+    type Writer = RedactingWriter<Sink>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        RedactingWriter::new(self.keys.clone(), io::stderr())
+        RedactingWriter::new(self.keys.clone(), self.sink.clone())
     }
 }
 
@@ -250,7 +314,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let f = logfile(tmp.path(), 100);
         f.append(b"hola").expect("append");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log")).expect("lee"), b"hola");
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log")).expect("lee"),
+            b"hola"
+        );
     }
 
     #[test]
@@ -259,7 +326,10 @@ mod tests {
         let f = logfile(tmp.path(), 100);
         f.append(b"uno ").expect("a");
         f.append(b"dos").expect("b");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log")).expect("lee"), b"uno dos");
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log")).expect("lee"),
+            b"uno dos"
+        );
     }
 
     #[test]
@@ -269,8 +339,14 @@ mod tests {
         f.append(b"12345").expect("justo");
         // Otra igual pasaría de 5: rota y empieza archivo nuevo.
         f.append(b"abcde").expect("rota");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log.1")).expect("viejo"), b"12345");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log")).expect("nuevo"), b"abcde");
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log.1")).expect("viejo"),
+            b"12345"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log")).expect("nuevo"),
+            b"abcde"
+        );
     }
 
     #[test]
@@ -279,7 +355,10 @@ mod tests {
         let f = logfile(tmp.path(), 5);
         f.append(b"123").expect("a");
         f.append(b"45").expect("b");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log")).expect("lee"), b"12345");
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log")).expect("lee"),
+            b"12345"
+        );
         assert!(!tmp.path().join("dayana.log.1").exists());
     }
 
@@ -290,8 +369,14 @@ mod tests {
         f.append(b"aaa").expect("1");
         f.append(b"bbb").expect("2");
         f.append(b"ccc").expect("3");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log.1")).expect("viejo"), b"bbb");
-        assert_eq!(std::fs::read(tmp.path().join("dayana.log")).expect("nuevo"), b"ccc");
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log.1")).expect("viejo"),
+            b"bbb"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log")).expect("nuevo"),
+            b"ccc"
+        );
     }
 
     #[test]
@@ -322,7 +407,8 @@ mod tests {
     fn to_file_writes_a_whole_event_with_keys_hidden() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("dayana.log");
-        let m = RedactingMakeWriter::to_file(["sk-abc".to_owned()], LogFile::new(path.clone(), 1000));
+        let m =
+            RedactingMakeWriter::to_file(["sk-abc".to_owned()], LogFile::new(path.clone(), 1000));
         let mut w = m.make_writer();
         w.write_all(b"clave sk-abc aqui").expect("write");
         drop(w);

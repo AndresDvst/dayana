@@ -1,5 +1,9 @@
 //! Demonio de Dayana. En Linux vive en `main_linux.rs`; en Windows, en `main_windows.rs` (modo texto).
 
+// Sin ventana de consola en Windows (ADR-77): solo el subsistema GUI. Los modos de consola se
+// enganchan a la consola de quien los lanza (`attach_parent_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(target_os = "linux")]
 #[path = "main_linux.rs"]
 mod imp;

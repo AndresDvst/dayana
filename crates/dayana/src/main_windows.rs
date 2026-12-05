@@ -18,7 +18,7 @@ use dayana::daemon::{
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::island::{self, IslandCommand};
-use dayana::logging::RedactedStderr;
+use dayana::logging::{self, RedactedStderr};
 use dayana::pipe_server::os::{
     IslandSpawner, Shared, WindowLauncher, serve_pipe as serve_connections,
 };
@@ -42,24 +42,56 @@ mod tray_ui;
 
 const MODES_ONLY: &str = "En Windows, por ahora, el demonio solo funciona en modo texto o con la tubería: `dayana --text` o `dayana --pipe`.";
 
-/// Un fallo anterior al registro: solo stderr, sin identificadores internos.
-fn fail(e: &dyn std::fmt::Display) -> ExitCode {
-    eprintln!("dayana: {e}");
+/// `true` si stdin o stdout no tienen un manejador válido (subsistema GUI sin consola y sin
+/// redirección, ADR-77): entonces hay que engancharse a la consola padre. `0` es el manejador nulo y
+/// `-1` (`INVALID_HANDLE_VALUE`) el inválido. No se toca nada: solo se mira.
+fn missing_std_handle() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let bad = |h: std::os::windows::io::RawHandle| {
+        let raw = h as isize;
+        raw == 0 || raw == -1
+    };
+    bad(std::io::stdin().as_raw_handle()) || bad(std::io::stdout().as_raw_handle())
+}
+
+/// Un fallo anterior al registro: solo stderr, sin identificadores internos. Si `log` es `Some` y no
+/// tiene stderr (subsistema GUI sin consola), el aviso también queda en ese archivo (ADR-77).
+fn fail(e: &dyn std::fmt::Display, log: Option<&Path>) -> ExitCode {
+    let msg = format!("dayana: {e}");
+    eprintln!("{msg}");
+    // Nota: si stderr no tiene manejador, `eprintln!` no llega a ningún sitio.
+    if let Some(path) = log {
+        if !daemon::stderr_is_usable() {
+            if let Err(write) = logging::append_file(path, msg.as_bytes()) {
+                // Nada más que hacer: no hay canal donde avisar de esto.
+                eprintln!("dayana: no se pudo escribir el aviso en el registro: {write}");
+            }
+        }
+    }
     ExitCode::from(daemon::START_FAILED)
 }
 
 pub(crate) fn main() -> ExitCode {
+    // Lo primero (ADR-77): los modos de consola de un exe del subsistema GUI necesitan engancharse a la
+    // consola de quien los lanza. Solo si hay algo que mostrar (no el demonio `--pipe`) y falta un
+    // manejador de entrada o salida (si llegan redirigidos, se usan tal cual). Si no hay consola padre,
+    // se sigue sin ella: no es un error.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if daemon::wants_console(&args) && missing_std_handle() {
+        // Se descarta el error a propósito: sin consola padre se arranca igual, sin echar nada de menos.
+        if dayana_win32::attach_parent_console().is_err() {}
+    }
     // Lo primero (M3, R-141): ninguna DLL se carga de fuera de System32 y de la carpeta del exe.
     if let Err(e) = dayana_win32::harden_dll_search() {
-        return fail(&format!("no se pudo endurecer la búsqueda de DLL: {e}"));
+        return fail(
+            &format!("no se pudo endurecer la búsqueda de DLL: {e}"),
+            None,
+        );
     }
     // Antes de tocar ninguna carpeta (C8).
     if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
-        return fail(&e);
+        return fail(&e, None);
     }
-    // Leer los argumentos no crea hilos ni lanza nada: un uso incorrecto da su mensaje sin depender de la
-    // protección del proceso.
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mode = match daemon::parse_daemon_args(&args) {
         Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
         _ => {
@@ -73,21 +105,23 @@ pub(crate) fn main() -> ExitCode {
         dayana_win32::protect_own_process,
         dayana_win32::protect_interactive_desktop,
     ) {
-        return fail(&e);
+        return fail(&e, None);
     }
     let (paths, exe, loaded) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, None),
     };
+    // Ya hay carpeta privada: sin consola, el registro de archivo guarda lo que pase de aquí (ADR-77).
+    let log = paths.data_dir.join("dayana.log");
     // Después de cargar los secretos: el filtro necesita conocer las claves (ninguna si fallaron).
     let keys: Vec<String> = loaded
         .secrets()
         .keys()
         .map(|k| k.expose().to_owned())
         .collect();
-    if let Err(e) = daemon::init_logging(keys.clone()) {
-        return fail(&format!("no se pudo iniciar el registro: {e}"));
+    if let Err(e) = daemon::init_logging(keys.clone(), Some(log.clone())) {
+        return fail(&format!("no se pudo iniciar el registro: {e}"), Some(&log));
     }
     // El gancho por defecto escribe en stderr sin filtro; así el pánico pasa por el registro.
     std::panic::set_hook(Box::new(|info| tracing::error!(panico = %info, "pánico")));
