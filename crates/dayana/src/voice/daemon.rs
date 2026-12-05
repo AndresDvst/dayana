@@ -142,7 +142,8 @@ pub fn needs_tick(phase: Phase) -> bool {
 /// Al quedar inerte cancela `stopped`: ya no hay hilo de audio, ayudante ni piper (F4-U10). Si la
 /// voz no arrancó, publica `VoiceState::Off` en `link` (R-30): la isla no dice «Dayana». `Off` es
 /// terminal: nada lo quita hasta un `ReloadConfig` o reiniciar el demonio. El error también va a la
-/// isla como aviso (F3.6), salvo si solo falta el detector: `voice_off` ya lo dice (O-10).
+/// isla como aviso (F3.6). Si solo falta el detector, en Linux no se avisa: `voice_off` ya lo dice
+/// (O-10). En Windows sí, porque la isla solo dice «Voz no disponible».
 pub async fn run_branch(
     controller: Result<Controller, VoiceError>,
     stopped: CancellationToken,
@@ -156,12 +157,23 @@ pub async fn run_branch(
     if let Err(e) = ran {
         tracing::error!("{e}");
         link.set_state(VoiceState::Off);
-        if !matches!(e, VoiceError::Missing(DETECTOR)) {
-            alerts.push(Level::Warn, &capitalized(&e.to_string()));
+        if let Some(text) = alert_text(&e, cfg!(windows)) {
+            alerts.push(Level::Warn, &text);
         }
     }
     stopped.cancel();
     pending().await
+}
+
+/// Texto del aviso cuando la voz no arranca. `None` solo en Linux si falta el detector.
+fn alert_text(e: &VoiceError, windows: bool) -> Option<String> {
+    match (e, windows) {
+        (VoiceError::Missing(DETECTOR), false) => None,
+        (VoiceError::Missing(DETECTOR), true) => {
+            Some(dayana_common::ui_text::MISSING_WAKE_RECORDINGS.to_owned())
+        }
+        _ => Some(capitalized(&e.to_string())),
+    }
 }
 
 /// `text` con la inicial en mayúscula: el registro dice «la voz…» y la isla, «La voz…».
@@ -189,4 +201,30 @@ pub async fn wait_stopped(
         }
     };
     tokio::time::timeout(grace, stop).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_text_names_the_missing_recordings_on_windows() {
+        assert_eq!(
+            alert_text(&VoiceError::Missing(DETECTOR), true).as_deref(),
+            Some(dayana_common::ui_text::MISSING_WAKE_RECORDINGS)
+        );
+    }
+
+    #[test]
+    fn alert_text_stays_quiet_when_only_the_detector_is_missing_on_linux() {
+        assert_eq!(alert_text(&VoiceError::Missing(DETECTOR), false), None);
+    }
+
+    #[test]
+    fn alert_text_capitalizes_any_other_error() {
+        let err = VoiceError::Missing("el ayudante");
+        let expected = Some("La voz no arrancó: falta el ayudante");
+        assert_eq!(alert_text(&err, false).as_deref(), expected);
+        assert_eq!(alert_text(&err, true).as_deref(), expected);
+    }
 }
