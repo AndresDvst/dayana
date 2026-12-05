@@ -4,8 +4,11 @@
 //!   («Dayana» en reposo). Un estado desconocido, o ninguno todavía, se pinta como el reposo y nunca con
 //!   texto de fuera. El nombre accesible es `«<etiqueta>. Abrir la ventana de Dayana»`, como `island.js`.
 //! - `run_events(&mut dyn Link, on_update) -> LinkError`: da `IslandUpdate::State(vista)` por cada `State` y
-//!   `IslandUpdate::Accent(texto)` por cada `Accent`, ignora el resto y devuelve el error que cierra la
+//!   `IslandUpdate::Accent(texto)` por cada `Accent`, `IslandUpdate::Position` por cada `IslandPosition`
+//!   (W-10d; un valor desconocido es `Top`, RF-06.12), ignora el resto y devuelve el error que cierra la
 //!   tubería (EOF = `Closed`): ahí la isla termina y el proceso sale.
+//! - `place(área, ventana, posición, mover) -> io::Result<()>` (W-10d): llama a `mover` una vez con el
+//!   origen de `island_origin`; área y ventana son `(left, top, right, bottom)`, como las da Win32.
 //! - `open_main_window(&dyn Connector) -> Result<(), LinkError>`: pulsar la isla = `open_window()`, una vez.
 
 use std::collections::VecDeque;
@@ -15,11 +18,11 @@ use std::time::Duration;
 
 use dayana_common::accent::{Rgb, contrast};
 use dayana_common::dbus_api::ApprovalWire;
-use dayana_common::island::Size;
+use dayana_common::island::{IslandPosition, Size};
 use dayana_win_ui::{
     Connector, Event, IslandShape, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole,
-    island_shape, island_view, open_main_window, open_main_window_detached, run_events, tint,
-    work_area_rect,
+    island_shape, island_view, open_main_window, open_main_window_detached, place, run_events,
+    tint, work_area_rect,
 };
 
 const OPEN_HINT: &str = "Abrir la ventana de Dayana";
@@ -310,6 +313,101 @@ fn a_work_area_off_the_origin_becomes_its_rect() {
     assert_eq!(rect.y, 200);
     assert_eq!(rect.w, 640);
     assert_eq!(rect.h, 1040);
+}
+
+// ---- la posición elegible (W-10d, RF-06.12) ----
+
+/// El margen de `island_origin`: pegada al borde en Windows, a 8 px en GNOME.
+const MARGIN: i32 = if cfg!(windows) { 0 } else { 8 };
+
+type Sides = (i32, i32, i32, i32);
+
+/// Los movimientos que pide `place`: el doble de `SetWindowPos`.
+fn moves(work_area: Sides, window: Sides, position: IslandPosition) -> Vec<(i32, i32)> {
+    let mut moves = Vec::new();
+    let placed = place(work_area, window, position, |x, y| {
+        moves.push((x, y));
+        Ok(())
+    });
+    assert!(placed.is_ok(), "{placed:?}");
+    moves
+}
+
+/// Con los cuatro valores, la píldora va centrada en el borde elegido de un área que no empieza en (0, 0);
+/// de la ventana solo cuenta el tamaño, no dónde está.
+#[test]
+fn each_position_moves_the_island_to_its_edge_of_a_displaced_work_area() {
+    let work_area = (1920, 40, 3840, 1080);
+    let window = (7, 9, 247, 49);
+    let table = [
+        (IslandPosition::Top, (2760, 40 + MARGIN)),
+        (IslandPosition::Bottom, (2760, 1040 - MARGIN)),
+        (IslandPosition::Left, (1920 + MARGIN, 540)),
+        (IslandPosition::Right, (3600 - MARGIN, 540)),
+    ];
+    for (position, want) in table {
+        assert_eq!(moves(work_area, window, position), [want], "{position:?}");
+    }
+}
+
+/// Con la tarjeta (440x400, también al 150 %) la isla entera queda dentro del área de trabajo en las cuatro
+/// posiciones, con la barra de tareas a un lado y con un monitor en coordenadas negativas.
+#[test]
+fn the_card_stays_inside_the_work_area_in_every_position() {
+    let card = island_shape(true).size;
+    let areas = [
+        (0, 0, 1920, 1008),
+        (48, 0, 1366, 768),
+        (-1920, -100, 0, 940),
+    ];
+    for work_area in areas {
+        for (w, h) in [(card.w, card.h), (card.w * 3 / 2, card.h * 3 / 2)] {
+            for position in IslandPosition::ALL {
+                let got = moves(work_area, (0, 0, w, h), position);
+                let &[(x, y)] = got.as_slice() else {
+                    panic!("{position:?}: un solo movimiento, no {got:?}");
+                };
+                let (left, top, right, bottom) = work_area;
+                assert!(
+                    x >= left && y >= top && x + w <= right && y + h <= bottom,
+                    "{position:?} {work_area:?} {w}x{h}: ({x}, {y}) se sale"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_move_is_returned() {
+    let placed = place(
+        (0, 0, 1920, 1080),
+        (0, 0, 240, 40),
+        IslandPosition::Left,
+        |_, _| Err(std::io::Error::other("sin ventana")),
+    );
+    assert!(placed.is_err(), "{placed:?}");
+}
+
+/// La posición llega a `on_update` ya validada: los cuatro nombres, y cualquier otro texto es `Top`
+/// (RF-06.12).
+#[test]
+fn the_position_reaches_the_island_and_an_unknown_one_is_top() {
+    let table = [
+        ("top", IslandPosition::Top),
+        ("right", IslandPosition::Right),
+        ("bottom", IslandPosition::Bottom),
+        ("left", IslandPosition::Left),
+        ("levitating", IslandPosition::Top),
+        ("LEFT", IslandPosition::Top),
+        ("", IslandPosition::Top),
+    ];
+    let mut link = scripted(table.map(|(text, _)| Ok(Event::IslandPosition(text.to_owned()))));
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!(
+        seen,
+        table.map(|(_, position)| IslandUpdate::Position(position))
+    );
+    assert_eq!(ended, LinkError::Closed);
 }
 
 // ---- pulsar la isla ----

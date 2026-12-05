@@ -24,8 +24,9 @@
 //! - Del servidor al cliente (`Debug`, `Clone`, `PartialEq`, `Serialize`, `Deserialize`):
 //!   - `enum ServerMsg { Reply { id: u64, ok: bool, error: Option<String> }, Prop(Prop),
 //!     Message { role: String, text: String } }`; `error` se omite del JSON si es `None`.
-//!   - `enum Prop { Approval(Option<ApprovalWire>), State(String), Accent(String) }` (`None`: no hay
-//!     aprobación pendiente; `State` lleva el texto de `WireState` y `Accent`, el de `Accent::as_config_str`).
+//!   - `enum Prop { Approval(Option<ApprovalWire>), State(String), Accent(String), IslandPosition(String) }`
+//!     (`None`: no hay aprobación pendiente; `State` lleva el texto de `WireState`, `Accent` el de
+//!     `Accent::as_config_str` e `IslandPosition` el de `IslandPosition::as_str`, W-10d).
 //! - `pub fn parse_opening(line: &[u8]) -> Result<Opening, PipeError>`, `parse_call(&[u8]) ->
 //!   Result<Call, PipeError>` y `parse_server_msg(&[u8]) -> Result<ServerMsg, PipeError>`: la línea
 //!   SIN el `\n`. Nunca hacen pánico.
@@ -43,6 +44,7 @@
 //!   ServerMsg: `{"reply":{"id":7,"ok":true}}` | `{"reply":{"id":7,"ok":false,"error":"…"}}` |
 //!              `{"prop":{"approval":null}}` | `{"prop":{"approval":{<ApprovalWire>}}}` |
 //!              `{"prop":{"state":"thinking"}}` | `{"prop":{"accent":"#A78BFA"}}` |
+//!              `{"prop":{"island_position":"left"}}` |
 //!              `{"message":{"role":"assistant","text":"…"}}`
 
 use std::io::{self, BufRead, Cursor, Read};
@@ -50,6 +52,7 @@ use std::io::{self, BufRead, Cursor, Read};
 use dayana_common::callers::{ApprovalId, CallerClass, approver};
 use dayana_common::db::ApprovedBy;
 use dayana_common::dbus_api::{ApprovalWire, WireState};
+use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
     Access, Call, CallKind, MAX_LINE, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening, parse_server_msg, read_bounded_line,
@@ -275,6 +278,11 @@ fn every_server_message_roundtrips() {
     }
     assert_roundtrip_server(&ServerMsg::Prop(Prop::Accent("system".to_owned())));
     assert_roundtrip_server(&ServerMsg::Prop(Prop::Accent("#A78BFA".to_owned())));
+    for position in IslandPosition::ALL {
+        assert_roundtrip_server(&ServerMsg::Prop(Prop::IslandPosition(
+            position.as_str().to_owned(),
+        )));
+    }
     assert_roundtrip_server(&ServerMsg::Message {
         role: "assistant".to_owned(),
         text: "línea 1\nlínea 2 😀".to_owned(),
@@ -362,6 +370,10 @@ fn the_wire_format_is_the_documented_one() {
     assert_eq!(
         parse_server_msg(br##"{"prop":{"accent":"#A78BFA"}}"##).expect("acento"),
         ServerMsg::Prop(Prop::Accent("#A78BFA".to_owned()))
+    );
+    assert_eq!(
+        parse_server_msg(br#"{"prop":{"island_position":"left"}}"#).expect("posición"),
+        ServerMsg::Prop(Prop::IslandPosition("left".to_owned()))
     );
     assert_eq!(
         parse_server_msg(br#"{"message":{"role":"assistant","text":"hola"}}"#).expect("mensaje"),

@@ -351,8 +351,8 @@ impl Session {
                     ApprovalAction::Show(_) | ApprovalAction::Hide => {}
                 }
             }
-            // El estado y el acento son de la isla (W-10a): la ventana no los pinta y sigue abierta.
-            Event::State(_) | Event::Accent(_) => {}
+            // El estado, el acento y la posición son de la isla: la ventana no los pinta y sigue abierta.
+            Event::State(_) | Event::Accent(_) | Event::IslandPosition(_) => {}
         }
     }
 
