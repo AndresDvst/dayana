@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dayana_common::accent::Accent;
+use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_win32::{
     Child, disconnect_pipe, nonce_pipe, pipe_client_exe, process_creation_time, process_id,
@@ -291,6 +292,8 @@ pub struct Shared {
     pub state: watch::Receiver<State>,
     /// `[ui] accent`, para la ventana y la isla (W-10a).
     pub accent: Accent,
+    /// `[ui] island_position`, para la ventana y la isla (RF-06.12).
+    pub island_position: IslandPosition,
 }
 
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
@@ -360,6 +363,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             slot: &shared.slot,
             state: &shared.state,
             accent: shared.accent,
+            island_position: shared.island_position,
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
@@ -510,6 +514,7 @@ mod tests {
             launcher: WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
             state,
             accent: Accent::default(),
+            island_position: IslandPosition::default(),
         })
     }
 

@@ -165,6 +165,8 @@ pub enum Prop {
     State(String),
     /// `[ui] accent` (`system` o `#RRGGBB`), con el texto de `Accent::as_config_str`. Solo la ventana y la isla.
     Accent(String),
+    /// `[ui] island_position` (RF-06.12), con el texto de `IslandPosition::as_str`. Solo la ventana y la isla.
+    IslandPosition(String),
 }
 
 fn parse<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T, PipeError> {

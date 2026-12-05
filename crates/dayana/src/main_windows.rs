@@ -31,6 +31,7 @@ use dayana::policy::windows::paths::KnownFolders;
 use dayana::policy::windows::wiring::{self, WinPolicy};
 use dayana_common::accent::Accent;
 use dayana_common::db::Db;
+use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_win32::{KnownFolder, check_not_writable_by_others, create_private_dir, known_folder};
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -290,6 +291,7 @@ async fn serve(
                 alerts: &alerts,
                 turn: state.subscribe(),
                 accent: loaded.accent(),
+                island_position: loaded.island_position(),
             };
             return serve_pipe(setup, tx, parts).await;
         }
@@ -356,6 +358,8 @@ struct PipeParts<'a> {
     turn: watch::Receiver<TurnState>,
     /// `[ui] accent`; sin él, el de la plataforma (en Windows, `system`, ADR-74).
     accent: Accent,
+    /// `[ui] island_position`; sin él, arriba (RF-06.12).
+    island_position: IslandPosition,
 }
 
 /// Cuántas órdenes de «Abrir isla» caben sin atender.
@@ -399,6 +403,7 @@ async fn serve_pipe(
         alerts,
         turn,
         accent,
+        island_position,
     } = parts;
     let (state_tx, state) = watch::channel(combined(*turn.borrow(), VoiceState::Idle));
     tokio::spawn(publish_state(
@@ -428,6 +433,7 @@ async fn serve_pipe(
         launcher: WindowLauncher::new(setup.ui_exe),
         state,
         accent,
+        island_position,
     });
     // Se para al soltarla, también si el demonio sale por Ctrl+C.
     let _tray = tray_ui::start(Arc::clone(&shared), Arc::clone(muted), island_tx);
@@ -440,5 +446,25 @@ async fn serve_pipe(
             tracing::error!(error = %e, "la tubería dejó de aceptar conexiones");
             Err(StartError::Stopped("la tubería dejó de aceptar conexiones"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// W-10d (RF-06.12): sin esta línea la isla iría siempre arriba, aunque `[ui] island_position` diga
+    /// otra cosa.
+    #[test]
+    fn the_pipe_gets_the_configured_island_position() {
+        // shortcut: prueba de texto (montar el modo `--pipe` crea la tubería real); si `PipeParts` sale de una función, probarla de verdad.
+        // Solo el código de producción y con `concat!`: si no, esta misma línea haría cierta la prueba.
+        let source = include_str!("main_windows.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .unwrap_or(source);
+        assert!(
+            production.contains(concat!("island_position: ", "loaded.island_position(),")),
+            "main_windows.rs debe pasar la posición cargada a la tubería"
+        );
     }
 }
