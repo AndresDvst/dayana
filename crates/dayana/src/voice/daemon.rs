@@ -167,18 +167,20 @@ pub async fn run_branch(
 
 /// Texto del aviso cuando la voz no arranca. `None` solo en Linux si falta el detector.
 fn alert_text(e: &VoiceError, windows: bool) -> Option<String> {
+    use dayana_common::ui_text::{DELETE_WAKE_CLIP_HINT, EMPTY_WAKE_FOLDER_HINT};
+    let hinted = |hint: &str| {
+        // El aviso se corta a 300 (`TEXT_MAX` de `alerts`): se recorta el error, no la pista.
+        let room = 300 - 2 - hint.chars().count();
+        let text = dayana_common::sanitize_line(&capitalized(&e.to_string()), room);
+        Some(format!("{}. {hint}", text.trim_end_matches('.')))
+    };
     match (e, windows) {
         (VoiceError::Missing(DETECTOR), false) => None,
         (VoiceError::Missing(DETECTOR), true) => {
             Some(dayana_common::ui_text::MISSING_WAKE_RECORDINGS.to_owned())
         }
-        (VoiceError::Detector(WakeError::Folder(_) | WakeError::Reference(_)), true) => {
-            Some(format!(
-                "{} {}",
-                capitalized(&e.to_string()),
-                dayana_common::ui_text::RERECORD_WAKE_HINT
-            ))
-        }
+        (VoiceError::Detector(WakeError::Reference(_)), true) => hinted(DELETE_WAKE_CLIP_HINT),
+        (VoiceError::Detector(WakeError::Folder(_)), true) => hinted(EMPTY_WAKE_FOLDER_HINT),
         _ => Some(capitalized(&e.to_string())),
     }
 }
@@ -236,27 +238,40 @@ mod tests {
     }
 
     #[test]
-    fn alert_text_tells_windows_to_rerecord_unusable_wake_clips() {
-        let hint = dayana_common::ui_text::RERECORD_WAKE_HINT;
+    fn alert_text_tells_windows_to_delete_unusable_wake_clips() {
+        use dayana_common::ui_text::{DELETE_WAKE_CLIP_HINT, EMPTY_WAKE_FOLDER_HINT};
         let folder = VoiceError::Detector(WakeError::Folder("número de .wav no admitido".into()));
         let reference = VoiceError::Detector(WakeError::Reference("«a.wav»: duración".into()));
-        for err in [&folder, &reference] {
+        for (err, hint) in [
+            (&reference, DELETE_WAKE_CLIP_HINT),
+            (&folder, EMPTY_WAKE_FOLDER_HINT),
+        ] {
             let text = alert_text(err, true).expect("aviso en Windows");
-            assert_eq!(text, format!("{} {hint}", capitalized(&err.to_string())));
+            assert_eq!(text, format!("{}. {hint}", capitalized(&err.to_string())));
         }
+        let dotted = VoiceError::Detector(WakeError::Reference("«a.wav»: audio corrupto.".into()));
+        let text = alert_text(&dotted, true).expect("aviso en Windows");
+        assert!(!text.contains(".."), "{text}");
+        let long = VoiceError::Detector(WakeError::Reference("x".repeat(400)));
+        let store = AlertStore::new();
+        store.push(
+            Level::Warn,
+            &alert_text(&long, true).expect("aviso en Windows"),
+        );
+        assert!(store.snapshot()[0].text.ends_with(DELETE_WAKE_CLIP_HINT));
     }
 
     #[test]
-    fn alert_text_skips_the_rerecord_hint_for_threshold_and_on_linux() {
-        let hint = dayana_common::ui_text::RERECORD_WAKE_HINT;
+    fn alert_text_skips_the_wake_hints_for_threshold_and_on_linux() {
         let threshold = VoiceError::Detector(WakeError::Threshold(2.0));
         let on_windows = alert_text(&threshold, true).expect("aviso en Windows");
         assert_eq!(on_windows, capitalized(&threshold.to_string()));
-        assert!(!on_windows.contains(hint));
 
         let folder = VoiceError::Detector(WakeError::Folder("número de .wav no admitido".into()));
-        let on_linux = alert_text(&folder, false).expect("aviso en Linux");
-        assert_eq!(on_linux, capitalized(&folder.to_string()));
-        assert!(!on_linux.contains(hint));
+        let reference = VoiceError::Detector(WakeError::Reference("«a.wav»: duración".into()));
+        for err in [&folder, &reference] {
+            let on_linux = alert_text(err, false).expect("aviso en Linux");
+            assert_eq!(on_linux, capitalized(&err.to_string()));
+        }
     }
 }
