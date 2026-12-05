@@ -26,12 +26,10 @@ const NOT_PREPARED: &str = "no se pudo preparar `pdftotext`";
 const NO_COPY: &str = "No se pudo copiar el PDF para leerlo";
 const TOO_BIG: &str = "El PDF pasa de 20 MiB";
 
-/// Añade `-eol unix` antes de `--`: Xpdf en Windows saca CRLF si no se pide Unix.
+/// Añade `-eol unix` justo después del ejecutable: Xpdf en Windows saca CRLF si no se pide Unix.
 fn pdf_argv_windows(prog: String, pdf: String) -> Vec<String> {
     let mut argv = pdf_argv(prog, pdf);
-    if let Some(sep) = argv.iter().position(|a| a == "--") {
-        argv.splice(sep..sep, ["-eol".to_owned(), "unix".to_owned()]);
-    }
+    argv.splice(1..1, ["-eol".to_owned(), "unix".to_owned()]);
     argv
 }
 
@@ -384,6 +382,19 @@ pub(super) mod tests {
         }
     }
 
+    // ---- argv de Windows ----
+
+    #[test]
+    fn pdf_argv_windows_puts_eol_unix_right_after_the_program_and_before_the_pdf_path() {
+        let pdf = r"C:\Dayana-tmp\abc\in.pdf".to_owned();
+        let argv = pdf_argv_windows("C:\\bin\\pdftotext.exe".to_owned(), pdf.clone());
+        assert_eq!(argv.get(1).map(String::as_str), Some("-eol"));
+        assert_eq!(argv.get(2).map(String::as_str), Some("unix"));
+        let eol = argv.iter().position(|a| a == "-eol").expect("-eol");
+        let pdf_pos = argv.iter().position(|a| a == &pdf).expect("ruta del PDF");
+        assert!(eol < pdf_pos, "-eol unix debe ir antes de la ruta del PDF");
+    }
+
     // ---- éxito: el `CmdSpec` exacto y la copia ----
 
     #[tokio::test]
@@ -399,14 +410,14 @@ pub(super) mod tests {
         assert!(exe.is_absolute());
         let expected = [
             exe.to_str().expect("utf8"),
+            "-eol",
+            "unix",
             "-q",
             "-enc",
             "UTF-8",
             "-nopgbrk",
             "-l",
             "20",
-            "-eol",
-            "unix",
             "--",
             c.copy.to_str().expect("utf8"),
             "-",
@@ -849,20 +860,33 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_non_pdf_in_a_protected_folder_is_unsupported_without_pdftotext() {
+    fn a_non_pdf_in_a_protected_folder_is_unsupported() {
         let root = TempDir::new().expect("TempDir");
         let wp = policy(root.path(), Box::new(RealResolver));
         let path = put(root.path(), &[".ssh", "notas.txt"], b"secreto");
-        // Por extensión, antes de abrir y de `pdftotext`.
+        // Por extensión, antes de abrir el archivo.
         assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::Unsupported);
     }
 
     #[test]
-    fn an_uppercase_pdf_in_a_protected_folder_is_pdf_protected_without_pdftotext() {
+    fn an_uppercase_pdf_in_a_protected_folder_is_pdf_protected() {
         let root = TempDir::new().expect("TempDir");
         let wp = policy(root.path(), Box::new(RealResolver));
         let path = put(root.path(), &[".ssh", "INFORME.PDF"], PDF);
-        // `.PDF` cuenta igual; no se llega a `pdftotext`.
+        // `.PDF` cuenta igual; no se abre el contenido.
+        assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::PdfProtected);
+    }
+
+    #[test]
+    fn garbage_informe_pdf_in_ssh_is_pdf_protected_by_extension() {
+        let root = TempDir::new().expect("TempDir");
+        let wp = policy(root.path(), Box::new(RealResolver));
+        let path = put(
+            root.path(),
+            &[".ssh", "INFORME.PDF"],
+            b"esto no empieza por %PDF",
+        );
+        // En carpeta protegida basta la extensión; no se miran los bytes mágicos.
         assert_eq!(refusal(attach(&path, Some(&wp))), Refusal::PdfProtected);
     }
 
