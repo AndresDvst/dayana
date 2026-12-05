@@ -53,6 +53,7 @@ pub const MAX_SUDO_SHOWN_CHARS: usize = 512;
 ///     argv: vec!["/usr/bin/bash".into()],
 ///     why: String::new(),
 ///     packages: Vec::new(),
+///     lp_parameters: None,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct SudoRequest {
     argv: Vec<String>,
     why: String,
     packages: Vec<String>,
+    /// Solo en Windows: la cadena exacta que recibirá el `.exe` elevado (ADR-66).
+    lp_parameters: Option<String>,
 }
 
 impl SudoRequest {
@@ -79,15 +82,22 @@ impl SudoRequest {
         &self.packages
     }
 
-    /// En Windows (W-08a): `[exe, args…]`, solo desde un `.exe` ya validado. Los llama
-    /// `tools::sudo_windows`, que comprueba los argumentos.
-    pub(crate) fn elevated(exe: &ElevatedExe, args: &[String], why: &str) -> Self {
+    /// La cadena de `lpParameters`; `None` en Linux, que ejecuta el argv.
+    #[must_use]
+    pub fn lp_parameters(&self) -> Option<&str> {
+        self.lp_parameters.as_deref()
+    }
+
+    /// En Windows (W-08a): `[exe, args…]` y los `args` ya citados, solo desde un `.exe` ya validado. Los
+    /// llama `tools::sudo_windows`, que comprueba los argumentos.
+    pub(crate) fn elevated(exe: &ElevatedExe, args: &[String], params: String, why: &str) -> Self {
         Self {
             argv: std::iter::once(exe.path().to_owned())
                 .chain(args.iter().cloned())
                 .collect(),
             why: model_text(why),
             packages: Vec::new(),
+            lp_parameters: Some(params),
         }
     }
 
@@ -99,6 +109,7 @@ impl SudoRequest {
             argv: owned(argv),
             why: why.to_owned(),
             packages: owned(packages),
+            lp_parameters: None,
         }
     }
 }
@@ -178,6 +189,7 @@ pub fn sudo_request_in(
         packages: apt_packages(prog, args),
         argv: shown,
         why: model_text(why),
+        lp_parameters: None,
     })
 }
 

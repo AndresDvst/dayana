@@ -2,6 +2,8 @@
 
 use super::recipients::UnverifiedRecipients;
 use super::risk::{Reason, Risk};
+use super::windows::command::program_name;
+use crate::tools::command::SudoRequest;
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveFolder, DriveId,
     DrivePlan, FolderRef, FsAction, GmailAction, Mail, NoteAction, Reply, SystemAction,
@@ -174,6 +176,36 @@ impl ApprovalText {
     /// la ventana.
     pub fn voice_ok(&self) -> bool {
         self.voice_ok
+    }
+
+    /// W-08a (RF-05.5, ADR-66): un `sudo` de Windows dice además qué `.exe` se elevará, la cadena exacta
+    /// de `lpParameters` y qué hace, en la parte del demonio. Va sin escapar: `sudo_windows` rechaza lo
+    /// que la tarjeta no mostraría tal cual. Sin `lpParameters` (Linux enseña el argv aparte) no cambia.
+    pub(crate) fn with_sudo(mut self, request: &SudoRequest) -> Result<Self, DescribeError> {
+        let (Some(params), Some(exe)) = (request.lp_parameters(), request.argv().first()) else {
+            return Ok(self);
+        };
+        let mut lines = format!("\nPrograma: {exe}\n");
+        if params.is_empty() {
+            lines.push_str("Sin parámetros.");
+        } else {
+            lines.push_str("Parámetros exactos: ");
+            lines.push_str(params);
+        }
+        if program_name(exe) == "winget" {
+            lines.push_str("\nSoftware que cambia winget: ");
+            lines.push_str(params);
+        }
+        lines.push_str(
+            "\nSe ejecutará como administrador; después Windows pedirá confirmación (UAC).",
+        );
+        // La parte del demonio es el principio de `detail`: va antes de «Dayana dice:».
+        self.detail.insert_str(self.action.len(), &lines);
+        self.action.push_str(&lines);
+        if self.action.len() > MAX_ACTION_BYTES {
+            return Err(DescribeError::TooLong);
+        }
+        Ok(self)
     }
 }
 
@@ -1136,6 +1168,109 @@ fn calendar_text(a: &CalendarAction, s: &Said) -> (&'static str, String) {
 mod tests {
     use super::*;
     use crate::tools::CommandLine;
+
+    fn sudo_text(exe: &str, args: &[&str], why: &str) -> Result<ApprovalText, DescribeError> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let exe =
+            crate::policy::windows::elevate::sudo_exe("reg", &[exe.to_owned()], &|_| true, &|_| {
+                true
+            })
+            .expect("exe");
+        let params = crate::policy::windows::elevate::quote_args(&args).expect("cita");
+        let request = SudoRequest::elevated(&exe, &args, params, why);
+        let action = Action::Command(CommandLine {
+            command: format!("sudo reg {}", args.join(" ")),
+            why: why.into(),
+        });
+        describe(&action, &Risk::Confirm(Reason::Sudo), why)?.with_sudo(&request)
+    }
+
+    /// RF-05.5, ADR-66: la ventana de un `sudo` de Windows muestra la ruta del `.exe` y la cadena exacta
+    /// de `lpParameters`, en la parte del demonio (el `why` del modelo va detrás y no la tapa).
+    #[test]
+    fn a_windows_sudo_shows_the_exe_and_the_exact_parameters() {
+        let text = sudo_text(
+            r"C:\Windows\System32",
+            &["query", r"HKLM\SOFTWARE"],
+            "mirar",
+        )
+        .expect("cabe");
+        let daemon = text.action.as_str();
+        assert!(
+            daemon.contains("\nPrograma: C:\\Windows\\System32\\reg.exe\n"),
+            "{daemon}"
+        );
+        assert!(
+            daemon.contains("\nParámetros exactos: query HKLM\\SOFTWARE"),
+            "{daemon}"
+        );
+        assert!(daemon.contains("administrador"), "{daemon}");
+        assert!(!daemon.contains("mirar"), "{daemon}");
+        assert!(text.detail().starts_with(daemon), "{}", text.detail());
+        assert!(
+            text.detail().ends_with("\n\nDayana dice: mirar"),
+            "{}",
+            text.detail()
+        );
+        assert!(!daemon.contains("winget"), "{daemon}");
+        let none = sudo_text(r"C:\Windows\System32", &[], "").expect("cabe");
+        assert!(
+            none.detail().contains("\nSin parámetros.\n"),
+            "{}",
+            none.detail()
+        );
+        assert!(
+            !none.detail().contains("Parámetros exactos"),
+            "{}",
+            none.detail()
+        );
+    }
+
+    #[test]
+    fn a_winget_sudo_says_what_it_installs() {
+        let pf = r"C:\Program Files";
+        let dir =
+            r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1_x64__8wekyb3d8bbwe";
+        let exe = crate::policy::windows::elevate::winget_exe(Some(dir), Some(pf), &|_| true)
+            .expect("winget");
+        let args = vec!["install".to_owned(), "Git.Git".to_owned()];
+        let request = SudoRequest::elevated(&exe, &args, "install Git.Git".to_owned(), "");
+        let action = Action::Command(CommandLine {
+            command: "winget install Git.Git".into(),
+            why: String::new(),
+        });
+        let text = describe(&action, &Risk::Confirm(Reason::Sudo), "")
+            .and_then(|t| t.with_sudo(&request))
+            .expect("cabe");
+        assert!(
+            text.detail()
+                .contains("\nSoftware que cambia winget: install Git.Git"),
+            "{}",
+            text.detail()
+        );
+        assert!(text.detail().contains(r"winget.exe"), "{}", text.detail());
+    }
+
+    /// El `sudo` de Linux no cambia: su ventana pide el argv aparte (`GetSudoRequest`).
+    #[test]
+    fn a_linux_sudo_text_does_not_change() {
+        let action = Action::Command(CommandLine {
+            command: "sudo apt update".into(),
+            why: "x".into(),
+        });
+        let plain = describe(&action, &Risk::Confirm(Reason::Sudo), "x").expect("cabe");
+        let detail = plain.detail().to_owned();
+        let request = SudoRequest::for_tests(&["/usr/bin/apt", "update"], "x", &[]);
+        assert_eq!(plain.with_sudo(&request).expect("cabe").detail(), detail);
+    }
+
+    /// Lo que no cabe entero no se pregunta.
+    #[test]
+    fn a_windows_sudo_that_does_not_fit_is_too_long() {
+        let long = "a".repeat(MAX_ACTION_BYTES / 2);
+        let result = sudo_text(r"C:\Windows\System32", &[&long], "");
+        assert!(matches!(result, Err(DescribeError::TooLong)), "{result:?}");
+    }
 
     #[tokio::test]
     async fn poisoned_lock_fails_closed() {

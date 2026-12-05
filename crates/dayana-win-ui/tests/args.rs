@@ -1,6 +1,6 @@
 //! W-06b (tanda A), M1 y D-92: el análisis de los argumentos de `dayana-win-ui`.
 //!
-//! Contrato: `dayana_win_ui::{parse_args, supported, Mode, UsageError}`.
+//! Contrato: `dayana_win_ui::{parse_args, Mode, UsageError}`.
 //! - `parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, UsageError>`, sin el
 //!   nombre del programa. W-06b C: `Args { mode, launch: Option<LaunchArgs> }` y
 //!   `LaunchArgs { handle: NonZeroU64, server_pid: NonZeroU32 }`; `launch` solo existe con
@@ -8,8 +8,7 @@
 //! - `enum Mode { Window, Sudo { id: NonZeroU64 }, Island, ShellOp { op_handle: NonZeroU64 } }` con
 //!   `Debug + Clone + PartialEq`.
 //! - `UsageError` con `Debug`.
-//! - `supported(&Mode) -> Result<(), UsageError>`: `Window`, `Island` (W-10a) y `ShellOp` (W-08a);
-//!   el resto falla cerrado.
+//! - W-08a: `--sudo <id> --nonce-handle <n> --server-pid <p>` es lo que lanza el demonio.
 //! - W-10a: `--island --nonce-handle <n> --server-pid <p>` es `Mode::Island` con `launch`; `--island` a
 //!   secas es un error de uso, porque a la isla solo la lanza el demonio.
 
@@ -18,7 +17,7 @@
 use std::ffi::OsString;
 use std::num::{NonZeroU32, NonZeroU64};
 
-use dayana_win_ui::{Args, LaunchArgs, Mode, UsageError, parse_args, supported};
+use dayana_win_ui::{Args, LaunchArgs, Mode, UsageError, parse_args};
 
 fn parse_full(args: &[&str]) -> Result<Args, UsageError> {
     parse_args(args.iter().map(OsString::from))
@@ -157,24 +156,6 @@ fn a_non_utf8_argument_is_an_error() {
     assert!(parse_args([OsString::from("--sudo"), bad_id]).is_err());
 }
 
-#[test]
-fn only_window_and_island_are_supported_in_w10a() {
-    assert!(supported(&Mode::Window).is_ok());
-    assert!(
-        supported(&Mode::Island).is_ok(),
-        "la isla ya arranca (W-10a)"
-    );
-    // Falla cerrado: estos modos nunca arrancan la ventana normal.
-    assert!(supported(&sudo(1)).is_err());
-    assert!(
-        supported(&Mode::ShellOp {
-            op_handle: NonZeroU64::new(1).expect("handle")
-        })
-        .is_ok(),
-        "la orden de un solo uso ya arranca (W-08a)"
-    );
-}
-
 // ---- W-06b (tanda C), D3: `--window --nonce-handle <n> --server-pid <p>` ----
 
 #[allow(clippy::expect_used)] // en pruebas, un valor inválido es un error del test
@@ -215,6 +196,44 @@ fn a_bare_window_is_still_the_start_menu_launch_without_a_launch() {
     assert_eq!((args.mode, args.launch), (shell_op(9), None));
     let args = parse_full(&["--sudo", "5"]).expect("--sudo 5");
     assert_eq!((args.mode, args.launch), (sudo(5), None));
+}
+
+/// W-08a: la ventana `--sudo` que lanza el demonio lleva su id, el *handle* del *nonce* y el PID.
+#[test]
+fn the_sudo_window_launched_by_the_daemon_carries_its_id_handle_and_server_pid() {
+    let args = parse_full(&[
+        "--sudo",
+        "7",
+        "--nonce-handle",
+        "1234",
+        "--server-pid",
+        "4242",
+    ])
+    .expect("lo que lanza el demonio");
+    assert_eq!((args.mode, args.launch), (sudo(7), launch(1234, 4242)));
+    for bad in [
+        [
+            "--sudo",
+            "0",
+            "--nonce-handle",
+            "1234",
+            "--server-pid",
+            "4242",
+        ],
+        ["--sudo", "7", "--nonce-handle", "0", "--server-pid", "4242"],
+        ["--sudo", "7", "--nonce-handle", "1234", "--server-pid", "0"],
+        [
+            "--sudo",
+            "7",
+            "--server-pid",
+            "4242",
+            "--nonce-handle",
+            "1234",
+        ],
+    ] {
+        assert_usage_error(&bad);
+    }
+    assert_usage_error(&["--sudo", "7", "--nonce-handle", "1234"]);
 }
 
 #[test]
@@ -337,6 +356,7 @@ fn a_launch_cannot_be_mixed_with_another_mode() {
             "--server-pid",
             "4242",
         ],
+        &["--sudo", "--nonce-handle", "1234", "--server-pid", "4242"],
         &[
             "--sudo",
             "5",
@@ -344,6 +364,7 @@ fn a_launch_cannot_be_mixed_with_another_mode() {
             "1234",
             "--server-pid",
             "4242",
+            "--window",
         ],
     ];
     for args in bad {

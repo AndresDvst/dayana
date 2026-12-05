@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::image::check_image_file;
 use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
-use dayana_common::ui_text::{Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest};
+use dayana_common::ui_text::{
+    Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest, sudo_card,
+};
 
 /// Qué papel tiene este proceso (M1, D-92). Lo elige quien lo lanza, con un argumento.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +54,7 @@ impl fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-const USAGE: &str = "uso: dayana-win-ui --window [--nonce-handle <n> --server-pid <p>] | --sudo <id> | --island | --shell-op --op-handle <n>";
+const USAGE: &str = "uso: dayana-win-ui --window [--nonce-handle <n> --server-pid <p>] | --sudo <id> [--nonce-handle <n> --server-pid <p>] | --island --nonce-handle <n> --server-pid <p> | --shell-op --op-handle <n>";
 
 /// Analiza los argumentos (sin el nombre del programa). Estricto: sin nada, repetido, de más o
 /// que no sea UTF-8 es un error, para no adivinar un modo (M1).
@@ -66,7 +68,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Usag
         .collect::<Result<Vec<_>, _>>()?;
     let bad = || UsageError(USAGE.to_owned());
     let plain = |mode| Ok(Args { mode, launch: None });
-    // Un `launch` solo acompaña a `--window` o `--island`; el resto de modos no lo llevan.
+    // Un `launch` solo acompaña a `--window`, `--island` o `--sudo`; la orden de un solo uso no lo lleva.
     let launched = |mode: Mode, handle: &str, pid: &str| -> Result<Args, UsageError> {
         let handle = digits::<u64>(handle).and_then(NonZeroU64::new);
         let server_pid = digits::<u32>(pid).and_then(NonZeroU32::new);
@@ -86,11 +88,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Usag
             .map(|op_handle| Mode::ShellOp { op_handle })
             .ok_or_else(bad)
             .and_then(plain),
-        ["--sudo", id] => digits::<u64>(id)
-            .and_then(NonZeroU64::new)
-            .map(|id| Mode::Sudo { id })
-            .ok_or_else(bad)
-            .and_then(plain),
+        ["--sudo", id] => sudo_mode(id).ok_or_else(bad).and_then(plain),
         // Lanzados por el demonio: la isla y la ventana llevan el *handle* y el PID del servidor.
         // La isla a secas no vale: solo la lanza el demonio (W-10a).
         ["--window", "--nonce-handle", handle, "--server-pid", pid] => {
@@ -99,8 +97,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Usag
         ["--island", "--nonce-handle", handle, "--server-pid", pid] => {
             launched(Mode::Island, handle, pid)
         }
+        ["--sudo", id, "--nonce-handle", handle, "--server-pid", pid] => sudo_mode(id)
+            .ok_or_else(bad)
+            .and_then(|mode| launched(mode, handle, pid)),
         _ => Err(bad()),
     }
+}
+
+/// `--sudo <id>`: el id de la aprobación.
+fn sudo_mode(id: &str) -> Option<Mode> {
+    digits::<u64>(id)
+        .and_then(NonZeroU64::new)
+        .map(|id| Mode::Sudo { id })
 }
 
 /// Solo dígitos ASCII (`parse` admitiría un `+` inicial) y que quepa en `T`.
@@ -109,16 +117,6 @@ fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
         .all(|b| b.is_ascii_digit())
         .then(|| text.parse().ok())
         .flatten()
-}
-
-/// Arrancan la ventana normal y la isla (W-10a); el resto falla cerrado hasta su unidad.
-pub fn supported(mode: &Mode) -> Result<(), UsageError> {
-    match mode {
-        Mode::Window | Mode::Island | Mode::ShellOp { .. } => Ok(()),
-        other => Err(UsageError(format!(
-            "el modo {other:?} todavía no está disponible en esta versión"
-        ))),
-    }
 }
 
 /// Ejecuta la orden de `--shell-op` con SU operación y da el código de salida. Las dos llegan por
@@ -153,9 +151,9 @@ pub enum Focus {
     Cancel,
 }
 
-/// Una aprobación normal en pantalla: ignora Aprobar hasta [`RUN_DELAY`] y da el id junto con el
-/// *digest* de lo mostrado (M10). Solo existe para tarjetas con botones: `sudo` y los tipos
-/// desconocidos no tienen vista.
+/// Una aprobación en pantalla: ignora Aprobar hasta [`RUN_DELAY`] y da el id junto con el *digest* de
+/// lo mostrado (M10). Solo existe para tarjetas con botones: las `normal` y, solo en su ventana
+/// (`sudo`), la petición de `sudo`.
 #[derive(Clone)]
 pub struct ApprovalView {
     id: u64,
@@ -173,6 +171,16 @@ impl fmt::Debug for ApprovalView {
 }
 
 impl ApprovalView {
+    /// La de la ventana `--sudo <own>` (W-08a, RF-05, ADR-66): solo la petición de `sudo` de SU id.
+    pub fn sudo(wire: &ApprovalWire, own: NonZeroU64, shown_at: Instant) -> Option<Self> {
+        let card = sudo_card(wire).filter(|_| wire.id == own.get())?;
+        Some(Self {
+            id: wire.id,
+            card,
+            shown_at,
+        })
+    }
+
     /// `None` salvo una tarjeta `Normal` con id. `shown_at` es el instante en que la tarjeta se
     /// PINTÓ por primera vez (la tanda B lo fija al mostrarse); una tarjeta nueva crea una vista nueva.
     pub fn new(wire: &ApprovalWire, shown_at: Instant) -> Option<Self> {
@@ -496,8 +504,8 @@ pub enum Start {
     Exit,
 }
 
-/// Arranque (ADR-63, M1): la ventana normal y la isla se conectan con rol si el demonio las lanzó
-/// (`launch`); la ventana desde Inicio (sin `launch`) pide al demonio abrirla y sale, y la isla sin
+/// Arranque (ADR-63, M1): la ventana normal, la isla y la ventana `--sudo` se conectan con rol si el
+/// demonio las lanzó (`launch`); la ventana desde Inicio (sin `launch`) pide al demonio abrirla y sale, y la isla sin
 /// `launch` no muestra nada ni pide nada (solo la lanza el demonio, W-10a). Un fallo se devuelve tal
 /// cual (nunca se muestra nada) y quien llama lo comunica.
 pub fn start(
@@ -507,12 +515,11 @@ pub fn start(
 ) -> Result<Start, LinkError> {
     let launched = |launch: Launch| connector.connect(&launch).map(Start::Show);
     match (mode, launch) {
-        (Mode::Window, Some(launch)) | (Mode::Island, Some(launch)) => launched(launch),
+        (Mode::Window | Mode::Island | Mode::Sudo { .. }, Some(launch)) => launched(launch),
         (Mode::Window, None) => connector.open_window().map(|()| Start::Exit),
-        // La isla sin demonio no pide abrir la ventana: no hay nada que hacer.
-        (Mode::Island, None) => Ok(Start::Exit),
-        // El resto de modos no llega aquí: `supported` los rechaza antes.
-        _ => Ok(Start::Exit),
+        // Sin demonio, la isla y la ventana `sudo` no tienen nada que hacer; la orden de un solo uso va
+        // por su rama, antes de llegar aquí.
+        (Mode::Island | Mode::Sudo { .. }, None) | (Mode::ShellOp { .. }, _) => Ok(Start::Exit),
     }
 }
 
@@ -558,6 +565,10 @@ pub mod card_host;
 /// Las pestañas Historial y Notas de la ventana (W-11a): une `ui/pages.slint` con [`pages`].
 #[cfg(windows)]
 mod ui_pages;
+
+/// La ventana de administrador (`--sudo <id>`, W-08a, ADR-66): solo existe en Windows.
+#[cfg(windows)]
+pub mod ui_sudo;
 
 /// La pestaña Ajustes de la ventana (W-11b): une `ui/settings.slint` con [`settings`].
 #[cfg(windows)]
