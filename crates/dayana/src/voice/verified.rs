@@ -557,6 +557,128 @@ mod tests {
         assert_eq!(seen, "bueno.bin");
     }
 
+    // ---- fallo cerrado de Windows ----
+
+    /// Una fila que casa con un archivo de contenido `abc`: así solo puede fallar la barrera.
+    #[cfg(windows)]
+    fn abc(name: &'static str) -> Pinned {
+        Pinned {
+            name,
+            size: 3,
+            sha256: ABC_SHA256,
+        }
+    }
+
+    /// El motivo del `NotRegular` que tiene que dar `verify`; el mensaje no lleva la carpeta.
+    #[cfg(windows)]
+    fn motivo_no_regular(base: &Path, pinned: &Pinned) -> String {
+        match verify(base, pinned) {
+            Err(e @ VerifyError::NotRegular { .. }) => {
+                let text = e.to_string();
+                assert!(
+                    !text.contains(base.to_str().expect("utf-8")),
+                    "sin rutas: {text}"
+                );
+                text
+            }
+            other => panic!("se esperaba NotRegular, salió {other:?}"),
+        }
+    }
+
+    /// Se rechaza antes de abrir: abrir una ruta UNC ya autentica contra el otro servidor.
+    #[cfg(windows)]
+    #[test]
+    fn verify_rechaza_una_ruta_unc_o_de_dispositivo() {
+        for base in [
+            r"\\servidor\recurso",
+            r"\\?\UNC\servidor\recurso",
+            r"\\.\C:\voz",
+        ] {
+            let text = motivo_no_regular(Path::new(base), &abc("abc.bin"));
+            assert!(text.contains("disco local"), "{base}: {text}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verify_rechaza_un_flujo_alternativo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("abc.bin"), b"abc").expect("escribir");
+        let text = motivo_no_regular(dir.path(), &abc("abc.bin:flujo"));
+        assert!(text.contains("flujo alternativo"), "{text}");
+    }
+
+    /// D-95: con el tamaño y el hash buenos, un archivo que Users puede escribir no pasa.
+    #[cfg(windows)]
+    #[ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`; solo sobre un temporal propio"]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // sin `reaper`; solo toca el temporal de la propia prueba
+    fn verify_rechaza_un_archivo_bueno_que_users_puede_escribir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("abc.bin");
+        std::fs::write(&path, b"abc").expect("escribir");
+        verify(dir.path(), &abc("abc.bin")).expect("control: antes de abrir el permiso pasa");
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-5-32-545:F"])
+            .status()
+            .expect("icacls");
+        assert!(status.success(), "icacls falló");
+        let text = motivo_no_regular(dir.path(), &abc("abc.bin"));
+        assert!(text.contains("lo puede escribir otro usuario"), "{text}");
+        assert!(!text.contains("S-1-"), "el SID no va en el mensaje: {text}");
+    }
+
+    /// El destino es bueno: lo único malo es que el nombre fijado es un enlace.
+    #[cfg(windows)]
+    #[ignore = "PC real: crear el enlace exige modo desarrollador o administrador; Wine no lo crea"]
+    #[test]
+    fn verify_rechaza_un_enlace_simbolico_a_un_archivo_bueno() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.bin");
+        std::fs::write(&real, b"abc").expect("escribir");
+        let link = dir.path().join("abc.bin");
+        // Sin privilegio la prueba FALLA: nunca pasa sin haber probado nada.
+        std::os::windows::fs::symlink_file(&real, &link).expect("crear el enlace simbólico");
+        assert_eq!(std::fs::read(&link).expect("seguir el enlace"), b"abc");
+        let text = motivo_no_regular(dir.path(), &abc("abc.bin"));
+        assert!(text.contains("es un enlace"), "{text}");
+    }
+
+    /// Una unión es una carpeta: sin `FILE_FLAG_BACKUP_SEMANTICS` ya falla el propio `open` (`Io`).
+    /// Vale cualquiera de los dos errores; lo que no puede es pasar.
+    #[cfg(windows)]
+    #[ignore = "PC real: Wine 10 no crea uniones con `mklink /J`"]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // sin `reaper`; solo toca el temporal de la propia prueba
+    fn verify_rechaza_una_union_en_el_lugar_del_archivo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("destino");
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::write(target.join("dentro.txt"), b"x").expect("escribir");
+        let link = dir.path().join("abc.bin");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J falló");
+        assert!(
+            link.join("dentro.txt").is_file(),
+            "la unión no lleva a nada"
+        );
+        let result = verify(dir.path(), &abc("abc.bin"));
+        println!("unión: {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(VerifyError::NotRegular { .. } | VerifyError::Io { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
     /// Windows: mientras el `Verified` vive, el archivo no se puede abrir para escribir ni renombrar:
     /// el descriptor se abrió con `FILE_SHARE_READ` solo. Se prueba sobre `open_read_only` (sin la
     /// comprobación de D-95, que Wine no puede hacer por falta de DACL real).

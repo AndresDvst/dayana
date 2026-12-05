@@ -1070,6 +1070,107 @@ mod tests {
         assert_eq!(rig.log.attempts(), 0);
     }
 
+    // ---- PC real ----
+
+    /// El lanzador real, apuntando cuándo se lanza: lo anterior es la verificación.
+    #[cfg(windows)]
+    struct Stamped(Arc<Mutex<Option<std::time::Instant>>>);
+
+    #[cfg(windows)]
+    impl Launcher for Stamped {
+        type Child = dayana_win32::BarrierChild;
+
+        fn launch(&self, request: &Request) -> io::Result<Self::Child> {
+            *self.0.lock().unwrap() = Some(std::time::Instant::now());
+            crate::voice::helper::BarrierLauncher.launch(request)
+        }
+    }
+
+    /// Las muestras de un WAV PCM de 16 bits, mono y a 16 kHz. Recorre los bloques: SAPI y ffmpeg
+    /// no escriben la cabecera canónica de 44 bytes que pide `speaker_win::read_wav`.
+    #[cfg(windows)]
+    fn samples_16k(bytes: &[u8]) -> Vec<f32> {
+        assert!(
+            bytes.len() > 44 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+            "no es un WAV"
+        );
+        let (mut at, mut format_ok) = (12, false);
+        while at + 8 <= bytes.len() {
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            let body = &bytes[at + 8..bytes.len().min((at + 8).saturating_add(size))];
+            match &bytes[at..at + 4] {
+                b"fmt " => {
+                    // PCM, mono, 16 000 Hz y 16 bits.
+                    format_ok = body.len() >= 16
+                        && body[..8] == [1, 0, 1, 0, 0x80, 0x3e, 0, 0]
+                        && body[14..16] == [16, 0];
+                }
+                b"data" => {
+                    assert!(
+                        format_ok,
+                        "el WAV tiene que ser PCM de 16 bits, mono y 16 kHz"
+                    );
+                    return body
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
+                        .collect();
+                }
+                _ => {}
+            }
+            at = (at + 8).saturating_add(size).saturating_add(size & 1);
+        }
+        panic!("el WAV no tiene bloque data");
+    }
+
+    /// Barrera, verificación de los archivos reales y el WAV por stdin, dos veces seguidas. Con
+    /// `DAYANA_WHISPER_WAV` exige texto; con el tono generado vale «no se entendió».
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "PC real: pide DAYANA_WHISPER_DIR y DAYANA_MODELS_DIR con Whisper y el modelo fijados"]
+    async fn whisper_real_con_la_barrera_transcribe_un_wav() {
+        let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("falta {name}"));
+        let files = WhisperFiles::pinned(
+            var("DAYANA_WHISPER_DIR").into(),
+            var("DAYANA_MODELS_DIR").into(),
+            "ggml-small-q5_1.bin",
+        )
+        .expect("tabla");
+        let given = std::env::var_os("DAYANA_WHISPER_WAV");
+        let audio = match &given {
+            Some(path) => samples_16k(&std::fs::read(path).expect("leer DAYANA_WHISPER_WAV")),
+            None => dayana_voice::wav::tone(440.0, 440.0, 2_000),
+        };
+        let launched = Arc::new(Mutex::new(None));
+        let mut stt = CliTranscriber::new(
+            Stamped(Arc::clone(&launched)),
+            files,
+            4,
+            Arc::new(Semaphore::new(1)),
+            dayana_common::ram::read_ram,
+        );
+        for request in 1..=2 {
+            let start = std::time::Instant::now();
+            let heard = stt.transcribe(&audio, &CancellationToken::new()).await;
+            let end = std::time::Instant::now();
+            let at =
+                launched.lock().unwrap().take().unwrap_or_else(|| {
+                    panic!("petición {request}: no se llegó a lanzar: {heard:?}")
+                });
+            println!(
+                "petición {request}: verificación {:?}, transcripción {:?}",
+                at - start,
+                end - at
+            );
+            match heard {
+                Ok(h) => println!("texto: {:?} · no_speech: {:?}", h.text, h.no_speech),
+                Err(SttError::Empty) if given.is_none() => println!("no se entendió (generado)"),
+                Err(e) => panic!("petición {request}: {e}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn un_audio_demasiado_largo_no_lanza() {
         let rig = Rig::new();
