@@ -816,6 +816,18 @@ mod tests {
         press(Key::Return);
         frame();
         assert_eq!(log.take(), ["approve"]);
+        let shift = slint::SharedString::from(Key::Shift);
+        window.window().dispatch_event(Input::KeyPressed {
+            text: shift.clone(),
+        });
+        press(Key::Tab);
+        window
+            .window()
+            .dispatch_event(Input::KeyReleased { text: shift });
+        frame();
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["reject"], "Mayús+Tab vuelve a «Cancelar»");
         click_at((60.0, 42.0)); // el título
         frame();
         assert!(log.borrow().is_empty(), "{:?}", log.borrow());

@@ -8,9 +8,10 @@
 //! primer plano y posición) con todos los estados y dos acentos, y que al cerrar la tubería el proceso
 //! sale en menos de dos segundos. Arranca con una tarjeta ya pendiente. Después envía una aprobación
 //! normal y una `sudo` (W-10a C4): la isla crece sin tomar el primer plano, se puede activar, no manda
-//! nada sin entrada real y vuelve a la píldora. Al final inyecta clics y teclas con `SendInput`: ninguno
-//! aprueba, y «Cancelar» sí rechaza. Para hacer capturas desde fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la prueba ese tiempo tras
-//! cada estado, acento y tarjeta e imprime su nombre (con `--nocapture`).
+//! nada sin entrada real y vuelve a la píldora. Al final inyecta teclas y clics con `SendInput`: ninguno
+//! aprueba, y «Cancelar» sí rechaza, primero por teclado y por último con un clic. Para hacer capturas desde
+//! fuera, `DAYANA_ISLAND_PAUSE_MS` detiene la prueba ese tiempo tras cada estado, acento y tarjeta e imprime
+//! su nombre (con `--nocapture`).
 //!
 //! Compilada en otro equipo, la ruta de `CARGO_BIN_EXE_dayana-win-ui` no existe en el PC: se pone
 //! `DAYANA_WIN_UI_EXE` con la ruta absoluta del ejecutable (como en `island_process.rs` de `dayana`).
@@ -32,7 +33,7 @@ use dayana_common::pipe::{
 };
 use dayana_win_ui::{island_shape, work_area_rect};
 use dayana_win32::synthetic_input::{
-    VK_RETURN, VK_TAB, cursor_position, inject_click, inject_key, move_cursor,
+    VK_RETURN, VK_TAB, cursor_position, inject_click, inject_key, inject_shift_key, move_cursor,
 };
 use dayana_win32::window_list::visible_windows;
 use dayana_win32::window_style::{
@@ -283,12 +284,16 @@ fn click(hwnd: NonZeroIsize, (x, y): (f64, f64), what: &str) {
 
 /// Una tecla inyectada, solo con la isla delante: si no, iría a otra aplicación.
 fn press(hwnd: NonZeroIsize, vk: u16, what: &str) {
+    press_with(hwnd, inject_key, vk, what);
+}
+
+fn press_with(hwnd: NonZeroIsize, inject: fn(u16) -> std::io::Result<()>, vk: u16, what: &str) {
     assert!(
         window_style::is_foreground(hwnd),
         "{what}: la isla no está delante"
     );
     println!("tecla {what}");
-    inject_key(vk).expect("inyectar la tecla");
+    inject(vk).expect("inyectar la tecla");
     sleep(SETTLED);
 }
 
@@ -316,9 +321,29 @@ fn resolve(runtime: &Runtime, pipe: &mut BufReader<NamedPipeServer>, hwnd: NonZe
     wait_shape(hwnd, false, "tras resolverse", || {});
 }
 
+/// Qué se ve cuando no llega el rechazo: si la tarjeta sigue o se ocultó, el cursor y el primer plano.
+fn diagnosis(hwnd: NonZeroIsize) -> String {
+    let rect = window_style::window_rect(hwnd);
+    // A cualquier escala: la tarjeta es casi cuadrada y la píldora, seis veces más ancha que alta.
+    let seen = match &rect {
+        Ok((l, t, r, b)) if (b - t) * 2 > r - l => {
+            "la tarjeta sigue: la pulsación no llegó a «Cancelar»"
+        }
+        Ok(_) => "la tarjeta se ocultó: la pulsación llegó, pero no se escribió el rechazo",
+        Err(_) => "no se pudo medir la isla",
+    };
+    format!(
+        "{seen}; rect {rect:?} (tarjeta lógica {:?}), cursor {:?}, primer plano {:?}, isla {hwnd}",
+        island_shape(true).size,
+        cursor_position(),
+        window_style::foreground_window()
+    )
+}
+
 fn expect_reject(
     runtime: &Runtime,
     pipe: &mut BufReader<NamedPipeServer>,
+    hwnd: NonZeroIsize,
     approval: u64,
     step: &str,
 ) {
@@ -327,15 +352,15 @@ fn expect_reject(
         .block_on(async {
             tokio::time::timeout(EXIT_WITHIN, pipe.read_until(b'\n', &mut line)).await
         })
-        .unwrap_or_else(|e| panic!("{step}: no llegó el rechazo ({e})"))
+        .unwrap_or_else(|e| panic!("{step}: no llegó el rechazo ({e}); {}", diagnosis(hwnd)))
         .expect("leer de la tubería");
     let line = line.strip_suffix(b"\n").expect("una línea entera");
     let call = parse_call(line).expect("una llamada");
     assert_eq!(call.call, CallKind::Reject { approval }, "{step}");
 }
 
-/// RF-05.11: con la isla activada y el retardo cumplido, la entrada inyectada no aprueba. Los controles
-/// con «Cancelar» e Intro demuestran que los clics y las teclas inyectados sí llegan.
+/// RF-05.11: con la isla activada y el retardo cumplido, la entrada inyectada no aprueba; «Cancelar» sí
+/// rechaza. Primero todo lo que se demuestra por teclado y al final los clics en los botones.
 fn injected_input(
     runtime: &Runtime,
     pipe: &mut BufReader<NamedPipeServer>,
@@ -346,22 +371,22 @@ fn injected_input(
     let after_delay = Duration::from_millis(2500);
     let quiet = Duration::from_secs(1);
 
+    // El foco empieza en «Cancelar».
+    show_and_activate(runtime, pipe, hwnd, (8, KIND_NORMAL));
+    press(hwnd, VK_RETURN, "Intro en «Cancelar»");
+    expect_reject(runtime, pipe, hwnd, 8, "Intro en «Cancelar»");
+    resolve(runtime, pipe, hwnd);
+
     show_and_activate(runtime, pipe, hwnd, (7, KIND_NORMAL));
     assert_silent(runtime, pipe, after_delay, "normal activada");
-    // El foco empieza en «Cancelar»: Tab lo lleva a «Aprobar».
     press(hwnd, VK_TAB, "Tab");
     press(hwnd, VK_RETURN, "Intro en «Aprobar»");
     click(hwnd, APPROVE, "«Aprobar»");
-    // La captura tiene que enseñar el aviso de pulsación: así se ve que el clic llegó al botón.
-    pause_for_capture(pause, "tras pulsar «Aprobar»");
+    pause_for_capture(pause, "tras Intro y clic en «Aprobar»");
     assert_silent(runtime, pipe, quiet, "entrada inyectada en «Aprobar»");
-    click(hwnd, CANCEL, "«Cancelar»");
-    expect_reject(runtime, pipe, 7, "clic en «Cancelar»");
-    resolve(runtime, pipe, hwnd);
-
-    show_and_activate(runtime, pipe, hwnd, (8, KIND_NORMAL));
-    press(hwnd, VK_RETURN, "Intro en «Cancelar»");
-    expect_reject(runtime, pipe, 8, "Intro en «Cancelar»");
+    press_with(hwnd, inject_shift_key, VK_TAB, "Mayús+Tab");
+    press(hwnd, VK_RETURN, "Intro de vuelta en «Cancelar»");
+    expect_reject(runtime, pipe, hwnd, 7, "Mayús+Tab e Intro en «Cancelar»");
     resolve(runtime, pipe, hwnd);
 
     show_and_activate(runtime, pipe, hwnd, (2, KIND_SUDO));
@@ -371,6 +396,23 @@ fn injected_input(
     click(hwnd, APPROVE, "donde iría «Aprobar»");
     click(hwnd, CANCEL, "donde iría «Cancelar»");
     assert_silent(runtime, pipe, quiet, "entrada inyectada en sudo");
+    resolve(runtime, pipe, hwnd);
+
+    // Sin teclas antes: el aviso de pulsación de la captura solo puede venir del clic, así que ella
+    // demuestra que el clic inyectado llega al botón (por la tubería no se ve).
+    show_and_activate(runtime, pipe, hwnd, (10, KIND_NORMAL));
+    assert_silent(runtime, pipe, after_delay, "antes del clic en «Aprobar»");
+    click(hwnd, APPROVE, "«Aprobar», sin teclas antes");
+    pause_for_capture(
+        pause,
+        "tras solo un clic en «Aprobar»: tiene que verse el aviso",
+    );
+    assert_silent(runtime, pipe, quiet, "clic inyectado en «Aprobar»");
+    resolve(runtime, pipe, hwnd);
+
+    show_and_activate(runtime, pipe, hwnd, (11, KIND_NORMAL));
+    click(hwnd, CANCEL, "«Cancelar»");
+    expect_reject(runtime, pipe, hwnd, 11, "clic en «Cancelar»");
     resolve(runtime, pipe, hwnd);
 }
 

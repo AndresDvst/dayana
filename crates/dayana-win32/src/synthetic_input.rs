@@ -2,15 +2,22 @@
 //! real (W-10a, #43, RF-05.11). La usan las pruebas reales; nada de producción la llama.
 
 use std::io;
+use std::thread::sleep;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput, VK_SHIFT,
 };
 /// Las teclas que mira la prueba de la isla.
 pub use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+
+/// Lo que tarda la ventana en recibir el movimiento antes de pulsar.
+const MOVE_SETTLE: Duration = Duration::from_millis(80);
+/// Cuánto se mantiene pulsado el botón.
+const PRESS_HOLD: Duration = Duration::from_millis(60);
 
 /// Dónde está el cursor, en coordenadas de pantalla.
 pub fn cursor_position() -> io::Result<(i32, i32)> {
@@ -34,17 +41,25 @@ pub fn move_cursor(x: i32, y: i32) -> io::Result<()> {
 /// Un clic izquierdo inyectado en `(x, y)` de pantalla. El cursor se queda ahí.
 pub fn inject_click(x: i32, y: i32) -> io::Result<()> {
     move_cursor(x, y)?;
-    // El movimiento de 0 px entrega `WM_MOUSEMOVE`: la ventana sabe dónde está el puntero al pulsar.
-    send(&[
-        mouse(MOUSEEVENTF_MOVE),
-        mouse(MOUSEEVENTF_LEFTDOWN),
-        mouse(MOUSEEVENTF_LEFTUP),
-    ])
+    // winit toma la posición de la pulsación del último `WM_MOUSEMOVE`, no de `WM_LBUTTONDOWN`: todo en
+    // un solo `SendInput`, el movimiento puede llegar después y el clic caer en el punto anterior.
+    send(&[mouse(MOUSEEVENTF_MOVE)])?;
+    sleep(MOVE_SETTLE);
+    send(&[mouse(MOUSEEVENTF_LEFTDOWN)])?;
+    sleep(PRESS_HOLD);
+    release(mouse(MOUSEEVENTF_LEFTUP))
 }
 
 /// Pulsa y suelta la tecla `vk`, inyectada: va a la ventana que tenga el foco.
 pub fn inject_key(vk: u16) -> io::Result<()> {
     send(&[key(vk, 0), key(vk, KEYEVENTF_KEYUP)])
+}
+
+/// [`inject_key`] con Mayúsculas pulsada.
+pub fn inject_shift_key(vk: u16) -> io::Result<()> {
+    send(&[key(VK_SHIFT, 0)])?;
+    let pressed = inject_key(vk);
+    release(key(VK_SHIFT, KEYEVENTF_KEYUP)).and(pressed)
 }
 
 fn mouse(flags: u32) -> INPUT {
@@ -88,6 +103,17 @@ fn send_raw(inputs: &[INPUT]) -> usize {
         )
     };
     sent as usize
+}
+
+/// Una suelta enviada aparte: si no entra, se reintenta para no dejar nada hundido.
+fn release(up: INPUT) -> io::Result<()> {
+    send(&[up]).map_err(|error| {
+        let released = send_raw(&[up]) == 1;
+        io::Error::new(
+            error.kind(),
+            format!("{error}; suelta al reintentar: {released}"),
+        )
+    })
 }
 
 /// Envía las entradas de una vez. La última siempre suelta: si entra solo una parte, se reintenta
