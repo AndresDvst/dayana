@@ -3113,7 +3113,7 @@ como están.
     | Escuchando | Arcos 0,4↔1 de opacidad y 1↔1,12 de escala, 700 ms | Bucle |
     | Pensando | Puntos −3 px, desfasados 150 ms | Bucle |
     | Hablando | Boca 0,4↔1 en `scale_y` (160 ms) y arcos | Bucle |
-    | Reposo | Parpadeo: ojos 1→0,1→1 en `scale_y` (2 × 90 ms), cada 5–8 s al azar | Un `GLib.timeout_add` de un disparo, que se rearma |
+    | Reposo | Parpadeo: ojos 1→0,1→1 en `scale_y` (2 × 90 ms), cada 12–20 s al azar (AR-17, tras la G3 del 2026-11-27) | Un `GLib.timeout_add` de un disparo, que se rearma |
     | Aprobación | Salto de −3 px y la insignia «!» late **3 veces** y se queda quieta | Golpe |
     | Silenciada | Ojos cerrados y rebote de la «×» | Golpe |
     | En pausa | La «z» sube y se desvanece | Golpe |

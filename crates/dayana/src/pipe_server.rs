@@ -158,6 +158,19 @@ pub enum Closed {
     Protocol,
 }
 
+/// Cómo se registra el cierre de una conexión: `Rejected` (la política dijo que no) y `Protocol` (una
+/// línea que no se entiende o no toca) se anotan con `warn!`, porque indican un cliente hostil o un
+/// fallo; el resto (atendida, cierre limpio, inactividad) solo con `debug!`. NUNCA se incluye lo
+/// recibido, solo el motivo.
+pub fn log_closed(closed: Closed) {
+    match closed {
+        Closed::Rejected | Closed::Protocol => {
+            tracing::warn!(?closed, "tubería: conexión rechazada");
+        }
+        other => tracing::debug!(?other, "tubería: conexión cerrada"),
+    }
+}
+
 async fn send<T: Transport, M: serde::Serialize>(conn: &mut T, msg: &M) -> io::Result<()> {
     let line = encode_line(msg).map_err(io::Error::other)?;
     // Sin datos del cliente en el registro (ni nonce ni texto).

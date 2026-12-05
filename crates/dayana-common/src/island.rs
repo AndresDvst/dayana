@@ -1,8 +1,9 @@
 //! Posición de la isla en la pantalla (RF-06.12, ADR-76). La isla tiene su copia en `model.js`
 //! (`islandOrigin`), comprobada con `extension/…/tests/island_origin_cases.tsv`.
 
-/// Margen entre la isla y el borde del área de trabajo, en píxeles.
-const MARGIN: i32 = 8;
+/// Margen entre la isla y el borde del área de trabajo, en píxeles. En GNOME son 8 px por la línea
+/// superior de Wayland; en Windows va pegada al borde.
+const MARGIN: i32 = if cfg!(windows) { 0 } else { 8 };
 
 /// Área de trabajo en píxeles; `w` y `h` ≥ 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

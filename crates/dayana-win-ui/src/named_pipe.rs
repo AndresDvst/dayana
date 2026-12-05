@@ -147,6 +147,12 @@ impl Transport for NamedPipeTransport {
             inner: Arc::clone(&self.inner),
         })
     }
+
+    /// Cede al proceso servidor el permiso de poner una ventana en primer plano
+    /// (`AllowSetForegroundWindow`), leyendo su PID del propio transporte.
+    fn allow_foreground(&self) -> io::Result<()> {
+        dayana_win32::window_style::allow_set_foreground(self.server_pid()?)
+    }
 }
 
 /// El hilo de E/S: abre, cuenta el resultado y atiende lecturas y escrituras hasta que se suelta el
@@ -229,13 +235,13 @@ async fn write_lines(mut write: WriteHalf<NamedPipeClient>, mut queue: Unbounded
             Ok(Ok(())) => {}
             // Solo el tipo de fallo: la línea puede llevar el *nonce* o texto del usuario.
             Ok(Err(e)) => {
-                return eprintln!(
+                return crate::diag!(
                     "dayana-win-ui: no se pudo escribir en la tubería ({:?})",
                     e.kind()
                 );
             }
             Err(_) => {
-                return eprintln!("dayana-win-ui: la tubería no aceptó la escritura a tiempo");
+                return crate::diag!("dayana-win-ui: la tubería no aceptó la escritura a tiempo");
             }
         }
     }

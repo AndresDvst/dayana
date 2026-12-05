@@ -3752,8 +3752,8 @@ fn a_failed_transcription_ends_the_dictation_with_an_error_and_releases() {
         (SttError::Cancelled, DictateError::Cancelled),
         (SttError::Timeout, DictateError::Failed),
         (SttError::Helper("x".into()), DictateError::Failed),
-        // W-13a: sin memoria, el dictado acaba como cualquier fallo (el texto lo pone la ventana).
-        (SttError::NoMemory, DictateError::Failed),
+        // #77: sin memoria, el dictado lo dice aparte (ADR-73); la ventana pone el texto.
+        (SttError::NoMemory, DictateError::NoMemory),
     ] {
         let mut h = dictating_transcribing();
         let cmds = h.heard_r(Err(result.clone()));
