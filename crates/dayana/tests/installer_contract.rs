@@ -232,9 +232,9 @@ fn quoted<'a>(text: &'a str, key: &str) -> &'a str {
     rest.split('\'').nth(1).expect("valor entre comillas")
 }
 
-/// Las líneas `'nombre sha256'` de `$ZipSources`.
-fn zip_files() -> Vec<(&'static str, &'static str)> {
-    block("\n$ZipSources = @{", "}")
+/// Las líneas `'nombre sha256'` de un trozo de `$ZipSources`.
+fn zip_files(sources: &'static str) -> Vec<(&'static str, &'static str)> {
+    sources
         .lines()
         .filter_map(|l| l.trim().strip_prefix('\'')?.strip_suffix('\''))
         .filter_map(|l| l.split_once(' '))
@@ -261,7 +261,7 @@ fn the_installer_checks_exactly_the_pinned_third_party_files() {
             expected.push((p.name, p.sha256));
         }
     }
-    let mut found = zip_files();
+    let mut found = zip_files(block("\n$ZipSources = @{", "}"));
     found.sort_unstable();
     expected.sort_unstable();
     assert_eq!(found, expected);
@@ -366,4 +366,125 @@ fn phase_2_carries_the_zip_functions() {
             "falta {name} en la lista de la fase 2"
         );
     }
+}
+
+/// El valor de la constante `&str` cuya declaración empieza por `decl` en un fuente de Rust.
+fn rust_str(src: &'static str, decl: &str) -> &'static str {
+    let rest = &src[src.find(decl).unwrap_or_else(|| panic!("falta `{decl}`")) + decl.len()..];
+    rest.split('"').nth(1).expect("valor entre comillas")
+}
+
+/// Los nombres de la lista de binarios `decl` del demonio; `exe` resuelve el que va por constante.
+/// Se lee como texto porque esos módulos no se ven desde una prueba de integración en Linux.
+fn rust_list(src: &'static str, decl: &str, exe: (&str, &'static str)) -> Vec<&'static str> {
+    let rest = &src[src.find(decl).unwrap_or_else(|| panic!("falta `{decl}`")) + decl.len()..];
+    rest[..rest.find("];").expect("lista sin cierre")]
+        .lines()
+        .map(|l| l.trim().trim_end_matches(','))
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            if l == exe.0 {
+                exe.1
+            } else {
+                l.trim_matches('"')
+            }
+        })
+        .collect()
+}
+
+/// Cada zip deja sus archivos donde el demonio los busca: carpeta, subcarpeta obligatoria y nombres.
+#[test]
+fn each_zip_lands_where_the_daemon_looks() {
+    let voice = include_str!("../src/platform/windows/voice.rs");
+    let cli = include_str!("../src/voice/stt/cli.rs");
+    let piper = include_str!("../src/voice/tts/speaker_win.rs");
+    let pdf = include_str!("../src/tools/fs/pdf_windows.rs");
+    let whisper_exe = rust_str(cli, "pub const WHISPER_EXE: &str = ");
+    let piper_exe = rust_str(piper, "pub const PIPER_EXE: &str = ");
+    // En la raíz, junto a dayana.exe: la ONNX Runtime del VAD y pdftotext.
+    let ort = "onnxruntime.dll";
+    assert!(VAD_RS.contains(&format!("Ok(dir.join(\"{ort}\"))")));
+    let zips = [
+        (
+            "whisper-bin-x64.zip",
+            rust_str(voice, "\nconst WHISPER_DIR: &str = "),
+            "",
+            rust_list(
+                cli,
+                "const WHISPER_BINARIES: &[&str] = &[",
+                ("WHISPER_EXE", whisper_exe),
+            ),
+        ),
+        (
+            "piper_windows_amd64.zip",
+            rust_str(voice, "\nconst PIPER_DIR: &str = "),
+            // Los datos que `piper.exe` necesita a su lado (no son una constante del demonio).
+            "espeak-ng-data",
+            rust_list(
+                piper,
+                "const BINARIES: &[&str] = &[",
+                ("PIPER_EXE", piper_exe),
+            ),
+        ),
+        ("onnxruntime.nupkg", "", "", vec![ort]),
+        (
+            "xpdf-tools-win.zip",
+            "",
+            "",
+            vec![rust_str(pdf, "\nconst PDF_EXE: &str = ")],
+        ),
+    ];
+    let table = block("\nfunction Get-Zips {", "}");
+    let sources = block("\n$ZipSources = @{", "}");
+    for (zip, dir, need, mut names) in zips {
+        let entry = &table[table.find(&format!("Zip = '{zip}'")).expect(zip)..];
+        assert_eq!(quoted(entry, "Dir = "), dir, "Dir de {zip}");
+        let source = &sources[sources.find(&format!("'{zip}' = @{{")).expect(zip)..];
+        let source = &source[..source.find("\n    ) }").expect("bloque de zip sin cierre")];
+        assert_eq!(quoted(source, "Need = "), need, "Need de {zip}");
+        let mut found: Vec<_> = zip_files(source).into_iter().map(|(n, _)| n).collect();
+        found.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(found, names, "archivos de {zip}");
+    }
+}
+
+/// La carpeta de modelos del instalador es la que resuelve el demonio en Windows.
+#[test]
+fn the_models_dir_is_the_one_the_daemon_resolves() {
+    let local = std::path::Path::new("/L");
+    let paths = dayana_common::paths::Paths::resolve_windows(local, local, local);
+    let name = paths
+        .models_dir
+        .strip_prefix(local)
+        .ok()
+        .and_then(|p| p.to_str())
+        .expect("models_dir cuelga de LocalAppData");
+    let line = format!("$modelsDir = Join-Path $roots.Local '{name}'");
+    assert!(
+        function_body(INSTALL_PS1, "Install-Dayana")
+            .lines()
+            .any(|l| l.trim() == line),
+        "Install-Dayana debe tener la línea `{line}`"
+    );
+}
+
+/// La copia protegida de cada zip se compara con su sha256 antes de extraer nada. Las líneas se
+/// comparan desde su inicio, así que una comentada no cuenta.
+#[test]
+fn phase_2_verifies_each_zip_before_expanding_it() {
+    let lines: Vec<_> = function_body(INSTALL_PS1, "Invoke-Phase2")
+        .lines()
+        .map(str::trim)
+        .collect();
+    let check = "if ((Get-Sha256Hex $zip) -ine $p.Sha) { return 18 }";
+    let verified = lines.iter().position(|l| *l == check);
+    let expanded = lines.iter().position(|l| l.starts_with("Expand-Zip $zip "));
+    let verified =
+        verified.unwrap_or_else(|| panic!("Invoke-Phase2 debe tener la línea `{check}`"));
+    let expanded = expanded.expect("Invoke-Phase2 debe extraer con `Expand-Zip $zip`");
+    assert!(
+        verified < expanded,
+        "el sha256 se comprueba antes de extraer"
+    );
 }
