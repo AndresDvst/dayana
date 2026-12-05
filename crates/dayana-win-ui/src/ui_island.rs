@@ -1,36 +1,47 @@
 //! W-10a, tanda B1 (#43, ADR-63, ADR-64): la ventana Slint de la isla. Solo existe en Windows.
 //!
-//! Pinta el personaje y la etiqueta del estado y, al pulsarla, pide abrir la ventana normal. Lo que se
-//! decide está en [`crate::island`] y [`crate::character`]; aquí solo la ventana, sus temporizadores,
-//! sus estilos de Win32 y su sitio en la pantalla.
+//! Pinta el personaje y la etiqueta del estado y, al pulsarla, pide abrir la ventana normal. Con una
+//! aprobación pendiente crece y enseña la tarjeta (W-10a C4, RF-05.11). Lo que se decide está en
+//! [`crate::island`], [`crate::approval_state`] y [`crate::character`]; aquí solo la ventana, sus
+//! temporizadores, sus estilos de Win32 y su sitio en la pantalla.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::{IslandPosition, Size, island_origin};
 use dayana_win32::window_style;
-use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
-    ComponentHandle, Image, Model, ModelRc, PlatformError, Timer, TimerMode, VecModel, Weak,
+    CloseRequestResponse, ComponentHandle, Image, LogicalSize, Model, ModelRc, PlatformError,
+    SharedString, Timer, TimerMode, VecModel, Weak,
 };
 
+use crate::card_host::{CardHost, impl_card_window};
 use crate::character::{
     Layer, blink_delay_ms, blink_random, layers, restarts, rotated_svg, sprite, timers,
 };
 use crate::ui::{UiError, hwnd_of};
 use crate::{
-    Connector, IslandUpdate, IslandView, Link, island_view, open_main_window, run_events, tint,
-    work_area_rect,
+    ApprovalAction, ApprovalState, Connector, IslandApproval, IslandShape, IslandUpdate,
+    IslandView, Link, island_approval, island_shape, island_view, open_main_window_detached,
+    run_events, tint, work_area_rect,
 };
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
 mod view {
     slint::slint! {
+        // El mismo estilo que la ventana, para la tarjeta.
+        #[style = "fluent"]
         #[edition = "1.19"]
+        import { ApprovalPanel } from "ui/card.slint";
 
         // Una capa del personaje ya colocada dentro de su caja de 18 px.
         export struct LayerItem {
@@ -47,9 +58,11 @@ mod view {
             title: "Dayana";
             no-frame: true;
             always-on-top: true;
-            // Tamaño fijo: un cambio de etiqueta no cambia las restricciones de la ventana.
-            width: 240px;
-            height: 40px;
+            // Tamaño fijo, que solo cambia con la tarjeta (`island_shape`): la etiqueta no lo toca.
+            in property <length> frame-width: 240px;
+            in property <length> frame-height: 40px;
+            width: root.frame-width;
+            height: root.frame-height;
             background: #000;
 
             in property <string> label;
@@ -61,8 +74,28 @@ mod view {
             callback state-changed(string);
             callback accent-changed(string);
 
-            // La isla nunca tiene el foco: se pulsa con el ratón o con la acción por defecto de UIA.
-            Rectangle {
+            // La tarjeta que se contesta aquí; las mismas propiedades que en la ventana (`CardHost`).
+            in property <bool> card-visible;
+            in property <string> card-title;
+            in property <string> card-text;
+            in property <int> card-serial;
+            in property <string> card-note;
+            in property <bool> approve-enabled;
+            in-out property <length> scroll-value;
+            in-out property <length> scroll-page;
+            in-out property <length> scroll-upper;
+            // La aprobación que no se contesta aquí: usa el mismo título y texto, sin «Aprobar».
+            in property <bool> notice-visible;
+            in property <bool> notice-can-reject;
+            in property <bool> notice-can-open;
+            callback approve-clicked(float, float, float, float, bool);
+            callback reject-clicked();
+            callback approve-focus-changed(bool);
+            callback open-clicked();
+
+            // Sin tarjeta la isla nunca tiene el foco: se pulsa con el ratón o con la acción por defecto
+            // de UIA. Con tarjeta el cuerpo no existe: no se puede pulsar de ninguna forma.
+            if !root.card-visible && !root.notice-visible : Rectangle {
                 accessible-role: button;
                 accessible-label: root.name;
                 accessible-action-default => { root.activated(); }
@@ -110,6 +143,24 @@ mod view {
                     clicked => { root.activated(); }
                 }
             }
+
+            if root.card-visible || root.notice-visible : ApprovalPanel {
+                card-title: root.card-title;
+                card-text: root.card-text;
+                card-serial: root.card-serial;
+                card-note: root.card-note;
+                approve-enabled: root.approve-enabled;
+                can-approve: root.card-visible;
+                can-reject: root.card-visible || root.notice-can-reject;
+                can-open: root.notice-visible && root.notice-can-open;
+                scroll-value <=> root.scroll-value;
+                scroll-page <=> root.scroll-page;
+                scroll-upper <=> root.scroll-upper;
+                reject-clicked => { root.reject-clicked(); }
+                open-clicked => { root.open-clicked(); }
+                approve-focus-changed(focused) => { root.approve-focus-changed(focused); }
+                approve-clicked(x, y, w, h, focused) => { root.approve-clicked(x, y, w, h, focused); }
+            }
         }
     }
 }
@@ -139,9 +190,216 @@ pub fn select_no_focus_backend() -> Result<(), UiError> {
         .map_err(UiError::from)
 }
 
+impl_card_window!(IslandWindow);
+
+/// La isla en el hilo de la interfaz: la aprobación que enseña y por dónde se contesta.
+struct Panel {
+    window: Weak<IslandWindow>,
+    card: Rc<CardHost<IslandWindow>>,
+    link: RefCell<Box<dyn Link>>,
+    approvals: RefCell<ApprovalState>,
+    /// El id que responde «Cancelar» en una tarjeta sin «Aprobar».
+    notice_reject: Cell<Option<u64>>,
+    connector: Arc<dyn Connector + Send + Sync>,
+    opening: Arc<AtomicBool>,
+}
+
+thread_local! {
+    /// Quién atiende las aprobaciones; solo se toca en el hilo de la interfaz.
+    static PANEL: RefCell<Option<Rc<Panel>>> = const { RefCell::new(None) };
+}
+
+impl Panel {
+    fn attach(
+        window: &IslandWindow,
+        link: Box<dyn Link>,
+        connector: Arc<dyn Connector + Send + Sync>,
+    ) -> Rc<Self> {
+        let panel = Rc::new(Panel {
+            window: window.as_weak(),
+            card: Rc::new(CardHost::new(window.as_weak())),
+            link: RefCell::new(link),
+            approvals: RefCell::new(ApprovalState::new()),
+            notice_reject: Cell::new(None),
+            connector,
+            opening: Arc::default(),
+        });
+        let p = panel.clone();
+        window.on_activated(move || {
+            if p.window
+                .upgrade()
+                .is_some_and(|w| shape_of(&w).body_responds)
+            {
+                p.open_window();
+            }
+        });
+        let p = panel.clone();
+        window.on_open_clicked(move || p.open_window());
+        let p = panel.clone();
+        window.on_approve_focus_changed(move |gained| p.card.on_approve_focus(gained));
+        let p = panel.clone();
+        window.on_approve_clicked(move |x, y, w, h, focused| p.approve((x, y, w, h), focused));
+        let p = panel.clone();
+        window.on_reject_clicked(move || p.reject());
+        panel
+    }
+
+    fn open_window(&self) {
+        if let Err(e) = open_main_window_detached(&self.connector, &self.opening) {
+            crate::diag!("dayana-win-ui: no se pudo abrir la ventana ({e})");
+        }
+    }
+
+    fn on_approval(&self, wire: Option<ApprovalWire>) {
+        let action = self
+            .approvals
+            .borrow_mut()
+            .on_approval(wire, |wire| island_approval(wire).is_some());
+        match action {
+            ApprovalAction::Show(wire) => self.show(&wire, None),
+            ApprovalAction::Hide => self.dismiss(),
+            // La misma tarjeta otra vez no reinicia el retardo; lo demás es solo de un `Reply`.
+            ApprovalAction::Ignore | ApprovalAction::ShowAgain(_, _) | ApprovalAction::Error(_) => {
+            }
+        }
+    }
+
+    fn on_reply(&self, id: u64, ok: bool, error: Option<String>) {
+        let action = self.approvals.borrow_mut().on_reply(id, ok, error);
+        match action {
+            ApprovalAction::ShowAgain(wire, error) => self.show(&wire, Some(&error)),
+            // La píldora no tiene dónde enseñarlo (p. ej. un «Cancelar» que llegó tarde).
+            ApprovalAction::Error(error) => {
+                crate::diag!("dayana-win-ui: Dayana no aceptó la petición ({error})");
+            }
+            ApprovalAction::Ignore | ApprovalAction::Show(_) | ApprovalAction::Hide => {}
+        }
+    }
+
+    /// Enseña la aprobación: con «Aprobar» solo si [`island_approval`] da botones. Lo que no se pueda
+    /// pintar no deja nada en pantalla.
+    fn show(&self, wire: &ApprovalWire, error: Option<&str>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        self.notice_reject.set(None);
+        match island_approval(wire) {
+            Some(IslandApproval::Buttons(_)) => {
+                window.set_notice_visible(false);
+                let shown = match error {
+                    None => self.card.show_approval(wire),
+                    Some(error) => self.card.show_approval_again(wire, error),
+                };
+                if !shown {
+                    self.approvals.borrow_mut().clear();
+                    self.card.hide();
+                }
+            }
+            Some(IslandApproval::SeeInWindow(notice) | IslandApproval::SudoNotice(notice)) => {
+                self.card.hide();
+                self.notice_reject.set(notice.reject_id);
+                window.set_card_title(SharedString::from(&notice.title));
+                window.set_card_text(SharedString::from(&notice.text));
+                window.set_card_note(SharedString::from(error.unwrap_or_default()));
+                window.set_card_serial(window.get_card_serial().wrapping_add(1));
+                window.set_notice_can_reject(notice.reject_id.is_some());
+                window.set_notice_can_open(notice.open_window);
+                window.set_notice_visible(true);
+            }
+            None => return self.dismiss(),
+        }
+        reframe(&window);
+    }
+
+    /// Quita la tarjeta (y con ella el guardián de entrada) y vuelve a la píldora.
+    fn dismiss(&self) {
+        self.notice_reject.set(None);
+        self.card.hide();
+        if let Some(window) = self.window.upgrade() {
+            window.set_notice_visible(false);
+            reframe(&window);
+        }
+    }
+
+    fn approve(&self, geometry: (f32, f32, f32, f32), focused: bool) {
+        if let Some((id, digest, _activation)) = self.card.try_approve(geometry, focused) {
+            self.send_approval(id, digest);
+        }
+    }
+
+    /// Lo que sigue a un «Aprobar» ya decidido por `CardHost::try_approve`.
+    fn send_approval(&self, id: u64, digest: [u8; 32]) {
+        self.dismiss();
+        let sent = self.link.borrow_mut().approve(id, digest);
+        match sent {
+            Ok(call) => self.approvals.borrow_mut().note_approve_sent(call, id),
+            Err(e) => crate::diag!("dayana-win-ui: no se pudo enviar la aprobación ({e})"),
+        }
+    }
+
+    fn reject(&self) {
+        let id = self.card.card_id().or(self.notice_reject.get());
+        self.dismiss();
+        if let Some(id) = id {
+            let sent = self.link.borrow_mut().reject(id);
+            if let Err(e) = sent {
+                crate::diag!("dayana-win-ui: no se pudo enviar el rechazo ({e})");
+            }
+        }
+    }
+
+    fn on_closed(&self) {
+        self.approvals.borrow_mut().clear();
+        self.dismiss();
+    }
+}
+
+/// Lleva al hilo de la interfaz algo para el [`Panel`].
+fn to_panel(f: impl FnOnce(&Panel) + Send + 'static) -> Result<(), slint::EventLoopError> {
+    slint::invoke_from_event_loop(move || {
+        // Se clona para no tener el préstamo tomado mientras se atiende.
+        if let Some(panel) = PANEL.with(|p| p.borrow().clone()) {
+            f(&panel);
+        }
+    })
+}
+
+/// La forma que le toca a la isla según lo que enseña ahora.
+fn shape_of(window: &IslandWindow) -> IslandShape {
+    island_shape(window.get_card_visible() || window.get_notice_visible())
+}
+
+/// Da a la ventana su tamaño y después sus estilos y su sitio (aunque el tamaño no cambie).
+fn reframe(window: &IslandWindow) {
+    let size = shape_of(window).size;
+    let logical = LogicalSize::new(size.w as f32, size.h as f32);
+    window.set_frame_width(logical.width);
+    window.set_frame_height(logical.height);
+    settle_when_ready(window.as_weak(), SETTLE_TRIES);
+}
+
+/// Recoloca la isla tras cada cambio de tamaño de la ventana nativa, que llega cuando winit quiere.
+fn dock_on_resize(window: &IslandWindow) {
+    let weak = window.as_weak();
+    // Solo un tamaño distinto: recolocar no puede encadenar otra recolocación.
+    let mut last = None;
+    window.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::Resized(size) = event
+            && last.replace(*size) != Some(*size)
+        {
+            settle_when_ready(weak.clone(), SETTLE_TRIES);
+        }
+        EventResult::Propagate
+    });
+}
+
 /// Muestra la isla y corre hasta que el demonio cierra la tubería. `connector` abre la ventana normal al
 /// pulsar la isla.
-pub fn run_island(link: Box<dyn Link>, connector: Rc<dyn Connector>) -> Result<(), UiError> {
+pub fn run_island(
+    mut link: Box<dyn Link>,
+    connector: Arc<dyn Connector + Send + Sync>,
+) -> Result<(), UiError> {
+    let initial = link.take_initial_approval();
     // Sin asa para otro hilo no llegaría ningún estado: mejor salir que dejar una isla muerta.
     let reader = link.reader().ok_or_else(|| {
         UiError::from(PlatformError::Other(
@@ -151,18 +409,20 @@ pub fn run_island(link: Box<dyn Link>, connector: Rc<dyn Connector>) -> Result<(
     let window = IslandWindow::new()?;
     paint(&window, &island_view(None));
     Stage::attach(&window);
-    window.on_activated(move || {
-        // shortcut: se llama en el hilo de la interfaz y con la tubería ocupada puede congelar la isla
-        // y sus animaciones unos segundos; pasarlo a otro hilo si se nota en el PC.
-        if let Err(e) = open_main_window(&*connector) {
-            crate::diag!("dayana-win-ui: no se pudo abrir la ventana ({e})");
-        }
-    });
+    let panel = Panel::attach(&window, link, connector);
+    PANEL.with(|p| *p.borrow_mut() = Some(panel.clone()));
+    // Con tarjeta la isla puede tener el foco: Alt+F4 no la cierra.
+    window
+        .window()
+        .on_close_requested(|| CloseRequestResponse::KeepWindowShown);
+    dock_on_resize(&window);
+    panel.on_approval(initial);
     spawn_reader(reader, window.as_weak())?;
     window.show()?;
     // winit crea la ventana de verdad cuando arranca el bucle: el HWND aún no existe aquí.
     settle_when_ready(window.as_weak(), SETTLE_TRIES);
     slint::run_event_loop()?;
+    PANEL.with(|p| *p.borrow_mut() = None);
     window.hide()?;
     Ok(())
 }
@@ -377,12 +637,25 @@ fn spawn_reader(
                         crate::diag!("dayana-win-ui: no se pudo pintar el acento ({e})");
                     }
                 }
+                IslandUpdate::Approval(wire) => {
+                    if let Err(e) = to_panel(move |panel| panel.on_approval(wire)) {
+                        crate::diag!("dayana-win-ui: no se pudo mostrar la aprobación ({e})");
+                    }
+                }
+                IslandUpdate::Reply { id, ok, error } => {
+                    if let Err(e) = to_panel(move |panel| panel.on_reply(id, ok, error)) {
+                        crate::diag!("dayana-win-ui: no se pudo atender la respuesta ({e})");
+                    }
+                }
             });
             crate::diag!("dayana-win-ui: {error}; la isla se cierra");
             // El bucle de la interfaz aún no arranca cuando este hilo empieza, y `quit_event_loop`
             // desde fuera ignora un Exit de una generación anterior: hay que pedirlo DENTRO del bucle
             // o la isla quedaría viva y muda. Si ni eso se puede, no se deja viva.
             if let Err(e) = slint::invoke_from_event_loop(move || {
+                if let Some(panel) = PANEL.with(|p| p.borrow().clone()) {
+                    panel.on_closed();
+                }
                 if let Err(e) = slint::quit_event_loop() {
                     crate::diag!("dayana-win-ui: no se pudo cerrar la isla ({e})");
                 }
@@ -409,7 +682,9 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
         };
         match hwnd_of(strong.window()) {
             Some(hwnd) => {
-                if let Err(e) = dock(hwnd) {
+                // Se lee ahora y no al pedirlo: así nunca se repone `NOACTIVATE` con una tarjeta puesta
+                // ni se olvida al quitarla.
+                if let Err(e) = dock(hwnd, shape_of(&strong).activatable) {
                     crate::diag!("dayana-win-ui: no se pudo preparar la isla ({e})");
                 }
                 // Quita el botón de la barra de tareas que Windows pudo crear al mostrarla con
@@ -425,8 +700,8 @@ fn settle_when_ready(window: Weak<IslandWindow>, tries_left: u32) {
 }
 
 /// Los estilos de la isla y arriba al centro del monitor principal (la posición elegible es de W-10d).
-fn dock(hwnd: NonZeroIsize) -> io::Result<()> {
-    window_style::apply_island_styles(hwnd)?;
+fn dock(hwnd: NonZeroIsize, activatable: bool) -> io::Result<()> {
+    window_style::apply_island_styles(hwnd, activatable)?;
     let (left, top, right, bottom) = window_style::primary_work_area()?;
     let work_area = work_area_rect(left, top, right, bottom);
     let (left, top, right, bottom) = window_style::window_rect(hwnd)?;
@@ -436,4 +711,316 @@ fn dock(hwnd: NonZeroIsize) -> io::Result<()> {
     };
     let origin = island_origin(work_area, size, IslandPosition::Top);
     window_style::move_window(hwnd, origin.x, origin.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent as Input};
+    use slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformError, Rgb8Pixel};
+
+    use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
+
+    use super::{IslandWindow, Panel, shape_of};
+    use crate::approval_state::ISLAND_DETAIL_MAX;
+    use crate::{Connector, Event, Launch, Link, LinkError};
+
+    struct Headless(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// RF-05.11 (#43): el cableado de la tarjeta en `IslandWindow`, sin pantalla: con cualquier
+    /// tarjeta el cuerpo no se pulsa, el foco empieza en «Cancelar» y sin «Cancelar» ni «Aprobar» el
+    /// teclado no contesta nada.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn island_card_wiring() -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
+        let window = IslandWindow::new()?;
+        let log = Rc::new(RefCell::new(Vec::<&str>::new()));
+        let l = log.clone();
+        window.on_activated(move || l.borrow_mut().push("body"));
+        let l = log.clone();
+        window.on_reject_clicked(move || l.borrow_mut().push("reject"));
+        let l = log.clone();
+        window.on_open_clicked(move || l.borrow_mut().push("open"));
+        let l = log.clone();
+        window.on_approve_clicked(move |_, _, _, _, _| l.borrow_mut().push("approve"));
+        screen.set_size(PhysicalSize::new(440, 400));
+        window.show()?;
+        let mut buffer = vec![Rgb8Pixel::default(); 440 * 400];
+        let mut frame = || {
+            for _ in 0..4 {
+                slint::platform::update_timers_and_animations();
+                screen.request_redraw();
+                screen.draw_if_needed(|r| {
+                    r.render(&mut buffer, 440);
+                });
+            }
+        };
+        let press = |key: Key| {
+            let text = slint::SharedString::from(key);
+            let w = window.window();
+            w.dispatch_event(Input::KeyPressed { text: text.clone() });
+            w.dispatch_event(Input::KeyReleased { text });
+        };
+        // Dónde pulsa `tests/island_real.rs` en el PC: si la tarjeta cambia de sitio, falla aquí.
+        let click_at = |(x, y): (f32, f32)| {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            let w = window.window();
+            w.dispatch_event(Input::PointerMoved { position });
+            w.dispatch_event(Input::PointerPressed { position, button });
+            w.dispatch_event(Input::PointerReleased { position, button });
+        };
+        // Arriba a la izquierda: en la píldora es el cuerpo; con tarjeta, el borde que la rodea.
+        let click_body = || {
+            let position = LogicalPosition::new(4.0, 4.0);
+            let button = PointerEventButton::Left;
+            let w = window.window();
+            w.dispatch_event(Input::PointerPressed { position, button });
+            w.dispatch_event(Input::PointerReleased { position, button });
+        };
+        window
+            .window()
+            .dispatch_event(Input::WindowActiveChanged(true));
+        frame();
+        click_body();
+        assert_eq!(log.take(), ["body"], "sin tarjeta el cuerpo responde");
+
+        // Tarjeta que se contesta aquí, con el tamaño que le da `island_shape`.
+        window.set_frame_width(440.0);
+        window.set_frame_height(400.0);
+        window.set_card_visible(true);
+        window.set_card_serial(1);
+        frame();
+        click_body();
+        frame();
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["reject"], "el foco empieza en «Cancelar»");
+        window.set_approve_enabled(true);
+        frame();
+        press(Key::Tab);
+        frame();
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["approve"]);
+        let shift = slint::SharedString::from(Key::Shift);
+        window.window().dispatch_event(Input::KeyPressed {
+            text: shift.clone(),
+        });
+        press(Key::Tab);
+        window
+            .window()
+            .dispatch_event(Input::KeyReleased { text: shift });
+        frame();
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["reject"], "Mayús+Tab vuelve a «Cancelar»");
+        click_at((60.0, 42.0)); // el título
+        frame();
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        click_at((388.0, 352.0));
+        frame();
+        assert_eq!(log.take(), ["approve"], "ahí está «Aprobar»");
+        click_at((284.0, 352.0));
+        frame();
+        assert_eq!(log.take(), ["reject"], "ahí está «Cancelar»");
+
+        // «Ver en la ventana» y «Cancelar», sin «Aprobar»: ningún recorrido con Tab llega a aprobar.
+        window.set_card_visible(false);
+        window.set_notice_can_reject(true);
+        window.set_notice_can_open(true);
+        window.set_notice_visible(true);
+        window.set_card_serial(2);
+        frame();
+        click_body();
+        press(Key::Return);
+        frame();
+        assert_eq!(log.take(), ["reject"], "el foco vuelve a «Cancelar»");
+        for _ in 0..4 {
+            press(Key::Tab);
+            frame();
+            press(Key::Return);
+            frame();
+        }
+        let seen = log.take();
+        assert!(seen.contains(&"open"), "{seen:?}");
+        assert!(
+            !seen.contains(&"approve") && !seen.contains(&"body"),
+            "{seen:?}"
+        );
+
+        // Sin ningún botón (sudo, tipo desconocido): nada contesta.
+        window.set_notice_can_reject(false);
+        window.set_notice_can_open(false);
+        window.set_card_serial(3);
+        frame();
+        click_body();
+        for _ in 0..3 {
+            press(Key::Return);
+            press(Key::Tab);
+            frame();
+        }
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+
+        // Sin tarjeta vuelve la píldora.
+        window.set_notice_visible(false);
+        frame();
+        click_body();
+        assert_eq!(log.take(), ["body"]);
+        Ok(())
+    }
+
+    /// El demonio doble de [`Panel`]: apunta lo que se le pide. Un `approve` de `id` da la llamada `100 + id`.
+    struct Double(Rc<RefCell<Vec<String>>>);
+
+    impl Link for Double {
+        fn approve(&mut self, id: u64, _digest: [u8; 32]) -> Result<u64, LinkError> {
+            self.0.borrow_mut().push(format!("approve {id}"));
+            Ok(100 + id)
+        }
+        fn reject(&mut self, id: u64) -> Result<u64, LinkError> {
+            self.0.borrow_mut().push(format!("reject {id}"));
+            Ok(200 + id)
+        }
+        fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn next_event(&mut self) -> Result<Event, LinkError> {
+            Err(LinkError::Closed)
+        }
+    }
+
+    struct NoConnector;
+
+    impl Connector for NoConnector {
+        fn connect(&self, _launch: &Launch) -> Result<Box<dyn Link>, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn open_window(&self) -> Result<(), LinkError> {
+            Err(LinkError::Closed)
+        }
+    }
+
+    fn wire(id: u64, kind: &str, detail: &str) -> ApprovalWire {
+        ApprovalWire {
+            id,
+            kind: kind.to_owned(),
+            title: "Borrar archivo".to_owned(),
+            detail: detail.to_owned(),
+            expires_at: 0,
+            voice_ok: true,
+        }
+    }
+
+    fn assert_pill(panel: &Panel, window: &IslandWindow, step: &str) {
+        assert!(
+            !window.get_card_visible() && !window.get_notice_visible(),
+            "{step}: queda una tarjeta"
+        );
+        assert_eq!(panel.card.card_id(), None, "{step}");
+        assert_eq!(panel.notice_reject.get(), None, "{step}");
+        assert!(shape_of(window).body_responds, "{step}");
+        assert_eq!(window.get_frame_width(), 240.0, "{step}");
+    }
+
+    /// RF-05.4, RF-05.11, CC-03.3 (#43): lo que `Panel` hace con cada aprobación y respuesta, sin
+    /// pantalla. Aquí no hay HWND ni guardián: que «Aprobar» exija entrada real se mira en el PC.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn island_panel_answers_only_what_it_shows() -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
+        let window = IslandWindow::new()?;
+        let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+        let panel = Panel::attach(
+            &window,
+            Box::new(Double(calls.clone())),
+            Arc::new(NoConnector),
+        );
+        let normal = wire(7, KIND_NORMAL, "Se va a borrar un archivo.");
+        let other = wire(8, KIND_NORMAL, "Otra cosa.");
+
+        panel.on_approval(Some(normal.clone()));
+        assert!(window.get_card_visible() && !window.get_notice_visible());
+        assert_eq!(panel.card.card_id(), Some(7));
+        assert_eq!(window.get_frame_width(), 440.0);
+
+        // Los avisos, el primero encima de la tarjeta normal: sin «Aprobar» ni nada que aprobar.
+        let long = "a".repeat(ISLAND_DETAIL_MAX + 1);
+        for (notice, reject) in [
+            (wire(1, KIND_NORMAL, ""), Some(1)),
+            (wire(2, KIND_NORMAL, &long), Some(2)),
+            (wire(3, KIND_SUDO, "corto"), None),
+            (wire(4, "loquesea", "corto"), None),
+        ] {
+            let id = notice.id;
+            panel.on_approval(Some(notice));
+            assert!(
+                !window.get_card_visible() && window.get_notice_visible(),
+                "{id}: solo aviso"
+            );
+            assert_eq!(panel.card.card_id(), None, "{id}");
+            assert_eq!(window.get_notice_can_reject(), reject.is_some(), "{id}");
+            window.invoke_approve_clicked(1.0, 1.0, 1.0, 1.0, true);
+            assert!(calls.borrow().is_empty(), "{id}: {:?}", calls.borrow());
+            window.invoke_reject_clicked();
+            let expected: Vec<String> = reject.iter().map(|id| format!("reject {id}")).collect();
+            assert_eq!(calls.take(), expected, "{id}");
+            assert_pill(&panel, &window, "tras cancelar un aviso");
+        }
+
+        panel.on_approval(Some(normal.clone()));
+        window.invoke_reject_clicked();
+        assert_eq!(calls.take(), ["reject 7"]);
+        assert_pill(&panel, &window, "tras cancelar");
+
+        // El `approve` rechazado repinta su tarjeta, con el error.
+        panel.on_approval(Some(normal.clone()));
+        panel.send_approval(7, [0; 32]);
+        assert_eq!(calls.take(), ["approve 7"]);
+        assert_pill(&panel, &window, "tras aprobar");
+        panel.on_reply(107, false, Some("nope".to_owned()));
+        assert!(window.get_card_visible());
+        assert_eq!(panel.card.card_id(), Some(7));
+        // El aviso lo pone el *tick* de la tarjeta (cada 100 ms).
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(window.get_card_note(), "nope");
+
+        // El error tarde ni resucita una resuelta ni tapa la nueva.
+        panel.send_approval(7, [0; 32]);
+        panel.on_approval(None);
+        panel.on_reply(107, false, Some("nope".to_owned()));
+        assert_pill(&panel, &window, "error tras resolverse");
+        panel.on_approval(Some(normal.clone()));
+        panel.send_approval(7, [0; 32]);
+        panel.on_approval(Some(other));
+        panel.on_reply(107, false, Some("nope".to_owned()));
+        assert_eq!(panel.card.card_id(), Some(8), "la nueva sigue a la vista");
+        calls.borrow_mut().clear();
+
+        for last in [normal, wire(3, KIND_SUDO, "corto")] {
+            panel.on_approval(Some(last.clone()));
+            panel.on_approval(None);
+            assert_pill(&panel, &window, "Approval(None)");
+            panel.on_approval(Some(last));
+            panel.on_closed();
+            assert_pill(&panel, &window, "on_closed");
+        }
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        Ok(())
+    }
 }
