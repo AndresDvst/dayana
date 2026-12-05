@@ -10,8 +10,8 @@
 //!   internas, la ruta absoluta del PATH del sistema para un `.exe`, `git` endurecido y el entorno vacío
 //!   (el mínimo lo pone la propia barrera). Una ruta fuera de [`system_path_dirs`] no se ejecuta.
 //!
-//! No hay `winget_source_note`: `winget` da `NotFound` (vive en `WindowsApps`, una carpeta que escribe el
-//! usuario) hasta W-08a, así que esa nota no se podría dar nunca. Se añade junto con W-08a.
+//! No hay `winget_source_note`: aquí `winget` da `NotFound` (su alias vive en una carpeta que escribe el
+//! usuario); instalar, actualizar y desinstalar van por UAC (`tools::sudo_windows`).
 
 use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
 use super::paths::{KnownFolders, PathResolver, protection_via, takes_never};
@@ -36,8 +36,8 @@ pub const RISK_CHANGED: &str = "el riesgo del comando cambió desde que se autor
      disco); no se ejecutó. Vuelve a pedirlo.";
 
 /// Lo que recibe el modelo con `winget`: no se ejecuta desde `WindowsApps` (la escribe el usuario).
-pub const WINGET_NOT_RUN: &str = "winget se resuelve en W-08a (no se ejecuta desde una carpeta \
-     escribible por el usuario)";
+pub const WINGET_NOT_RUN: &str = "winget no se ejecuta desde una carpeta que escribe el usuario; solo \
+     instala, actualiza y desinstala, por UAC, como «winget install paquete» sin comillas";
 
 /// Con qué se clasifica y se ejecuta en Windows. Se construye con [`WinPolicy::new`]: el PATH del sistema
 /// sale de las carpetas conocidas, nunca del entorno.
@@ -836,7 +836,7 @@ mod tests {
         for line in ["winget list", "WINGET.EXE search x", "winget install x"] {
             let why = spec_of(line, &wp(), &alias).expect_err(line);
             assert!(
-                why.contains("winget") && why.contains("W-08a"),
+                why.contains("winget") && why.contains("UAC"),
                 "{line}: {why}"
             );
         }
@@ -853,7 +853,7 @@ mod tests {
             SECONDS,
         )
         .expect_err("alias de WindowsApps");
-        assert!(why.contains("winget") && why.contains("W-08a"), "{why}");
+        assert!(why.contains("winget") && why.contains("UAC"), "{why}");
     }
 
     #[test]
