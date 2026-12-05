@@ -13,6 +13,11 @@ workspace = true
 # `net` da `NamedPipeServer` (firma de `pipe_client_exe`); versión ya fijada en el workspace.
 tokio = { version = "1.54.1", default-features = false, features = ["net"] }
 windows-sys = { version = "0.61", default-features = false, features = [
+    # OBJECT_ATTRIBUTES y NtCreateFile: abrir una hija relativa al handle de la madre (`open_child_dir`, #131).
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    # IO_STATUS_BLOCK, que pide NtCreateFile.
+    "Win32_System_IO",
     # Dispositivos Bluetooth emparejados: BluetoothFindFirstDevice y compañía (W-12b).
     "Win32_Devices_Bluetooth",
     # HANDLE, BOOL, LocalFree y los códigos de error.

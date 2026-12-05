@@ -9,14 +9,13 @@
 |---|---|---|---|---|
 | **WINDOWS** | **Va primero.** Fase W aprobada en el G0 (#4): `docs/planes/fase-W.md` | | | |
 | #105 G3-E1 | G3 de la entrega 1 de Windows en el PC | alta | Por la mañana: instalar con `install.ps1` (UAC) y los puntos a mano de la guía | 🔄 Esta noche: S1 ✅ (con registro, #106), S2 ✅, S3 ✅, S13 ✅ (misma sesión) y RAM ✅ 38 MB; **#104 y #106 ✅ en main** (sin consolas, clave Run con `--pipe`) (`docs/guias/resultados-PC-2026-12-05.md`). S8, S10, S12 y S14, tras las partes 2-4 de W-08a |
+| #130 | Windows: las instrucciones del modelo dicen «PC con Linux» (órdenes y rutas de Linux) | alta | — | 🔄 E6 (encontrado en la G3) |
+| #131 | Windows: la herramienta de archivos solo tiene papelera y abrir (listar, leer, buscar, escribir… faltan) | alta | — | 🔄 tandas 1 y 2 ✅ en main (listar, leer y buscar; PC 5+6+39+1). Sigue la escritura (E7), con el #129 |
 | #43 W-10a | Isla de Windows siempre visible y su posición (PN-8) | alta | — | 🔄 A, B1 y **A2** ✅ en main (A2: la ventana vuelve al frente al pulsar la isla, abierta, tapada o minimizada, y la isla pegada al borde; PC 17/17, 11/11, 2/2, 1/1 y clics simulados 3/3). **B2** ✅ en main (personaje, acento y animaciones; PC: capturas de los 10 estados, reposo 31 ms de CPU en 30 s, isla 31,6 MB + demonio 20,8 MB). **C** ✅ en main (aprobaciones desde la isla: 1,5 s, foco en «Cancelar», el clic inyectado en «Aprobar» se rechaza con aviso, sudo solo avisa; PC 21/21 e isla real 1/1 con capturas). Queda para Andrés: aprobar con el ratón de verdad, Narrador, 125/150 %. Siguen W-10d y W-11a (E6) |
 | #111 | Windows: aprobar por voz sin `no_speech` de whisper-cli (hoy falla cerrado: solo con clic) | media | Decidir: sin voz, otro dato de whisper-cli o whisper-rs con msvc | ⏸ |
 | #114 | Notas «sobre ti»: ¿pedir aprobación para crearlas? (entran en todas las instrucciones) | media | Decidir: así o con aprobación | ⏸ |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | 🔄 E6 (T1 procesos y #126 taskkill) |
 | #46 W-11a | Ventana: historial y notas | media | Mañana: historial real, nota con acentos y aviso, X con nota sin guardar, Narrador | 🔄 ✅ en main (historial y notas; PC: Slint 4/4 y zona horaria 4/4 y 2/2; L 5803/0, Wine 1947/0 y common 516/0, gjs 6/6); falta lo de a mano |
-| #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); tanda B en marcha (E8) |
-| #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | — | ⬜ Decidido (Piper fijada de rhasspy si hace falta, ORT la de `ort`, reintentar y parar limpio). E8, tras W-09b y W-12c |
-| #115 | Windows: el resto de rutas usa reglas de Linux y una UNC se toca al clasificar | alta | — | ⬜ |
 | #120 | W-11b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #121 | #119: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
 | #118 | W-09c: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
@@ -24,7 +23,7 @@
 | #113 | W-11a: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #112 | W-09b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ (el primero va en W-09c) |
 | #110 | #104: hallazgos MEDIO y BAJO de la G2 | media | `--text` en una terminal: ¿lanzador `dayana.com`? | ⬜ |
-| #109 | W-12c: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |
+| #109 | W-12c: hallazgos MEDIO y BAJO de la G2 | baja | — | 🔄 `-eol unix` y 2 pruebas ✅ en main (hechos con Grok Build; PC: 0 CR) |
 | #107 | W-08a parte 1: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #70 | W-07a: hallazgos BAJO aplazados de la G2 (política de Windows) | baja | — | ⬜ |
 | #79 | D-95 en Windows: carpetas por encima de la carpeta comprobada y unidades de red mapeadas | media | — | ⬜ |

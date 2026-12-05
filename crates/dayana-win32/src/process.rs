@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{
     GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
-use crate::{image_of, last_error, owned_handle, terminate_process, to_u32, with_api};
+use crate::{last_error, owned_handle, process_image, terminate_process, to_u32, with_api};
 
 /// Una entrada de la instantánea.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl Process {
 
     /// La ruta Win32 de su imagen, sin normalizar.
     pub fn image_path(&self) -> io::Result<PathBuf> {
-        image_of(&self.0).map_err(|e| with_api("QueryFullProcessImageNameW", e))
+        process_image(&self.0).map_err(|e| with_api("QueryFullProcessImageNameW", e))
     }
 
     /// Memoria residente (*working set*) en bytes.

@@ -1,5 +1,6 @@
 //! Lo de `tools::fs` que es de Linux: todo el trabajo de disco.
 
+use super::text::{CHANGED, MAX_VISITED, NOT_TEXT};
 use super::{PrepareError, Seal, WRITE_CAP};
 use crate::exec::ToolOutput;
 use crate::policy::risk::PolicyEnv;
@@ -11,16 +12,6 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Lo más que se lee de un archivo.
-const READ_CAP: usize = 8 * 1024;
-/// Entradas que muestra `list`.
-const LIST_CAP: usize = 200;
-/// Resultados de `search`.
-const SEARCH_HITS: usize = 50;
-/// Niveles que baja `search`; los hijos directos de la raíz son el nivel 1.
-const SEARCH_DEPTH: usize = 5;
-/// Entradas que miran `search`, `list` y `copy` como mucho: `~` o una carpeta pueden tener millones.
-const MAX_VISITED: usize = 10_000;
 /// Niveles que baja `copy`; los hijos directos de la carpeta copiada son el nivel 1.
 const COPY_DEPTH: usize = 32;
 /// `gio trash` en el mismo disco es un `rename` y una nota: debería acabar enseguida.
@@ -45,8 +36,6 @@ pub(crate) const REOPEN: OFlags = OFlags::RDONLY
 /// Al bajar en `search`: sin seguir enlaces y solo carpetas, así un enlace o un archivo no se abren.
 const SUBDIR: OFlags = REOPEN.union(OFlags::NOFOLLOW).union(OFlags::DIRECTORY);
 
-const CHANGED: &str = "la ruta cambió o es protegida; no se hizo nada. Vuelve a pedirlo";
-const NOT_TEXT: &str = "no es texto (UTF-8 sin bytes nulos); no se leyó";
 const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueba el destino";
 const EXISTS: &str = "ya existe; no se sobrescribe";
 const STALE: &str = "el archivo cambió desde que lo aprobaste; no se escribió";

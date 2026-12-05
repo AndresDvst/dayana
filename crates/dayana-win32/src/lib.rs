@@ -35,6 +35,8 @@ pub use pipe::{
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
+use std::mem::offset_of;
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
@@ -44,11 +46,17 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GENERIC_ALL,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     LocalFree, SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
@@ -69,20 +77,25 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenLogonSid, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
-    GetFileInformationByHandle, GetFileType, GetFileVersionInfoSizeW, GetFileVersionInfoW,
-    GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS,
-    VS_FIXEDFILEINFO, VerQueryValueW, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetFileVersionInfoSizeW,
+    GetFileVersionInfoW, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, VS_FIXEDFILEINFO, VerQueryValueW, WRITE_DAC,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_TAG_INFO, FILE_LIST_DIRECTORY, FileAttributeTagInfo, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
@@ -1546,12 +1559,12 @@ pub fn pipe_client_exe(server: &NamedPipeServer) -> io::Result<(OwnedHandle, Pat
         ));
     }
 
-    let exe = image_of(&process)?;
-    Ok((process, exe))
+    let image = process_image(&process)?;
+    Ok((process, image))
 }
 
-/// La ruta de la imagen de un proceso abierto con `QUERY_LIMITED_INFORMATION`, en forma Win32.
-fn image_of(process: &OwnedHandle) -> io::Result<PathBuf> {
+/// La ruta Win32 del exe de un proceso abierto con `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; MAX_WIDE_PATH];
     let mut size = to_u32(buf.len())?;
     // SAFETY: `buf` tiene `size` elementos `u16` escribibles; `size` es de entrada y salida.
@@ -1604,6 +1617,228 @@ pub(crate) fn is_control_or_bidi(c: char) -> bool {
 /// El último error de Win32 con el nombre de la API. Hay que llamarla justo después de la llamada.
 fn last_error(api: &str) -> io::Error {
     with_api(api, io::Error::last_os_error())
+}
+
+/// Bytes de una tanda de [`list_dir`]: caben cientos de entradas y de sobra la del nombre más largo.
+const DIR_BUF: usize = 16 * 1024;
+
+/// El búfer de una tanda; el sistema exige que esté alineado a 8.
+#[repr(C, align(8))]
+struct DirBuf([u8; DIR_BUF]);
+
+/// Una entrada de una carpeta, tal como la da el sistema (`FILE_FULL_DIR_INFO`). Se ordena por nombre.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirEntry {
+    pub name: OsString,
+    pub attributes: u32,
+    /// La etiqueta del punto de reanálisis (el sistema la da en `EaSize`); 0 si no lo es.
+    pub reparse_tag: u32,
+    pub size: i64,
+}
+
+impl DirEntry {
+    pub fn is_dir(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    /// Un enlace simbólico o una unión.
+    pub fn is_link(&self) -> bool {
+        is_name_surrogate(self.attributes, self.reparse_tag)
+    }
+}
+
+/// Un punto de reanálisis cuya etiqueta lleva el bit *name surrogate* (`IsReparseTagNameSurrogate`):
+/// un enlace o una unión. Los demás (OneDrive…) son el propio archivo o carpeta.
+fn is_name_surrogate(attributes: u32, reparse_tag: u32) -> bool {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && reparse_tag & NAME_SURROGATE != 0
+}
+
+/// Recorre las entradas de la carpeta abierta en `dir` (sin `.` ni `..`), desde el principio, hasta
+/// que acaben o `visit` diga `Break`. Lee de ese *handle*: nunca vuelve a abrir por la ruta (TOCTOU).
+/// Un *handle* que no es de una carpeta es un error.
+pub fn list_dir(dir: &File, mut visit: impl FnMut(DirEntry) -> ControlFlow<()>) -> io::Result<()> {
+    let mut buf = Box::new(DirBuf([0; DIR_BUF]));
+    let cap = to_u32(DIR_BUF)?;
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        // SAFETY: `dir` es un handle abierto; `buf` tiene `cap` bytes escribibles, alineados a 8, y
+        // vive durante la llamada.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(dir.as_raw_handle(), class, buf.0.as_mut_ptr().cast(), cap)
+        };
+        if ok == 0 {
+            // El código se mira antes de envolver el error: `with_api` lo pierde.
+            let err = io::Error::last_os_error();
+            return if err.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
+                Ok(())
+            } else {
+                Err(with_api("GetFileInformationByHandleEx", err))
+            };
+        }
+        class = FileFullDirectoryInfo;
+        if parse_dir_batch(&buf.0, &mut visit)?.is_break() {
+            return Ok(());
+        }
+    }
+}
+
+fn bad_batch(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("la carpeta dio una tanda mal formada: {what}"),
+    )
+}
+
+/// Los `N` bytes de `entry` desde `at`.
+fn field<const N: usize>(entry: &[u8], at: usize) -> io::Result<[u8; N]> {
+    entry
+        .get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .copied()
+        .ok_or_else(|| bad_batch("cabecera cortada"))
+}
+
+/// Recorre una tanda de `FILE_FULL_DIR_INFO` encadenadas por `NextEntryOffset`, comprobando cada
+/// salto y cada longitud contra el búfer.
+fn parse_dir_batch(
+    buf: &[u8],
+    visit: &mut impl FnMut(DirEntry) -> ControlFlow<()>,
+) -> io::Result<ControlFlow<()>> {
+    const NAME: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let mut entry = buf;
+    loop {
+        let word = |at| field(entry, at).map(u32::from_le_bytes);
+        let next = word(offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset))? as usize;
+        let len = word(offset_of!(FILE_FULL_DIR_INFO, FileNameLength))? as usize;
+        let attributes = word(offset_of!(FILE_FULL_DIR_INFO, FileAttributes))?;
+        let ea = word(offset_of!(FILE_FULL_DIR_INFO, EaSize))?;
+        let size = i64::from_le_bytes(field(entry, offset_of!(FILE_FULL_DIR_INFO, EndOfFile))?);
+        if len == 0 || !len.is_multiple_of(2) {
+            return Err(bad_batch("longitud de nombre no válida"));
+        }
+        let end = NAME
+            .checked_add(len)
+            .ok_or_else(|| bad_batch("nombre fuera del búfer"))?;
+        let name = entry
+            .get(NAME..end)
+            .ok_or_else(|| bad_batch("nombre fuera del búfer"))?;
+        // La siguiente va detrás de esta, alineada a 8 y dentro del búfer: así siempre se avanza.
+        if next != 0 && (next < end || !next.is_multiple_of(8) || next >= entry.len()) {
+            return Err(bad_batch("salto no válido"));
+        }
+        let wide: Vec<u16> = name
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        const DOT: u16 = b'.' as u16;
+        if !matches!(wide.as_slice(), [DOT] | [DOT, DOT]) {
+            let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            let flow = visit(DirEntry {
+                name: OsString::from_wide(&wide),
+                attributes,
+                reparse_tag: if reparse { ea } else { 0 },
+                size,
+            });
+            if flow.is_break() {
+                return Ok(flow);
+            }
+        }
+        if next == 0 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        entry = &entry[next..];
+    }
+}
+
+/// Abre la subcarpeta `name` de la carpeta abierta en `parent`, RELATIVA a ese *handle* (nunca por
+/// ruta), de solo lectura y lista para [`list_dir`]. Devuelve el *handle* y su ruta final, que quien
+/// llama debe clasificar antes de recorrerla.
+///
+/// `name` es un solo componente, tomado tal cual (sin la normalización de Win32): vacío, `.`, `..`,
+/// con `\`, `/`, `:` o NUL da `InvalidInput`. Un enlace o una unión no se sigue nunca: se abre él
+/// mismo y se rechaza con `NotADirectory`, como un archivo. Lo que no está da `NotFound`.
+// shortcut: un punto de reanálisis que no es un enlace (carpeta de OneDrive o de otro filtro) se abre
+// tal cual, sin pasar por su filtro; si en el PC alguna sale incompleta, anunciarla o poblarla.
+pub fn open_child_dir(parent: &File, name: &OsStr) -> io::Result<(File, PathBuf)> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ruta rechazada: no es un solo nombre",
+        )
+    };
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    let separator = |c: &u16| ['\0', '\\', '/', ':'].map(|s| s as u16).contains(c);
+    if wide.is_empty() || name == "." || name == ".." || wide.iter().any(separator) {
+        return Err(invalid());
+    }
+    // En bytes; un nombre que no quepa en `UNICODE_STRING` no se recorta.
+    let bytes = u16::try_from(wide.len() * 2).map_err(|_| invalid())?;
+    let object_name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: to_u32(size_of::<OBJECT_ATTRIBUTES>())?,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &object_name,
+        // Sin `OBJ_CASE_INSENSITIVE`: el nombre es el que dio la propia carpeta.
+        Attributes: 0,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut raw: HANDLE = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `raw` y `status_block` son propios y escribibles; `attributes`, `object_name` y `wide`
+    // viven durante la llamada y `parent` es un handle abierto; sin tamaño inicial ni atributos
+    // extendidos (nulos con longitud 0). `FILE_OPEN` no crea nada.
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: solo traduce un número.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        let err = io::Error::from_raw_os_error(code.cast_signed());
+        return Err(with_api("NtCreateFile", err));
+    }
+    let child = owned_handle(raw)?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `child` es un handle abierto y `tag` es una estructura propia del tamaño que se dice.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            child.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            to_u32(size_of::<FILE_ATTRIBUTE_TAG_INFO>())?,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetFileInformationByHandleEx"));
+    }
+    // La carpeta pudo pasar a ser un enlace después de listarla.
+    if is_name_surrogate(tag.FileAttributes, tag.ReparseTag) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "es un enlace o una unión; no se sigue",
+        ));
+    }
+    let real = final_of(&child)?;
+    Ok((File::from(child), real))
 }
 
 /// `%SystemRoot%\System32\cmd.exe` por `GetSystemDirectoryW`: nunca `%COMSPEC%` ni el PATH. Fallo cerrado
@@ -3628,6 +3863,278 @@ mod tests {
         let direct = final_path(&target.join("f.txt")).expect("final_path");
         assert_eq!(via_link, direct);
         assert!(!via_link.to_string_lossy().contains("enlace"));
+    }
+
+    // --- list_dir (#131) ---
+
+    fn entries(path: &Path) -> Vec<DirEntry> {
+        let (dir, _, _) = open_final(path).expect("open_final");
+        let mut out = Vec::new();
+        list_dir(&dir, |e| {
+            out.push(e);
+            ControlFlow::Continue(())
+        })
+        .expect("list_dir");
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    #[test]
+    fn list_dir_gives_unicode_names_kinds_and_sizes_without_dots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("año ñ €😀.txt"), b"12345").expect("write");
+        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        let got = entries(dir.path());
+        let seen: Vec<_> = got
+            .iter()
+            .map(|e| {
+                (
+                    e.name.to_string_lossy().into_owned(),
+                    e.is_dir(),
+                    e.is_link(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("año ñ €😀.txt".to_owned(), false, false),
+                ("sub".to_owned(), true, false)
+            ]
+        );
+        assert_eq!((got[0].size, got[0].reparse_tag), (5, 0));
+    }
+
+    #[test]
+    fn list_dir_of_an_empty_folder_visits_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(entries(dir.path()), []);
+    }
+
+    #[test]
+    fn list_dir_reads_more_than_one_buffer_and_starts_over_each_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Unos 190 bytes por entrada: 1200 no caben en una sola tanda.
+        for i in 0..1200 {
+            std::fs::write(dir.path().join(format!("{i:04}{}", "n".repeat(60))), b"")
+                .expect("write");
+        }
+        let (handle, _, _) = open_final(dir.path()).expect("open_final");
+        for _ in 0..2 {
+            let mut names = std::collections::BTreeSet::new();
+            let mut visits = 0;
+            list_dir(&handle, |e| {
+                visits += 1;
+                names.insert(e.name);
+                ControlFlow::Continue(())
+            })
+            .expect("list_dir");
+            assert_eq!((visits, names.len()), (1200, 1200));
+        }
+        let mut visits = 0;
+        list_dir(&handle, |_| {
+            visits += 1;
+            ControlFlow::Break(())
+        })
+        .expect("list_dir");
+        assert_eq!(visits, 1, "Break corta");
+    }
+
+    #[test]
+    fn list_dir_over_a_file_handle_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let (handle, _, _) = open_final(&file).expect("open_final");
+        let err = list_dir(&handle, |_| ControlFlow::Continue(())).expect_err("no es carpeta");
+        assert_ne!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+    }
+
+    /// Una entrada de `FILE_FULL_DIR_INFO` a mano: `next`, `name_len` (en bytes) y el nombre.
+    fn raw_entry(next: u32, name_len: u32, name: &str) -> Vec<u8> {
+        let mut e = vec![0u8; 68];
+        e[0..4].copy_from_slice(&next.to_le_bytes());
+        e[60..64].copy_from_slice(&name_len.to_le_bytes());
+        e.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        e
+    }
+
+    fn parse(buf: &[u8]) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        parse_dir_batch(buf, &mut |e: DirEntry| {
+            out.push(e.name.to_string_lossy().into_owned());
+            ControlFlow::Continue(())
+        })
+        .map(|_| out)
+    }
+
+    #[test]
+    fn a_dir_batch_is_walked_by_its_offsets_and_skips_the_dots() {
+        let mut buf = raw_entry(72, 2, ".");
+        buf.resize(72, 0);
+        buf.extend(raw_entry(72, 4, ".."));
+        buf.resize(144, 0);
+        buf.extend(raw_entry(0, 4, "ab"));
+        assert_eq!(parse(&buf).expect("tanda"), ["ab"]);
+    }
+
+    #[test]
+    fn a_dir_batch_with_bad_offsets_or_lengths_is_an_error() {
+        let long = |next, len| {
+            let mut e = raw_entry(next, len, "abcd");
+            e.resize(160, 0);
+            e
+        };
+        for (what, buf) in [
+            ("cabecera cortada", vec![0u8; 40]),
+            ("nombre fuera del búfer", raw_entry(0, 1000, "a")),
+            ("longitud enorme", raw_entry(0, u32::MAX - 1, "a")),
+            ("longitud impar", long(0, 3)),
+            ("sin nombre", long(0, 0)),
+            ("salto dentro de la entrada", long(8, 8)),
+            ("salto sin alinear", long(82, 8)),
+            ("salto fuera del búfer", long(4096, 8)),
+        ] {
+            let err = parse(&buf).expect_err(what);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}: {err}");
+        }
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba
+    fn list_dir_gives_the_reparse_tag_of_a_junction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let list = dir.path().join("lista");
+        std::fs::create_dir(&list).expect("mkdir");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(list.join("union"))
+            .arg(&real)
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J falló");
+        for _ in 0..3 {
+            let got = entries(&list);
+            assert_eq!(got.len(), 1);
+            // IO_REPARSE_TAG_MOUNT_POINT.
+            assert_eq!(got[0].reparse_tag, 0xA000_0003);
+            assert!(got[0].is_link());
+        }
+    }
+
+    // --- open_child_dir (#131) ---
+
+    #[test]
+    fn open_child_dir_opens_a_subfolder_that_list_dir_can_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("año ñ");
+        std::fs::create_dir(&sub).expect("mkdir");
+        std::fs::write(sub.join("dentro.txt"), b"x").expect("write");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        for _ in 0..3 {
+            let (child, real) = open_child_dir(&parent, OsStr::new("año ñ")).expect("hija");
+            assert_eq!(real, final_path(&sub).expect("final_path"));
+            let mut names = Vec::new();
+            list_dir(&child, |e| {
+                names.push(e.name);
+                ControlFlow::Continue(())
+            })
+            .expect("list_dir");
+            assert_eq!(names, ["dentro.txt"]);
+        }
+    }
+
+    /// Se abre desde el *handle*: tras renombrar la madre y poner otra en su sitio, la hija sigue siendo
+    /// la de la carpeta que se abrió.
+    #[test]
+    fn open_child_dir_is_relative_to_the_handle_not_to_the_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("madre");
+        std::fs::create_dir_all(first.join("hija")).expect("mkdir");
+        std::fs::write(first.join("hija").join("original.txt"), b"x").expect("write");
+        let (parent, _, _) = open_final(&first).expect("open_final");
+        std::fs::rename(&first, dir.path().join("movida")).expect("rename");
+        std::fs::create_dir_all(first.join("hija")).expect("mkdir");
+        let (child, _) = open_child_dir(&parent, OsStr::new("hija")).expect("hija");
+        let mut names = Vec::new();
+        list_dir(&child, |e| {
+            names.push(e.name);
+            ControlFlow::Continue(())
+        })
+        .expect("list_dir");
+        assert_eq!(names, ["original.txt"]);
+    }
+
+    #[test]
+    fn open_child_dir_takes_one_component_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("a").join("b")).expect("mkdir");
+        let (parent, _, _) = open_final(&dir.path().join("a")).expect("open_final");
+        let long = "n".repeat(40_000);
+        for name in [
+            "",
+            ".",
+            "..",
+            r"b\",
+            "b/",
+            r"..\a",
+            "../a",
+            r"\b",
+            "b:s",
+            "b::$INDEX_ALLOCATION",
+            "C:",
+            "b\0",
+            long.as_str(),
+        ] {
+            let err = open_child_dir(&parent, OsStr::new(name)).expect_err(name);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn open_child_dir_tells_apart_a_missing_name_and_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"x").expect("write");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        let missing = open_child_dir(&parent, OsStr::new("no-esta")).expect_err("no existe");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+        let file = open_child_dir(&parent, OsStr::new("a.txt")).expect_err("es un archivo");
+        assert_eq!(file.kind(), io::ErrorKind::NotADirectory, "{file}");
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba
+    fn open_child_dir_never_follows_a_junction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::fs::write(real.join("SECRETO"), b"x").expect("write");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.path().join("union"))
+            .arg(&real)
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J falló");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        for _ in 0..3 {
+            let err = open_child_dir(&parent, OsStr::new("union")).expect_err("unión");
+            assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        }
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        open_child_dir(&parent, OsStr::new("real")).expect("hija");
+                        open_child_dir(&parent, OsStr::new("union")).expect_err("unión");
+                    }
+                });
+            }
+        });
     }
 
     // --- open_final ---

@@ -15,11 +15,12 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_voice::audio::capture::WasapiSource;
 use dayana_voice::audio::lock::LockWatcher;
+use dayana_voice::vad::SILERO_MODEL;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::voice::capture::{Launcher, Source};
 use crate::voice::helper::BarrierLauncher;
-use crate::voice::start::{HELPER, PIPER};
+use crate::voice::start::{HELPER, ORT, PIPER, SILERO, WHISPER};
 use crate::voice::stt::cli::{CliTranscriber, WHISPER_EXE, WhisperFiles};
 use crate::voice::stt::fallback::{Fallback, with_local};
 use crate::voice::stt::local_threads;
@@ -121,6 +122,33 @@ pub fn stt(
         dayana_common::ram::read_ram,
     );
     Ok(with_local(voice, secrets, Box::new(local)))
+}
+
+/// [`stt`] para una reunión (W-12a): antes comprueba que estén `whisper-cli.exe`, el modelo, ONNX
+/// Runtime (`ort`) y Silero, para decirlo al arrancar y no al primer trozo.
+///
+/// # Errors
+/// `Missing` con la pieza que falta; los de [`stt`].
+pub fn meet_stt(
+    paths: &Paths,
+    voice: &VoiceConfig,
+    secrets: &Secrets,
+    exe: &Path,
+    ort: &Path,
+    local_slot: Arc<Semaphore>,
+) -> Result<Fallback, VoiceError> {
+    let models = &paths.models_dir;
+    for (name, path) in [
+        (HELPER, helper_file(exe)),
+        (WHISPER, Some(models.join(voice.whisper_model()))),
+        (ORT, Some(ort.to_path_buf())),
+        (SILERO, Some(models.join(SILERO_MODEL))),
+    ] {
+        if !path.is_some_and(|p| p.is_file()) {
+            return Err(VoiceError::Missing(name));
+        }
+    }
+    stt(paths, voice, secrets, exe, local_slot)
 }
 
 /// `piper.exe` con la barrera y la salida WASAPI.

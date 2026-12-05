@@ -8,17 +8,18 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dayana_common::accent::Accent;
 use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
 use dayana_common::config::{Config, ConfigError};
-use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::dbus_api::{ApprovalWire, MeetWire};
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
-    Access, CallKind, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client, encode_line,
-    parse_call, parse_opening,
+    Access, CallKind, MeetProp, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client,
+    encode_line, parse_call, parse_opening,
 };
 use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -28,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{TurnChannel, TurnError};
 use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
+use crate::meet::{self, MeetLink, MeetState, MeetView};
+use crate::meet_win::WHOLE_SYSTEM_TEXT;
 use crate::policy::approval::{ApprovalKind, ApprovalView, Approvals, ApprovedBy};
 use crate::policy::caller::{Method, SudoSpawner, WindowChild, allowed, approver};
 
@@ -230,6 +233,32 @@ impl UiSource {
     }
 }
 
+/// Meet para la tubería (W-12a). Solo la isla pide y ve reuniones (RF-06.5, RF-07.13).
+pub struct MeetControl {
+    pub link: MeetLink,
+    /// La reunión en curso graba todo el sonido del equipo.
+    pub whole_system: watch::Receiver<bool>,
+    /// La app `meet` está apagada en Ajustes → Apps.
+    pub off: bool,
+}
+
+impl MeetControl {
+    fn prop(&self, view: MeetView, whole_system: bool) -> MeetProp {
+        let state = if self.off {
+            MeetWire::Disabled
+        } else {
+            view.state.wire()
+        };
+        MeetProp {
+            state: state.as_str().to_owned(),
+            started_at: view.started_at,
+            pending: view.pending,
+            notice: (view.state != MeetState::Off && whole_system)
+                .then(|| WHOLE_SYSTEM_TEXT.to_owned()),
+        }
+    }
+}
+
 /// Lo que comparte el demonio con cada conexión.
 pub struct Ctx<'a> {
     pub nonces: &'a Mutex<NonceTable>,
@@ -244,6 +273,7 @@ pub struct Ctx<'a> {
     /// `[ui]` (acento y posición de la isla): se manda a la ventana y a la isla (W-10a, RF-06.12), y
     /// `ReloadUi` lo relee (W-11b).
     pub ui: &'a UiSource,
+    pub meet: &'a MeetControl,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -409,7 +439,28 @@ pub async fn handle_connection<T: Transport>(
         }
         last_state = Some(now);
     }
+    // Meet solo es de la isla. Sin rama (cierre), la vista deja de cambiar y se deja de mirar.
+    let island = class == CallerClass::Island;
+    let mut view = ctx.meet.link.view();
+    let mut whole_system = ctx.meet.whole_system.clone();
+    let (mut view_open, mut whole_open) = (island, island);
+    let mut last_meet = None;
+    if island {
+        let now = ctx
+            .meet
+            .prop(*view.borrow_and_update(), *whole_system.borrow_and_update());
+        if send(conn, &ServerMsg::Prop(Prop::Meet(now.clone())))
+            .await
+            .is_err()
+        {
+            return Closed::Eof;
+        }
+        last_meet = Some(now);
+    }
     let mut turns: JoinSet<Result<Reply, oneshot::error::RecvError>> = JoinSet::new();
+    // Las llamadas de Meet en curso, con su `id`. Soltarlas al cerrar anula un arranque que nadie
+    // espera; una parada sigue sola.
+    let mut meetings: JoinSet<(u64, Result<(), &'static str>)> = JoinSet::new();
     loop {
         enum Event {
             Line(Next),
@@ -417,6 +468,8 @@ pub async fn handle_connection<T: Transport>(
             State,
             Ui,
             Turn(Reply),
+            Meet,
+            MeetDone(u64, Result<(), &'static str>),
         }
         let event = tokio::select! {
             next = next_line(conn, deadline) => Event::Line(next),
@@ -442,6 +495,21 @@ pub async fn handle_connection<T: Transport>(
                 Ok(Ok(reply)) => Event::Turn(reply),
                 // El trabajador soltó el turno (cierre) o la tarea se abortó: no hay respuesta.
                 Ok(Err(_)) | Err(_) => continue,
+            },
+            changed = view.changed(), if view_open => {
+                view_open = changed.is_ok();
+                Event::Meet
+            }
+            changed = whole_system.changed(), if whole_open => {
+                whole_open = changed.is_ok();
+                Event::Meet
+            }
+            Some(done) = meetings.join_next(), if !meetings.is_empty() => match done {
+                Ok((id, result)) => Event::MeetDone(id, result),
+                Err(e) => {
+                    tracing::error!(error = %e, "tubería: la llamada de Meet cayó");
+                    return Closed::Eof;
+                }
             },
         };
         match event {
@@ -496,6 +564,22 @@ pub async fn handle_connection<T: Transport>(
                     return Closed::Eof;
                 }
             }
+            Event::Meet => {
+                let now = ctx
+                    .meet
+                    .prop(*view.borrow_and_update(), *whole_system.borrow_and_update());
+                if last_meet.as_ref() != Some(&now) {
+                    last_meet = Some(now.clone());
+                    if send(conn, &ServerMsg::Prop(Prop::Meet(now))).await.is_err() {
+                        return Closed::Eof;
+                    }
+                }
+            }
+            Event::MeetDone(id, result) => {
+                if send(conn, &reply_to(id, result)).await.is_err() {
+                    return Closed::Eof;
+                }
+            }
             Event::Line(Next::Eof) => return Closed::Eof,
             Event::Line(Next::Idle) => return Closed::Idle,
             Event::Line(Next::Bad) => return Closed::Protocol,
@@ -504,23 +588,21 @@ pub async fn handle_connection<T: Transport>(
                 let Ok(call) = parse_call(&line) else {
                     return Closed::Protocol;
                 };
-                let outcome = run_call(&call.call, class, ctx);
-                let reply = match &outcome {
-                    Ok(_) => ServerMsg::Reply {
-                        id: call.id,
-                        ok: true,
-                        error: None,
-                    },
-                    Err(why) => ServerMsg::Reply {
-                        id: call.id,
-                        ok: false,
-                        error: Some((*why).to_owned()),
-                    },
+                let result = match run_call(&call.call, class, ctx) {
+                    Ok(Later::Done) => Ok(()),
+                    Ok(Later::Turn(rx)) => {
+                        turns.spawn(rx);
+                        Ok(())
+                    }
+                    // La respuesta sale cuando la rama de Meet conteste.
+                    Ok(Later::Meet(answer)) => {
+                        let id = call.id;
+                        meetings.spawn(async move { (id, answer.await) });
+                        continue;
+                    }
+                    Err(why) => Err(why),
                 };
-                if let Ok(Some(rx)) = outcome {
-                    turns.spawn(rx);
-                }
-                if send(conn, &reply).await.is_err() {
+                if send(conn, &reply_to(call.id, result)).await.is_err() {
                     return Closed::Eof;
                 }
             }
@@ -528,13 +610,26 @@ pub async fn handle_connection<T: Transport>(
     }
 }
 
-/// Ejecuta una llamada. `Ok(Some(rx))`: un texto en cola, cuya respuesta llegará por `rx`. El `Err` es
-/// el texto para el cliente: nunca repite lo recibido.
-fn run_call(
-    call: &CallKind,
-    class: CallerClass,
-    ctx: &Ctx<'_>,
-) -> Result<Option<oneshot::Receiver<Reply>>, &'static str> {
+fn reply_to(id: u64, result: Result<(), &'static str>) -> ServerMsg {
+    ServerMsg::Reply {
+        id,
+        ok: result.is_ok(),
+        error: result.err().map(str::to_owned),
+    }
+}
+
+/// Lo que queda de una llamada aceptada.
+enum Later {
+    /// Nada: se contesta ya.
+    Done,
+    /// Un texto en cola: se contesta ya y la respuesta del turno llegará por aquí.
+    Turn(oneshot::Receiver<Reply>),
+    /// Meet: se contesta con lo que diga la rama.
+    Meet(Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send>>),
+}
+
+/// Ejecuta una llamada. El `Err` es el texto para el cliente: nunca repite lo recibido.
+fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later, &'static str> {
     // Sin `_ =>`: una llamada nueva tiene que decidir qué método de la tabla común le toca.
     let method = match call {
         CallKind::SendText { .. } => Method::SendText,
@@ -543,6 +638,8 @@ fn run_call(
         CallKind::Cancel => Method::Cancel,
         // El mismo permiso que `ReloadConfig` en D-Bus: solo la ventana, que es quien guarda Ajustes.
         CallKind::ReloadUi => Method::ReloadConfig,
+        CallKind::StartMeet { .. } => Method::StartMeet,
+        CallKind::StopMeet => Method::StopMeet,
     };
     if !allowed(method, class) {
         return Err("no permitido");
@@ -550,7 +647,7 @@ fn run_call(
     match call {
         CallKind::SendText { text } => {
             daemon::enqueue(ctx.requests, ctx.shutdown, text, false, TurnChannel::Text)
-                .map(|(rx, _turn)| Some(rx))
+                .map(|(rx, _turn)| Later::Turn(rx))
                 .map_err(|e| match e {
                     daemon::EnqueueError::Empty => "el mensaje está vacío",
                     daemon::EnqueueError::TooLong => "el mensaje es demasiado largo",
@@ -562,7 +659,28 @@ fn run_call(
             // Como por D-Bus: también corta lo que la voz diga o escuche.
             ctx.voice.cancel();
             ctx.slot.cancel();
-            Ok(None)
+            Ok(Later::Done)
+        }
+        CallKind::StartMeet { pid } => {
+            if ctx.meet.off {
+                return Err(meet::DISABLED);
+            }
+            // El PID lo comprueba la fábrica de la reunión contra las ventanas visibles.
+            let (link, pid) = (ctx.meet.link.clone(), *pid);
+            Ok(Later::Meet(Box::pin(
+                async move { link.start_app(pid).await },
+            )))
+        }
+        CallKind::StopMeet => {
+            let link = ctx.meet.link.clone();
+            // En su tarea: la parada se pide aunque la isla se vaya antes de la respuesta.
+            let stopping = tokio::spawn(async move { link.stop().await.map(drop) });
+            Ok(Later::Meet(Box::pin(async move {
+                stopping.await.unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "tubería: la parada de la reunión cayó");
+                    Err(meet::UNAVAILABLE)
+                })
+            })))
         }
         CallKind::Approve { approval, digest } => {
             let (id, by, view) = pending_for(*approval, class, ctx)?;
@@ -576,7 +694,7 @@ fn run_call(
             }
             answer(ctx, id, by, true)
         }
-        CallKind::ReloadUi => ctx.ui.reload().map(|()| None).map_err(|e| {
+        CallKind::ReloadUi => ctx.ui.reload().map(|()| Later::Done).map_err(|e| {
             // `ConfigError` no lleva valores del archivo (solo la ruta y la línea).
             tracing::warn!(error = %e, "no se pudo releer [ui]; se mantiene lo anterior");
             "no se pudo leer config.toml"
@@ -593,9 +711,9 @@ fn answer(
     id: ApprovalId,
     by: ApprovedBy,
     approve: bool,
-) -> Result<Option<oneshot::Receiver<Reply>>, &'static str> {
+) -> Result<Later, &'static str> {
     if ctx.approvals.answer(id, by, approve) {
-        Ok(None)
+        Ok(Later::Done)
     } else {
         Err("no se pudo contestar")
     }

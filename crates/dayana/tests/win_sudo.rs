@@ -16,9 +16,10 @@ use common::real_policy;
 use dayana::agent::{Conversation, Native, Part, ToolCtx, turn::Input};
 use dayana::daemon::{State, TurnSlot, TurnState, VoiceLink};
 use dayana::exec::Executor;
+use dayana::meet;
 use dayana::pipe_server::{
-    ClientInfo, Closed, Ctx, NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport,
-    UiPrefs, UiSource, handle_connection,
+    ClientInfo, Closed, Ctx, MeetControl, NonceTable, SudoNonceSpawner, SudoUiChild,
+    SudoUiLauncher, Transport, UiPrefs, UiSource, handle_connection,
 };
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::policy::approval::{ApprovalId, Approvals, ApprovedBy};
@@ -348,6 +349,12 @@ impl Rig {
                 island_position: IslandPosition::default(),
             },
         );
+        // Sin rama de Meet: aquí solo se prueba `sudo`.
+        let meet = MeetControl {
+            link: meet::link().0,
+            whole_system: watch::channel(false).1,
+            off: false,
+        };
         let ctx = Ctx {
             nonces: &self.nonces,
             approvals: &self.approvals,
@@ -357,6 +364,7 @@ impl Rig {
             voice: &voice,
             state: &state,
             ui: &ui,
+            meet: &meet,
             open_window: &open_window,
         };
         let info = ClientInfo {

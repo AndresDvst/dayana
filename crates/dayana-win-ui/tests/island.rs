@@ -199,6 +199,12 @@ impl Link for ScriptedLink {
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }
+    fn start_meet(&mut self, _pid: u32) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
+    fn stop_meet(&mut self) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
     fn next_event(&mut self) -> Result<Event, LinkError> {
         self.reads += 1;
         self.events.pop_front().unwrap_or(Err(LinkError::Closed))
@@ -284,6 +290,21 @@ fn what_is_not_for_the_island_is_skipped_without_ending_it() {
         seen,
         [IslandUpdate::State(from_state(Some("muted"), "Silenciada"))]
     );
+    assert_eq!(ended, LinkError::Closed);
+}
+
+/// W-12a (RF-06.5): `Prop::Meet` llega a la isla tal cual.
+#[test]
+fn meet_reaches_the_island() {
+    let meet = dayana_common::pipe::MeetProp {
+        state: "recording".to_owned(),
+        started_at: 5,
+        pending: 0,
+        notice: None,
+    };
+    let mut link = scripted([Ok(Event::Meet(meet.clone()))]);
+    let (seen, ended) = updates_until_the_end(&mut link);
+    assert_eq!(seen, [IslandUpdate::Meet(meet)]);
     assert_eq!(ended, LinkError::Closed);
 }
 

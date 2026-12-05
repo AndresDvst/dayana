@@ -1,7 +1,8 @@
 //! El resolutor de rutas real de Windows (W-07b T3; ADR-68 M2): el [`PathResolver`] de la política sobre
 //! `dayana_win32::open_final`. Abre la ruta UNA vez, de solo lectura, y entrega el *handle* (TOCTOU).
+//! Antes mira los enlaces del camino sin seguirlos: uno hacia la red no se abre (#115).
 
-use crate::policy::windows::paths::{PathResolver, Resolved};
+use crate::policy::windows::paths::{PathResolver, Resolved, check_links, leads_off_disk};
 use std::io;
 use std::path::Path;
 
@@ -14,24 +15,52 @@ impl PathResolver for RealResolver {
     /// cual (`NotFound` sigue siendo `NotFound`: la política mira entonces la carpeta padre); un
     /// `final_path` que no sea UTF-8 da `InvalidData`.
     fn resolve(&self, input: &str) -> io::Result<Resolved> {
-        let (file, path, links) = dayana_win32::open_final(Path::new(input))?;
-        let final_path = path.into_os_string().into_string().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "la ruta final no es UTF-8; no se puede clasificar",
-            )
-        })?;
-        Ok(Resolved {
-            final_path,
-            links,
-            handle: Some(file),
-        })
+        resolve_with(input, &link_target)
     }
+}
+
+/// El interior de [`RealResolver`], con el lector de enlaces aparte para probar el orden sin crear enlaces.
+fn resolve_with(
+    input: &str,
+    link: &dyn Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<Resolved> {
+    // `CreateFileW` sigue los enlaces: se miran antes.
+    check_links(input, link)?;
+    let (file, path, links) = dayana_win32::open_final(Path::new(input))?;
+    let final_path = path.into_os_string().into_string().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "la ruta final no es UTF-8; no se puede clasificar",
+        )
+    })?;
+    Ok(Resolved {
+        final_path,
+        links,
+        handle: Some(file),
+    })
+}
+
+/// El destino de `level` si es un enlace simbólico o una unión, sin seguirlo. Sus antepasados ya se
+/// miraron. Un enlace cuyo destino no se sabe leer se da por fuera del disco.
+fn link_target(level: &str) -> io::Result<Option<String>> {
+    if !std::fs::symlink_metadata(level)?.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let target = std::fs::read_link(level).map_err(|e| {
+        tracing::warn!(path = ?level, error = %e, "no se pudo leer el destino del enlace");
+        leads_off_disk()
+    })?;
+    target
+        .into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| leads_off_disk())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::windows::paths::is_off_disk;
 
     /// Real (Windows o Wine): un archivo normal da un solo enlace, su ruta final y un *handle* abierto.
     #[test]
@@ -65,6 +94,67 @@ mod tests {
             .unwrap_or_else(|e| panic!("no resolvió: {e}"));
         assert_eq!(r.links, 1);
         assert!(r.handle.is_some());
+    }
+
+    /// PC real (#115): una unión local se sigue y se resuelve a su destino. `mklink /J` falla en Wine 10.
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba, no `run_command`
+    fn a_local_junction_is_followed_to_its_target() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("sin carpeta temporal: {e}"));
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap_or_else(|e| panic!("sin carpeta: {e}"));
+        std::fs::write(real.join("x.txt"), "x").unwrap_or_else(|e| panic!("sin archivo: {e}"));
+        let junction = dir.path().join("union");
+        let done = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real)
+            .status()
+            .unwrap_or_else(|e| panic!("sin cmd: {e}"));
+        assert!(done.success(), "mklink /J: {done}");
+        let through = junction.join("x.txt");
+        let r = RealResolver
+            .resolve(&through.to_string_lossy())
+            .unwrap_or_else(|e| panic!("no resolvió por la unión: {e}"));
+        assert!(
+            r.final_path.to_lowercase().ends_with(r"\real\x.txt"),
+            "{}",
+            r.final_path
+        );
+    }
+
+    /// PC real (#115): un enlace local hacia una UNC se rechaza sin abrirlo. Crear el enlace necesita
+    /// consola elevada o el modo de desarrollador; no conecta con nada.
+    #[test]
+    #[ignore = "PC real: crear un enlace simbólico pide privilegio y Wine no los tiene"]
+    fn a_local_link_to_the_network_is_refused_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("sin carpeta temporal: {e}"));
+        let link = dir.path().join("red");
+        std::os::windows::fs::symlink_dir(r"\\dayana.invalid\share", &link)
+            .unwrap_or_else(|e| panic!("sin enlace (¿privilegio?): {e}"));
+        for input in [link.clone(), link.join("a.txt")] {
+            let err = RealResolver
+                .resolve(&input.to_string_lossy())
+                .err()
+                .unwrap_or_else(|| panic!("{input:?} no debía resolverse"));
+            assert!(is_off_disk(&err), "{input:?}: {err}");
+        }
+    }
+
+    /// Los enlaces se miran ANTES de abrir (#115): la ruta no existe, así que si `check_links` faltara o
+    /// fuera detrás de `open_final` el error sería `NotFound`.
+    #[test]
+    fn a_link_to_the_network_is_refused_before_opening() {
+        let link = |level: &str| {
+            Ok(level
+                .ends_with("dayana-115-no-existe")
+                .then(|| r"\\srv\x".to_owned()))
+        };
+        let err = resolve_with(r"C:\dayana-115-no-existe\a.txt", &link)
+            .err()
+            .unwrap_or_else(|| panic!("no debía resolverse"));
+        assert!(is_off_disk(&err), "{err}");
     }
 
     /// Lo que no existe sigue siendo `NotFound`: la política mira la carpeta padre (un archivo nuevo).

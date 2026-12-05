@@ -38,7 +38,7 @@
 //!   CancellationToken }`: lo que la rama entrega a la fábrica de CADA reunión, para meterlo en
 //!   `SessionDeps` (`view`, `stop`, `shutdown`). `stop` lo cancela `StopMeet`; `shutdown` es el del
 //!   demonio.
-//! - `meet::run_branch(cmds: MeetBranch, make: impl FnMut(Wires) -> Result<SessionDeps<'a, R>,
+//! - `meet::run_branch(cmds: MeetBranch, make: impl FnMut(Wires) -> Result<SessionDeps<'a, P>,
 //!   MeetError>, alerts: &AlertStore, busy: watch::Sender<bool>, shutdown: CancellationToken)`:
 //!   espera `StartMeet`, llama a `make` UNA vez por reunión, ejecuta `Session::start` y `run`, y
 //!   mientras corre sigue atendiendo órdenes (un segundo `Start` da «ya hay una»; `Stop` cancela
@@ -546,6 +546,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dayana_voice::vad::{SpeechDetector, VadError};
 
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
+use crate::meet::capture::EdgeDump;
 use crate::meet::queue::MeetQueue;
 use crate::meet::session::{MeetError, SessionDeps};
 use crate::meet::{self, MeetBranch, MeetLink, MeetState, MeetView, Wires};
@@ -734,7 +735,7 @@ impl Fx {
     }
 
     /// La fábrica falsa de UNA reunión: cuenta el lanzamiento y mete las costuras en `SessionDeps`.
-    fn deps(&self, wires: Wires) -> Result<SessionDeps<'_, DumpRunner>, MeetError> {
+    fn deps(&self, wires: Wires) -> Result<SessionDeps<'_, EdgeDump<'_, DumpRunner>>, MeetError> {
         self.launched.fetch_add(1, Ordering::SeqCst);
         let (me_peers, others_peers) = (Arc::clone(&self.peers), Arc::clone(&self.peers));
         let quiet = move |peers: &Arc<Mutex<Vec<StdUnix>>>| -> io::Result<Box<dyn Source>> {
@@ -743,16 +744,18 @@ impl Fx {
             Ok(Box::new(Quiet(a)))
         };
         Ok(SessionDeps {
-            runner: &self.runner,
-            dump: CmdSpec {
-                argv: vec!["/usr/bin/pw-dump".to_owned()],
-                arg0: None,
-                pipe: Vec::new(),
-                env: CmdEnv::Clean(Vec::new()),
-                workdir: PathBuf::from("/"),
-                timeout: Duration::from_secs(5),
-                mode: CmdMode::CaptureUpTo(4 << 20),
-                read_only: Vec::new(),
+            presence: EdgeDump {
+                runner: &self.runner,
+                spec: CmdSpec {
+                    argv: vec!["/usr/bin/pw-dump".to_owned()],
+                    arg0: None,
+                    pipe: Vec::new(),
+                    env: CmdEnv::Clean(Vec::new()),
+                    workdir: PathBuf::from("/"),
+                    timeout: Duration::from_secs(5),
+                    mode: CmdMode::CaptureUpTo(4 << 20),
+                    read_only: Vec::new(),
+                },
             },
             launch_me: Box::new(move || quiet(&me_peers)),
             launch_others: Box::new(move |_serial| quiet(&others_peers)),
@@ -762,7 +765,7 @@ impl Fx {
             turn: self.turn.subscribe(),
             voice: self.voice.subscribe(),
             db: &self.db,
-            home: self.dir.path().to_path_buf(),
+            dir: self.dir.path().join("Documentos").join("Reuniones"),
             view: wires.view,
             stop: wires.stop,
             shutdown: wires.shutdown,
@@ -1518,7 +1521,7 @@ async fn a_start_that_ignores_the_cut_is_abandoned_after_the_grace_with_a_warn()
     let text = String::from_utf8_lossy(&log.0.lock().expect("mutex")).into_owned();
     assert!(
         text.lines()
-            .any(|l| l.contains("WARN") && l.contains("no soltó pw-dump")),
+            .any(|l| l.contains("WARN") && l.contains("no soltó la consulta")),
         "{text}"
     );
 }

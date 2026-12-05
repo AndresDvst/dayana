@@ -1,9 +1,14 @@
 //! `fs{search, read, list, mkdir, move, copy, write, trash}` (RF-07.2, RF-07.10, RF-05.6, RF-05.8,
 //! D-14, CC-09.9).
 //!
-//! Todo el trabajo de disco es de Linux (`linux.rs`: `openat`, descriptores, `/proc/self/fd`). Aquí
-//! viven los tipos que el código común necesita en las dos plataformas y, en Windows, los *stubs*
-//! que **fallan cerrado**: ninguna acción de archivos se ejecuta ni se prepara.
+//! El trabajo de disco completo es el de Linux (`linux.rs`: `openat`, descriptores, `/proc/self/fd`).
+//! Aquí viven los tipos que el código común necesita en las dos plataformas, `text.rs`, el texto y
+//! el formato de `read` y `list`, y `search.rs`, los topes y el texto de `search`. Windows tiene de
+//! momento `list`, `read` y `search` (`windows.rs`, ADR-68: se clasifica y se lee con el mismo
+//! *handle*), el PDF adjunto (`pdf_windows.rs`) y, para lo demás, *stubs* que **fallan cerrado**
+//! (`unsupported.rs`).
+//!
+//! En Linux:
 //!
 //! - La ruta se abre primero con `O_PATH`, que no abre de verdad el objeto: sin efectos sobre un
 //!   dispositivo ni una FIFO. Sigue los enlaces.
@@ -24,8 +29,13 @@ mod linux;
 mod pdf;
 #[cfg(windows)]
 mod pdf_windows;
+#[cfg(any(target_os = "linux", windows))]
+mod search;
+mod text;
 #[cfg(windows)]
 mod unsupported;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
@@ -46,6 +56,8 @@ pub use unsupported::prepare;
 pub(crate) use unsupported::{
     Attached, NewDownload, check_download_off, create_download_off, read_upload,
 };
+#[cfg(windows)]
+pub use windows::run;
 
 /// Por qué no se pudo preparar una acción; `gate` lo lleva a la fila de `actions`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

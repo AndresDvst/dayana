@@ -310,6 +310,7 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
             ServerMsg::Prop(Prop::IslandPosition(position)) => {
                 Ok(Some(Event::IslandPosition(position)))
             }
+            ServerMsg::Prop(Prop::Meet(meet)) => Ok(Some(Event::Meet(meet))),
             ServerMsg::Message { role, text } => match role.as_str() {
                 "assistant" => Ok(MessageRole::Assistant),
                 "error" => Ok(MessageRole::Error),
@@ -347,6 +348,14 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
 
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
         self.call(|| CallKind::ReloadUi)
+    }
+
+    fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError> {
+        self.call(|| CallKind::StartMeet { pid })
+    }
+
+    fn stop_meet(&mut self) -> Result<u64, LinkError> {
+        self.call(|| CallKind::StopMeet)
     }
 
     fn next_event(&mut self) -> Result<Event, LinkError> {

@@ -4,9 +4,9 @@
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
 // Las pruebas sin `cfg` corren en todas las plataformas; las de Linux llevan su `#[cfg(target_os = "linux")]`.
-// Las comunes prueban la tabla común (la lógica de `classify` y `authorize` con las carpetas que les da
-// `env_at`): no son cobertura de Windows. Su protección propia (AppData, Credentials, la carpeta de
-// configuración real) se prueba en W-07a (#36).
+// Las comunes prueban la tabla común (la lógica de `classify` y `authorize`). Las que dependen de las
+// rutas protegidas del `home` de prueba son reglas de Linux; en Windows las rutas van por ADR-68 y se
+// prueban en `tests/win_path_actions.rs` (#115) y en `policy::windows::paths`.
 mod common;
 use common::policy_env::env_at;
 #[cfg(target_os = "linux")]
@@ -113,19 +113,19 @@ fn always(r: Reason) -> Expect {
 
 /// Una muestra por variante de `Action`, en el orden de `slot`.
 fn table() -> Vec<(Action, Expect)> {
-    let file = || p("/home/prueba/a.txt");
-    let dir = || p("/home/prueba/dir");
-    let name = || "x".to_string();
-    // Fuera de Linux no hay `ls` en `SYSTEM_PATH` (#75): una orden sin analizar da UNV sin buscar el programa.
-    // En Windows manda la política real: una carpeta padre que no existe pide confirmación, así que
-    // las muestras libres de `wallpaper` y `open` viven en `Public`.
-    let photo = || {
+    // En Windows mandan las reglas de Windows sobre el disco real (#115): una carpeta padre que no
+    // existe pide confirmación, así que las muestras libres viven en `Public`.
+    let at = |name: &str| {
         if cfg!(windows) {
-            PathBuf::from(r"C:\Users\Public\foto.png")
+            PathBuf::from(r"C:\Users\Public").join(name)
         } else {
-            p("/home/prueba/foto.png")
+            p(&format!("/home/prueba/{name}"))
         }
     };
+    let file = || at("a.txt");
+    let dir = || at("dir");
+    let name = || "x".to_string();
+    // Fuera de Linux no hay `ls` en `SYSTEM_PATH` (#75): una orden sin analizar da UNV sin buscar el programa.
     let (command, command_risk) = if cfg!(target_os = "linux") {
         ("ls", ALLOW)
     } else {
@@ -172,7 +172,9 @@ fn table() -> Vec<(Action, Expect)> {
             always(Reason::Delete),
         ),
         (
-            Action::Desktop(DesktopAction::Wallpaper { path: photo() }),
+            Action::Desktop(DesktopAction::Wallpaper {
+                path: at("foto.png"),
+            }),
             ALLOW,
         ),
         (open_url(), EXTERNAL),
@@ -274,7 +276,9 @@ fn table() -> Vec<(Action, Expect)> {
         // MA-03: al final para no renumerar. Una ruta de datos de la lista blanca (con extensión)
         // se abre sin preguntar; una sin extensión pediría confirmación, que es correcto.
         (
-            Action::Desktop(DesktopAction::OpenPath { path: photo() }),
+            Action::Desktop(DesktopAction::OpenPath {
+                path: at("foto.png"),
+            }),
             ALLOW,
         ),
         // MA-04: al final para no renumerar. La consulta sale a YouTube, como la de `web_search`.
@@ -288,14 +292,8 @@ fn table() -> Vec<(Action, Expect)> {
         // MC-03 (RF-05.12): listar es de solo lectura; subir saca un archivo del PC y bajar escribe
         // uno nuevo: las dos piden aprobación siempre, con la conversación limpia o contaminada.
         (drive_list(), ALLOW),
-        (
-            drive_upload(p("/home/prueba/a.txt")),
-            always(Reason::External),
-        ),
-        (
-            drive_download(p("/home/prueba/a.txt")),
-            always(Reason::WriteFile),
-        ),
+        (drive_upload(file()), always(Reason::External)),
+        (drive_download(file()), always(Reason::WriteFile)),
         // MC-04 (RF-05.12, CC-11.14): renombrar es como cualquier acción de fuera (libre con la
         // conversación limpia); la papelera siempre pregunta como un borrado; compartir saca el
         // archivo hacia otra persona y siempre pregunta.
@@ -690,10 +688,12 @@ fn copy(path: PathBuf, dest: PathBuf) -> Action {
     Action::Fs(FsAction::Copy { path, dest })
 }
 
+#[cfg(target_os = "linux")]
 fn mv(path: PathBuf, dest: PathBuf) -> Action {
     Action::Fs(FsAction::Move { path, dest })
 }
 
+#[cfg(target_os = "linux")]
 fn search(path: PathBuf) -> Action {
     Action::Fs(FsAction::Search {
         path,
@@ -747,6 +747,7 @@ fn una_ruta_normal_sigue_el_riesgo_de_la_accion() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn leer_una_credencial_o_un_env_pide_confirmacion() {
     let h = home();
@@ -797,6 +798,7 @@ fn los_puntos_punto_no_esconden_ssh() {
     assert_eq!(h.risk(&read(h.h("no-existe/../.ssh/id"))), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn secrets_toml_y_gcloud_estan_prohibidos_y_ni_la_ventana_sudo_los_autoriza() {
     let h = home();
@@ -836,6 +838,7 @@ fn leer_una_ruta_protegida_pide_aprobacion_de_verdad() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn buscar_sobre_un_antepasado_de_una_ruta_protegida_pide_confirmacion() {
     let h = home();
@@ -857,6 +860,7 @@ fn buscar_sobre_un_antepasado_de_una_ruta_protegida_pide_confirmacion() {
     assert_eq!(h.risk(&list), Risk::Allow);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn copiar_a_un_destino_de_escritura_protegido_pide_confirmacion() {
     let h = home();
@@ -910,6 +914,7 @@ fn copiar_desde_una_ruta_protegida_pide_confirmacion_por_el_origen() {
     assert_eq!(h.risk(&c), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn mover_desde_una_ruta_protegida_pide_confirmacion_por_el_origen() {
     let h = home();
@@ -925,6 +930,7 @@ fn mover_desde_una_ruta_protegida_pide_confirmacion_por_el_origen() {
     assert_eq!(h.risk(&mv(".local/bin/x", "x")), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn copiar_desde_un_origen_que_solo_se_protege_al_escribir_es_libre() {
     let h = home();
@@ -975,6 +981,7 @@ fn una_proteccion_de_ruta_no_se_salta_con_la_contaminacion() {
     assert_eq!(classify(&a, &h.tainted()), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn copiar_o_mover_un_antepasado_de_una_ruta_protegida_pide_confirmacion() {
     // Se lleva lo protegido que cuelga de él, que luego se leería en su sitio nuevo (SEC A1).
@@ -988,6 +995,7 @@ fn copiar_o_mover_un_antepasado_de_una_ruta_protegida_pide_confirmacion() {
     assert!(is_deny(h.risk(&mv(h.env.home.clone(), dest()))));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn mover_desde_un_origen_que_solo_se_protege_al_escribir_pide_confirmacion() {
     // Mover lo quita de su sitio, aunque leerlo o copiarlo sea libre (TD B5).
@@ -997,6 +1005,7 @@ fn mover_desde_un_origen_que_solo_se_protege_al_escribir_pide_confirmacion() {
     assert_eq!(h.risk(&copy(h.h(".local/bin/x"), h.h("y"))), Risk::Allow);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn mover_o_copiar_a_una_carpeta_git_o_mover_la_propia_git_pide_confirmacion() {
     let h = home();
@@ -1025,6 +1034,7 @@ fn mover_o_copiar_a_una_carpeta_git_o_mover_la_propia_git_pide_confirmacion() {
     assert_eq!(h.risk(&copy(git, h.h("c"))), Risk::Allow);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn claude_code_en_una_carpeta_protegida_pide_confirmacion_o_se_niega() {
     let h = home();
@@ -1042,6 +1052,7 @@ fn claude_code_en_una_carpeta_protegida_pide_confirmacion_o_se_niega() {
 
 /// F2-U17, D2 y D10: `list_sessions` solo lee, así que no lleva `External`, pero su carpeta cuenta
 /// como una lectura.
+#[cfg(target_os = "linux")]
 #[test]
 fn list_sessions_clasifica_su_carpeta_como_una_lectura() {
     let h = home();
@@ -1066,6 +1077,7 @@ fn list_sessions_clasifica_su_carpeta_como_una_lectura() {
 
 /// F2-U17, D10: con `tainted`, abrir Claude Code pide aprobación también en una carpeta libre, y una
 /// carpeta protegida gana a `External`.
+#[cfg(target_os = "linux")]
 #[test]
 fn claude_code_con_contaminacion_pide_external_y_lo_protegido_gana() {
     let h = home();
@@ -1124,15 +1136,21 @@ fn claude_code_con_un_nombre_sin_resolver_se_niega() {
 #[test]
 fn mandar_a_la_papelera_una_ruta_prohibida_se_niega_incluso_con_la_ventana_sudo() {
     let h = home();
-    h.file(".config/dayana/secrets.toml");
-    // En Windows, `gcloud` es el de `%APPDATA%`; la configuración sigue siendo la del `home` de prueba.
     #[cfg(not(windows))]
-    let gcloud = h.h(".config/gcloud/x");
+    let never = {
+        h.file(".config/dayana/secrets.toml");
+        [h.h(".config/dayana/secrets.toml"), h.h(".config/gcloud/x")]
+    };
+    // En Windows, las de verdad: las del `home` de prueba no son nada.
     #[cfg(windows)]
-    let gcloud = common::real_policy::install()
-        .profile
-        .join(r"AppData\Roaming\gcloud\x");
-    for path in [h.h(".config/dayana/secrets.toml"), gcloud] {
+    let never = {
+        let real = common::real_policy::install();
+        [
+            real.paths.secrets_file.clone(),
+            real.profile.join(r"AppData\Roaming\gcloud\x"),
+        ]
+    };
+    for path in never {
         let a = Action::Fs(FsAction::Trash { path: path.clone() });
         assert!(is_deny(h.risk(&a)), "{path:?}");
         let r = authorize(a, &h.env, approved(ApprovedBy::SudoWindow));
@@ -1149,6 +1167,7 @@ fn buscar_en_proc_o_leer_un_proceso_pide_confirmacion() {
     assert_eq!(h.risk(&read(p("/proc/cpuinfo"))), Risk::Allow);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn una_muestra_de_las_rutas_que_se_anadieron_en_la_g2() {
     let h = home();
@@ -1288,6 +1307,7 @@ fn una_ruta_entrecomillada_con_espacios_no_evade_la_proteccion_de_secrets_toml()
 
 /// SEC M2: historiales, tokens y conversaciones de Claude Code piden confirmación para leerse; lo
 /// que se ejecuta al arrancar o al abrir Claude Code, para escribirse, también en cualquier proyecto.
+#[cfg(target_os = "linux")]
 #[test]
 fn las_rutas_protegidas_nuevas_de_la_g2_de_f2() {
     let h = home();
@@ -4121,7 +4141,7 @@ fn listing_and_searching_notes_stay_allow_even_when_tainted() {
 
 // ---- F2-U13: escritorio ----
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn wallpaper(path: PathBuf) -> Action {
     Action::Desktop(DesktopAction::Wallpaper { path })
 }
@@ -4129,7 +4149,7 @@ fn wallpaper(path: PathBuf) -> Action {
 /// E1 (SEC B6 de U02): la imagen del fondo se lee, así que una ruta protegida pide confirmación y
 /// una prohibida se niega, con o sin texto ajeno en la conversación. En Windows las rutas protegidas
 /// son las de las carpetas reales: lo mismo está en `win_shell.rs`.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[test]
 fn wallpaper_of_a_protected_path_asks_and_of_a_forbidden_one_is_denied() {
     let h = home();
@@ -4485,6 +4505,7 @@ fn un_ejecutable_en_una_ruta_prohibida_sigue_prohibido() {
 // ---- MB-02 · Dayana no puede escribir su propia configuración (RF-05, RF-06.7, ADR-43) ----
 
 /// Nada de lo que escribe la configuración se autoriza, tampoco con la ventana normal ni la `sudo`.
+#[cfg(target_os = "linux")]
 fn assert_denied_even_approved(h: &Home, a: &Action, what: &str) {
     assert!(is_deny(h.risk(a)), "{what}: {:?}", h.risk(a));
     for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
@@ -4496,6 +4517,7 @@ fn assert_denied_even_approved(h: &Home, a: &Action, what: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn escribir_mover_copiar_borrar_o_crear_en_la_configuracion_se_niega_incluso_aprobado() {
     let h = home();
@@ -4530,6 +4552,7 @@ fn escribir_mover_copiar_borrar_o_crear_en_la_configuracion_se_niega_incluso_apr
     assert_eq!(h.risk(&copy(config, h.h("Documentos/copia"))), PROTECTED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn leer_o_buscar_en_la_configuracion_sigue_pidiendo_confirmacion() {
     let h = home();
@@ -4791,6 +4814,7 @@ fn locate_sobre_la_configuracion_pide_confirmacion() {
 }
 
 /// ALTO-1 (a) en `fs`: borrar, mover o llenar un antepasado de la configuración se niega aprobado.
+#[cfg(target_os = "linux")]
 #[test]
 fn fs_sobre_un_antepasado_de_la_configuracion_se_niega_incluso_aprobado() {
     let h = home();
@@ -5275,6 +5299,7 @@ fn listar_drive_no_pide_aprobacion_limpia_ni_contaminada() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn subir_es_confirm_external_o_peor_y_bajar_es_confirm_writefile_o_peor() {
     for tainted in [false, true] {
@@ -5362,6 +5387,7 @@ fn subir_o_bajar_aprobado_por_la_isla_la_ventana_o_la_voz_se_autoriza_con_su_apr
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ni_aprobando_se_sube_un_secreto_prohibido_ni_se_baja_sobre_la_configuracion() {
     // Control: una ruta normal sí se autoriza, así que el `Deny` de abajo es por la ruta protegida.

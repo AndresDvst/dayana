@@ -7,10 +7,11 @@
 
 use super::Ctx;
 use super::guard::open_checked;
-use super::read::TextError;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
+use crate::tools::fs::text::{TextError, read_text};
 use rustix::fs::{FileType, Stat};
+use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -151,7 +152,7 @@ fn read_attachment_in(
 /// Lo que no es imagen ni PDF se lee como texto: si no lo es, no se admite; si falla la E/S, no se
 /// puede leer (y se avisa sin el contenido).
 fn text(fd: OwnedFd, st: &Stat) -> Result<Attached, Refusal> {
-    super::read::read_text(fd, st)
+    read_text(File::from(fd), st.st_size)
         .map(Attached::Text)
         .map_err(|e| match e {
             TextError::NotText => Refusal::NotAdmitted,
