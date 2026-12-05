@@ -1,0 +1,918 @@
+//! Whisper local en Windows: un `whisper-cli.exe` por petición, con la barrera (W-09b; RF-02.1,
+//! RF-05, CC-01.3, ADR-69, ADR-67).
+//!
+//! La lógica va sobre [`Launcher`] para probarla con un doble en cualquier SO; el lanzador real usa
+//! `dayana_win32::barrier_spawn_piped`. Antes de lanzar se verifican los binarios y el modelo
+//! (`verified`) y sus descriptores se retienen mientras el hijo vive. Todo fallo es cerrado: no se
+//! ejecuta nada. El audio entra por stdin como WAV y el texto sale por stdout: nunca por los
+//! argumentos ni por un archivo.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dayana_common::ram::RamInfo;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+use super::{Heard, SttError, Transcriber};
+use crate::voice::verified::{Pinned, VerifyError};
+
+/// El ejecutable de whisper.cpp.
+pub const WHISPER_EXE: &str = "whisper-cli.exe";
+/// Límite de memoria del *job* de `whisper-cli.exe`.
+pub const MEMORY_LIMIT: usize = 1 << 30;
+/// Tope de stdout: un hijo que escriba más está desbocado; se mata y es un error.
+pub const STDOUT_CAP: usize = 64 * 1024;
+
+/// Qué se lanza. No lleva audio ni texto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub exe: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    /// Memoria máxima del *job*, en bytes.
+    pub memory_limit: usize,
+}
+
+/// El hijo lanzado, con la forma de `dayana_win32::BarrierChild`. Al soltarlo muere su árbol.
+/// Quien lo use lee stdout y stderr a la vez y, tras `wait`, llama a `kill` antes de esperar el
+/// final de los lectores (un nieto puede retener las tuberías).
+pub trait HelperChild: Send + Sync + 'static {
+    /// Solo la primera vez. Al soltarlo, el hijo ve el final de su entrada.
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
+    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>>;
+    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>>;
+    /// Bloquea como mucho `timeout` y da el código de salida; vencido, `TimedOut`.
+    fn wait(&self, timeout: Duration) -> io::Result<u32>;
+    /// Mata el árbol; desbloquea `wait` y las tuberías.
+    fn kill(&self) -> io::Result<()>;
+}
+
+/// Lanza un hijo con la barrera. `launch` bloquea: se llama desde `spawn_blocking`.
+pub trait Launcher: Send + Sync + 'static {
+    type Child: HelperChild;
+
+    /// Si la barrera no se puede aplicar entera, `Err` y no se ejecuta nada.
+    fn launch(&self, request: &Request) -> io::Result<Self::Child>;
+}
+
+/// El lanzador real: `barrier_spawn_piped`.
+#[cfg(windows)]
+pub struct BarrierLauncher;
+
+#[cfg(windows)]
+impl Launcher for BarrierLauncher {
+    type Child = dayana_win32::BarrierChild;
+
+    fn launch(&self, _request: &Request) -> io::Result<Self::Child> {
+        // RED (W-09b T3): sin implementar.
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(windows)]
+impl HelperChild for dayana_win32::BarrierChild {
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        None
+    }
+
+    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+        None
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+        None
+    }
+
+    fn wait(&self, _timeout: Duration) -> io::Result<u32> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Lo que se verifica antes de cada lanzamiento.
+#[derive(Debug, Clone)]
+pub struct WhisperFiles {
+    /// Carpeta de [`WHISPER_EXE`] y sus DLL; también la carpeta de trabajo del hijo.
+    pub bin_dir: PathBuf,
+    pub binaries: Vec<Pinned>,
+    pub model_dir: PathBuf,
+    pub model: Pinned,
+}
+
+impl WhisperFiles {
+    /// El ejecutable, todas sus DLL y el modelo `model`, con sus filas de `verified::PINNED`.
+    ///
+    /// # Errors
+    /// [`VerifyError::Unknown`] si falta alguno en la tabla.
+    pub fn pinned(
+        _bin_dir: PathBuf,
+        _model_dir: PathBuf,
+        _model: &str,
+    ) -> Result<WhisperFiles, VerifyError> {
+        // RED (W-09b T3): sin implementar.
+        Err(VerifyError::Unknown("sin implementar".into()))
+    }
+}
+
+/// `Transcriber` que lanza un [`WHISPER_EXE`] por petición.
+pub struct CliTranscriber<L: Launcher> {
+    launcher: Arc<L>,
+    files: WhisperFiles,
+    threads: usize,
+    /// La ranura única del Whisper local (ADR-37).
+    slot: Arc<Semaphore>,
+    ram: fn() -> io::Result<RamInfo>,
+}
+
+impl<L: Launcher> CliTranscriber<L> {
+    /// `threads` se acota a 1..=4.
+    #[must_use]
+    pub fn new(
+        launcher: L,
+        files: WhisperFiles,
+        threads: usize,
+        slot: Arc<Semaphore>,
+        ram: fn() -> io::Result<RamInfo>,
+    ) -> CliTranscriber<L> {
+        CliTranscriber {
+            launcher: Arc::new(launcher),
+            files,
+            threads,
+            slot,
+            ram,
+        }
+    }
+}
+
+impl<L: Launcher> Transcriber for CliTranscriber<L> {
+    fn transcribe<'a>(
+        &'a mut self,
+        _audio: &'a [f32],
+        _cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Heard, SttError>> + Send + 'a>> {
+        // RED (W-09b T3): sin implementar.
+        Box::pin(async { Err(SttError::Helper("sin implementar".into())) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // En pruebas, un fallo de preparación debe abortar con mensaje.
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+    use std::path::Path;
+    use std::sync::{Condvar, Mutex};
+
+    use dayana_voice::stt_wire::MAX_SAMPLES;
+    use dayana_voice::wav::wav_bytes;
+    use tempfile::TempDir;
+
+    use super::super::{READY_TIMEOUT, request_timeout};
+    use super::*;
+    use crate::voice::verified::verify;
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const AUDIO: [f32; 4] = [0.0, 0.5, -0.5, 0.25];
+    /// Tope real de cualquier bloqueo del doble: una GREEN mala falla en vez de colgar la prueba.
+    const STUCK: Duration = Duration::from_secs(5);
+
+    /// Cómo se porta el hijo falso.
+    #[derive(Clone)]
+    enum Script {
+        /// Lee stdin entero, escribe `stderr` bytes de diagnóstico, luego `stdout`, y sale.
+        Reply {
+            stdout: Vec<u8>,
+            stderr: usize,
+            code: u32,
+        },
+        /// stdout sin fin.
+        Endless,
+        /// No contesta nunca.
+        Hang,
+        /// Ni siquiera lee stdin: escribirle bloquea.
+        Deaf,
+        /// Sale con 0, pero un nieto retiene las tuberías hasta `kill`.
+        Lingering(Vec<u8>),
+        /// La barrera falla.
+        NoBarrier,
+    }
+
+    fn reply(text: &str) -> Script {
+        Script::Reply {
+            stdout: text.into(),
+            stderr: 0,
+            code: 0,
+        }
+    }
+
+    #[derive(Default)]
+    struct State {
+        stdin: Vec<u8>,
+        stdin_closed: bool,
+        stderr_done: bool,
+        /// El hijo ya se está usando (E/S o `wait`).
+        busy: bool,
+        killed: bool,
+        served: usize,
+        /// Archivos abiertos por este proceso durante `wait` (solo Linux).
+        open_at_wait: Vec<PathBuf>,
+    }
+
+    struct Proc {
+        script: Script,
+        state: Mutex<State>,
+        changed: Condvar,
+    }
+
+    impl Proc {
+        fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+            let out = f(&mut self.state.lock().unwrap());
+            self.changed.notify_all();
+            out
+        }
+
+        /// Bloquea hasta que `ready`, como mucho `limit`.
+        fn until(&self, limit: Duration, ready: impl Fn(&State) -> bool) -> io::Result<()> {
+            let state = self.state.lock().unwrap();
+            let (_state, wait) = self
+                .changed
+                .wait_timeout_while(state, limit, |s| !ready(s))
+                .unwrap();
+            if wait.timed_out() {
+                Err(io::ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        }
+
+        /// stdin cerrado y, si hay diagnóstico, stderr vaciado: como un hijo que se bloquea si
+        /// nadie lee su stderr.
+        fn answered(&self, s: &State) -> bool {
+            match self.script {
+                Script::Reply { stderr, .. } => s.stdin_closed && (stderr == 0 || s.stderr_done),
+                Script::Lingering(_) => s.stdin_closed,
+                _ => false,
+            }
+        }
+
+        fn killed(&self) -> bool {
+            self.state.lock().unwrap().killed
+        }
+    }
+
+    struct FakeStdin(Arc<Proc>);
+
+    impl Write for FakeStdin {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.update(|s| s.busy = true);
+            if matches!(self.0.script, Script::Deaf) {
+                self.0.until(STUCK, |s| s.killed)?;
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.update(|s| s.stdin.extend_from_slice(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeStdin {
+        fn drop(&mut self) {
+            self.0.update(|s| s.stdin_closed = true);
+        }
+    }
+
+    struct FakeStdout {
+        proc: Arc<Proc>,
+        sent: usize,
+    }
+
+    impl Read for FakeStdout {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let proc = Arc::clone(&self.proc);
+            proc.update(|s| s.busy = true);
+            let n = match &proc.script {
+                Script::Reply { stdout, .. } | Script::Lingering(stdout) => {
+                    proc.until(STUCK, |s| s.killed || proc.answered(s))?;
+                    // Lo ya escrito en la tubería se sigue leyendo aunque se mate al hijo.
+                    if !proc.answered(&proc.state.lock().unwrap()) {
+                        return Ok(0);
+                    }
+                    let left = &stdout[self.sent..];
+                    if left.is_empty() && matches!(proc.script, Script::Lingering(_)) {
+                        proc.until(STUCK, |s| s.killed)?;
+                    }
+                    let n = left.len().min(buf.len());
+                    buf[..n].copy_from_slice(&left[..n]);
+                    n
+                }
+                Script::Endless => {
+                    if proc.killed() {
+                        return Ok(0);
+                    }
+                    // Freno para que una lectura sin tope no agote la memoria.
+                    if self.sent > 64 * STDOUT_CAP {
+                        return Err(io::Error::other("stdout leído sin tope"));
+                    }
+                    buf.fill(b'a');
+                    buf.len()
+                }
+                _ => {
+                    proc.until(STUCK, |s| s.killed)?;
+                    0
+                }
+            };
+            self.sent += n;
+            proc.update(|s| s.served += n);
+            Ok(n)
+        }
+    }
+
+    struct FakeStderr {
+        proc: Arc<Proc>,
+        sent: usize,
+    }
+
+    impl Read for FakeStderr {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Script::Reply { stderr, .. } = self.proc.script {
+                let n = (stderr - self.sent).min(buf.len());
+                buf[..n].fill(b'e');
+                self.sent += n;
+                if n == 0 {
+                    self.proc.update(|s| s.stderr_done = true);
+                }
+                return Ok(n);
+            }
+            self.proc.until(STUCK, |s| s.killed)?;
+            Ok(0)
+        }
+    }
+
+    struct FakeChild(Arc<Proc>);
+
+    impl HelperChild for FakeChild {
+        fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+            Some(Box::new(FakeStdin(Arc::clone(&self.0))))
+        }
+
+        fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+            Some(Box::new(FakeStdout {
+                proc: Arc::clone(&self.0),
+                sent: 0,
+            }))
+        }
+
+        fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+            Some(Box::new(FakeStderr {
+                proc: Arc::clone(&self.0),
+                sent: 0,
+            }))
+        }
+
+        fn wait(&self, timeout: Duration) -> io::Result<u32> {
+            let open = open_files();
+            self.0.update(|s| {
+                s.busy = true;
+                s.open_at_wait = open;
+            });
+            self.0
+                .until(timeout.min(STUCK), |s| s.killed || self.0.answered(s))?;
+            let state = self.0.state.lock().unwrap();
+            Ok(match self.0.script {
+                Script::Reply { code, .. } if self.0.answered(&state) => code,
+                Script::Lingering(_) if self.0.answered(&state) => 0,
+                // Muerto por `kill`: `TerminateJobObject` da 1.
+                _ => 1,
+            })
+        }
+
+        fn kill(&self) -> io::Result<()> {
+            self.0.update(|s| s.killed = true);
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeChild {
+        fn drop(&mut self) {
+            // `KILL_ON_JOB_CLOSE`.
+            self.0.update(|s| s.killed = true);
+        }
+    }
+
+    #[derive(Default)]
+    struct Log {
+        /// Cada intento de lanzamiento, falle o no.
+        requests: Mutex<Vec<Request>>,
+        children: Mutex<Vec<Arc<Proc>>>,
+    }
+
+    impl Log {
+        fn attempts(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        fn child(&self, i: usize) -> Arc<Proc> {
+            Arc::clone(&self.children.lock().unwrap()[i])
+        }
+
+        /// Cede hasta que el primer hijo se esté usando. Ceder (y no dormir) impide que el reloj
+        /// parado de tokio se adelante solo.
+        async fn running(&self) {
+            let start = std::time::Instant::now();
+            loop {
+                let busy = self
+                    .children
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .is_some_and(|p| p.state.lock().unwrap().busy);
+                if busy {
+                    return;
+                }
+                assert!(start.elapsed() < STUCK, "el hijo no llegó a usarse");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    struct FakeLauncher {
+        script: Script,
+        log: Arc<Log>,
+    }
+
+    impl Launcher for FakeLauncher {
+        type Child = FakeChild;
+
+        fn launch(&self, request: &Request) -> io::Result<FakeChild> {
+            self.log.requests.lock().unwrap().push(request.clone());
+            if matches!(self.script, Script::NoBarrier) {
+                return Err(io::Error::other("CreateRestrictedToken falló"));
+            }
+            let proc = Arc::new(Proc {
+                script: self.script.clone(),
+                state: Mutex::default(),
+                changed: Condvar::new(),
+            });
+            self.log.children.lock().unwrap().push(Arc::clone(&proc));
+            Ok(FakeChild(proc))
+        }
+    }
+
+    fn open_files() -> Vec<PathBuf> {
+        if !cfg!(target_os = "linux") {
+            return Vec::new();
+        }
+        std::fs::read_dir("/proc/self/fd")
+            .expect("/proc/self/fd")
+            // Un descriptor puede cerrarse entre el listado y la lectura.
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .collect()
+    }
+
+    fn pinned(name: &'static str) -> Pinned {
+        Pinned {
+            name,
+            size: 3,
+            sha256: ABC_SHA256,
+        }
+    }
+
+    fn plenty() -> io::Result<RamInfo> {
+        Ok(RamInfo {
+            total_mb: 16_000,
+            avail_mb: 8_000,
+        })
+    }
+
+    fn scarce() -> io::Result<RamInfo> {
+        Ok(RamInfo {
+            total_mb: 16_000,
+            avail_mb: 100,
+        })
+    }
+
+    struct Rig {
+        _dir: TempDir,
+        files: WhisperFiles,
+        slot: Arc<Semaphore>,
+        log: Arc<Log>,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let dir = tempfile::tempdir().expect("tmp");
+            // Canónica solo en Linux (para comparar con `/proc/self/fd`): en Windows daría un
+            // prefijo `\\?\` que la barrera rechaza.
+            let root = if cfg!(target_os = "linux") {
+                dir.path().canonicalize().expect("ruta")
+            } else {
+                dir.path().to_path_buf()
+            };
+            let files = WhisperFiles {
+                bin_dir: root.join("bin"),
+                binaries: vec![pinned(WHISPER_EXE), pinned("whisper.dll")],
+                model_dir: root.join("models"),
+                model: pinned("ggml-prueba.bin"),
+            };
+            for (base, p) in all(&files) {
+                std::fs::create_dir_all(base).expect("carpeta");
+                std::fs::write(base.join(p.name), "abc").expect("escribir");
+                verify(base, &p).expect("la fixture pasa la barrera");
+            }
+            Rig {
+                _dir: dir,
+                files,
+                slot: Arc::new(Semaphore::new(1)),
+                log: Arc::default(),
+            }
+        }
+
+        fn stt(
+            &self,
+            script: Script,
+            threads: usize,
+            ram: fn() -> io::Result<RamInfo>,
+        ) -> CliTranscriber<FakeLauncher> {
+            let launcher = FakeLauncher {
+                script,
+                log: Arc::clone(&self.log),
+            };
+            CliTranscriber::new(
+                launcher,
+                self.files.clone(),
+                threads,
+                Arc::clone(&self.slot),
+                ram,
+            )
+        }
+
+        async fn run(&self, script: Script) -> Result<Heard, SttError> {
+            self.stt(script, 2, plenty)
+                .transcribe(&AUDIO, &CancellationToken::new())
+                .await
+        }
+
+        /// La ranura puede soltarse un instante después, cuando acaban los hilos del hijo.
+        async fn slot_is_free(&self) {
+            let start = std::time::Instant::now();
+            while self.slot.available_permits() != 1 {
+                assert!(start.elapsed() < STUCK, "la ranura no se soltó");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    fn all(files: &WhisperFiles) -> Vec<(&Path, Pinned)> {
+        files
+            .binaries
+            .iter()
+            .map(|p| (files.bin_dir.as_path(), *p))
+            .chain([(files.model_dir.as_path(), files.model)])
+            .collect()
+    }
+
+    fn helper_message(result: Result<Heard, SttError>) -> String {
+        match result {
+            Err(SttError::Helper(m)) => m,
+            other => panic!("se esperaba SttError::Helper: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn el_wav_va_por_stdin_y_el_texto_sale_por_stdout() {
+        let rig = Rig::new();
+        let heard = rig.run(reply(" Qué hora es\n")).await;
+        assert_eq!(
+            heard,
+            Ok(Heard {
+                text: "Qué hora es".into(),
+                no_speech: None,
+            })
+        );
+        let child = rig.log.child(0);
+        let state = child.state.lock().unwrap();
+        assert_eq!(state.stdin, wav_bytes(&AUDIO, 16_000).expect("wav"));
+        assert!(state.stdin_closed);
+        assert!(state.killed, "no queda nada vivo tras la petición");
+        drop(state);
+        rig.slot_is_free().await;
+    }
+
+    #[tokio::test]
+    async fn los_argumentos_son_fijos_y_no_llevan_audio_ni_texto() {
+        let rig = Rig::new();
+        rig.run(reply("hola")).await.expect("texto");
+        let model = rig.files.model_dir.join("ggml-prueba.bin");
+        let mut args: Vec<OsString> = vec!["-m".into(), model.into()];
+        args.extend(
+            [
+                "-l", "es", "-t", "2", "-nt", "-np", "-nf", "-sns", "-f", "-",
+            ]
+            .map(Into::into),
+        );
+        assert_eq!(
+            *rig.log.requests.lock().unwrap(),
+            vec![Request {
+                exe: rig.files.bin_dir.join("whisper-cli.exe"),
+                args,
+                cwd: rig.files.bin_dir.clone(),
+                memory_limit: 1 << 30,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn los_hilos_se_acotan_de_1_a_4() {
+        for (asked, used) in [(0, "1"), (1, "1"), (4, "4"), (64, "4")] {
+            let rig = Rig::new();
+            rig.stt(reply("hola"), asked, plenty)
+                .transcribe(&AUDIO, &CancellationToken::new())
+                .await
+                .expect("texto");
+            let requests = rig.log.requests.lock().unwrap();
+            let at = requests[0].args.iter().position(|a| a == "-t").expect("-t");
+            assert_eq!(requests[0].args[at + 1], *used, "pedidos {asked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cada_peticion_lanza_un_hijo_nuevo() {
+        let rig = Rig::new();
+        let mut stt = rig.stt(reply("hola"), 2, plenty);
+        let cancel = CancellationToken::new();
+        stt.transcribe(&AUDIO, &cancel).await.expect("primera");
+        stt.transcribe(&AUDIO, &cancel).await.expect("segunda");
+        assert_eq!(rig.log.attempts(), 2);
+        assert!(rig.log.child(0).killed() && rig.log.child(1).killed());
+    }
+
+    #[tokio::test]
+    async fn un_texto_vacio_o_que_no_es_utf8_no_es_una_orden() {
+        for stdout in [&b" \n"[..], &b"hola \xff\n"[..]] {
+            let rig = Rig::new();
+            let script = Script::Reply {
+                stdout: stdout.to_vec(),
+                stderr: 0,
+                code: 0,
+            };
+            assert_eq!(rig.run(script).await, Err(SttError::Empty), "{stdout:?}");
+            assert_eq!(rig.log.attempts(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn si_la_barrera_falla_es_error_y_no_se_lanza_nada() {
+        let rig = Rig::new();
+        let message = helper_message(rig.run(Script::NoBarrier).await);
+        assert!(message.contains("CreateRestrictedToken"), "{message}");
+        assert_eq!(rig.log.attempts(), 1, "sin reintento por otro camino");
+        assert!(rig.log.children.lock().unwrap().is_empty());
+        rig.slot_is_free().await;
+    }
+
+    #[tokio::test]
+    async fn un_binario_o_modelo_que_no_verifica_no_se_lanza() {
+        for i in 0..3 {
+            for damage in [Some("abd"), None] {
+                let rig = Rig::new();
+                let (base, p) = all(&rig.files)[i];
+                match damage {
+                    Some(content) => std::fs::write(base.join(p.name), content).expect("dañar"),
+                    None => std::fs::remove_file(base.join(p.name)).expect("borrar"),
+                }
+                let message = helper_message(rig.run(reply("hola")).await);
+                assert!(message.contains(p.name), "{message}");
+                assert!(
+                    !message.contains(base.to_str().expect("utf-8")),
+                    "sin rutas: {message}"
+                );
+                assert_eq!(rig.log.attempts(), 0, "{} {damage:?}", p.name);
+                rig.slot_is_free().await;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn los_archivos_verificados_siguen_abiertos_mientras_vive_el_hijo() {
+        let rig = Rig::new();
+        rig.run(reply("hola")).await.expect("texto");
+        let child = rig.log.child(0);
+        let state = child.state.lock().unwrap();
+        for (base, p) in all(&rig.files) {
+            assert!(
+                state.open_at_wait.contains(&base.join(p.name)),
+                "{} se soltó antes de acabar el hijo",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn la_lista_fijada_lleva_el_ejecutable_todas_sus_dll_y_el_modelo() {
+        let files = WhisperFiles::pinned("/b".into(), "/m".into(), "ggml-small-q5_1.bin")
+            .expect("en la tabla");
+        let mut names: Vec<_> = files.binaries.iter().map(|p| p.name).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "ggml-base.dll",
+                "ggml-cpu-alderlake.dll",
+                "ggml-cpu-cannonlake.dll",
+                "ggml-cpu-cascadelake.dll",
+                "ggml-cpu-haswell.dll",
+                "ggml-cpu-icelake.dll",
+                "ggml-cpu-sandybridge.dll",
+                "ggml-cpu-skylakex.dll",
+                "ggml-cpu-sse42.dll",
+                "ggml-cpu-x64.dll",
+                "ggml.dll",
+                "whisper-cli.exe",
+                "whisper.dll",
+            ]
+        );
+        assert_eq!(files.model.name, "ggml-small-q5_1.bin");
+        assert_eq!(files.bin_dir, Path::new("/b"));
+        assert_eq!(files.model_dir, Path::new("/m"));
+        assert!(matches!(
+            WhisperFiles::pinned("/b".into(), "/m".into(), "ggml-otro.bin"),
+            Err(VerifyError::Unknown(n)) if n == "ggml-otro.bin"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_plazo_mata_al_hijo() {
+        for script in [Script::Hang, Script::Deaf] {
+            let rig = Rig::new();
+            let mut stt = rig.stt(script, 2, plenty);
+            let cancel = CancellationToken::new();
+            // 5 s de audio: 20 s de plazo.
+            let audio = vec![0.0; 5 * 16_000];
+            let deadline = request_timeout(audio.len());
+            let mut work = stt.transcribe(&audio, &cancel);
+            tokio::select! {
+                biased;
+                r = &mut work => panic!("acabó sin usar el hijo: {r:?}"),
+                () = rig.log.running() => {}
+            }
+            assert_eq!(rig.slot.available_permits(), 0, "la ranura sigue tomada");
+            tokio::select! {
+                biased;
+                r = &mut work => panic!("acabó antes del plazo: {r:?}"),
+                () = tokio::time::advance(deadline - Duration::from_secs(1)) => {}
+            }
+            assert!(!rig.log.child(0).killed(), "muerto antes del plazo");
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert_eq!(work.await, Err(SttError::Timeout));
+            assert!(rig.log.child(0).killed());
+            rig.slot_is_free().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelar_mata_al_hijo() {
+        for script in [Script::Hang, Script::Deaf] {
+            let rig = Rig::new();
+            let mut stt = rig.stt(script, 2, plenty);
+            let cancel = CancellationToken::new();
+            let mut work = stt.transcribe(&AUDIO, &cancel);
+            tokio::select! {
+                biased;
+                r = &mut work => panic!("acabó sin usar el hijo: {r:?}"),
+                () = rig.log.running() => {}
+            }
+            cancel.cancel();
+            assert_eq!(work.await, Err(SttError::Cancelled));
+            assert!(rig.log.child(0).killed());
+            rig.slot_is_free().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn soltar_el_futuro_mata_al_hijo() {
+        let rig = Rig::new();
+        let mut stt = rig.stt(Script::Hang, 2, plenty);
+        let cancel = CancellationToken::new();
+        let mut work = stt.transcribe(&AUDIO, &cancel);
+        tokio::select! {
+            biased;
+            r = &mut work => panic!("acabó sin usar el hijo: {r:?}"),
+            () = rig.log.running() => {}
+        }
+        drop(work);
+        assert!(rig.log.child(0).killed());
+        rig.slot_is_free().await;
+    }
+
+    #[tokio::test]
+    async fn stdout_tiene_un_tope_de_64_kib() {
+        let rig = Rig::new();
+        rig.run(reply(&"a".repeat(64 * 1024)))
+            .await
+            .expect("justo en el tope");
+        helper_message(rig.run(reply(&"a".repeat(64 * 1024 + 1))).await);
+
+        let rig = Rig::new();
+        helper_message(rig.run(Script::Endless).await);
+        let child = rig.log.child(0);
+        assert!(child.killed());
+        let served = child.state.lock().unwrap().served;
+        assert!(served <= 2 * 64 * 1024, "leyó {served} bytes");
+        rig.slot_is_free().await;
+    }
+
+    #[tokio::test]
+    async fn stderr_se_vacia_a_la_vez_que_stdout() {
+        let rig = Rig::new();
+        let script = Script::Reply {
+            stdout: b"hola".to_vec(),
+            stderr: 1 << 20,
+            code: 0,
+        };
+        assert_eq!(rig.run(script).await.expect("texto").text, "hola");
+    }
+
+    #[tokio::test]
+    async fn un_nieto_con_la_tuberia_abierta_no_cuelga() {
+        let rig = Rig::new();
+        let heard = rig.run(Script::Lingering(b"hola".to_vec())).await;
+        assert_eq!(heard.expect("texto").text, "hola");
+        assert!(rig.log.child(0).killed());
+    }
+
+    #[tokio::test]
+    async fn un_codigo_de_salida_distinto_de_0_es_error_sin_el_texto() {
+        let rig = Rig::new();
+        let script = Script::Reply {
+            stdout: b"frase privada".to_vec(),
+            stderr: 0,
+            code: 3,
+        };
+        let message = helper_message(rig.run(script).await);
+        assert!(message.contains('3'), "{message}");
+        assert!(!message.contains("privada"), "{message}");
+        rig.slot_is_free().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn con_poca_ram_no_se_lanza_ni_se_espera_la_ranura() {
+        let rig = Rig::new();
+        let _other = rig.slot.try_acquire().expect("libre");
+        let before = tokio::time::Instant::now();
+        let heard = rig
+            .stt(reply("hola"), 2, scarce)
+            .transcribe(&AUDIO, &CancellationToken::new())
+            .await;
+        assert_eq!(heard, Err(SttError::NoMemory));
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(rig.log.attempts(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn con_la_ranura_ocupada_es_busy_sin_lanzar() {
+        let rig = Rig::new();
+        let _other = rig.slot.try_acquire().expect("libre");
+        let before = tokio::time::Instant::now();
+        assert_eq!(rig.run(reply("hola")).await, Err(SttError::Busy));
+        assert!(before.elapsed() >= READY_TIMEOUT);
+        assert_eq!(rig.log.attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelado_antes_de_empezar_no_lanza() {
+        let rig = Rig::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let heard = rig
+            .stt(reply("hola"), 2, plenty)
+            .transcribe(&AUDIO, &cancel)
+            .await;
+        assert_eq!(heard, Err(SttError::Cancelled));
+        assert_eq!(rig.log.attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn un_audio_demasiado_largo_no_lanza() {
+        let rig = Rig::new();
+        let audio = vec![0.0; MAX_SAMPLES + 1];
+        let heard = rig
+            .stt(reply("hola"), 2, plenty)
+            .transcribe(&audio, &CancellationToken::new())
+            .await;
+        assert_eq!(heard, Err(SttError::TooLong));
+        assert_eq!(rig.log.attempts(), 0);
+    }
+}

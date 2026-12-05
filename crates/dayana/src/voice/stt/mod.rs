@@ -1,5 +1,7 @@
 //! Transcripción de voz a texto (RF-02.1, ADR-21, ADR-23).
 
+#[cfg(any(windows, test))]
+pub mod cli;
 pub mod fallback;
 #[cfg(target_os = "linux")]
 pub mod local;
@@ -7,9 +9,14 @@ pub mod openai;
 pub mod riva;
 
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
+use dayana_common::ram::{RamInfo, enough_for_whisper};
 use dayana_common::{cut_chars, is_unsafe_char};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::ProviderError;
@@ -88,6 +95,64 @@ pub trait Transcriber: Send {
     /// Libera lo cargado (CC-01.3); por defecto no hay nada que liberar.
     fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
+    }
+}
+
+/// Plazo de espera de la ranura del Whisper local (y, en Linux, hasta que el ayudante escribe
+/// «listo»).
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Suelo del plazo por petición.
+pub const REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(15);
+/// Tope del plazo por petición: con el remoto (8 s) y el arranque (10 s) cabe en `TRANSCRIBE_WINDOW`.
+pub const REQUEST_TIMEOUT_MAX: Duration = Duration::from_secs(25);
+
+/// Plazo por petición (AR-06): 10 s más el doble de lo que dura el audio a 16 kHz, entre
+/// [`REQUEST_TIMEOUT_MIN`] y [`REQUEST_TIMEOUT_MAX`].
+pub fn request_timeout(samples: usize) -> Duration {
+    // 2 s por cada 16 000 muestras son 125 µs por muestra.
+    let audio = Duration::from_micros(
+        u64::try_from(samples)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(125),
+    );
+    Duration::from_secs(10)
+        .saturating_add(audio)
+        .clamp(REQUEST_TIMEOUT_MIN, REQUEST_TIMEOUT_MAX)
+}
+
+/// `NoMemory` si no alcanza la RAM para cargar Whisper (W-13a). Si no se puede leer, se sigue:
+/// no saber la RAM no impide transcribir.
+fn check_ram(ram: fn() -> io::Result<RamInfo>) -> Result<(), SttError> {
+    match ram() {
+        Ok(ram) if !enough_for_whisper(ram.avail_mb) => {
+            tracing::warn!(
+                avail_mb = ram.avail_mb,
+                "voz: sin memoria para el Whisper local"
+            );
+            return Err(SttError::NoMemory);
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("voz: no se pudo leer la RAM, se lanza Whisper igual: {e}"),
+    }
+    Ok(())
+}
+
+/// Pide la ranura única del Whisper local (ADR-37): como mucho `READY_TIMEOUT`, y la cancelación
+/// corta la espera.
+async fn acquire_slot(
+    slot: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> Result<OwnedSemaphorePermit, SttError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SttError::Cancelled),
+        () = tokio::time::sleep(READY_TIMEOUT) => {
+            tracing::warn!("voz: el Whisper local sigue ocupado por otra transcripción");
+            Err(SttError::Busy)
+        }
+        // Nadie cierra el semáforo; si pasara, mejor un error que un segundo Whisper.
+        permit = Arc::clone(slot).acquire_owned() => permit
+            .map_err(|_| SttError::Helper("la ranura del Whisper local está cerrada".into())),
     }
 }
 
