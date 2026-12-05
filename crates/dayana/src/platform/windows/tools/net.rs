@@ -32,6 +32,8 @@ const BT_DISABLED: &str = "el Bluetooth está apagado";
 const NO_DEVICES: &str = "no hay dispositivos Bluetooth emparejados";
 const INVALID_NAME: &str = "nombre no válido; no se ejecutó";
 const NOT_SAVED: &str = "no hay ninguna red guardada con ese nombre; no se conectó";
+const NO_WIFI_ADAPTER: &str = "no hay adaptador Wi-Fi; no se conectó";
+const NO_WIFI_RADIO: &str = "no hay radio Wi-Fi; no se cambió nada";
 const BT_BY_NAME: &str =
     "Windows no permite conectar ni desconectar por nombre; hazlo desde Configuración";
 /// Una lectura cancelada no deja nada hecho, al contrario que una orden.
@@ -170,6 +172,10 @@ async fn wifi_connect(os: &Arc<dyn Os>, cancel: &CancellationToken, name: &str) 
     .await
     {
         Ok(Ok(())) => {}
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotConnected => {
+            tracing::info!("net: wifi_connect sin adaptador Wi-Fi");
+            return done(Outcome::Error, NO_WIFI_ADAPTER);
+        }
         Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
             tracing::info!("net: wifi_connect sin red guardada con ese nombre");
             return done(Outcome::Error, NOT_SAVED);
@@ -235,10 +241,14 @@ async fn radio(
     {
         Ok(Ok(())) => done(Outcome::Ok, said),
         Ok(Err(e)) => {
-            // Se mira el texto porque `dayana-win32` no distingue este caso por su `kind`.
-            let hardware = e.to_string().contains(HARDWARE_OFF);
             failed_by(&e, what);
-            if hardware {
+            if e.kind() == io::ErrorKind::NotFound {
+                done(
+                    Outcome::Error,
+                    format!("no se pudo {what}: {NO_WIFI_RADIO}"),
+                )
+            } else if e.to_string().contains(HARDWARE_OFF) {
+                // `dayana-win32` aún no distingue hardware apagado por `kind`.
                 done(
                     Outcome::Error,
                     format!("no se pudo {what}: la radio está {HARDWARE_OFF}"),

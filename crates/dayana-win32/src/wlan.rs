@@ -205,6 +205,12 @@ pub(crate) fn prepare_connect(ssid: &str) -> io::Result<Vec<u16>> {
     Ok(ssid.encode_utf16().chain(std::iter::once(0)).collect())
 }
 
+/// Sin adaptadores Wi-Fi: distinto de [`connect_failure`] con solo `ERROR_NOT_FOUND` (perfil
+/// inexistente), para que quien llama no diga «red no guardada».
+pub(crate) fn err_no_wifi_adapter() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "no hay adaptador Wi-Fi")
+}
+
 /// El error que se devuelve cuando ningún adaptador aceptó la conexión, dados los códigos de cada
 /// uno. Gana el primero que NO sea «no encontrado» (un fallo real no se esconde tras el de otro
 /// adaptador sin el perfil); `NotFound` solo si todos lo son.
@@ -239,10 +245,7 @@ pub fn wifi_connect(ssid: &str) -> io::Result<()> {
     let wlan = Wlan::open()?;
     let guids = wlan.interfaces()?;
     if guids.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no hay adaptadores Wi-Fi",
-        ));
+        return Err(err_no_wifi_adapter());
     }
     let mut codes = Vec::new();
     // Se prueba cada adaptador: el perfil solo existe en los que lo guardaron.
@@ -388,6 +391,13 @@ mod tests {
             let e = prepare_connect(bad).expect_err("debía fallar");
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn no_wifi_adapter_is_not_not_found() {
+        let e = err_no_wifi_adapter();
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+        assert!(e.to_string().contains("adaptador"), "{e}");
     }
 
     #[test]

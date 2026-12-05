@@ -1345,6 +1345,19 @@ fn connect(name: &str) -> SystemAction {
 }
 
 #[tokio::test]
+async fn wifi_connect_without_a_wifi_adapter_says_so_and_does_not_connect() {
+    let os = Arc::new(FakeOs {
+        unit: Err(ErrorKind::NotConnected),
+        ..FakeOs::new()
+    });
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(connect("Casa"))).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "no hay adaptador Wi-Fi; no se conectó");
+    assert_eq!(os.calls(), vec!["wifi_connect(Casa)"]);
+}
+
+#[tokio::test]
 async fn wifi_connect_to_an_unsaved_network_says_so_and_creates_nothing() {
     let os = Arc::new(FakeOs {
         unit: Err(ErrorKind::NotFound),
@@ -1498,6 +1511,35 @@ async fn wifi_on_and_off_set_the_wifi_radio_with_the_linux_texts() {
         assert_eq!(out.outcome, Outcome::Ok, "{action:?}: {}", out.content);
         assert_eq!(out.content, said, "{action:?}");
         assert_eq!(os.calls(), vec![set], "{action:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_wifi_radio_order_without_any_radio_says_nothing_changed() {
+    for (action, what) in [
+        (SystemAction::WifiOn, "no se pudo encender el Wi-Fi"),
+        (SystemAction::WifiOff, "no se pudo apagar el Wi-Fi"),
+    ] {
+        let os = Arc::new(FakeOs {
+            unit: Err(ErrorKind::NotFound),
+            ..FakeOs::new()
+        });
+        let ex = executor(&os);
+        let out = run_free(&ex, sys(action.clone())).await;
+        assert_eq!(out.outcome, Outcome::Error, "{action:?}: {}", out.content);
+        assert!(out.content.starts_with(what), "{action:?}: {}", out.content);
+        assert!(
+            out.content
+                .contains("no hay radio Wi-Fi; no se cambió nada"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("puede que se aplicara a una parte"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(os.calls().len(), 1, "{action:?}: no se reintenta");
     }
 }
 
