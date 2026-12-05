@@ -1,0 +1,86 @@
+//! La lista de ventanas para Meet en la isla (W-12a, RF-06.5). No decide nada: pinta y avisa.
+
+import { Button, ScrollView, Palette } from "std-widgets.slint";
+
+export struct MeetRow { label: string, name: string }
+
+export component MeetPicker inherits Rectangle {
+    background: #00000099;
+    accessible-role: none;
+
+    in property <[MeetRow]> rows;
+    callback picked(int);
+    callback cancelled();
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            x: 16px;
+            y: 16px;
+            width: parent.width - 32px;
+            height: parent.height - 32px;
+            background: Palette.alternate-background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+            accessible-role: groupbox;
+            accessible-label: "Elegir la ventana de la reunión";
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                Text {
+                    text: "¿Qué app tiene la reunión?";
+                    font-size: 16px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                    color: Palette.foreground;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+
+                body := ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 4px;
+                        for row[index] in root.rows : Button {
+                            width: body.visible-width;
+                            text: row.label;
+                            accessible-role: button;
+                            accessible-label: row.name;
+                            clicked => { root.picked(index); }
+                            // Con el teclado, la fila con el foco queda a la vista.
+                            changed has-focus => {
+                                if (self.has-focus && self.y + body.content-y < 0px) {
+                                    body.content-y = -self.y;
+                                } else if (self.has-focus && self.y + self.height + body.content-y > body.visible-height) {
+                                    body.content-y = body.visible-height - self.y - self.height;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Cancelar";
+                        primary: true;
+                        accessible-role: button;
+                        accessible-label: "Cancelar: no transcribir ninguna reunión";
+                        clicked => { root.cancelled(); }
+                        init => { self.focus(); }
+                    }
+                }
+            }
+        }
+    }
+}

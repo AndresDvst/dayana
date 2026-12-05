@@ -13,7 +13,7 @@ use dayana_voice::vad::{SILERO_MODEL, SpeechDetector, Vad};
 use tokio::sync::{Semaphore, watch};
 
 use super::Wires;
-use super::capture::pw_record_target;
+use super::capture::{EdgeDump, pw_record_target};
 use super::queue::MeetQueue;
 use super::session::{MeetError, SessionDeps};
 use crate::daemon::{TurnState, VoiceState};
@@ -43,7 +43,7 @@ pub struct Factory<'a, R: CommandRunner> {
 
 impl<'a, R: CommandRunner> Factory<'a, R> {
     /// Lo de UNA reunión. Las capturas y Silero se lanzan después, en `Session::start`.
-    pub fn deps(&self, wires: Wires) -> Result<SessionDeps<'a, R>, MeetError> {
+    pub fn deps(&self, wires: Wires) -> Result<SessionDeps<'a, EdgeDump<'a, R>>, MeetError> {
         let silero = self.models_dir.join(SILERO_MODEL);
         let helper = self
             .helper
@@ -51,8 +51,10 @@ impl<'a, R: CommandRunner> Factory<'a, R> {
             .filter(|h| h.is_file() && silero.is_file())
             .ok_or(MeetError::Missing(MISSING))?;
         Ok(SessionDeps {
-            runner: self.runner,
-            dump: (self.dump)().map_err(|e| MeetError::Dump(e.to_string()))?,
+            presence: EdgeDump {
+                runner: self.runner,
+                spec: (self.dump)().map_err(|e| MeetError::Dump(e.to_string()))?,
+            },
             launch_me: Box::new(|| {
                 Ok(Box::new(spawn_recorder(&pw_record_system()?)?) as Box<dyn Source>)
             }),
@@ -75,7 +77,7 @@ impl<'a, R: CommandRunner> Factory<'a, R> {
             turn: self.turn.clone(),
             voice: self.voice_state.clone(),
             db: self.db,
-            home: self.home.clone(),
+            dir: self.home.join("Documentos").join("Reuniones"),
             view: wires.view,
             stop: wires.stop,
             shutdown: wires.shutdown,
@@ -109,6 +111,7 @@ mod tests {
 
     fn wires() -> Wires {
         Wires {
+            app: None,
             view: watch::Sender::new(MeetView::default()),
             stop: CancellationToken::new(),
             shutdown: CancellationToken::new(),

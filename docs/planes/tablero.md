@@ -16,7 +16,6 @@
 | #114 | Notas «sobre ti»: ¿pedir aprobación para crearlas? (entran en todas las instrucciones) | media | Decidir: así o con aprobación | ⏸ |
 | #45 W-10c | Fondo, captura, cerrar procesos y wt | media | — | 🔄 E6 (T1 procesos y #126 taskkill) |
 | #46 W-11a | Ventana: historial y notas | media | Mañana: historial real, nota con acentos y aviso, X con nota sin guardar, Narrador | 🔄 ✅ en main (historial y notas; PC: Slint 4/4 y zona horaria 4/4 y 2/2; L 5803/0, Wine 1947/0 y common 516/0, gjs 6/6); falta lo de a mano |
-| #48 W-12a | Meet con loopback por proceso | media | — | 🔄 tanda A ✅ en main (PC 6/6 ×5 y 7/7); tanda B en marcha (E8) |
 | #88 W-13b-2 | install.ps1: descargas de terceros y modelos con sha256 fijado | media | — | ⬜ Decidido (Piper fijada de rhasspy si hace falta, ORT la de `ort`, reintentar y parar limpio). E8, tras W-09b y W-12c |
 | #120 | W-11b: hallazgos MEDIO y BAJO de la G2 | media | — | ⬜ |
 | #121 | #119: hallazgos MEDIO y BAJO de la G2 | baja | — | ⬜ |

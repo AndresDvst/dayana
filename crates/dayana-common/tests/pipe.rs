@@ -54,9 +54,11 @@ use dayana_common::db::ApprovedBy;
 use dayana_common::dbus_api::{ApprovalWire, WireState};
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
-    Access, Call, CallKind, MAX_LINE, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client,
-    encode_line, parse_call, parse_opening, parse_server_msg, read_bounded_line,
+    Access, Call, CallKind, MAX_LINE, MeetProp, NonceRole, Opening, Prop, ServerMsg,
+    classify_pipe_client, encode_line, parse_call, parse_opening, parse_server_msg,
+    read_bounded_line,
 };
+use dayana_common::{WINDOW_TITLE_MAX, window_title};
 use serde_json::{Value, json};
 
 const NONCE: [u8; 32] = [0xAB; 32];
@@ -291,6 +293,76 @@ fn every_server_message_roundtrips() {
         role: "assistant".to_owned(),
         text: "línea 1\nlínea 2 😀".to_owned(),
     });
+    for notice in [None, Some("grabo todo".to_owned())] {
+        assert_roundtrip_server(&ServerMsg::Prop(Prop::Meet(MeetProp {
+            state: "recording".to_owned(),
+            started_at: 9,
+            pending: 2,
+            notice,
+        })));
+    }
+}
+
+/// W-12a (RF-06.5, RF-07.13): la forma en el cable de Meet.
+#[test]
+fn the_meet_calls_and_prop_have_their_documented_form() {
+    let start = Call {
+        id: 12,
+        call: CallKind::StartMeet { pid: 4242 },
+    };
+    let stop = Call {
+        id: 13,
+        call: CallKind::StopMeet,
+    };
+    assert_roundtrip_call(&start);
+    assert_roundtrip_call(&stop);
+    for (call, wire) in [
+        (
+            start,
+            json!({"id": 12, "call": {"start_meet": {"pid": 4242}}}),
+        ),
+        (stop, json!({"id": 13, "call": "stop_meet"})),
+    ] {
+        let line = encode_line(&call).expect("línea");
+        let value: Value = serde_json::from_slice(&line).expect("JSON");
+        assert_eq!(value, wire);
+    }
+    let prop = ServerMsg::Prop(Prop::Meet(MeetProp {
+        state: "off".to_owned(),
+        started_at: 0,
+        pending: 0,
+        notice: None,
+    }));
+    let line = encode_line(&prop).expect("línea");
+    let value: Value = serde_json::from_slice(&line).expect("JSON");
+    assert_eq!(
+        value,
+        json!({"prop": {"meet": {"state": "off", "started_at": 0, "pending": 0}}})
+    );
+    for bad in [
+        r#"{"id":1,"call":"start_meet"}"#,
+        r#"{"id":1,"call":{"start_meet":{"pid":-1}}}"#,
+        r#"{"id":1,"call":{"start_meet":{"pid":4294967296}}}"#,
+        r#"{"id":1,"call":{"start_meet":{"pid":7,"extra":1}}}"#,
+    ] {
+        assert!(parse_call(bad.as_bytes()).is_err(), "{bad}");
+    }
+    assert!(
+        parse_server_msg(br#"{"prop":{"meet":{"state":"off","started_at":0,"pending":0,"x":1}}}"#)
+            .is_err()
+    );
+}
+
+/// El título de una ventana es de terceros: una línea, sin controles ni bidi, y como mucho 80.
+#[test]
+fn a_window_title_is_cleaned_and_cut() {
+    let title = format!("Reunión\r\n\u{202E}gpj.exe\u{7}{}", "x".repeat(200));
+    let shown = window_title(&title);
+    assert_eq!(shown.chars().count(), WINDOW_TITLE_MAX);
+    assert!(shown.starts_with("Reunión  gpj.exex"), "{shown}");
+    assert!(shown.ends_with('…'), "{shown}");
+    assert!(!shown.chars().any(|c| c.is_control() || c == '\u{202E}'));
+    assert_eq!(window_title("Meet - Edge"), "Meet - Edge");
 }
 
 /// Lo que el cliente de `dayana-win-ui` (W-06b) escribirá a mano: la forma en el cable no cambia.

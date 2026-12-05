@@ -15,6 +15,7 @@ use super::capture::AudioEvent;
 use super::stt::fallback::Fallback;
 use super::voice_loop::{Event, LockState, ReplyError, VoiceApproval};
 use super::{Controller, TICK, VoiceError, needs_tick};
+use crate::meet_win::WHOLE_SYSTEM_TEXT;
 use crate::policy::approval::ApprovalView;
 
 /// Lo que despierta al controlador.
@@ -80,7 +81,15 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 None => continue,
             },
             text = recv_or_pending(&mut x.announce) => {
-                if *x.meet.borrow() {
+                // RF-07.13 (ADR-69): que se graba todo el sistema se dice aunque haya reunión. Antes
+                // se aplica el cambio de Meet que aún no llegó, o cortaría este mismo aviso.
+                if text == WHOLE_SYSTEM_TEXT {
+                    catch_up(&mut x).await;
+                    if x.gone {
+                        x.stop_voice().await;
+                        return Ok(());
+                    }
+                } else if *x.meet.borrow() {
                     tracing::debug!("voz: aviso sin decir: hay una reunión en curso");
                     continue;
                 }

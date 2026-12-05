@@ -15,8 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::IslandPosition;
+use dayana_common::pipe::MeetProp;
 use dayana_win32::notify::MessageLoop;
-use dayana_win32::{window_style, work_area};
+use dayana_win32::{window_list, window_style, work_area};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
@@ -29,13 +30,17 @@ use crate::card_host::{CardHost, impl_card_window};
 use crate::character::{
     Layer, blink_delay_ms, blink_random, layers, restarts, rotated_svg, sprite, timers,
 };
+use crate::meet::{
+    MEET_MESSAGE_FOR, MEET_REPLY_WITHIN, MeetButton, MeetUi, Press, wide_pill, without_shell,
+};
 use crate::ui::{UiError, hwnd_of};
 use crate::{
     ApprovalAction, ApprovalState, Connector, IslandApproval, IslandShape, IslandUpdate,
-    IslandView, Link, island_approval, island_colors, island_shape, island_view, look,
+    IslandView, Link, LinkError, island_approval, island_colors, island_shape, island_view, look,
     open_main_window_detached, place, run_events,
 };
 use dayana_common::accent::Rgb;
+use dayana_common::cut_chars;
 
 /// El código de Slint va dentro de un módulo privado para no exponer sus tipos generados.
 mod view {
@@ -44,6 +49,9 @@ mod view {
         #[style = "fluent"]
         #[edition = "1.19"]
         import { ApprovalPanel } from "ui/card.slint";
+        import { MeetPicker, MeetRow } from "ui/meet.slint";
+        import { Button } from "std-widgets.slint";
+        export { MeetRow }
 
         // Una capa del personaje ya colocada dentro de su caja de 18 px.
         export struct LayerItem {
@@ -56,11 +64,25 @@ mod view {
             opacity: float,
         }
 
+        // Un texto de Meet bajo la píldora; vacío no ocupa nada. Sin `if` ni *layout*: así su alto
+        // se sabe al momento, sin esperar a un fotograma.
+        component MeetLine inherits Text {
+            x: 12px;
+            width: 296px;
+            height: self.text == "" ? 0px : self.preferred-height + 4px;
+            visible: self.text != "";
+            wrap: word-wrap;
+            font-size: 12px;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+
         export component IslandWindow inherits Window {
             title: "Dayana";
             no-frame: true;
             always-on-top: true;
-            // Tamaño fijo, que solo cambia con la tarjeta (`island_shape`): la etiqueta no lo toca.
+            // Tamaño fijo, que solo cambia con la tarjeta, la lista o Meet (`shape_of`): la etiqueta
+            // no lo toca.
             in property <length> frame-width: 240px;
             in property <length> frame-height: 40px;
             width: root.frame-width;
@@ -100,55 +122,136 @@ mod view {
             callback approve-focus-changed(bool);
             callback open-clicked();
 
-            // Sin tarjeta la isla nunca tiene el foco: se pulsa con el ratón o con la acción por defecto
-            // de UIA. Con tarjeta el cuerpo no existe: no se puede pulsar de ninguna forma.
-            if !root.card-visible && !root.notice-visible : Rectangle {
-                accessible-role: button;
-                accessible-label: root.name;
-                accessible-action-default => { root.activated(); }
+            // Meet (W-12a): lo que sale de `meet::MeetLines`. Los textos vacíos no se pintan.
+            in property <string> meet-button;
+            in property <string> meet-button-name;
+            in property <bool> meet-enabled;
+            in property <bool> meet-wide;
+            in property <string> meet-status;
+            in property <string> meet-hint;
+            in property <string> meet-notice;
+            in property <string> meet-message;
+            in property <bool> picker-visible;
+            in property <[MeetRow]> picker-rows;
+            callback meet-clicked();
+            callback meet-picked(int);
+            callback meet-cancelled();
+            // Lo que ocupan los textos de Meet bajo la fila del personaje.
+            out property <length> details-height: root.has-details
+                ? message-line.y + message-line.height + 4px : 0px;
+            property <bool> pill-visible: !root.card-visible && !root.notice-visible && !root.picker-visible;
+            property <bool> has-details: root.meet-status != "" || root.meet-hint != ""
+                || root.meet-notice != "" || root.meet-message != "";
 
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 8px;
-                    padding-left: 12px;
-                    padding-right: 12px;
+            // Sin tarjeta ni lista la isla nunca tiene el foco: se pulsa con el ratón o con la acción
+            // por defecto de UIA. Con tarjeta el cuerpo no existe: no se puede pulsar de ninguna forma.
+            if root.pill-visible : HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.frame-width;
+                height: 40px;
 
-                    VerticalLayout {
+                Rectangle {
+                    horizontal-stretch: 1;
+                    accessible-role: button;
+                    accessible-label: root.name;
+                    accessible-action-default => { root.activated(); }
+
+                    HorizontalLayout {
                         alignment: center;
-                        Rectangle {
-                            width: 18px;
-                            height: 18px;
-                            for item in root.layers: Image {
-                                x: item.x;
-                                y: item.y;
-                                width: item.w;
-                                height: item.h;
-                                source: item.source;
-                                image-fit: fill;
-                                // `transparent` deja los colores del SVG.
-                                colorize: item.tinted ? root.tint : transparent;
-                                opacity: item.opacity;
-                                // Defensa: el renderizador por software hace `unimplemented!` si un SVG sale sin área.
-                                visible: item.w >= 1px && item.h >= 1px;
-                                accessible-role: none;
+                        spacing: 8px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                for item in root.layers: Image {
+                                    x: item.x;
+                                    y: item.y;
+                                    width: item.w;
+                                    height: item.h;
+                                    source: item.source;
+                                    image-fit: fill;
+                                    // `transparent` deja los colores del SVG.
+                                    colorize: item.tinted ? root.tint : transparent;
+                                    opacity: item.opacity;
+                                    // Defensa: el renderizador por software hace `unimplemented!` si un SVG sale sin área.
+                                    visible: item.w >= 1px && item.h >= 1px;
+                                    accessible-role: none;
+                                }
                             }
+                        }
+
+                        Text {
+                            text: root.label;
+                            color: root.fore;
+                            font-size: 13px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
                         }
                     }
 
-                    Text {
-                        text: root.label;
-                        color: root.fore;
-                        font-size: 13px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        accessible-role: none;
+                    TouchArea {
+                        clicked => { root.activated(); }
                     }
                 }
 
-                TouchArea {
-                    clicked => { root.activated(); }
+                if root.meet-button != "" : VerticalLayout {
+                    alignment: center;
+                    padding-right: 6px;
+                    Button {
+                        text: root.meet-button;
+                        enabled: root.meet-enabled;
+                        accessible-role: button;
+                        accessible-label: root.meet-button-name;
+                        clicked => { root.meet-clicked(); }
+                    }
                 }
+            }
+
+            Rectangle {
+                x: 0px;
+                y: 40px;
+                width: 320px;
+                height: root.details-height;
+                visible: root.pill-visible && root.has-details;
+
+                status-line := MeetLine {
+                    y: 0px;
+                    text: root.meet-status;
+                    color: root.fore;
+                    font-size: 13px;
+                    font-weight: 700;
+                }
+                notice-line := MeetLine {
+                    y: status-line.y + status-line.height;
+                    text: root.meet-notice;
+                    color: root.fore;
+                    font-size: 13px;
+                    font-weight: 700;
+                    accessible-label: "Aviso: " + self.text;
+                }
+                hint-line := MeetLine {
+                    y: notice-line.y + notice-line.height;
+                    text: root.meet-hint;
+                    color: root.fore;
+                }
+                message-line := MeetLine {
+                    y: hint-line.y + hint-line.height;
+                    text: root.meet-message;
+                    color: root.fore;
+                }
+            }
+
+            if root.picker-visible && !root.card-visible && !root.notice-visible : MeetPicker {
+                rows: root.picker-rows;
+                picked(row) => { root.meet-picked(row); }
+                cancelled => { root.meet-cancelled(); }
             }
 
             if root.card-visible || root.notice-visible : ApprovalPanel {
@@ -172,10 +275,12 @@ mod view {
     }
 }
 
-use view::{IslandWindow, LayerItem};
+use view::{IslandWindow, LayerItem, MeetRow};
 
 /// El lado de la caja del personaje, en píxeles lógicos (los 18 px de la píldora, ADR-46).
 const CHARACTER_SIDE: f32 = 18.0;
+/// Lo que cabe del título en una fila de la lista; Narrador lo oye entero.
+const ROW_CHARS: usize = 44;
 /// Unos 30 fotogramas por segundo, solo mientras algo se mueve (CC-01).
 const FRAME_EVERY: Duration = Duration::from_millis(33);
 
@@ -209,6 +314,35 @@ struct Panel {
     notice_reject: Cell<Option<u64>>,
     connector: Arc<dyn Connector + Send + Sync>,
     opening: Arc<AtomicBool>,
+    meet: RefCell<MeetUi>,
+    /// De dónde sale la lista de ventanas (las pruebas ponen una fija).
+    list_windows: Cell<WindowLister>,
+    /// La duración (solo grabando), el borrado del mensaje y el plazo de la respuesta (CC-01: sin
+    /// reunión no corre ninguno).
+    meet_tick: Timer,
+    meet_message: Timer,
+    meet_deadline: Timer,
+    /// El mensaje cuyo borrado ya está armado.
+    armed_message: RefCell<String>,
+}
+
+type WindowLister = fn() -> io::Result<Vec<(u32, String)>>;
+
+/// Las ventanas visibles ahora. Los títulos son de terceros: `meet` los sanea y no van al registro.
+fn open_windows() -> io::Result<Vec<(u32, String)>> {
+    let windows = window_list::visible_windows()?
+        .into_iter()
+        .map(|w| (w.pid, w.title))
+        .collect();
+    Ok(without_shell(windows, window_list::is_shell_process))
+}
+
+/// Segundos desde 1970.
+fn unix_now() -> u64 {
+    // CC-03: un reloj anterior a 1970 solo deja la duración en 00:00.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 thread_local! {
@@ -233,6 +367,31 @@ impl Panel {
             notice_reject: Cell::new(None),
             connector,
             opening: Arc::default(),
+            meet: RefCell::default(),
+            list_windows: Cell::new(open_windows),
+            meet_tick: Timer::default(),
+            meet_message: Timer::default(),
+            meet_deadline: Timer::default(),
+            armed_message: RefCell::default(),
+        });
+        // Débil: la ventana guarda estos *callbacks* y el panel guarda la ventana solo en débil.
+        let p = Rc::downgrade(&panel);
+        window.on_meet_clicked(move || {
+            if let Some(p) = p.upgrade() {
+                p.meet_clicked();
+            }
+        });
+        let p = Rc::downgrade(&panel);
+        window.on_meet_picked(move |row| {
+            if let Some(p) = p.upgrade() {
+                p.meet_picked(row);
+            }
+        });
+        let p = Rc::downgrade(&panel);
+        window.on_meet_cancelled(move || {
+            if let Some(p) = p.upgrade() {
+                p.close_picker();
+            }
         });
         let p = panel.clone();
         window.on_activated(move || {
@@ -260,7 +419,7 @@ impl Panel {
         }
     }
 
-    fn on_approval(&self, wire: Option<ApprovalWire>) {
+    fn on_approval(self: &Rc<Self>, wire: Option<ApprovalWire>) {
         let action = self
             .approvals
             .borrow_mut()
@@ -274,7 +433,133 @@ impl Panel {
         }
     }
 
-    fn on_reply(&self, id: u64, ok: bool, error: Option<String>) {
+    fn on_meet(self: &Rc<Self>, prop: MeetProp) {
+        self.meet.borrow_mut().on_prop(prop, Instant::now());
+        self.paint_meet();
+    }
+
+    fn meet_clicked(self: &Rc<Self>) {
+        let press = self.meet.borrow_mut().press(Instant::now());
+        match press {
+            Press::ListWindows => {
+                let windows = (self.list_windows.get())();
+                self.meet
+                    .borrow_mut()
+                    .open_picker(windows, std::process::id(), Instant::now());
+                self.paint_meet();
+            }
+            Press::Stop => {
+                let sent = self.link.borrow_mut().stop_meet();
+                self.meet_sent(sent);
+            }
+            Press::Nothing => self.paint_meet(),
+        }
+    }
+
+    fn meet_picked(self: &Rc<Self>, row: i32) {
+        let pid = usize::try_from(row)
+            .ok()
+            .and_then(|row| self.meet.borrow_mut().pick(row, Instant::now()));
+        if let Some(pid) = pid {
+            let sent = self.link.borrow_mut().start_meet(pid);
+            self.meet_sent(sent);
+        }
+    }
+
+    /// Apunta la llamada y arma su plazo. No espera: la respuesta llega como cualquier otra.
+    fn meet_sent(self: &Rc<Self>, sent: Result<u64, LinkError>) {
+        if let Ok(id) = &sent {
+            let (id, panel) = (*id, Rc::downgrade(self));
+            self.meet_deadline
+                .start(TimerMode::SingleShot, MEET_REPLY_WITHIN, move || {
+                    if let Some(panel) = panel.upgrade()
+                        && panel.meet.borrow_mut().reply_late(id)
+                    {
+                        panel.paint_meet();
+                    }
+                });
+        }
+        self.meet.borrow_mut().sent(sent);
+        self.paint_meet();
+    }
+
+    fn close_picker(self: &Rc<Self>) {
+        self.meet.borrow_mut().close_picker();
+        self.paint_meet();
+    }
+
+    /// Pone en la ventana lo de Meet, arma sus temporizadores y le da la forma que toque.
+    fn paint_meet(self: &Rc<Self>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let before = shape_of(&window);
+        let (lines, rows, ticking) = {
+            let meet = self.meet.borrow();
+            let rows = meet.picker().map(|apps| {
+                apps.iter()
+                    .map(|app| MeetRow {
+                        label: cut_chars(app.title.chars(), ROW_CHARS).into(),
+                        name: format!("Transcribir {}", app.title).into(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            (meet.lines(unix_now()), rows, meet.ticking())
+        };
+        let button = lines.button;
+        window.set_meet_button(button.map_or("", MeetButton::label).into());
+        window.set_meet_button_name(button.map_or("", MeetButton::accessible_name).into());
+        window.set_meet_enabled(lines.enabled);
+        window.set_meet_wide(lines.wide());
+        window.set_meet_status(lines.status.as_str().into());
+        window.set_meet_hint(lines.hint.as_str().into());
+        window.set_meet_notice(lines.notice.as_str().into());
+        window.set_meet_message(lines.message.as_str().into());
+        // La lista solo se rehace al abrirse o cerrarse: rehacerla perdería el foco y el desplazamiento.
+        if rows.is_some() != window.get_picker_visible() {
+            window.set_picker_visible(rows.is_some());
+            window.set_picker_rows(ModelRc::new(VecModel::from(rows.unwrap_or_default())));
+        }
+        if !ticking {
+            self.meet_tick.stop();
+        } else if !self.meet_tick.running() {
+            let panel = Rc::downgrade(self);
+            self.meet_tick
+                .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                    if let Some(panel) = panel.upgrade()
+                        && let Some(window) = panel.window.upgrade()
+                    {
+                        let lines = panel.meet.borrow().lines(unix_now());
+                        window.set_meet_status(lines.status.as_str().into());
+                    }
+                });
+        }
+        if *self.armed_message.borrow() != lines.message {
+            self.armed_message.replace(lines.message.clone());
+            if lines.message.is_empty() {
+                self.meet_message.stop();
+            } else {
+                let panel = Rc::downgrade(self);
+                self.meet_message
+                    .start(TimerMode::SingleShot, MEET_MESSAGE_FOR, move || {
+                        if let Some(panel) = panel.upgrade() {
+                            panel.meet.borrow_mut().clear_message();
+                            panel.paint_meet();
+                        }
+                    });
+            }
+        }
+        if shape_of(&window) != before {
+            reframe(&window);
+        }
+    }
+
+    fn on_reply(self: &Rc<Self>, id: u64, ok: bool, error: Option<String>) {
+        if self.meet.borrow_mut().on_reply(id, ok, error.clone()) {
+            self.meet_deadline.stop();
+            self.paint_meet();
+            return;
+        }
         let action = self.approvals.borrow_mut().on_reply(id, ok, error);
         match action {
             ApprovalAction::ShowAgain(wire, error) => self.show(&wire, Some(&error)),
@@ -288,7 +573,9 @@ impl Panel {
 
     /// Enseña la aprobación: con «Aprobar» solo si [`island_approval`] da botones. Lo que no se pueda
     /// pintar no deja nada en pantalla.
-    fn show(&self, wire: &ApprovalWire, error: Option<&str>) {
+    fn show(self: &Rc<Self>, wire: &ApprovalWire, error: Option<&str>) {
+        // La aprobación manda: la lista de Meet se cierra y no vuelve sola.
+        self.close_picker();
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -358,14 +645,15 @@ impl Panel {
         }
     }
 
-    fn on_closed(&self) {
+    fn on_closed(self: &Rc<Self>) {
+        self.meet.borrow_mut().close_picker();
         self.approvals.borrow_mut().clear();
         self.dismiss();
     }
 }
 
 /// Lleva al hilo de la interfaz algo para el [`Panel`].
-fn to_panel(f: impl FnOnce(&Panel) + Send + 'static) -> Result<(), slint::EventLoopError> {
+fn to_panel(f: impl FnOnce(&Rc<Panel>) + Send + 'static) -> Result<(), slint::EventLoopError> {
     slint::invoke_from_event_loop(move || {
         // Se clona para no tener el préstamo tomado mientras se atiende.
         if let Some(panel) = PANEL.with(|p| p.borrow().clone()) {
@@ -374,9 +662,15 @@ fn to_panel(f: impl FnOnce(&Panel) + Send + 'static) -> Result<(), slint::EventL
     })
 }
 
-/// La forma que le toca a la isla según lo que enseña ahora.
+/// La forma que le toca a la isla según lo que enseña ahora. La lista de Meet tiene la de la tarjeta.
 fn shape_of(window: &IslandWindow) -> IslandShape {
-    island_shape(window.get_card_visible() || window.get_notice_visible())
+    let mut shape = island_shape(
+        window.get_card_visible() || window.get_notice_visible() || window.get_picker_visible(),
+    );
+    if shape.body_responds && window.get_meet_wide() {
+        shape.size = wide_pill(window.get_details_height());
+    }
+    shape
 }
 
 /// Da a la ventana su tamaño y después sus estilos y su sitio (aunque el tamaño no cambie).
@@ -696,6 +990,11 @@ fn spawn_reader(
                         crate::diag!("dayana-win-ui: no se pudo mostrar la aprobación ({e})");
                     }
                 }
+                IslandUpdate::Meet(meet) => {
+                    if let Err(e) = to_panel(move |panel| panel.on_meet(meet)) {
+                        crate::diag!("dayana-win-ui: no se pudo pintar la reunión ({e})");
+                    }
+                }
                 IslandUpdate::Reply { id, ok, error } => {
                     if let Err(e) = to_panel(move |panel| panel.on_reply(id, ok, error)) {
                         crate::diag!("dayana-win-ui: no se pudo atender la respuesta ({e})");
@@ -769,6 +1068,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent as Input};
@@ -776,9 +1076,14 @@ mod tests {
 
     use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 
+    use dayana_common::pipe::MeetProp;
+
     use super::{IslandWindow, Panel, Stage, shape_of};
     use crate::approval_state::ISLAND_DETAIL_MAX;
+    use crate::meet::{MEET_SETTLE, wide_pill};
     use crate::{Connector, Event, Launch, Link, LinkError};
+
+    const WHOLE: &str = "No grabo solo la reunión: grabo todo el sonido del equipo";
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -974,6 +1279,14 @@ mod tests {
         fn reload_ui(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
+        fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError> {
+            self.0.borrow_mut().push(format!("start_meet {pid}"));
+            Ok(300)
+        }
+        fn stop_meet(&mut self) -> Result<u64, LinkError> {
+            self.0.borrow_mut().push("stop_meet".to_owned());
+            Ok(301)
+        }
         fn next_event(&mut self) -> Result<Event, LinkError> {
             Err(LinkError::Closed)
         }
@@ -1010,6 +1323,90 @@ mod tests {
         assert_eq!(panel.notice_reject.get(), None, "{step}");
         assert!(shape_of(window).body_responds, "{step}");
         assert_eq!(window.get_frame_width(), 240.0, "{step}");
+    }
+
+    fn meet_prop(state: &str, notice: Option<&str>) -> MeetProp {
+        MeetProp {
+            state: state.to_owned(),
+            started_at: 1,
+            pending: 0,
+            notice: notice.map(str::to_owned),
+        }
+    }
+
+    /// W-12a (RF-06.5, RF-07.13): el cableado de Meet en la isla, sin pantalla y sin abrir audio: el
+    /// botón, la lista, la llamada, el error, el aviso, «Parar» y la tarjeta por encima de todo.
+    #[test]
+    #[ignore = "necesita una fuente: en Wine, SLINT_DEFAULT_FONT=<archivo .ttf>"]
+    fn the_island_runs_meet_from_its_button() -> Result<(), Box<dyn std::error::Error>> {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(screen)))?;
+        let window = IslandWindow::new()?;
+        let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+        let panel = Panel::attach(
+            &window,
+            Box::new(Double(calls.clone())),
+            Arc::new(NoConnector),
+        );
+        panel
+            .list_windows
+            .set(|| Ok(vec![(10, "Meet - Edge".to_owned())]));
+        let settle = || std::thread::sleep(MEET_SETTLE + Duration::from_millis(20));
+
+        panel.on_meet(meet_prop("off", None));
+        assert_eq!(window.get_meet_button(), "Reunión");
+        assert_eq!(shape_of(&window).size, wide_pill(0.0));
+        settle();
+        window.invoke_meet_clicked();
+        assert!(window.get_picker_visible());
+        assert!(shape_of(&window).activatable && !shape_of(&window).body_responds);
+        window.invoke_meet_picked(0);
+        assert!(calls.borrow().is_empty(), "recién abierta no cuenta");
+        window.invoke_meet_cancelled();
+        assert!(!window.get_picker_visible());
+
+        window.invoke_meet_clicked();
+        settle();
+        window.invoke_meet_picked(0);
+        assert_eq!(calls.take(), ["start_meet 10"]);
+        assert!(!window.get_picker_visible() && !window.get_meet_enabled());
+        panel.on_reply(300, false, Some("No puedo grabar esa app".to_owned()));
+        assert_eq!(window.get_meet_message(), "No puedo grabar esa app");
+        assert!(window.get_meet_enabled());
+        let with_error = window.get_frame_height();
+        assert!(with_error > 40.0, "{with_error}");
+
+        panel.on_meet(meet_prop("recording", None));
+        let without_notice = window.get_frame_height();
+        panel.on_meet(meet_prop("recording", Some(WHOLE)));
+        // El aviso no cabe en una línea: la píldora crece lo de dos, no lo recorta.
+        let grew = window.get_frame_height() - without_notice;
+        assert!(grew >= 30.0, "{grew}");
+        assert_eq!(window.get_meet_button(), "Parar");
+        assert_eq!(window.get_meet_notice(), WHOLE);
+        assert!(panel.meet_tick.running());
+        assert!(window.get_frame_height() > with_error);
+        settle();
+        window.invoke_meet_clicked();
+        assert_eq!(calls.take(), ["stop_meet"]);
+        panel.on_reply(301, true, None);
+
+        panel.on_meet(meet_prop("off", None));
+        assert!(!panel.meet_tick.running());
+        settle();
+        window.invoke_meet_clicked();
+        panel.on_approval(Some(wire(7, KIND_NORMAL, "Se va a borrar un archivo.")));
+        assert!(window.get_card_visible() && !window.get_picker_visible());
+        assert_eq!(window.get_frame_height(), 400.0);
+        panel.on_approval(None);
+        assert!(!window.get_picker_visible());
+        assert_eq!(window.get_frame_height(), 40.0);
+
+        panel.on_meet(meet_prop("disabled", None));
+        assert_eq!(window.get_meet_button(), "");
+        assert_pill(&panel, &window, "con Meet apagado");
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        Ok(())
     }
 
     /// RF-05.4, RF-05.11, CC-03.3 (#43): lo que `Panel` hace con cada aprobación y respuesta, sin

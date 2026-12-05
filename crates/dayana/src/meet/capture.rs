@@ -2,8 +2,10 @@
 //! salida de Edge (`pw-dump`), la orden de `pw-record` que lo graba y el hilo de cada canal. El
 //! audio nace y muere en memoria: del hilo solo salen `Segment` por el canal.
 
+#[cfg(target_os = "linux")]
 use std::ffi::{OsStr, OsString};
 use std::io;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,24 +17,36 @@ use dayana_voice::segment::{Ring, SegEvent, Segmenter};
 use dayana_voice::vad::SpeechDetector;
 use dayana_voice::wake::{FRAME_SAMPLES, SAMPLE_RATE};
 use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
+use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+use super::session::Presence;
 use super::{Channel, Segment};
-use crate::exec::{CmdEnv, CmdMode, CmdSpec};
+#[cfg(target_os = "linux")]
+use crate::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner};
+#[cfg(target_os = "linux")]
 use crate::policy::blacklist::SYSTEM_PATH;
+#[cfg(target_os = "linux")]
 pub use crate::voice::capture::{DumpError, has_node, pw_record_source, run_dump};
+use crate::voice::capture::{FrameReader, Next, Source};
+#[cfg(target_os = "linux")]
 use crate::voice::capture::{
-    FrameReader, Next, RecordCommand, Source, before_dash, find_program, parse_dump,
-    pw_record_system,
+    RecordCommand, before_dash, find_program, parse_dump, pw_record_system,
 };
 
+#[cfg(target_os = "linux")]
 /// `application.name` del *stream* de salida de Edge: confirmado en R-4 (2026-11-15). Los nodos del
 /// micrófono de Edge («Microsoft Edge input») son `Stream/Input/Audio` y no cuentan.
 pub const EDGE_APP: &str = "Microsoft Edge";
+#[cfg(target_os = "linux")]
 /// Plazo y tope de salida de `pw-dump` (C2; en R-4 tardó 0,06 s y ocupó 206 KB).
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
 const DUMP_CAP: usize = 4 * 1024 * 1024;
 /// Fallos seguidos del VAD que dan el canal por caído: el hilo termina y la sesión lo marca en el `.md`.
 const VAD_FAILURES_TO_QUIT: u64 = 50;
+#[cfg(target_os = "linux")]
 /// Un `object.serial` que no es número ya avisó (una vez por proceso, no en cada tic).
 static BAD_SERIAL_WARNED: AtomicBool = AtomicBool::new(false);
 /// Espera máxima de cada `poll` del hilo, como el de F3: `stop` tarda como mucho esto.
@@ -42,6 +56,7 @@ const POLL: Duration = Duration::from_millis(100);
 // `pw-dump`
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 /// El `object.serial` más alto de los nodos `Stream/Output/Audio` de `EDGE_APP`; `None` si no hay. El
 /// serial puede venir como número o como texto con un número.
 ///
@@ -86,6 +101,7 @@ pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
     Ok(chosen)
 }
 
+#[cfg(target_os = "linux")]
 /// Orden de `pw-dump`: programa buscado SOLO en `dirs`, entorno solo `XDG_RUNTIME_DIR` y `HOME`,
 /// 5 s y salida hasta 4 MiB. `NotFound` si no está en `dirs`; `InvalidInput` si una variable no es
 /// UTF-8.
@@ -120,6 +136,7 @@ pub fn pw_dump_spec_in(dirs: &[PathBuf], runtime_dir: &OsStr, home: &OsStr) -> i
     })
 }
 
+#[cfg(target_os = "linux")]
 /// Como [`pw_dump_spec_in`], con `SYSTEM_PATH` y el `XDG_RUNTIME_DIR` y `HOME` del demonio
 /// (`NotFound` si falta alguna).
 pub fn pw_dump_spec() -> io::Result<CmdSpec> {
@@ -135,10 +152,27 @@ pub fn pw_dump_spec() -> io::Result<CmdSpec> {
     pw_dump_spec_in(&dirs, &get("XDG_RUNTIME_DIR")?, &get("HOME")?)
 }
 
+/// El nodo de salida de Edge según `pw-dump`.
+#[cfg(target_os = "linux")]
+pub struct EdgeDump<'a, R: CommandRunner> {
+    pub runner: &'a R,
+    /// La orden de `pw-dump` ([`pw_dump_spec`] en producción).
+    pub spec: CmdSpec,
+}
+
+#[cfg(target_os = "linux")]
+impl<R: CommandRunner> Presence for EdgeDump<'_, R> {
+    /// El serial del nodo de Edge. El error nunca cita el volcado.
+    async fn find(&mut self, cancel: &CancellationToken) -> Result<Option<u64>, String> {
+        edge_serial(&run_dump(self.runner, &self.spec, cancel).await?).map_err(|e| e.to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // `pw-record --target`
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 /// `base` grabando solo el nodo `serial`: `--target=<serial>`, `-P` y `{ node.dont-reconnect = true }`
 /// antes del `-` final. Sin `dont-reconnect`, al cerrarse el nodo de Edge PipeWire lo engancharía a
 /// otra fuente (§0.2, punto 1). `InvalidInput` si `base` no acaba en `-` (no saldría por stdout).
@@ -153,6 +187,7 @@ pub fn pw_record_target_with(base: RecordCommand, serial: u64) -> io::Result<Rec
     )
 }
 
+#[cfg(target_os = "linux")]
 /// [`pw_record_system`] + [`pw_record_target_with`].
 pub fn pw_record_target(serial: u64) -> io::Result<RecordCommand> {
     pw_record_system().and_then(|base| pw_record_target_with(base, serial))

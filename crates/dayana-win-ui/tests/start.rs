@@ -92,6 +92,12 @@ impl Link for FakeLink {
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }
+    fn start_meet(&mut self, _pid: u32) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
+    fn stop_meet(&mut self) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
     fn next_event(&mut self) -> Result<Event, LinkError> {
         push(&self.log, Call::NextEvent);
         // No se construye ningún `Event`: ningún caso de arranque necesita uno.

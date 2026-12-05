@@ -27,6 +27,7 @@ use common::voice_rig::{
 use dayana::agent::TurnError;
 use dayana::alerts::AlertStore;
 use dayana::daemon::{VoiceSample, VoiceState};
+use dayana::meet_win::WHOLE_SYSTEM_TEXT;
 use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::risk::Reason;
 use dayana::voice::start::{DETECTOR, MODELS, WAKE_DIR, check_pieces, detector};
@@ -1414,6 +1415,28 @@ async fn with_a_meeting_in_progress_nothing_is_said_and_it_resumes_afterwards() 
         .expect("canal");
     rig.until_speaks(1).await;
     assert_eq!(rig.spoken(), [sentences("Recordatorio: pan")]);
+}
+
+/// RF-07.13 (ADR-69, W-12a): el aviso de que se graba todo el sistema se dice aunque Meet ya cuente
+/// como en marcha (llega justo cuando se abre la captura). Los demás avisos siguen callados.
+#[tokio::test]
+async fn the_whole_system_notice_is_spoken_even_with_the_meeting_just_started() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    // Los dos a la vez, como en la reunión: el `select!` no puede cortar el aviso con el `Meet`.
+    rig.meet.send(true).expect("receptor vivo");
+    rig.announce
+        .send(WHOLE_SYSTEM_TEXT.into())
+        .await
+        .expect("canal");
+    rig.until_speaks(1).await;
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(rig.spoken(), [sentences(WHOLE_SYSTEM_TEXT)]);
+    assert_eq!(
+        rig.count(&SpeakerCall::Stop),
+        0,
+        "nada corta el aviso: {:?}",
+        rig.calls()
+    );
 }
 
 #[tokio::test]
