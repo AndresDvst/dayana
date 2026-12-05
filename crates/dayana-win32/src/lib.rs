@@ -72,6 +72,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     VS_FIXEDFILEINFO, VerQueryValueW, WRITE_DAC,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -860,6 +861,21 @@ pub fn harden_dll_search() -> io::Result<()> {
     let ok = unsafe { SetDllDirectoryW(empty.as_ptr()) };
     if ok == 0 {
         return Err(last_error("SetDllDirectoryW"));
+    }
+    Ok(())
+}
+
+/// Se engancha a la consola de quien lanzó el proceso (`AttachConsole(ATTACH_PARENT_PROCESS)`, ADR-77):
+/// los modos de consola de un exe del subsistema GUI no tienen la suya y necesitan esta. Falla si no
+/// hay consola padre (doble clic, `Run`): esa ausencia es normal y quien llama decide qué hacer.
+/// `AttachConsole` conserva los manejadores de entrada/salida ya redirigidos y rellena los que están a
+/// nulo con los de la consola recién enganchada: no hay que reasignarlos a mano.
+pub fn attach_parent_console() -> io::Result<()> {
+    // SAFETY: `AttachConsole` no toma punteros; `ATTACH_PARENT_PROCESS` es la constante que pide la
+    // consola del proceso padre. El valor devuelto es el resultado de la llamada.
+    let ok = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    if ok == 0 {
+        return Err(last_error("AttachConsole"));
     }
     Ok(())
 }

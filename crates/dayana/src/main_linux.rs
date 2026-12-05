@@ -88,7 +88,7 @@ pub(crate) fn main() -> ExitCode {
     };
     // Después de cargar los secretos: el filtro necesita conocer las claves (ninguna si fallaron).
     let keys = loaded.secrets().keys().map(|k| k.expose().to_owned());
-    if let Err(e) = daemon::init_logging(keys) {
+    if let Err(e) = daemon::init_logging(keys, None) {
         eprintln!("dayana: no se pudo iniciar el registro: {e}");
         return ExitCode::from(daemon::START_FAILED);
     }
