@@ -1,5 +1,5 @@
 //! W-08a, parte 2 (#38, RF-05, ADR-66 y ADR-72): los envoltorios de Win32 que necesita `sudo` con UAC,
-//! `open` y la papelera. A medias: `shell_*`, `wait_or_kill` y `recycle*` siguen como esqueletos.
+//! `open` y la papelera. A medias: `recycle*` sigue como esqueleto; `shell_*` y `wait_or_kill` ya están.
 //!
 //! Las decisiones (qué es crítico, qué se rechaza, A4 y A6) son de la parte pura del crate `dayana`;
 //! aquí solo se leen hechos del sistema y se llama a Win32. Todo falla cerrado: ante la duda, `Err` o
@@ -45,10 +45,18 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
-use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    SHQUERYRBINFO, SHQueryRecycleBinW, ShellExecuteExW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::AceInfo;
-use crate::{check_input_path, open_read_control, owner_and_aces, read_wide_nul, to_u32, to_wide};
+use crate::com::ComGuard;
+use crate::{
+    adopt_handle, check_input_path, open_read_control, owner_and_aces, read_wide_nul, system_dir,
+    terminate_process, to_u32, to_wide, wait_process,
+};
 
 fn unsupported<T>() -> io::Result<T> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -343,29 +351,103 @@ fn package_path_by_full_name(full_name: &[u16]) -> io::Result<PathBuf> {
 }
 
 /// Un error de `ShellExecuteExW` con su código de Win32 conservado en `raw_os_error`.
-pub(crate) fn shell_error(_code: u32) -> io::Error {
-    io::Error::other("sin implementar")
+pub(crate) fn shell_error(code: u32) -> io::Error {
+    with_code(code)
 }
 
 /// ¿El usuario canceló UAC (`ERROR_CANCELLED`, 1223)?
-pub fn is_uac_cancelled(_err: &io::Error) -> bool {
-    false
+pub fn is_uac_cancelled(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(1223)
 }
 
 /// Espera a `process` hasta `timeout`. Si vence, `TerminateProcess` y `Err(TimedOut)`; si no se pudo
 /// terminar, otro `Err` que lo diga (el proceso sigue vivo).
-pub(crate) fn wait_or_kill(_process: &OwnedHandle, _timeout: Duration) -> io::Result<u32> {
-    unsupported()
+pub(crate) fn wait_or_kill(process: &OwnedHandle, timeout: Duration) -> io::Result<u32> {
+    match wait_process(process, timeout) {
+        Ok(code) => Ok(code),
+        // R-133: se venció el plazo, así que se mata el proceso y se avisa con `TimedOut`. Un proceso
+        // elevado puede no dejarse terminar desde uno sin elevar: entonces el error tiene que decirlo.
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => match terminate_process(process) {
+            Ok(()) => Err(err),
+            Err(kill) => Err(io::Error::other(format!(
+                "el plazo venció y el proceso sigue vivo: no se pudo terminar ({kill}); {err}"
+            ))),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// El código de Win32 de `GetLastError` como `u32` (0 si no hay). Se llama justo después de la API.
+fn last_error_code() -> u32 {
+    io::Error::last_os_error()
+        .raw_os_error()
+        .map_or(0, i32::cast_unsigned)
 }
 
 /// `ShellExecuteExW("runas")` y espera el código de salida (ADR-66, R-133).
-pub fn shell_execute_runas(_exe: &Path, _params: &str, _timeout: Duration) -> io::Result<u32> {
-    unsupported()
+pub fn shell_execute_runas(exe: &Path, params: &str, timeout: Duration) -> io::Result<u32> {
+    // Frontera de confianza: ruta absoluta, sin prefijos de dispositivo y sin NUL en ninguna cadena.
+    check_input_path(exe)?;
+    let file = to_wide(exe.as_os_str())?;
+    let params = to_wide(OsStr::new(params))?;
+    let verb = to_wide(OsStr::new("runas"))?;
+    // `lpDirectory` en `System32`: la shell no hereda la carpeta actual (que puede ser de usuario) para
+    // un proceso elevado.
+    let dir = to_wide(system_dir()?.as_os_str())?;
+
+    // `SEE_MASK_NOASYNC` exige COM iniciado en el hilo que llama; la shell puede crear objetos en él.
+    let _com = ComGuard::init()?;
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: to_u32(std::mem::size_of::<SHELLEXECUTEINFOW>())?,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: dir.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..SHELLEXECUTEINFOW::default()
+    };
+    // SAFETY: `info` es una `SHELLEXECUTEINFOW` válida y completa para x86_64; `lpVerb`, `lpFile`,
+    // `lpParameters` y `lpDirectory` apuntan a búferes UTF-16 terminados en NUL que viven durante toda
+    // la llamada. La API escribe `hProcess` en `info`.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        // Leído justo después de la llamada, antes de cualquier otra API.
+        return Err(shell_error(last_error_code()));
+    }
+    // Sin `hProcess` no hay nada que esperar: falla cerrado y no se da por lanzado.
+    let process = adopt_handle(info.hProcess).ok_or_else(|| {
+        io::Error::other("ShellExecuteExW no devolvió el handle del proceso elevado")
+    })?;
+    wait_or_kill(&process, timeout)
 }
 
 /// `ShellExecuteExW("open")`, sin esperar.
-pub fn shell_open(_url: &str) -> io::Result<()> {
-    unsupported()
+pub fn shell_open(url: &str) -> io::Result<()> {
+    // Frontera de confianza: nada de NUL en la cadena.
+    let file = to_wide(OsStr::new(url))?;
+    let verb = to_wide(OsStr::new("open"))?;
+
+    // `SEE_MASK_NOASYNC` exige COM iniciado en el hilo que llama; la shell puede crear objetos en él.
+    let _com = ComGuard::init()?;
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: to_u32(std::mem::size_of::<SHELLEXECUTEINFOW>())?,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..SHELLEXECUTEINFOW::default()
+    };
+    // SAFETY: `info` es una `SHELLEXECUTEINFOW` válida y completa para x86_64; `lpVerb` y `lpFile`
+    // apuntan a búferes UTF-16 terminados en NUL que viven durante toda la llamada.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        // Leído justo después de la llamada, antes de cualquier otra API.
+        return Err(shell_error(last_error_code()));
+    }
+    Ok(())
 }
 
 /// Las banderas de `IFileOperation::SetOperationFlags` para la papelera.
@@ -772,7 +854,7 @@ mod tests {
         let t = Duration::from_secs(1);
         let err = shell_execute_runas(Path::new("whoami.exe"), "", t).expect_err("relativa");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        let err = shell_execute_runas(Path::new(r"C:\Windows\System32\a\0b.exe"), "", t)
+        let err = shell_execute_runas(Path::new("C:\\Windows\\System32\\a\0b.exe"), "", t)
             .expect_err("NUL en el exe");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = shell_execute_runas(Path::new(r"C:\Windows\System32\whoami.exe"), "/all\0x", t)
