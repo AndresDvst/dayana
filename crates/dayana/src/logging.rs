@@ -252,7 +252,7 @@ mod tests {
     // --- LogFile (ADR-77): sus pruebas viven en `dayana-common/src/log_file.rs` ---
 
     #[test]
-    fn to_file_writes_a_whole_event_with_keys_hidden() {</｜DSML｜ parameter>
+    fn to_file_writes_a_whole_event_with_keys_hidden() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("dayana.log");
         let m =

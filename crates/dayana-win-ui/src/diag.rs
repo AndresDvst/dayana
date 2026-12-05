@@ -10,11 +10,25 @@ pub fn diag(msg: &str) {
     let mut line = String::with_capacity(msg.len() + 1);
     line.push_str(msg);
     line.push('\n');
-    // Con consola, stderr tiene manejador y basta. Sin consola (GUI), la escritura falla: se cae al archivo.
-    if std::io::stderr().write_all(line.as_bytes()).is_ok() {
+    // Con consola o redirección basta stderr. Sin manejador válido (GUI), se cae al archivo.
+    if write_stderr(line.as_bytes()).is_ok() {
         return;
     }
     write_to_ui_log(&line);
+}
+
+/// Escribe por una copia del manejador: `std::io::stderr()` da `Ok` con un manejador nulo o inválido
+/// (la biblioteca estándar se traga ERROR_INVALID_HANDLE) y el aviso se perdería sin llegar al archivo.
+#[cfg(windows)]
+fn write_stderr(bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::windows::io::AsHandle;
+    let handle = std::io::stderr().as_handle().try_clone_to_owned()?;
+    std::fs::File::from(handle).write_all(bytes)
+}
+
+#[cfg(not(windows))]
+fn write_stderr(bytes: &[u8]) -> std::io::Result<()> {
+    std::io::stderr().write_all(bytes)
 }
 
 /// Copia `line` al registro `<LocalAppData>\Dayana\dayana-ui.log`, solo si esa carpeta ya existe

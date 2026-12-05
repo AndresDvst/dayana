@@ -183,8 +183,8 @@ impl WindowLauncher {
                 Err(e) => return Err(e),
                 Ok(code) => {
                     // La ventana anterior terminó: si salió con error, queda constancia del código.
-                    if !code.success() {
-                        tracing::warn!(code = code.code(), "ventana: la interfaz anterior terminó con error");
+                    if code != 0 {
+                        tracing::warn!(code, "ventana: la interfaz anterior terminó con error");
                     }
                     *slot = None;
                 }
