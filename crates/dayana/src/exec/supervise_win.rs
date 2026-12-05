@@ -19,7 +19,9 @@ pub(super) const CAP: usize = 8192;
 pub(super) const MAX_DISCARD: usize = 64 << 20;
 /// Margen para que los lectores lleguen al EOF una vez muerto el árbol; pasado, se sueltan.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
-/// Cuánto se espera al hijo tras matarlo por una cancelación; pasado, se da por «sigue vivo».
+/// Cuánto se espera al hijo tras matarlo (por plazo o por cancelación) a que salga de verdad; pasado,
+/// se da por «sigue vivo». `TerminateJobObject` es asíncrono: sin esta espera, quien dependa de que el
+/// hijo ya murió (p. ej. borrar un archivo que tenía abierto) podría suponerlo en falso.
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// `STATUS_DLL_INIT_FAILED`: el proceso murió al arrancar, típico de un escritorio o token que no le valen.
 const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
@@ -178,13 +180,26 @@ pub(super) async fn supervise_with<C: WinChild>(
         ),
         None => {}
     }
-    // Cancelado: el hijo debe salir ahora que está muerto; si no sale, sigue vivo.
-    if out.cancelled
-        && killed.is_ok()
-        && tokio::time::timeout(KILL_GRACE, &mut waiter).await.is_err()
-    {
-        out.left_running = true;
-        note(&mut out.stderr, LEFT_RUNNING);
+    // Cancelado o con el plazo vencido: el hijo debe salir ahora que está muerto; si no sale, sigue
+    // vivo. `TerminateJobObject` es asíncrono, así que hay que esperarlo acotadamente: sin esto, quien
+    // suelte recursos del hijo (p. ej. borrar un archivo que tenía abierto) lo haría con él aún vivo.
+    if out.cancelled && killed.is_ok() {
+        // El `waiter` sigue pendiente (el `select!` disparó por la cancelación): basta con esperarlo.
+        if tokio::time::timeout(KILL_GRACE, &mut waiter).await.is_err() {
+            out.left_running = true;
+            note(&mut out.stderr, LEFT_RUNNING);
+        }
+    } else if out.timed_out && killed.is_ok() {
+        // El `waiter` ya venció su plazo; se lanza una espera nueva y acotada sobre el mismo hijo.
+        let child = Arc::clone(&child);
+        let exited = matches!(
+            tokio::time::timeout(KILL_GRACE, spawn_blocking(move || child.wait(KILL_GRACE))).await,
+            Ok(Ok(Ok(_)))
+        );
+        if !exited {
+            out.left_running = true;
+            note(&mut out.stderr, LEFT_RUNNING);
+        }
     }
     if let Err(e) = &killed {
         note(
