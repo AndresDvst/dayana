@@ -221,6 +221,10 @@ pub const OPEN_WINDOW_HINT: &str = "Abrir la ventana de Dayana";
 /// El aviso cuando la isla cae en bucle y el demonio deja de relanzarla (W-10a, ADR-64).
 pub const ISLAND_FAILED: &str = "La isla no arranca; Dayana sigue escuchando";
 
+/// En Windows la isla solo dice «Voz no disponible» si falta el detector: este aviso nombra las
+/// grabaciones y cómo hacerlas. En Linux no se usa: allí basta `voice_off` (O-10).
+pub const MISSING_WAKE_RECORDINGS: &str = "La voz no arrancó: faltan tus grabaciones de «Dayana». Grábalas con dayana.exe --record-wake desde una PowerShell normal.";
+
 /// De qué tipo es la aprobación de una tarjeta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
