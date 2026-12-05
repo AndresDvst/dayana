@@ -19,9 +19,7 @@ pub(super) const CAP: usize = 8192;
 pub(super) const MAX_DISCARD: usize = 64 << 20;
 /// Margen para que los lectores lleguen al EOF una vez muerto el árbol; pasado, se sueltan.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
-/// Cuánto se espera al hijo tras matarlo (por plazo o por cancelación) a que salga de verdad; pasado,
-/// se da por «sigue vivo». `TerminateJobObject` es asíncrono: sin esta espera, quien dependa de que el
-/// hijo ya murió (p. ej. borrar un archivo que tenía abierto) podría suponerlo en falso.
+/// Cuánto se espera al hijo tras matarlo sin tener su código; pasado, se da por «sigue vivo».
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// `STATUS_DLL_INIT_FAILED`: el proceso murió al arrancar, típico de un escritorio o token que no le valen.
 const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
@@ -150,7 +148,7 @@ pub(super) async fn supervise_with<C: WinChild>(
         }
     }
 
-    let mut waiter = {
+    let waiter = {
         let child = Arc::clone(&child);
         spawn_blocking(move || child.wait(timeout))
     };
@@ -160,7 +158,7 @@ pub(super) async fn supervise_with<C: WinChild>(
             out.cancelled = true;
             None
         }
-        r = &mut waiter => Some(r.unwrap_or_else(|e| Err(io::Error::other(e)))),
+        r = waiter => Some(r.unwrap_or_else(|e| Err(io::Error::other(e)))),
     };
     // Con o sin plazo, siempre se mata el árbol: un nieto puede seguir vivo con las tuberías abiertas.
     let killed = child.kill();
@@ -180,23 +178,17 @@ pub(super) async fn supervise_with<C: WinChild>(
         ),
         None => {}
     }
-    // Cancelado o con el plazo vencido: el hijo debe salir ahora que está muerto; si no sale, sigue
-    // vivo. `TerminateJobObject` es asíncrono, así que hay que esperarlo acotadamente: sin esto, quien
-    // suelte recursos del hijo (p. ej. borrar un archivo que tenía abierto) lo haría con él aún vivo.
-    if out.cancelled && killed.is_ok() {
-        // El `waiter` sigue pendiente (el `select!` disparó por la cancelación): basta con esperarlo.
-        if tokio::time::timeout(KILL_GRACE, &mut waiter).await.is_err() {
-            out.left_running = true;
-            note(&mut out.stderr, LEFT_RUNNING);
-        }
-    } else if out.timed_out && killed.is_ok() {
-        // El `waiter` ya venció su plazo; se lanza una espera nueva y acotada sobre el mismo hijo.
+    // `TerminateJobObject` es asíncrono: sin código de salida (plazo, cancelación o fallo de `wait`)
+    // se espera a que el hijo salga antes de volver, porque quien llama borra lo que tenía abierto.
+    // shortcut: solo se espera al hijo directo; si un nieto llega a retener algo, esperar a que el
+    // *job* quede sin procesos.
+    if !clean_exit && killed.is_ok() {
         let child = Arc::clone(&child);
-        let exited = matches!(
-            tokio::time::timeout(KILL_GRACE, spawn_blocking(move || child.wait(KILL_GRACE))).await,
-            Ok(Ok(Ok(_)))
-        );
-        if !exited {
+        let gone = spawn_blocking(move || child.wait(KILL_GRACE))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)));
+        if let Err(e) = gone {
+            tracing::warn!("ejecutor: el hijo no salió tras matarlo: {e}");
             out.left_running = true;
             note(&mut out.stderr, LEFT_RUNNING);
         }
@@ -297,14 +289,16 @@ pub(super) fn barrier_failed(e: &io::Error) -> String {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::Instant;
 
     /// Lo que se mira desde fuera del doble una vez movido a `supervise`.
     #[derive(Default)]
     struct Shared {
         killed: AtomicBool,
+        killed_at: OnceLock<Instant>,
+        exited: AtomicBool,
         kills: AtomicUsize,
         stderr_done: AtomicBool,
     }
@@ -384,7 +378,8 @@ mod tests {
     enum Wait {
         /// Sale ya con este código.
         Exit(u32),
-        /// No sale hasta `kill()` (entonces da 1); si no, `TimedOut` al vencer su plazo.
+        /// No sale hasta `dies_after` tras `kill()` (entonces da 1); si no, `TimedOut` al vencer su
+        /// plazo.
         Hang,
         /// Falla con este error (que no es `TimedOut`).
         Fail(ErrorKind),
@@ -396,6 +391,8 @@ mod tests {
         stderr: Option<Pipe>,
         wait: Wait,
         kill_fails: bool,
+        /// Lo que tarda en salir tras `kill()`: `TerminateJobObject` es asíncrono.
+        dies_after: Duration,
     }
 
     impl Fake {
@@ -407,6 +404,7 @@ mod tests {
                 stderr: None,
                 wait,
                 kill_fails: false,
+                dies_after: Duration::ZERO,
             };
             (fake, shared)
         }
@@ -447,6 +445,11 @@ mod tests {
             self
         }
 
+        fn dying_after(mut self, delay: Duration) -> Fake {
+            self.dies_after = delay;
+            self
+        }
+
         fn failing_kill(mut self) -> Fake {
             self.kill_fails = true;
             self
@@ -473,7 +476,9 @@ mod tests {
                 Wait::Hang => {
                     let start = Instant::now();
                     while start.elapsed() < timeout {
-                        if self.shared.killed.load(Ordering::SeqCst) {
+                        let killed_at = self.shared.killed_at.get();
+                        if killed_at.is_some_and(|t| t.elapsed() >= self.dies_after) {
+                            self.shared.exited.store(true, Ordering::SeqCst);
                             return Ok(1);
                         }
                         std::thread::sleep(Duration::from_millis(2));
@@ -488,6 +493,7 @@ mod tests {
             if self.kill_fails {
                 return Err(io::Error::new(ErrorKind::PermissionDenied, "kill simulado"));
             }
+            self.shared.killed_at.get_or_init(Instant::now);
             self.shared.killed.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -647,6 +653,47 @@ mod tests {
             took < Duration::from_secs(3),
             "no volvió a tiempo: {took:?}"
         );
+    }
+
+    /// Quien llama borra al volver lo que el hijo tenía abierto: no se vuelve antes de que salga.
+    #[tokio::test]
+    async fn a_timeout_or_a_cancel_returns_only_after_the_killed_child_has_exited() {
+        for by_cancel in [false, true] {
+            let (fake, shared) = Fake::new(Wait::Hang);
+            let cancel = CancellationToken::new();
+            let timeout = if by_cancel {
+                let later = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    later.cancel();
+                });
+                LONG
+            } else {
+                Duration::from_millis(100)
+            };
+            let fake = fake.dying_after(Duration::from_millis(300));
+            let (out, _) = run(fake, timeout, &cancel).await;
+            assert_eq!((out.cancelled, out.timed_out), (by_cancel, !by_cancel));
+            assert!(
+                shared.exited.load(Ordering::SeqCst),
+                "volvió con el hijo aún vivo (cancelado: {by_cancel})"
+            );
+            assert!(!out.left_running);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_that_outlives_the_kill_is_left_running_in_bounded_time() {
+        let (fake, _) = Fake::new(Wait::Hang);
+        let fake = fake.dying_after(LONG);
+        let (out, took) = run(fake, Duration::from_millis(100), &CancellationToken::new()).await;
+        assert!(out.timed_out && out.left_running);
+        assert!(
+            stderr_text(&out).contains("sigue en segundo plano"),
+            "{}",
+            stderr_text(&out)
+        );
+        assert!(took < Duration::from_secs(6), "espera sin tope: {took:?}");
     }
 
     #[tokio::test]

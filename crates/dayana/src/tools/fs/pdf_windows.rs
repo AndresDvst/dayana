@@ -236,11 +236,12 @@ mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
     use super::*;
-    use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec};
+    use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, RealRunner};
     use crate::platform::windows::path_resolver::RealResolver;
     use crate::policy::windows::paths::{KnownFolders, PathResolver, Resolved};
     use dayana_common::paths::Paths;
     use std::io::{self, Read, Seek};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -693,6 +694,66 @@ mod tests {
                 other => panic!("derecho inesperado: {other:?} en {rights}"),
             }
         })
+    }
+
+    /// `cmd` abre la copia como stdin de un bucle que no acaba: el hijo REAL, tras la barrera, la tiene
+    /// abierta (sin compartir el borrado) cuando vence el plazo o se cancela. Al volver el *runner* ya
+    /// tiene que haber salido, o la copia se quedaría en el disco.
+    #[tokio::test]
+    #[ignore = "proceso real con la barrera, repetido: se comprueba en el PC"]
+    async fn pdf_copy_held_by_the_real_child_is_deleted_after_timeout_and_cancel() {
+        let f = fx();
+        let cmd = dayana_win32::system_cmd_exe().expect("cmd.exe");
+        let cmd = cmd.to_str().expect("utf8");
+        for (round, by_cancel) in [false, false, false, true, true, true]
+            .into_iter()
+            .enumerate()
+        {
+            let copy = TmpCopy::new(f.open(), &f.tmp).expect("copia");
+            let file = copy.file.clone();
+            let mut argv = vec![cmd.to_owned(), "/d".into(), "/c".into(), "<".into()];
+            argv.push(file.to_str().expect("utf8").to_owned());
+            argv.extend(["(for", "/l", "%i", "in", "(0,0,1)", "do", "@rem)"].map(String::from));
+            let spec = CmdSpec {
+                argv,
+                arg0: None,
+                pipe: Vec::new(),
+                env: CmdEnv::Clean(Vec::new()),
+                workdir: f.bin.clone(),
+                timeout: Duration::from_secs(if by_cancel { 20 } else { 1 }),
+                mode: CmdMode::Capture,
+                read_only: Vec::new(),
+            };
+            let cancel = CancellationToken::new();
+            let mut held = false;
+            let run = RealRunner.run(spec, &cancel);
+            tokio::pin!(run);
+            // Se sondea hasta ver la copia abierta por otro (error 32); entonces, si toca, se cancela.
+            let out = loop {
+                tokio::select! {
+                    out = &mut run => break out,
+                    () = tokio::time::sleep(Duration::from_millis(50)), if !held => {
+                        let alone = File::options().read(true).share_mode(0).open(&file);
+                        held = alone.is_err_and(|e| e.raw_os_error() == Some(32));
+                        if held && by_cancel {
+                            cancel.cancel();
+                        }
+                    }
+                }
+            };
+            assert!(
+                held,
+                "vuelta {round}: el hijo nunca tuvo la copia abierta: {out:?}"
+            );
+            assert_eq!(
+                (out.cancelled, out.timed_out),
+                (by_cancel, !by_cancel),
+                "vuelta {round}: {out:?}"
+            );
+            assert!(!out.left_running, "vuelta {round}: {out:?}");
+            drop(copy);
+            f.assert_clean();
+        }
     }
 
     // ---- abrir el adjunto con ADR-68 ----
