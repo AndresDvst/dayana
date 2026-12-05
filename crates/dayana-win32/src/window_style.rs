@@ -139,6 +139,26 @@ pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
     foreground as isize == hwnd.get()
 }
 
+/// Los estilos extendidos (`GWL_EXSTYLE`) de la ventana, para comprobarlos (W-10a). Un HWND inválido,
+/// o una lectura que falla, da `Err`.
+pub fn window_ex_style(hwnd: NonZeroIsize) -> io::Result<u32> {
+    let hwnd = ensure_window(hwnd)?;
+    // `GetWindowLongPtrW` puede devolver 0 por un estilo nulo o por un fallo; se limpia el error antes
+    // para distinguirlos (documentación de Microsoft).
+    // SAFETY: `SetLastError` no tiene precondiciones.
+    unsafe { SetLastError(0) };
+    // SAFETY: la ventana ya está validada y `GWL_EXSTYLE` no tiene más precondiciones.
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if current == 0 {
+        // SAFETY: `GetLastError` no tiene precondiciones.
+        let code = unsafe { GetLastError() };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    Ok((current as u64 & 0xFFFF_FFFF) as u32)
+}
+
 /// Estilos de la isla (W-10a, ADR-64): siempre encima, sin tomar el foco y fuera de Alt+Tab y de la barra
 /// de tareas (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), y la coloca en la capa de las
 /// ventanas superiores (`HWND_TOPMOST`) sin activarla. Quita `WS_EX_APPWINDOW`, que winit pone a las

@@ -2,6 +2,7 @@
 //! de la reunión para el loopback por proceso. Solo lee; no toca ninguna ventana ni proceso.
 
 use std::io;
+use std::num::NonZeroIsize;
 use std::os::windows::io::AsRawHandle;
 
 use windows_sys::Win32::Foundation::{
