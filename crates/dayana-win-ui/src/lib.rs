@@ -478,8 +478,10 @@ pub fn start(
 
 pub mod island;
 pub use island::{
-    IslandUpdate, IslandView, island_view, open_main_window, run_events, work_area_rect,
+    IslandUpdate, IslandView, island_view, open_main_window, run_events, tint, work_area_rect,
 };
+
+pub mod character;
 
 pub mod client;
 pub mod diag;
