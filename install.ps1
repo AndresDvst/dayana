@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Instalador básico de Dayana para Windows (W-08c, CC-05, ADR-67 y ADR-68).
+Instalador de Dayana para Windows (W-08c y W-13b, CC-05, ADR-67 y ADR-68).
 
 .DESCRIPTION
 Uso, desde la carpeta del paquete (la que genera scripts/build-windows.sh: install.ps1, dayana.exe,
@@ -12,6 +12,10 @@ Fase 1 (sin elevar): comprueba el UAC y el paquete, lee los SID y la RAM con "da
 preguntas de CC-05 (todas antes de cambiar nada, para que haya un solo UAC), crea y protege las carpetas de datos,
 pone las ACE del marcador en el registro y escribe la clave Run (si se quiere arrancar con la sesión).
 Tras la fase 2 registra el AUMID de los avisos (HKCU\Software\Classes\AppUserModelId): nombre e icono de los toasts.
+También descarga (HTTPS, tamaño y sha256 fijados, unos 470 MB la primera vez) Whisper, Piper, ONNX Runtime, pdftotext
+y los modelos de voz. Lo bajado se guarda en %LOCALAPPDATA%\Dayana-descargas hasta que la instalación termina; los
+modelos van a %LOCALAPPDATA%\Dayana-models y los programas, a %ProgramFiles%\Dayana (los copia, verifica y extrae la
+fase 2).
 Fase 2 (elevada, un solo UAC): solo %ProgramFiles%\Dayana. Va como código en memoria (-EncodedCommand),
 nunca relanza este archivo, que está en una carpeta que el usuario puede escribir. Sus argumentos viajan
 en base64, así que el texto elevado no depende de nada que escriba quien descarga el paquete.
@@ -19,16 +23,17 @@ Después, sin elevar y con la copia ya instalada y verificada, guarda las claves
 una por ejecución) y la configuración ("dayana.exe --init-config"); los datos entran siempre por stdin, nunca por
 argv, archivos ni variables de entorno.
 
--WhatIf no cambia nada, no pregunta nada ni pide la elevación; solo ejecuta "dayana.exe --detect" (lectura).
--Uninstall quita %ProgramFiles%\Dayana, la clave Run, la clave del AUMID y nuestras ACE del registro; pregunta si se borran también
-los datos del usuario (CC-12.3, «no» por defecto) y nunca toca Documentos\Reuniones. Con Dayana en marcha se niega.
+-WhatIf no cambia nada, no descarga nada, no pregunta nada ni pide la elevación; solo ejecuta "dayana.exe --detect" (lectura).
+-Uninstall quita %ProgramFiles%\Dayana, %LOCALAPPDATA%\Dayana-descargas, la clave Run, la clave del AUMID y nuestras ACE del registro; pregunta si se borran también
+los datos del usuario, con los modelos y las grabaciones de «Dayana» (CC-12.3, «no» por defecto), y nunca toca Documentos\Reuniones. Con Dayana en marcha se niega.
 
 Códigos de salida de la fase 2 (la fase 1 los traduce a mensajes):
     0 bien                                     14 el sha256 de la copia no coincide
    10 no estaba elevada                        15 no se pudo sustituir (Dayana abierta)
    11 la carpeta es un enlace o no es carpeta  16 no se pudo borrar la carpeta (desinstalar)
    12 no se pudo poner el dueño o la ACL       17 argumentos o paquete no válidos
-   13 no se pudo copiar el paquete             20 error inesperado
+   13 no se pudo copiar el paquete             18 un binario de terceros no coincide con su sha256
+                                               20 error inesperado
 Con 12, 13, 15, 16 y 20 la causa queda en %ProgramFiles%\Dayana\install-error.txt y la fase 1 la muestra.
 #>
 #Requires -Version 5.1
@@ -68,6 +73,56 @@ $DefaultModels = @{
 }
 $SttChoices = @('local', 'groq', 'nvidia', 'openrouter')
 $DefaultStt = 'groq'
+
+# Descargas (W-13b-2, #88). El sha256 de cada zip está en Get-Zips. Files son los archivos que se comprueban uno a
+# uno ya instalados ("nombre sha256", los de voice/verified.rs); Need, una carpeta que además tiene que estar.
+$ZipSources = @{
+    'whisper-bin-x64.zip' = @{ Size = 9168428; Need = ''
+        Url = 'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip'; Files = @(
+        'ggml-base.dll 8d39c07aa87336605b9f635a620dca54717a05ee469a0a8360a98548c13f79f0'
+        'ggml-cpu-alderlake.dll ad8f82b0844638d32ae3430164253c2959c6ced3df91dfe537bf4a4659a78192'
+        'ggml-cpu-cannonlake.dll ee77279108cabd969f343d59e1b276cd4865e253fd9a95ff2964a3ffc8deb1e1'
+        'ggml-cpu-cascadelake.dll 5fc36128c3fd4bdd9695a15a6fb107f0ddae8dfdfff5ebeb2c164cb86fab6c44'
+        'ggml-cpu-haswell.dll 4f73242546d21ac9d969d7f0b65b59425b6735f200a282217e4bcdb1241b7412'
+        'ggml-cpu-icelake.dll 0c81fb0c1eb667d16704db6769746452204765948e0acccf5a4ac0c24d48de87'
+        'ggml-cpu-sandybridge.dll 7359322839c10611644a5f4905ae2bf94727f0d75199f7952c0156bbc07428a4'
+        'ggml-cpu-skylakex.dll 1677c24c9dfc47e78af1a23151c39d7275198bc6195c6d3c6b303ab845527d48'
+        'ggml-cpu-sse42.dll 12750ca1f363f89aac65897eec07e263f529fd4935d0ee12922663c7904b95e2'
+        'ggml-cpu-x64.dll c693e520294a5c4c664676d32a5adbd4dd4afc737abd7f722299833d46807ad1'
+        'ggml.dll 854b3c776bf7b5dfe12dc64206a81fece241582d49adff87346b934e1f006361'
+        'whisper-cli.exe 5d6dfed3346283b7deda6059540903c9fcffb438bdb9691dbbef8703215e74ab'
+        'whisper.dll 9b97c86cc0980bf630c673916b2ab7a3f8f591bc8ed59361210d21d111b61e79'
+    ) }
+    'piper_windows_amd64.zip' = @{ Size = 22477236; Need = 'espeak-ng-data'
+        Url = 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip'; Files = @(
+        'espeak-ng.dll 9588480f8197df62fd8461a8431f8eaec6e8e7749c5ffcbe7fee656fe40a2189'
+        'libtashkeel_model.ort 9f27090af3e0f661913af048a739632a3f577b3233512551d8c90580ccad4aa8'
+        'onnxruntime_providers_shared.dll 71705b9bd76baced583eb37fe5ec2101946b4de50f1e9bdb156109f7e8082980'
+        'onnxruntime.dll a630f67f4a82b6689e4178bf81d362d945522dd907b2a92cb43cebf72c83a06f'
+        'piper_phonemize.dll 4b5f344b2f31204a8a94a0bf485f93e4971671e81188a0d67f326e113bfb0b2e'
+        'piper.exe 96f3da3811151580073e40bb4dd20eb0fb8115f5f5f76e2fb54282b3edfa5c1f'
+    ) }
+    'onnxruntime.nupkg' = @{ Size = 120110707; Need = ''
+        Url = 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.21.0/microsoft.ml.onnxruntime.1.21.0.nupkg'; Files = @(
+        'onnxruntime.dll 2a24789bb06768fe41e5287ca3f35851861bc7902d2f5bf68c6bb9a4dc3c7332'
+    ) }
+    'xpdf-tools-win.zip' = @{ Size = 12826385; Need = ''
+        Url = 'https://dl.xpdfreader.com/xpdf-tools-win-4.06.zip'; Files = @(
+        'pdftotext.exe 11fdcebb19c91c7733d6067105a5b1c08f0dc4110de20dc11a66e7936b65d968'
+    ) }
+}
+# Modelos: nombres, tamaños y sumas son los que espera la voz.
+$Voices = 'https://huggingface.co/rhasspy/piper-voices/resolve/0e65c26a78e9a841beb05f417d0240aca74d38cb/es/es_AR/daniela/high'
+$Models = @(
+    @{ Name = 'ggml-small-q5_1.bin'; Size = 190085487; Sha = 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'
+       Url = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin' }
+    @{ Name = 'silero_vad.onnx'; Size = 2327524; Sha = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
+       Url = 'https://github.com/snakers4/silero-vad/raw/v6.2.3/src/silero_vad/data/silero_vad.onnx' }
+    @{ Name = 'es_AR-daniela-high.onnx'; Size = 114199011; Sha = '7ceb1fc0dab349418c5b54a639ae9ee595212d7c9ea422220d8419163d5cc985'
+       Url = "$Voices/es_AR-daniela-high.onnx" }
+    @{ Name = 'es_AR-daniela-high.onnx.json'; Size = 7248; Sha = 'aedbf69647e1d754c62ecf8e0366ca5f16af3e768e3c6b5329af6eb6bde3852b'
+       Url = "$Voices/es_AR-daniela-high.onnx.json" }
+)
 
 # ---------------------------------------------------------------------------------------------
 # Funciones compartidas con la fase 2 (se copian como texto al proceso elevado: sin $script:, sin
@@ -138,13 +193,50 @@ function Get-Sha256Hex {
     } finally { $stream.Dispose() }
 }
 
+# Los zip de terceros: de cada uno solo salen las entradas que casan con Entry (su grupo 1 es la ruta de destino).
+# Dir '' = junto a dayana.exe.
+function Get-Zips {
+    return @(
+        @{ Zip = 'whisper-bin-x64.zip'; Dir = 'whisper'; Entry = '^Release/(whisper-cli\.exe|whisper\.dll|ggml[a-z0-9-]*\.dll)\z'
+           Sha = 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b' }
+        @{ Zip = 'piper_windows_amd64.zip'; Dir = 'piper'; Entry = '^piper/(.*[^/])\z'
+           Sha = 'f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea' }
+        @{ Zip = 'onnxruntime.nupkg'; Dir = ''; Entry = '^runtimes/win-x64/native/(onnxruntime\.dll)\z'
+           Sha = '359b4782cfa2e288e6c4bbb9da1c231b085fb8e0d149faf8c3c843f54576559b' }
+        @{ Zip = 'xpdf-tools-win.zip'; Dir = ''; Entry = '^xpdf-tools-win-4\.06/bin64/(pdftotext\.exe)\z'
+           Sha = '2b6ca45da794e7854a6468fd6c8063fde62701f001ce03fa4f603eab7e15a0b6' }
+    )
+}
+
+# Extrae de $Zip (ya verificado) a la carpeta nueva $To solo las entradas de $Pkg.
+function Expand-Zip {
+    param([string]$Zip, [string]$To, $Pkg)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $m = [regex]::Match($entry.FullName, $Pkg.Entry)
+            if (-not $m.Success) { continue }
+            $parts = $m.Groups[1].Value.Split('/')
+            # Sin zip-slip: cada tramo es un nombre simple, que no empieza ni acaba en punto o espacio.
+            foreach ($part in $parts) {
+                if ($part -cnotmatch '^[A-Za-z0-9!_-]([A-Za-z0-9 !_.-]*[A-Za-z0-9!_-])?\z') { throw "Entrada no admitida en el zip: $($entry.FullName)" }
+            }
+            $path = Join-Path $To ($parts -join '\')
+            [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($path)) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+        }
+    } finally { $archive.Dispose() }
+}
+
 # Fase 2, elevada. Devuelve el código de salida (tabla en la cabecera). No usa nada del script.
 # Los argumentos llegan en base64 (UTF-8). Solo escribe en %ProgramFiles%\Dayana, nunca en rutas del usuario.
 function Invoke-Phase2 {
-    param([string]$ModeB64, [string]$PackageDirB64, [string]$DayanaShaB64, [string]$UiShaB64, [string]$IcoShaB64)
+    param([string]$ModeB64, [string]$PackageDirB64, [string]$DayanaShaB64, [string]$UiShaB64, [string]$IcoShaB64, [string]$StageB64)
     $decode = { param([string]$Text) [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Text)) }
     $mode = ''
     $files = @()
+    $temps = @()
     $dest = $null
     $fail = 20
     try {
@@ -152,6 +244,7 @@ function Invoke-Phase2 {
         $fail = 17
         $mode = & $decode $ModeB64
         $packageDir = & $decode $PackageDirB64
+        $stage = & $decode $StageB64
         $files = @(@{ Name = 'dayana.exe'; Sha = (& $decode $DayanaShaB64) }, @{ Name = 'dayana-win-ui.exe'; Sha = (& $decode $UiShaB64) }, @{ Name = 'dayana.ico'; Sha = (& $decode $IcoShaB64) })
         $shaOk = ($files[0].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[1].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[2].Sha -cmatch '^[0-9a-fA-F]{64}\z')
         if ((($mode -cne 'install') -and ($mode -cne 'uninstall')) -or -not $shaOk) { return 17 }
@@ -201,10 +294,48 @@ function Invoke-Phase2 {
             $hash = Get-Sha256Hex (Join-Path $dest ($f.Name + '.new'))
             if ($hash -ine $f.Sha) { return 14 }
         }
+        # Terceros: de cada zip que haya en la carpeta de descargas se verifica la copia protegida y solo entonces se extrae.
+        $pending = @()
+        # Sin carpeta de descargas no hay nada nuevo que poner (la fase 1 comprueba después lo instalado).
+        if ($stage -and (Test-Path -LiteralPath $stage)) {
+            $fail = 17
+            if (($stage -cnotmatch '^[A-Za-z]:\\') -or ((Get-FolderState $stage) -ne 'Folder')) { return 17 }
+            foreach ($p in Get-Zips) {
+                $source = Join-Path $stage $p.Zip
+                if (-not (Test-Path -LiteralPath $source)) { continue }
+                $fail = 17
+                if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Test-IsLink $source)) { return 17 }
+                $fail = 13
+                $zip = Join-Path $dest ($p.Zip + '.new')
+                $out = Join-Path $dest ($p.Zip + '.dir.new')
+                $temps += $zip, $out
+                if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+                Copy-Item -LiteralPath $source -Destination $zip -Force
+                if ((Get-Sha256Hex $zip) -ine $p.Sha) { return 18 }
+                Expand-Zip $zip $out $p
+                $pending += $p
+            }
+        }
         $fail = 15
         # shortcut: si falla un Move-Item posterior al primero quedan archivos nuevos y viejos mezclados; mejorar con W-13b.
         foreach ($f in $files) {
             Move-Item -LiteralPath (Join-Path $dest ($f.Name + '.new')) -Destination (Join-Path $dest $f.Name) -Force
+        }
+        foreach ($p in $pending) {
+            $out = Join-Path $dest ($p.Zip + '.dir.new')
+            if ($p.Dir) {
+                # Renombrar es todo o nada: la carpeta vieja se aparta entera y la nueva ocupa su sitio.
+                $final = Join-Path $dest $p.Dir
+                $old = $final + '.old.new'
+                $temps += $old
+                if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+                if (Test-Path -LiteralPath $final) { [System.IO.Directory]::Move($final, $old) }
+                [System.IO.Directory]::Move($out, $final)
+            } else {
+                foreach ($file in [System.IO.Directory]::GetFiles($out)) {
+                    Move-Item -LiteralPath $file -Destination (Join-Path $dest ([System.IO.Path]::GetFileName($file))) -Force
+                }
+            }
         }
         return 0
     } catch {
@@ -225,6 +356,9 @@ function Invoke-Phase2 {
         if (($mode -ceq 'install') -and $dest) {
             foreach ($f in $files) {
                 Remove-Item -LiteralPath (Join-Path $dest ($f.Name + '.new')) -Force -ErrorAction SilentlyContinue
+            }
+            foreach ($t in $temps) {
+                if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue }
             }
         }
     }
@@ -474,17 +608,18 @@ function Add-AclEntries {
 
 # Lanza la fase 2 con un solo UAC y devuelve su código de salida, o lanza un error si se cancela.
 function Invoke-ElevatedPhase {
-    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha)
+    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$Stage)
     # Lo primero que hace el proceso elevado: que no se autocarguen módulos de carpetas del usuario.
     $text = "`$env:PSModulePath = Join-Path `$PSHOME 'Modules'`n`$ErrorActionPreference = 'Stop'`nSet-StrictMode -Version Latest`n"
-    foreach ($name in 'Get-InstallDir', 'Test-Elevated', 'Test-IsLink', 'Get-FolderState', 'Get-DaclParts', 'ConvertTo-CanonicalAces', 'Get-Sha256Hex', 'Invoke-Phase2') {
+    foreach ($name in 'Get-InstallDir', 'Test-Elevated', 'Test-IsLink', 'Get-FolderState', 'Get-DaclParts', 'ConvertTo-CanonicalAces', 'Get-Sha256Hex', 'Get-Zips', 'Expand-Zip', 'Invoke-Phase2') {
         $body = (Get-Command -Name $name -CommandType Function).ScriptBlock.ToString()
-        $body = $body -replace '(?m)^[ \t]*#[^\r\n]*\r?\n', ''
+        # Sin comentarios ni sangrías: la línea de órdenes tiene un tope (ninguna de estas funciones usa here-strings).
+        $body = $body -replace '(?m)^[ \t]*#[^\r\n]*\r?\n', '' -replace '(?m)^[ \t]+', ''
         $text += "function $name {`n$body`n}`n"
     }
     # Todos los argumentos van en base64: el texto de la llamada solo lleva [A-Za-z0-9+/=].
     $text += '$r = @(Invoke-Phase2' + " -ModeB64 '$(ConvertTo-Base64 $Mode)'" + " -PackageDirB64 '$(ConvertTo-Base64 $PackageDir)'" +
-        " -DayanaShaB64 '$(ConvertTo-Base64 $DayanaSha)'" + " -UiShaB64 '$(ConvertTo-Base64 $UiSha)'" + " -IcoShaB64 '$(ConvertTo-Base64 $IcoSha)'" + ")`nexit ([int]`$r[-1])`n"
+        " -DayanaShaB64 '$(ConvertTo-Base64 $DayanaSha)'" + " -UiShaB64 '$(ConvertTo-Base64 $UiSha)'" + " -IcoShaB64 '$(ConvertTo-Base64 $IcoSha)'" + " -StageB64 '$(ConvertTo-Base64 $Stage)'" + ")`nexit ([int]`$r[-1])`n"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
     # Medido en el PC: 24 304 caracteres de argumentos funcionan y 37 104 fallan (límite de la línea de órdenes de Windows).
     if ($encoded.Length -gt 30000) {
@@ -518,6 +653,7 @@ function Get-Phase2Message {
         15 = 'no se pudo sustituir los programas: cierra Dayana y repite la instalación.'
         16 = 'no se pudo borrar Program Files\Dayana: cierra Dayana y repite.'
         17 = 'argumentos o paquete no válidos (el paquete tiene que estar en una carpeta normal con letra de unidad, sin enlaces ni archivos "en la nube" sin descargar: cópialo, por ejemplo, a C:\Dayana-paquete).'
+        18 = 'un binario de terceros no coincide con su sha256; no se tocó lo que hubiera instalado. Borra %LOCALAPPDATA%\Dayana-descargas y repite.'
         20 = 'error inesperado en la parte de administrador.'
     }
     if ($messages.ContainsKey($Code)) { return $messages[$Code] }
@@ -542,11 +678,11 @@ function Get-Phase2Detail {
 }
 
 function Invoke-Phase2OrReport {
-    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha)
+    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$Stage)
     $target = Get-InstallDir
     $action = 'Pedir permiso de administrador (UAC) y ' + $(if ($Mode -eq 'install') { 'instalar' } else { 'desinstalar' })
     if (-not $script:Cmdlet.ShouldProcess($target, $action)) { return $false }
-    $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha -IcoSha $IcoSha
+    $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha -IcoSha $IcoSha -Stage $Stage
     if ($code -ne 0) { throw ('Falló la parte de administrador: ' + (Get-Phase2Message $code) + (Get-Phase2Detail $code)) }
     return $true
 }
@@ -753,6 +889,142 @@ function Save-InstallAnswers {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Descargas de terceros y modelos (W-13b-2)
+# ---------------------------------------------------------------------------------------------
+
+# $true si $Path es un archivo normal (no un enlace) con ese sha256.
+function Test-FileSha {
+    param([string]$Path, [string]$Sha)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf) -or (Test-IsLink $Path)) { return $false }
+    return ((Get-Sha256Hex $Path) -ieq $Sha)
+}
+
+# $true si en la carpeta de binarios $Root están todos los archivos fijados de ese zip.
+# shortcut: el contenido de espeak-ng-data no se vuelve a comprobar (la carpeta se pone entera, de un zip verificado).
+function Test-ThirdParty {
+    param([string]$Root, $Pkg)
+    $source = $ZipSources[$Pkg.Zip]
+    $dir = $Root
+    if ($Pkg.Dir) { $dir = Join-Path $Root $Pkg.Dir }
+    if ((Get-FolderState $dir) -ne 'Folder') { return $false }
+    if ($source.Need -and -not (Test-Path -LiteralPath (Join-Path $dir $source.Need) -PathType Container)) { return $false }
+    foreach ($line in $source.Files) {
+        $name, $sha = $line -split ' '
+        if (-not (Test-FileSha (Join-Path $dir $name) $sha)) { return $false }
+    }
+    return $true
+}
+
+# Baja $Url al archivo nuevo $Path por HTTPS con TLS 1.2, sin pasar de $Size bytes.
+function Receive-File {
+    param([string]$Url, [string]$Path, [long]$Size)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $request = [System.Net.WebRequest]::Create($Url)
+    $request.UserAgent = 'Dayana-installer'
+    $request.Timeout = 60000
+    $request.ReadWriteTimeout = 60000
+    $response = $request.GetResponse()
+    try {
+        if ($response.ResponseUri.Scheme -cne 'https') { throw 'el servidor redirigió fuera de HTTPS.' }
+        $source = $response.GetResponseStream()
+        $target = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        try {
+            $buffer = New-Object byte[] 1048576
+            $total = [long]0
+            while (($read = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt $Size) { throw "la descarga pasa del tamaño fijado ($Size bytes)." }
+                $target.Write($buffer, 0, $read)
+            }
+            if ($total -ne $Size) { throw "la descarga quedó en $total de $Size bytes." }
+        } finally { $target.Dispose() }
+    } finally { $response.Close() }
+}
+
+# Deja en $Path el archivo con ese tamaño y sha256: un intento y 3 reintentos. Nunca deja un archivo a medias.
+function Save-Download {
+    param([string]$Url, [string]$Path, [long]$Size, [string]$Sha)
+    if (Test-FileSha $Path $Sha) {
+        Write-Host "  $(Split-Path -Leaf $Path): ya estaba descargado."
+        return
+    }
+    Write-Host ('  Descargando {0} ({1:N0} MB)...' -f (Split-Path -Leaf $Path), ($Size / 1MB))
+    $part = "$Path.part"
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        try {
+            [System.IO.File]::Delete($part)
+            Receive-File $Url $part $Size
+            if ((Get-Sha256Hex $part) -ine $Sha) { throw 'el sha256 no coincide.' }
+            [System.IO.File]::Delete($Path)
+            [System.IO.File]::Move($part, $Path)
+            return
+        } catch {
+            $cause = $_.Exception.Message
+            Write-Host "  Intento $attempt de 4 fallido: $cause"
+        } finally {
+            [System.IO.File]::Delete($part)
+        }
+        if ($attempt -lt 4) { Start-Sleep -Seconds (3 * $attempt) }
+    }
+    throw "No se pudo descargar $Url ($cause) No se instaló nada. Revisa la conexión y vuelve a ejecutar: powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 (lo ya descargado no se vuelve a bajar)."
+}
+
+# Baja a $Stage lo que no esté ya instalado e igual. Con -WhatIf solo dice qué bajaría.
+function Save-Downloads {
+    param([string]$Stage, [string]$ModelsDir, [string[]]$StageAces)
+    $installDir = Get-InstallDir
+    $needed = @()
+    foreach ($p in Get-Zips) {
+        if (Test-ThirdParty $installDir $p) { continue }
+        $z = $ZipSources[$p.Zip]
+        $needed += @{ Name = $p.Zip; Size = $z.Size; Sha = $p.Sha; Url = $z.Url }
+    }
+    $needed += @($Models | Where-Object { -not (Test-FileSha (Join-Path $ModelsDir $_.Name) $_.Sha) })
+    if ($needed.Count -eq 0) {
+        Write-Host '  Ya está todo: no se descarga nada.'
+        return
+    }
+    # La carpeta de descargas tampoco la puede escribir el marcador.
+    if (Initialize-DataFolder $Stage) { Add-AclEntries -Path $Stage -Aces $StageAces }
+    foreach ($d in $needed) {
+        if (-not $script:Cmdlet.ShouldProcess($d.Url, ('Descargar {0} ({1:N0} MB)' -f $d.Name, ($d.Size / 1MB)))) { continue }
+        Save-Download $d.Url (Join-Path $Stage $d.Name) $d.Size $d.Sha
+    }
+}
+
+# Copia los modelos a su carpeta: la copia nueva hereda sus permisos y se verifica antes de darle el nombre.
+function Install-Models {
+    param([string]$Stage, [string]$ModelsDir)
+    foreach ($m in $Models) {
+        $target = Join-Path $ModelsDir $m.Name
+        if (Test-FileSha $target $m.Sha) {
+            Write-Host "  $($m.Name): ya está."
+            continue
+        }
+        if (-not $script:Cmdlet.ShouldProcess($target, 'Copiar el modelo y verificar su sha256')) { continue }
+        $new = "$target.new"
+        try {
+            [System.IO.File]::Delete($new)
+            [System.IO.File]::Copy((Join-Path $Stage $m.Name), $new)
+            if (-not (Test-FileSha $new $m.Sha)) { throw "El sha256 de la copia de $($m.Name) no coincide. Borra $Stage y repite." }
+            [System.IO.File]::Delete($target)
+            [System.IO.File]::Move($new, $target)
+        } finally { [System.IO.File]::Delete($new) }
+        Write-Host "  $($m.Name): instalado."
+    }
+}
+
+# La voz solo acepta una carpeta de modelos del propio usuario: una creada elevado (dueño Administradores) no vale.
+function Assert-OwnedByUser {
+    param([string]$Path, [string]$UserSid)
+    if ((Get-FolderState $Path) -ne 'Folder') { return }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne $UserSid) {
+        throw "$Path no es de tu usuario (su dueño es $owner) y la voz no la aceptaría. Cambia su dueño o bórrala y repite. No se cambió nada."
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
 # Desinstalación completa
 # ---------------------------------------------------------------------------------------------
 
@@ -846,21 +1118,32 @@ function Install-Dayana {
     $hashes = $pkg.Hashes
     $sids = Get-DetectedSids $pkg.Exe
     $roots = Get-DataRoots
+    $modelsDir = Join-Path $roots.Local 'Dayana-models'
+    $stage = Join-Path $roots.Local 'Dayana-descargas'
+    Assert-OwnedByUser $modelsDir $sids.User
+    Assert-OwnedByUser (Join-Path $modelsDir 'wake') $sids.User
     # Todas las preguntas, antes de cambiar nada y de pedir el UAC.
     Confirm-Ram $sids
     $answers = Get-InstallAnswers $sids $roots
+
+    # Los modelos y lo temporal no se protegen: solo se les niega la escritura al marcador.
+    # shortcut: las máscaras 0x000D0156 (carpetas) y 0x000D0006 (registro) solo viven aquí; el demonio no
+    # tiene equivalente con que compararlas. Mejorar si el demonio llega a ponerlas.
+    $folderAces = @(('(D;OICI;0x000D0156;;;{0})' -f $sids.Marker), '(A;OICI;RC;;;OW)')
+
+    # Antes de instalar nada: si una descarga falla, se para aquí.
+    Write-Host 'Descargas (voz y PDF):'
+    Save-Downloads $stage $modelsDir $folderAces
 
     Write-Host 'Carpetas de datos:'
     foreach ($dir in (Join-Path $roots.Roaming 'Dayana'), (Join-Path $roots.Local 'Dayana')) {
         if (Initialize-DataFolder $dir) { Set-PrivateDirAcl $dir $sids.Marker $sids.User }
     }
-    # Los modelos y lo temporal no se protegen: solo se les niega la escritura al marcador.
-    # shortcut: las máscaras 0x000D0156 (carpetas) y 0x000D0006 (registro) solo viven aquí; el demonio no
-    # tiene equivalente con que compararlas. Mejorar si el demonio llega a ponerlas.
-    $folderAces = @(('(D;OICI;0x000D0156;;;{0})' -f $sids.Marker), '(A;OICI;RC;;;OW)')
-    foreach ($dir in (Join-Path $roots.Local 'Dayana-models'), (Join-Path $roots.Local 'Dayana-tmp')) {
+    foreach ($dir in $modelsDir, (Join-Path $roots.Local 'Dayana-tmp')) {
         if (Initialize-DataFolder $dir) { Add-AclEntries -Path $dir -Aces $folderAces }
     }
+    Write-Host 'Modelos de voz:'
+    Install-Models $stage $modelsDir
 
     Write-Host 'Registro:'
     $keyAces = Get-KeyAces $sids.Marker
@@ -872,7 +1155,15 @@ function Install-Dayana {
     }
 
     Write-Host 'Program Files (pide permiso de administrador):'
-    $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe'] $hashes['dayana.ico']
+    $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe'] $hashes['dayana.ico'] $stage
+    if ($installed) {
+        # Cada archivo, otra vez, sobre la copia protegida de Program Files.
+        foreach ($p in Get-Zips) {
+            if (-not (Test-ThirdParty (Get-InstallDir) $p)) { throw "Lo instalado de $($p.Zip) no está completo o no coincide con sus sumas. Borra $stage y repite." }
+        }
+        # Ya está todo en su sitio: las descargas sobran.
+        Remove-DataFolder $stage
+    }
     if ($installed -or $WhatIfPreference) {
         $installedExe = Join-Path (Get-InstallDir) 'dayana.exe'
         # Sin argumentos el demonio en Windows no sabe qué hacer; --pipe lanza la tubería con la ventana.
@@ -919,12 +1210,12 @@ function Uninstall-Dayana {
     }
     $deleteData = $false
     if ($WhatIfPreference) {
-        Write-Host 'Una desinstalación real preguntaría si se borran también tus datos (configuración, claves, notas, modelos).'
+        Write-Host 'Una desinstalación real preguntaría si se borran también tus datos (configuración, claves, notas, modelos y tus grabaciones de «Dayana»).'
     } else {
-        $deleteData = Read-YesNo '¿Borrar también tus datos (configuración, claves, notas, modelos)?' $false
+        $deleteData = Read-YesNo '¿Borrar también tus datos (configuración, claves, notas, modelos y tus grabaciones de «Dayana», en Dayana-models\wake)?' $false
     }
     Write-Host 'Program Files (pide permiso de administrador):'
-    $removed = Invoke-Phase2OrReport 'uninstall' $PSScriptRoot ('0' * 64) ('0' * 64) ('0' * 64)
+    $removed = Invoke-Phase2OrReport 'uninstall' $PSScriptRoot ('0' * 64) ('0' * 64) ('0' * 64) ''
     if ($removed -or $WhatIfPreference) {
         if ($null -ne (Get-RegistryValue $RunKey 'Dayana')) {
             if ($script:Cmdlet.ShouldProcess("$RunKey\Dayana", 'Quitar el valor')) {
@@ -940,6 +1231,8 @@ function Uninstall-Dayana {
         foreach ($key in $EnvironmentKey, $RunKey) {
             if (Test-HkcuKey $key) { Remove-RegistryAces -Path $key -Aces (Get-KeyAces $sids.Marker) }
         }
+        # Restos de una instalación que no terminó: son descargas públicas, no datos del usuario.
+        Remove-DataFolder (Join-Path $roots.Local 'Dayana-descargas')
         $dataDirs = @((Join-Path $roots.Roaming 'Dayana'), (Join-Path $roots.Local 'Dayana'), (Join-Path $roots.Local 'Dayana-models'), (Join-Path $roots.Local 'Dayana-tmp'))
         if ($deleteData) {
             Write-Host 'Datos del usuario:'
