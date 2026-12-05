@@ -1,11 +1,10 @@
 //! Whisper local en Windows: un `whisper-cli.exe` por petición, con la barrera (W-09b; RF-02.1,
 //! RF-05, CC-01.3, ADR-69, ADR-67).
 //!
-//! La lógica va sobre [`Launcher`] para probarla con un doble en cualquier SO; el lanzador real usa
-//! `dayana_win32::barrier_spawn_piped`. Antes de lanzar se verifican los binarios y el modelo
-//! (`verified`) y sus descriptores se retienen mientras el hijo vive. Todo fallo es cerrado: no se
-//! ejecuta nada. El audio entra por stdin como WAV y el texto sale por stdout: nunca por los
-//! argumentos ni por un archivo.
+//! La lógica va sobre [`Launcher`] (ver `voice::helper`) para probarla con un doble en cualquier SO.
+//! Antes de lanzar se verifican los binarios y el modelo (`verified`) y sus descriptores se retienen
+//! mientras el hijo vive. Todo fallo es cerrado: no se ejecuta nada. El audio entra por stdin como
+//! WAV y el texto sale por stdout: nunca por los argumentos ni por un archivo.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -13,7 +12,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dayana_common::ram::RamInfo;
 use dayana_voice::stt_wire::MAX_SAMPLES;
@@ -22,6 +20,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::{Heard, SttError, Transcriber, acquire_slot, check_ram, request_timeout, understood};
+pub use crate::voice::helper::{HelperChild, Launcher, Request};
+use crate::voice::helper::{KillGuard, drain};
 use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, verify};
 
 /// El ejecutable de whisper.cpp.
@@ -30,82 +30,6 @@ pub const WHISPER_EXE: &str = "whisper-cli.exe";
 pub const MEMORY_LIMIT: usize = 1 << 30;
 /// Tope de stdout: un hijo que escriba más está desbocado; se mata y es un error.
 pub const STDOUT_CAP: usize = 64 * 1024;
-
-/// Qué se lanza. No lleva audio ni texto.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
-    pub exe: PathBuf,
-    pub args: Vec<OsString>,
-    pub cwd: PathBuf,
-    /// Memoria máxima del *job*, en bytes.
-    pub memory_limit: usize,
-}
-
-/// El hijo lanzado, con la forma de `dayana_win32::BarrierChild`. Al soltarlo muere su árbol.
-/// Quien lo use lee stdout y stderr a la vez y, tras `wait`, llama a `kill` antes de esperar el
-/// final de los lectores (un nieto puede retener las tuberías).
-pub trait HelperChild: Send + Sync + 'static {
-    /// Solo la primera vez. Al soltarlo, el hijo ve el final de su entrada.
-    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
-    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>>;
-    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>>;
-    /// Bloquea como mucho `timeout` y da el código de salida; vencido, `TimedOut`.
-    fn wait(&self, timeout: Duration) -> io::Result<u32>;
-    /// Mata el árbol; desbloquea `wait` y las tuberías.
-    fn kill(&self) -> io::Result<()>;
-}
-
-/// Lanza un hijo con la barrera. `launch` bloquea: se llama desde `spawn_blocking`.
-pub trait Launcher: Send + Sync + 'static {
-    type Child: HelperChild;
-
-    /// Si la barrera no se puede aplicar entera, `Err` y no se ejecuta nada.
-    fn launch(&self, request: &Request) -> io::Result<Self::Child>;
-}
-
-/// El lanzador real: `barrier_spawn_piped`.
-#[cfg(windows)]
-pub struct BarrierLauncher;
-
-#[cfg(windows)]
-impl Launcher for BarrierLauncher {
-    type Child = dayana_win32::BarrierChild;
-
-    fn launch(&self, request: &Request) -> io::Result<Self::Child> {
-        // La política ya aprobó el lanzamiento; aquí solo se aplica la barrera entera.
-        let spec = dayana_win32::BarrierSpec {
-            exe: request.exe.clone(),
-            args: request.args.clone(),
-            // Sin variables extra: el entorno mínimo lo pone la barrera.
-            env: Vec::new(),
-            cwd: request.cwd.clone(),
-        };
-        dayana_win32::barrier_spawn_piped(&spec, request.memory_limit)
-    }
-}
-
-#[cfg(windows)]
-impl HelperChild for dayana_win32::BarrierChild {
-    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
-        dayana_win32::BarrierChild::take_stdin(self).map(|f| Box::new(f) as Box<dyn Write + Send>)
-    }
-
-    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
-        dayana_win32::BarrierChild::take_stdout(self).map(|f| Box::new(f) as Box<dyn Read + Send>)
-    }
-
-    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
-        dayana_win32::BarrierChild::take_stderr(self).map(|f| Box::new(f) as Box<dyn Read + Send>)
-    }
-
-    fn wait(&self, timeout: Duration) -> io::Result<u32> {
-        dayana_win32::BarrierChild::wait(self, timeout)
-    }
-
-    fn kill(&self) -> io::Result<()> {
-        dayana_win32::BarrierChild::kill(self)
-    }
-}
 
 /// Lo que se verifica antes de cada lanzamiento.
 #[derive(Debug, Clone)]
@@ -323,18 +247,6 @@ enum Outcome {
     Cancelled,
 }
 
-/// El Whisper local vive mientras el hijo vive: si el futuro se suelta a medias, el guardia mata el
-/// árbol antes de que se suelten las tuberías.
-struct KillGuard<C: HelperChild>(Arc<C>);
-
-impl<C: HelperChild> Drop for KillGuard<C> {
-    fn drop(&mut self) {
-        if let Err(e) = self.0.kill() {
-            tracing::warn!("voz: no se pudo matar el hijo de Whisper al soltarlo: {e}");
-        }
-    }
-}
-
 /// Los argumentos fijos de `whisper-cli.exe`: modelo, español, hilos y sin adornos. El audio entra
 /// por stdin (`-f -`) y el texto sale por stdout: ninguno va aquí. `threads` se acota a 1..=4.
 fn whisper_args(model: &Path, threads: usize) -> Vec<OsString> {
@@ -385,17 +297,6 @@ fn write_wav(mut stdin: Box<dyn Write + Send>, wav: Vec<u8>) {
     }
 }
 
-/// Vacía stderr hasta su fin para que el hijo nunca se bloquee escribiendo. Es solo diagnóstico.
-fn drain(mut stderr: Box<dyn Read + Send>) {
-    let mut chunk = [0u8; 8192];
-    // Un error de lectura acaba igual que el EOF.
-    while let Ok(n @ 1..) = stderr.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-    }
-}
-
 /// Lee stdout con tope: por encima de [`STDOUT_CAP`] deja de leer y marca el desborde; el hijo
 /// desbocado lo mata quien llama. Una E/S rota (el hijo murió) es fin de lectura.
 fn read_capped(mut stdout: Box<dyn Read + Send>) -> (Vec<u8>, bool) {
@@ -433,6 +334,7 @@ mod tests {
 
     use std::path::Path;
     use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     use dayana_voice::stt_wire::MAX_SAMPLES;
     use dayana_voice::wav::wav_bytes;

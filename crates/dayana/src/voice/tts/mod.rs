@@ -1,5 +1,5 @@
-//! Voz de salida: Piper en modo carpeta y `pw-play` por frase (F3-U05; RF-02.3, RF-08.1, CC-01.3,
-//! CC-10.3, ADR-04, R-8, R-24).
+//! Voz de salida: Piper en modo carpeta y `pw-play` por frase en Linux (F3-U05; RF-02.3, RF-08.1,
+//! CC-01.3, CC-10.3, ADR-04, R-8, R-24); en Windows, `speaker_win` (W-09b, ADR-69).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,9 +21,23 @@ pub const PLAY_TIMEOUT: Duration = Duration::from_secs(60);
 /// el ejecutor, para que lo mate y lo recoja `play` y no lo suelte a medias.
 const CUE_PLAY_TIMEOUT: Duration = Duration::from_millis(800);
 /// Lo que se registra del stderr de un `pw-play` que falla.
+#[cfg(target_os = "linux")]
 const PLAY_STDERR_CAP: usize = 1024;
 /// Tope de una línea de stdout de Piper (una ruta).
+#[cfg(target_os = "linux")]
 const MAX_LINE: u64 = 4096;
+/// Extremos de los pitidos de escucha. AR-19: Andrés los oyó chillones a 600-900 Hz.
+const CUE_LOW_HZ: f32 = 350.0;
+const CUE_HIGH_HZ: f32 = 520.0;
+
+/// El WAV (16 kHz) del sonido de escucha (MB-18); `None` si no cabe en un WAV.
+fn cue_wav(cue: Cue) -> Option<Vec<u8>> {
+    let (from, to, ms) = match cue {
+        Cue::Start => (CUE_LOW_HZ, CUE_HIGH_HZ, 140),
+        Cue::End => (CUE_HIGH_HZ, CUE_LOW_HZ, 110),
+    };
+    dayana_voice::wav::wav_bytes(&dayana_voice::wav::tone(from, to, ms), 16_000)
+}
 
 /// Lo que el hablante cuenta al demonio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,10 +180,18 @@ fn without_name(s: &str) -> String {
     out
 }
 
+#[cfg(target_os = "linux")]
 mod config;
+#[cfg(target_os = "linux")]
 mod play;
+#[cfg(target_os = "linux")]
 mod speaker;
+#[cfg(any(windows, test))]
+pub mod speaker_win;
 
+#[cfg(target_os = "linux")]
 pub use config::{PiperConfig, pw_play};
+#[cfg(target_os = "linux")]
 pub(crate) use config::{check_owner, check_owner_or_root};
+#[cfg(target_os = "linux")]
 pub use speaker::PiperSpeaker;
