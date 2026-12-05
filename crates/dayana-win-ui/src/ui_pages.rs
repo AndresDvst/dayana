@@ -1,5 +1,5 @@
-//! W-11a (#46, RF-06.1, RF-08, ADR-63): une las pestañas Historial y Notas de `ui/pages.slint` con
-//! los modelos de [`crate::pages`]. Solo existe en Windows.
+//! W-11a (#46) y W-11b (#47), RF-06.1, RF-08, ADR-63: une las pestañas Historial, Notas y Registro
+//! de `ui/pages.slint` con los modelos de [`crate::pages`]. Solo existe en Windows.
 //!
 //! RF-05: con una tarjeta de aprobación a la vista las páginas están ocultas y, además, nada de aquí
 //! hace efecto aunque algo las active por UIA.
@@ -9,18 +9,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use dayana_common::ui_views::{
-    ABOUT_USER_LABEL, ABOUT_USER_NOTICE, NOTE_BODY_A11Y, NOTE_NEW_LABEL, NOTE_REMIND_A11Y,
-    NOTE_REMIND_PLACEHOLDER, NOTE_TITLE_A11Y, NOTE_TITLE_PLACEHOLDER, NoteForm,
+    ABOUT_USER_LABEL, ABOUT_USER_NOTICE, ACTIONS_ONLY_CRITICAL_LABEL, NOTE_BODY_A11Y,
+    NOTE_NEW_LABEL, NOTE_REMIND_A11Y, NOTE_REMIND_PLACEHOLDER, NOTE_TITLE_A11Y,
+    NOTE_TITLE_PLACEHOLDER, NoteForm,
 };
 use dayana_win32::{KnownFolder, known_folder};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
-use crate::pages::{self, History, Notes, Reading};
-use crate::ui::{ListRow, MainWindow, PageText, TurnRow};
+use crate::pages::{self, Actions, History, Notes, Reading, TurnBlock};
+use crate::ui::{AttachRow, ListRow, MainWindow, PageText, TurnRow};
 
 /// Las pestañas, en el orden de `MainWindow`.
 const HISTORY_PAGE: i32 = 1;
 const NOTES_PAGE: i32 = 2;
+const ACTIONS_PAGE: i32 = 3;
 
 /// La base del demonio; `None` (y las páginas lo dicen) si Windows no da la carpeta.
 pub(crate) fn default_db_path() -> Option<PathBuf> {
@@ -37,9 +39,11 @@ struct Pages {
     db_path: Option<PathBuf>,
     history: RefCell<History>,
     notes: RefCell<Notes>,
+    actions: RefCell<Actions>,
     history_rows: Rc<VecModel<ListRow>>,
     turns: Rc<VecModel<TurnRow>>,
     note_rows: Rc<VecModel<ListRow>>,
+    action_rows: Rc<VecModel<ListRow>>,
 }
 
 /// Pone los textos y los avisos de las páginas en `window`. Cada pestaña se relee al entrar en ella.
@@ -53,18 +57,22 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
     text.set_remind_label(NOTE_REMIND_A11Y.into());
     text.set_about_label(ABOUT_USER_LABEL.into());
     text.set_about_notice(ABOUT_USER_NOTICE.into());
+    text.set_only_critical_label(ACTIONS_ONLY_CRITICAL_LABEL.into());
 
     let pages = Rc::new(Pages {
         history: RefCell::new(History::new(db_path.clone())),
         notes: RefCell::new(Notes::new(db_path.clone())),
+        actions: RefCell::new(Actions::new(db_path.clone())),
         db_path,
         history_rows: Rc::default(),
         turns: Rc::default(),
         note_rows: Rc::default(),
+        action_rows: Rc::default(),
     });
     window.set_history_rows(ModelRc::from(pages.history_rows.clone()));
     window.set_reading_turns(ModelRc::from(pages.turns.clone()));
     window.set_note_rows(ModelRc::from(pages.note_rows.clone()));
+    window.set_action_rows(ModelRc::from(pages.action_rows.clone()));
     pages.paint_history(window);
     pages.paint_notes(window, &pages.notes.borrow());
 
@@ -80,7 +88,15 @@ pub(crate) fn attach(window: &MainWindow, db_path: Option<PathBuf>) {
                 p.paint_history(&window);
             }
             NOTES_PAGE => p.on_notes(&window, Notes::reload),
+            ACTIONS_PAGE => p.on_actions(&window, Actions::reload),
             _ => {}
+        }
+    });
+
+    let (p, weak) = (pages.clone(), window.as_weak());
+    window.on_actions_filtered(move |on| {
+        if let Some(window) = without_card(&weak) {
+            p.on_actions(&window, |actions| actions.set_only_critical(on));
         }
     });
 
@@ -196,6 +212,21 @@ impl Pages {
         self.paint_notes(window, &notes);
     }
 
+    /// Hace `action` en el Registro y lo vuelve a pintar.
+    fn on_actions(&self, window: &MainWindow, action: impl FnOnce(&mut Actions)) {
+        let mut actions = self.actions.borrow_mut();
+        action(&mut actions);
+        let rows = actions.rows().iter().map(|a| ListRow {
+            title: a.title.as_str().into(),
+            detail: a.detail.as_str().into(),
+            selected: false,
+        });
+        replace(&self.action_rows, rows.collect());
+        window.set_actions_notice(shared(actions.notice()));
+        window.set_actions_more(shared(actions.more()));
+        window.set_only_critical(actions.only_critical());
+    }
+
     fn paint_history(&self, window: &MainWindow) {
         let history = self.history.borrow();
         let rows = history.rows().iter().map(|r| ListRow {
@@ -216,11 +247,26 @@ impl Pages {
         window.set_reading_notice(shared(notice));
         window.set_reading_more(shared(more));
         let turns = turns.iter().map(|turn| {
-            let (from_user, head, body) = turn.block();
+            let TurnBlock {
+                from_user,
+                head,
+                attachments,
+                body,
+                spoken,
+            } = turn.block();
+            let attachments: Vec<AttachRow> = attachments
+                .into_iter()
+                .map(|(glyph, line)| AttachRow {
+                    glyph: glyph.into(),
+                    line: line.into(),
+                })
+                .collect();
             TurnRow {
                 from_user,
                 head: head.into(),
+                attachments: ModelRc::new(VecModel::from(attachments)),
                 body: body.into(),
+                spoken: spoken.into(),
             }
         });
         replace(&self.turns, turns.collect());
@@ -256,8 +302,10 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use dayana_common::db::{Channel, Db, NewNote, NoteSource};
-    use dayana_common::ui_views::NOTE_DELETE_TITLE;
+    use dayana_common::db::{
+        Approval, ApprovedBy, Channel, Db, NewAction, NewNote, NoteSource, Outcome,
+    };
+    use dayana_common::ui_views::{ACTIONS_NONE, NOTE_DELETE_TITLE};
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
     use slint::{
@@ -265,7 +313,7 @@ mod tests {
         SharedString,
     };
 
-    use super::{HISTORY_PAGE, MainWindow, NOTES_PAGE, attach};
+    use super::{ACTIONS_PAGE, HISTORY_PAGE, MainWindow, NOTES_PAGE, attach};
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -275,8 +323,26 @@ mod tests {
         }
     }
 
+    /// Una acción de solo lectura o, con `approval`, una que la pidió.
+    fn act(db: &Db, approval: Approval) -> Result<(), dayana_common::db::DbError> {
+        db.insert_action(&NewAction {
+            ts: "2026-11-17 10:00",
+            session_id: None,
+            tool: "run_command",
+            summary: "ls",
+            detail_json: None,
+            risk: "critico",
+            needs_approval: approval != Approval::NotRequired,
+            approval,
+            outcome: Outcome::Ok,
+            exit_code: None,
+            duration_ms: None,
+        })
+        .map(drop)
+    }
+
     /// Lo que se ve de las páginas; no cambia mientras haya una tarjeta.
-    fn seen(window: &MainWindow) -> (Vec<SharedString>, [bool; 3], usize) {
+    fn seen(window: &MainWindow) -> (Vec<SharedString>, [bool; 4], [usize; 2]) {
         (
             vec![
                 window.get_note_title(),
@@ -285,13 +351,18 @@ mod tests {
                 window.get_notes_status(),
                 window.get_ask_title(),
                 window.get_reading_notice(),
+                window.get_actions_notice(),
             ],
             [
                 window.get_note_about(),
                 window.get_can_delete(),
                 window.window().is_visible(),
+                window.get_only_critical(),
             ],
-            window.get_reading_turns().row_count(),
+            [
+                window.get_reading_turns().row_count(),
+                window.get_action_rows().row_count(),
+            ],
         )
     }
 
@@ -321,6 +392,7 @@ mod tests {
             None,
             "2026-11-17 10:00",
         )?;
+        act(&db, Approval::NotRequired)?;
 
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
@@ -369,6 +441,31 @@ mod tests {
         window.set_page(NOTES_PAGE);
         frame();
         assert_eq!(window.get_note_rows().row_count(), 1);
+
+        // El Registro se relee al entrar, y al interruptor se llega y se cambia con el teclado.
+        window.set_page(ACTIONS_PAGE);
+        frame();
+        assert_eq!(window.get_action_rows().row_count(), 1);
+        for _ in 0..20 {
+            if window.get_only_critical() {
+                break;
+            }
+            press(Key::Tab);
+            frame();
+            send(" ".into());
+            frame();
+            window.set_page(ACTIONS_PAGE);
+            frame();
+        }
+        assert!(window.get_only_critical(), "con Tab se llega al filtro");
+        assert_eq!(window.get_action_rows().row_count(), 0);
+        assert_ne!(window.get_actions_notice(), "");
+        assert_ne!(window.get_actions_notice(), ACTIONS_NONE);
+        window.invoke_actions_filtered(false);
+        assert!(!window.get_only_critical());
+        assert_eq!(window.get_action_rows().row_count(), 1);
+        window.set_page(NOTES_PAGE);
+        frame();
 
         // Sin tarjeta, el teclado llega a la lista: elige la nota con Tab e Intro.
         for _ in 0..20 {
@@ -488,11 +585,14 @@ mod tests {
         let kept = db.window_notes()?.rows;
         assert_eq!(kept.len(), 2);
 
+        // Una acción nueva: releer o filtrar el Registro se notaría.
+        act(&db, Approval::Approved(ApprovedBy::Window))?;
+
         // Con una tarjeta, en cada pestaña: ni teclado, ni ratón, ni UIA tocan las páginas.
         window.set_card_text("corto".into());
         window.set_card_serial(window.get_card_serial() + 1);
         window.set_card_visible(true);
-        for page in [0, HISTORY_PAGE, NOTES_PAGE] {
+        for page in [0, HISTORY_PAGE, NOTES_PAGE, ACTIONS_PAGE] {
             window.set_page(page);
             frame();
             let before = seen(&window);
@@ -516,6 +616,8 @@ mod tests {
             window.invoke_note_delete();
             window.invoke_history_picked(0);
             window.invoke_ask_answered(true);
+            window.invoke_page_changed(ACTIONS_PAGE);
+            window.invoke_actions_filtered(true);
             frame();
             assert_eq!(window.get_page(), page, "las pestañas no se alcanzan");
             assert_eq!(seen(&window), before, "pestaña {page}");

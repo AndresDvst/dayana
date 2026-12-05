@@ -6,21 +6,24 @@
 
 use std::path::{Path, PathBuf};
 
-use dayana_common::AttachKind;
 use dayana_common::db::{
-    Channel, Db, HISTORY_SHOWN, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, ShownRole,
-    ShownTool, ShownTurn, StoredNote,
+    ACTIONS_SHOWN, Approval, ApprovedBy, Channel, Db, HISTORY_SHOWN, NOTES_WINDOW_SHOWN, NewAction,
+    NewNote, NoteFailure, NoteSource, Outcome, ShownRole, ShownTool, ShownTurn, StoredNote,
 };
 use dayana_common::ui_views::{
-    ABOUT_USER_NOTICE, HISTORY_EMPTY, HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ, HISTORY_PICK,
-    NO_PREVIEW, NOTE_ALREADY_GONE, NOTE_DELETE_BODY, NOTE_DELETE_TITLE, NOTE_DELETED,
-    NOTE_DISCARD_BODY, NOTE_GONE, NOTE_NEEDS_TITLE, NOTE_SAVED, NOTE_TITLE_MAX, NOTE_UNTITLED,
-    NOTES_EMPTY, NoteForm, cleaned_notice, continues_from_text, editable_text, more_text,
+    ABOUT_USER_NOTICE, ACTION_NO_SUMMARY, ACTIONS_NONE, ACTIONS_NONE_CRITICAL, HISTORY_EMPTY,
+    HISTORY_NO_TURNS, HISTORY_NOTHING_TO_READ, HISTORY_PICK, NO_PREVIEW, NOTE_ALREADY_GONE,
+    NOTE_DELETE_BODY, NOTE_DELETE_TITLE, NOTE_DELETED, NOTE_DISCARD_BODY, NOTE_GONE,
+    NOTE_NEEDS_TITLE, NOTE_SAVED, NOTE_TITLE_MAX, NOTE_UNTITLED, NOTES_EMPTY, NoteForm,
+    action_subtitle, cleaned_notice, continues_from_text, editable_text, more_text,
     note_error_text, note_subtitle, note_too_long, reminder_input, reminder_line, skipped_text,
     tool_line,
 };
+use dayana_common::{AttachKind, attach_a11y};
 use dayana_win_ui::Focus;
-use dayana_win_ui::pages::{History, Notes, Reading, TurnView, db_path, today, turn_view};
+use dayana_win_ui::pages::{
+    Actions, History, Notes, Reading, TurnBlock, TurnView, db_path, today, turn_view,
+};
 use tempfile::TempDir;
 
 const TODAY: &str = "2026-11-17";
@@ -145,15 +148,17 @@ fn a_turn_with_only_calls_shows_only_their_lines() {
 fn a_turn_reads_as_one_block() {
     let mut turn = shown(ShownRole::User, "Archivo adjunto: a.txt\nhola");
     turn.skipped = 1;
-    let (from_user, head, body) = turn_view(&turn, TODAY).block();
-    assert!(from_user);
-    assert_eq!(head, "Tú · 16:03");
+    let note = skipped_text(1).expect("nota");
+    let body = format!("hola\n{note}");
     assert_eq!(
-        body,
-        format!(
-            "Archivo adjunto: a.txt\nhola\n{}",
-            skipped_text(1).expect("nota")
-        )
+        turn_view(&turn, TODAY).block(),
+        TurnBlock {
+            from_user: true,
+            head: "Tú · 16:03".to_owned(),
+            attachments: vec![("\u{E8A5}", "Archivo adjunto: a.txt".to_owned())],
+            spoken: format!("Tú · 16:03: Adjunto de texto: a.txt\n{body}"),
+            body,
+        }
     );
 
     let tool = ShownTool {
@@ -163,9 +168,44 @@ fn a_turn_reads_as_one_block() {
     };
     let mut only = shown(ShownRole::Assistant, "");
     only.calls = vec![tool.clone()];
+    let line = tool_line(&tool).1;
     assert_eq!(
         turn_view(&only, TODAY).block(),
-        (false, String::new(), tool_line(&tool).1)
+        TurnBlock {
+            from_user: false,
+            head: String::new(),
+            attachments: Vec::new(),
+            body: line.clone(),
+            spoken: line,
+        }
+    );
+}
+
+#[test]
+fn each_attachment_has_its_icon_and_its_accessible_name() {
+    // Los glifos son de «Segoe Fluent Icons»; el nombre accesible, el de la ventana de GTK.
+    let turn = shown(
+        ShownRole::User,
+        "Archivo adjunto: a.txt\nImagen adjunta: b.png\nPDF adjunto: c.pdf",
+    );
+    let block = turn_view(&turn, TODAY).block();
+    assert_eq!(
+        block.attachments,
+        [
+            ("\u{E8A5}", "Archivo adjunto: a.txt".to_owned()),
+            ("\u{EB9F}", "Imagen adjunta: b.png".to_owned()),
+            ("\u{EA90}", "PDF adjunto: c.pdf".to_owned()),
+        ]
+    );
+    assert_eq!(block.body, "");
+    assert_eq!(
+        block.spoken,
+        format!(
+            "Tú · 16:03: {}\n{}\n{}",
+            attach_a11y(AttachKind::File, "a.txt"),
+            attach_a11y(AttachKind::Image, "b.png"),
+            attach_a11y(AttachKind::Pdf, "c.pdf")
+        )
     );
 }
 
@@ -649,4 +689,116 @@ fn closing_with_unsaved_changes_asks_first() {
     assert!(page.answer(true), "descartar cierra");
     assert!(page.request_close());
     assert_eq!(stored(&db)[0].body, "b", "descartar no guarda");
+}
+
+// ---------- Registro (W-11b, RF-08.3) ----------
+
+fn act(db: &Db, summary: &str, approval: Approval) {
+    db.insert_action(&NewAction {
+        ts: AT,
+        session_id: None,
+        tool: "run_command",
+        summary,
+        detail_json: None,
+        risk: "critico",
+        needs_approval: approval != Approval::NotRequired,
+        approval,
+        outcome: if matches!(approval, Approval::Rejected) {
+            Outcome::NotExecuted
+        } else {
+            Outcome::Ok
+        },
+        exit_code: None,
+        duration_ms: None,
+    })
+    .expect("acción");
+}
+
+fn titles(page: &Actions) -> Vec<&str> {
+    page.rows().iter().map(|r| r.title.as_str()).collect()
+}
+
+#[test]
+fn the_log_without_a_database_says_so_and_creates_nothing() {
+    let (dir, path) = dir();
+    let mut page = Actions::new(Some(path.clone()));
+    page.reload();
+    assert!(page.rows().is_empty());
+    assert_eq!(page.notice(), Some(missing_text(&path).as_str()));
+    assert_eq!(page.more(), None);
+    assert_eq!(std::fs::read_dir(dir.path()).expect("ls").count(), 0);
+
+    let mut nowhere = Actions::new(None);
+    nowhere.reload();
+    let said = nowhere.notice().expect("aviso");
+    assert!(
+        said.starts_with("No se pudo leer el registro: no se sabe dónde"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_log_lists_the_newest_first_with_clean_text() {
+    let (_dir, path, db) = created();
+    let mut page = Actions::new(Some(path));
+    page.reload();
+    assert_eq!(page.notice(), Some(ACTIONS_NONE));
+
+    act(&db, "ls\n-l\u{202E}", Approval::NotRequired);
+    act(&db, "", Approval::Approved(ApprovedBy::Window));
+    page.reload();
+    assert_eq!(page.notice(), None);
+    assert_eq!(titles(&page), [ACTION_NO_SUMMARY, "ls -l"]);
+    let stored = db.actions_page(false).expect("acciones").rows;
+    let details: Vec<&str> = page.rows().iter().map(|r| r.detail.as_str()).collect();
+    assert_eq!(
+        details,
+        [action_subtitle(&stored[0]), action_subtitle(&stored[1])]
+    );
+    assert!(
+        details[0].contains("aprobada por la ventana"),
+        "{details:?}"
+    );
+    assert_eq!(page.more(), None);
+}
+
+#[test]
+fn the_filter_keeps_only_what_asked_for_approval() {
+    let (_dir, path, db) = created();
+    act(&db, "leer", Approval::NotRequired);
+    let mut page = Actions::new(Some(path));
+    page.set_only_critical(true);
+    assert!(page.only_critical());
+    assert!(page.rows().is_empty());
+    assert_eq!(page.notice(), Some(ACTIONS_NONE_CRITICAL));
+
+    act(&db, "borrar", Approval::Rejected);
+    page.reload();
+    assert_eq!(titles(&page), ["borrar"], "releer conserva el filtro");
+    page.set_only_critical(false);
+    assert!(!page.only_critical());
+    assert_eq!(titles(&page), ["borrar", "leer"]);
+}
+
+#[test]
+fn the_log_says_there_are_older_actions_and_forgets_them_on_failure() {
+    let (_dir, path, db) = created();
+    for _ in 0..=ACTIONS_SHOWN {
+        act(&db, "a", Approval::NotRequired);
+    }
+    let mut page = Actions::new(Some(path.clone()));
+    page.reload();
+    assert_eq!(
+        page.rows().len(),
+        usize::try_from(ACTIONS_SHOWN).expect("tope")
+    );
+    assert_eq!(page.more(), Some(more_text(ACTIONS_SHOWN).as_str()));
+
+    drop(db);
+    std::fs::write(&path, "esto no es una base de datos".repeat(200)).expect("romper");
+    page.reload();
+    assert!(page.rows().is_empty(), "no quedan filas viejas");
+    assert_eq!(page.more(), None);
+    let said = page.notice().expect("aviso");
+    assert!(said.starts_with("No se pudo leer el registro: "), "{said}");
 }

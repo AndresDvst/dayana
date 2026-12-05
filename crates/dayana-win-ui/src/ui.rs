@@ -1,7 +1,7 @@
 //! Ventana de Windows de Dayana: conversación y tarjeta de aprobación (W-06b, ADR-63, RF-06.1).
 //!
-//! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43) y las pestañas Historial y Notas, en
-//! `ui_pages` (W-11a, #46); aquí queda el marco de la ventana (conversación, Mica y enlace con el
+//! La tarjeta de aprobación vive en `card_host` (W-10a C2, #43) y las pestañas Historial, Notas y
+//! Registro, en `ui_pages` (W-11a #46, W-11b #47); aquí queda el marco de la ventana (conversación, Mica y enlace con el
 //! demonio).
 
 use std::cell::RefCell;
@@ -30,8 +30,8 @@ mod view {
         #[edition = "1.19"]
         import { Button, LineEdit, ListView, Palette, TabWidget } from "std-widgets.slint";
         import { ApprovalPanel } from "ui/card.slint";
-        import { ConfirmPanel, HistoryPage, ListRow, NotesPage, PageText, TurnRow } from "ui/pages.slint";
-        export { ListRow, PageText, TurnRow }
+        import { ActionsPage, AttachRow, ConfirmPanel, HistoryPage, ListRow, NotesPage, PageText, TurnRow } from "ui/pages.slint";
+        export { AttachRow, ListRow, PageText, TurnRow }
 
         export struct Message { from-user: bool, is-error: bool, text: string }
 
@@ -69,7 +69,7 @@ mod view {
             // «Aprobar» ganó (true) o perdió (false) el foco del teclado.
             callback approve-focus-changed(bool);
 
-            // Pestañas (W-11a): 0 Conversación, 1 Historial, 2 Notas.
+            // Pestañas (W-11a, W-11b): 0 Conversación, 1 Historial, 2 Notas, 3 Registro.
             in-out property <int> page;
             callback page-changed(int);
             changed page => { root.page-changed(root.page); }
@@ -96,6 +96,12 @@ mod view {
             callback note-new();
             callback note-save();
             callback note-delete();
+
+            in property <[ListRow]> action-rows;
+            in property <string> actions-notice;
+            in property <string> actions-more;
+            in-out property <bool> only-critical;
+            callback actions-filtered(bool);
 
             // La pregunta abierta antes de perder algo; sin título no hay pregunta.
             in property <string> ask-title;
@@ -208,6 +214,18 @@ mod view {
                             delete-note => { root.note-delete(); }
                         }
                     }
+
+                    Tab {
+                        title: "Registro";
+
+                        ActionsPage {
+                            rows: root.action-rows;
+                            notice: root.actions-notice;
+                            more: root.actions-more;
+                            only-critical <=> root.only-critical;
+                            filtered(on) => { root.actions-filtered(on); }
+                        }
+                    }
                 }
             }
 
@@ -239,7 +257,7 @@ mod view {
 }
 
 use view::Message;
-pub(crate) use view::{ListRow, MainWindow, PageText, TurnRow};
+pub(crate) use view::{AttachRow, ListRow, MainWindow, PageText, TurnRow};
 
 /// Quién escribe un mensaje de la conversación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,8 +366,8 @@ impl DayanaWindow {
         self.card.hide();
     }
 
-    /// Une las pestañas Historial y Notas con la base de `db_path`, y la pregunta al cerrar con una
-    /// nota sin guardar (W-11a).
+    /// Une las pestañas Historial, Notas y Registro con la base de `db_path`, y la pregunta al cerrar
+    /// con una nota sin guardar (W-11a, W-11b).
     pub fn attach_pages(&self, db_path: Option<PathBuf>) {
         crate::ui_pages::attach(&self.window, db_path);
     }
