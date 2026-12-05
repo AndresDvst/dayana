@@ -23,9 +23,12 @@ use dayana::pipe_server::os::{
     IslandSpawner, Shared, WindowLauncher, serve_pipe as serve_connections,
 };
 use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
+use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::SudoSlot;
+use dayana::policy::windows::paths::KnownFolders;
+use dayana::policy::windows::wiring::{self, WinPolicy};
 use dayana_common::accent::Accent;
 use dayana_common::db::Db;
 use dayana_common::paths::Paths;
@@ -54,6 +57,8 @@ pub(crate) fn main() -> ExitCode {
     if let Err(e) = daemon::refuse_elevated(dayana_win32::is_elevated()) {
         return fail(&e);
     }
+    // Leer los argumentos no crea hilos ni lanza nada: un uso incorrecto da su mensaje sin depender de la
+    // protección del proceso.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mode = match daemon::parse_daemon_args(&args) {
         Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
@@ -62,6 +67,14 @@ pub(crate) fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
+    // W-07b T3: antes de crear hilos (el de tokio nace después) y antes de lanzar nada, el proceso y el
+    // escritorio se protegen de los hijos de `run_command`. Falla cerrado: sin eso no hay barrera.
+    if let Err(e) = daemon::protect_process(
+        dayana_win32::protect_own_process,
+        dayana_win32::protect_interactive_desktop,
+    ) {
+        return fail(&e);
+    }
     let (paths, exe, loaded) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
@@ -111,11 +124,13 @@ fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
         })
     };
     // La carpeta de documentos no se usa todavía: la necesitan las notas de W-10.
-    let paths = Paths::resolve_windows(
-        &folder(KnownFolder::Profile)?,
-        &folder(KnownFolder::RoamingAppData)?,
-        &folder(KnownFolder::LocalAppData)?,
+    let (profile, roaming, local) = (
+        folder(KnownFolder::Profile)?,
+        folder(KnownFolder::RoamingAppData)?,
+        folder(KnownFolder::LocalAppData)?,
     );
+    let paths = Paths::resolve_windows(&profile, &roaming, &local);
+    install_policy(&folder, &paths, [&profile, &roaming, &local])?;
     for dir in [&paths.data_dir, &paths.config_dir] {
         create_private_dir(dir).map_err(|source| StartError::Dir {
             path: dir.clone(),
@@ -132,6 +147,32 @@ fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
     Ok((paths, exe, loaded))
 }
 
+/// La política de `run_command` (W-07b T3): las mismas carpetas conocidas que `Paths`, más `ProgramData`,
+/// `ProgramFiles` y `System32`. Un fallo impide arrancar: sin política, `run_command` niega todo.
+fn install_policy(
+    folder: &impl Fn(KnownFolder) -> Result<PathBuf, StartError>,
+    paths: &Paths,
+    [profile, roaming, local]: [&Path; 3],
+) -> Result<(), StartError> {
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let invalid = |source| StartError::Dir {
+        path: PathBuf::from("carpetas conocidas"),
+        source,
+    };
+    let system = dayana_win32::system_dir().map_err(invalid)?;
+    let kf = KnownFolders::new(
+        &text(profile),
+        &text(roaming),
+        &text(local),
+        &text(&folder(KnownFolder::ProgramData)?),
+        &text(&folder(KnownFolder::ProgramFiles)?),
+        &text(&system),
+    )
+    .map_err(invalid)?;
+    let policy = WinPolicy::new(kf, paths.clone(), Box::new(RealResolver));
+    wiring::install(policy).map_err(|_| StartError::Stopped("la política ya estaba instalada"))
+}
+
 async fn serve(
     paths: &Paths,
     loaded: &Loaded,
@@ -142,7 +183,11 @@ async fn serve(
     let db = Db::open(&paths.db_file)?;
     // Antes del trabajador: si la tubería no se puede crear, no arranca nada más.
     let pipe = match mode {
-        DaemonMode::Pipe => Some(open_pipe(exe)?),
+        // shortcut: --text no limpia Dayana-tmp porque no tiene candado de instancia única; si algún día lo tiene, limpiar ahí también.
+        DaemonMode::Pipe => Some(daemon::open_then_clear(
+            || open_pipe(exe),
+            || clear_leftovers(paths.tmp_dir.as_deref()),
+        )?),
         _ => None,
     };
     let router = loaded.router();
@@ -232,6 +277,16 @@ async fn serve(
             }
             signal.map_err(StartError::Signals)
         }
+    }
+}
+
+/// Restos de una ejecución anterior (ADR-67, R-151). Es higiene, no protección: si falla, se arranca igual.
+/// Sin rutas en el registro: pueden llevar datos personales.
+fn clear_leftovers(tmp: Option<&Path>) {
+    let Some(tmp) = tmp else { return };
+    match daemon::clear_tmp(tmp) {
+        Ok(n) => tracing::debug!(entradas = n, "Dayana-tmp limpia"),
+        Err(e) => tracing::warn!(kind = ?e.kind(), "no se pudo limpiar la carpeta temporal"),
     }
 }
 

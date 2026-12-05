@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
 use crate::policy::risk::PolicyEnv;
-use crate::policy::{Authorized, authorize};
+use crate::policy::{Authorized, Denied, authorize};
 use crate::tools::fs::{self, PrepareError};
 use crate::tools::{Action, claude_code};
 
@@ -67,10 +67,8 @@ async fn the_windows_runner_reports_a_turn_already_cancelled() {
     cancel.cancel();
     let out = RealRunner.run(spec(), &cancel).await;
     assert!(out.cancelled);
-    assert!(
-        out.launch_error.is_some(),
-        "tampoco así finge haber lanzado algo"
-    );
+    // W-07b T2: como el de Linux, un turno ya cancelado no lanza nada y no inventa un `launch_error`.
+    assert_eq!(out.launch_error, None);
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 
@@ -104,17 +102,22 @@ async fn every_pc_tool_group_comes_back_not_executed_and_as_an_error() {
     }
 }
 
-#[tokio::test]
-async fn run_command_never_comes_back_ok_with_the_windows_runner() {
+/// W-07b T3: con el ejecutor de Windows, `run_command` ya no es un «no se ejecutó» fijo: lo clasifica la
+/// política de Windows (`wiring`). Sin política instalada (aquí nadie la instala) es `Deny`, ni aprobado
+/// se autoriza, y por tanto nada llega al ejecutor (fallo cerrado).
+#[test]
+fn run_command_without_the_installed_windows_policy_is_denied_even_if_approved() {
     let (_dir, env) = env();
     let command = json!({ "command": "echo hola", "why": "probar" });
-    let a = approved(parse("run_command", command, &env), &env);
-    let out = Executor::new(RealRunner)
-        .run(a, &CancellationToken::new())
-        .await;
-    assert_ne!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert!(out.is_error());
-    assert!(!out.content.contains("hola\n"), "{}", out.content);
+    let action = parse("run_command", command, &env);
+    let id = ApprovalId::new(1).expect("1 no es 0");
+    let granted = Granted::for_tests(id, ApprovedBy::Window);
+    let denied = authorize(action, &env, Some(Decision::Approved(granted)))
+        .expect_err("sin política de Windows no se autoriza");
+    assert_eq!(
+        denied,
+        Denied::Forbidden(crate::policy::windows::wiring::NO_POLICY)
+    );
 }
 
 #[test]

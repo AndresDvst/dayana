@@ -1,2 +1,3 @@
 //! Código solo de Windows (ADR-62): las herramientas del PC sobre `dayana-win32`.
+pub mod path_resolver;
 pub mod tools;

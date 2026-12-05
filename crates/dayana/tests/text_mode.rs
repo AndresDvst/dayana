@@ -746,7 +746,10 @@ async fn a_read_only_command_still_runs_in_text_mode() {
         ProviderKind::AiStudio,
         false,
         vec![
-            run_command_reply(ProviderKind::AiStudio, "ls"),
+            run_command_reply(
+                ProviderKind::AiStudio,
+                if cfg!(windows) { "dir" } else { "ls" },
+            ),
             text_reply(ProviderKind::AiStudio, "hecho"),
         ],
     )]);
