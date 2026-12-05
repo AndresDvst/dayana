@@ -9,11 +9,12 @@
 //! - [`quote_args`]: la cadena de `lpParameters`, con el algoritmo de `CommandLineToArgvW`.
 //! - [`uac_allows`]: si UAC está activo (D-93).
 //! - [`winget_exe`]: el `winget.exe` real de `WindowsApps`, no el alias del usuario.
-//! - [`open_risk`]: el riesgo de abrir una URL o una ruta con `ShellExecuteExW("open")` (A6).
+//! - [`open_url_risk`]: el riesgo de abrir una URL con `ShellExecuteExW("open")` (A6).
+//! - [`open_path_risk`]: el riesgo de abrir una ruta con `ShellExecuteExW("open")` (A6).
 //! - [`trash_check`]: cuándo no se manda algo a la papelera.
 //! - [`elevation_detail`]: la línea del registro de acciones (RF-08.3).
 
-use crate::policy::risk::{Reason, Risk};
+use crate::policy::risk::Risk;
 
 // Motivos de rechazo. Son constantes para que las pruebas distingan POR QUÉ se rechaza.
 
@@ -61,6 +62,19 @@ fn is_drive_abs(p: &str, slash: bool) -> bool {
         && (b[2] == b'\\' || (slash && b[2] == b'/'))
 }
 
+/// Un `.exe` elevable ya validado: la ruta sale de esta función y no del texto del modelo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElevatedExe {
+    path: String,
+}
+
+impl ElevatedExe {
+    /// La ruta absoluta del `.exe`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 /// `.exe` de `sudo` (A4). `name` es un nombre suelto (sin `\`, `/` ni `:`); sin extensión se busca
 /// `<name>.exe`, y cualquier extensión que no sea `.exe` se rechaza. Se busca en `path_dirs` (el PATH
 /// del SISTEMA, ya expandido), saltando las carpetas vacías o relativas. El primero que existe tiene que
@@ -71,7 +85,7 @@ pub fn sudo_exe(
     path_dirs: &[String],
     exists: &dyn Fn(&str) -> bool,
     admin_only: &dyn Fn(&str) -> bool,
-) -> Result<String, &'static str> {
+) -> Result<ElevatedExe, &'static str> {
     // Windows quita los puntos y espacios finales: `reg.bat.` ejecutaría `reg.bat`.
     if name.is_empty()
         || name.contains(['\\', '/', ':'])
@@ -99,7 +113,7 @@ pub fn sudo_exe(
                 base.to_string()
             };
             return if admin_only(&folder) {
-                Ok(full)
+                Ok(ElevatedExe { path: full })
             } else {
                 Err(SUDO_NOT_ADMIN_DIR)
             };
@@ -150,7 +164,11 @@ pub fn uac_allows(
 /// `winget.exe` real (ADR-66): solo acepta `<…>\WindowsApps\Microsoft.DesktopAppInstaller_<…>__8wekyb3d8bbwe`
 /// y devuelve `<appx_dir>\winget.exe`. Rechaza `None`, el alias del usuario, y las rutas relativas, UNC o
 /// con `..`. La DACL de la carpeta se comprueba fuera (parte 3).
-pub fn winget_exe(appx_dir: Option<&str>) -> Result<String, &'static str> {
+pub fn winget_exe(
+    appx_dir: Option<&str>,
+    _program_files: Option<&str>,
+    _admin_only: &dyn Fn(&str) -> bool,
+) -> Result<ElevatedExe, &'static str> {
     let dir = appx_dir.ok_or(WINGET_BAD_DIR)?;
     let parts: Vec<&str> = dir.split('\\').collect();
     let (apps, package) = match parts.as_slice() {
@@ -164,85 +182,35 @@ pub fn winget_exe(appx_dir: Option<&str>) -> Result<String, &'static str> {
         && package.starts_with("Microsoft.DesktopAppInstaller_")
         && package.ends_with("__8wekyb3d8bbwe");
     if ok {
-        Ok(format!("{dir}\\winget.exe"))
+        Ok(ElevatedExe {
+            path: format!("{dir}\\winget.exe"),
+        })
     } else {
         Err(WINGET_BAD_DIR)
     }
 }
 
-/// Extensiones que `ShellExecuteExW("open")` ejecuta o instala en vez de mostrar.
-const EXEC_EXT: &[&str] = &[
-    "exe",
-    "bat",
-    "cmd",
-    "ps1",
-    "lnk",
-    "scr",
-    "hta",
-    "vbs",
-    "js",
-    "msi",
-    "jar",
-    "url",
-    "cpl",
-    "library-ms",
-    "com",
-    "pif",
+/// Extensiones de datos que `ShellExecuteExW("open")` muestra en vez de ejecutar (lista blanca de
+/// ADR-70, decisión del mantenedor del 2026-12-05, #38).
+// Esqueleto RED: `open_path_risk` aún no la usa; se conecta en la fase GREEN.
+#[allow(dead_code)]
+const DATA_EXT: &[&str] = &[
+    "txt", "md", "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "flac", "wav",
+    "ogg", "mp4", "mkv", "webm", "csv", "json", "log",
 ];
 
-/// Riesgo de abrir `target` (una URL o una ruta) con `ShellExecuteExW("open")` (A6): una URL `http(s)`
-/// válida de 256 caracteres como mucho es `Allow`; `file:`, `ms-*:`, `search-ms:` y las rutas UNC, `Deny`;
-/// una ruta con extensión ejecutable, `Confirm(Execute)`; el resto de rutas locales, `Allow`.
-pub fn open_risk(target: &str) -> Risk {
-    // Un control o un espacio delante (`" https://…"`) cambia lo que el sistema entiende por «URL».
-    if target.is_empty()
-        || target.chars().any(char::is_control)
-        || target.starts_with(char::is_whitespace)
-    {
-        return Risk::Deny(OPEN_BAD_URL);
-    }
-    // `\\srv\x`, `//srv/x` y `\\?\UNC\…`: abrirlas filtra credenciales NTLM.
-    let mut lead = target.chars();
-    if matches!(lead.next(), Some('\\' | '/')) && matches!(lead.next(), Some('\\' | '/')) {
-        return Risk::Deny(OPEN_UNC);
-    }
-    // Un esquema tiene 2 o más caracteres: `C:\x` es una unidad, no un esquema.
-    let scheme = target.split_once(':').and_then(|(s, rest)| {
-        let valid = s.len() > 1
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        valid.then_some((s, rest))
-    });
-    if let Some((scheme, rest)) = scheme {
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return Risk::Deny(OPEN_SCHEME);
-        }
-        if target.chars().count() > 256 {
-            return Risk::Deny(OPEN_TOO_LONG);
-        }
-        let host = rest
-            .strip_prefix("//")
-            .and_then(|r| r.split(['/', '?', '#']).next())
-            .unwrap_or("");
-        let clean = !target.contains([' ', '\\']);
-        return if clean && !host.is_empty() {
-            Risk::Allow
-        } else {
-            Risk::Deny(OPEN_BAD_URL)
-        };
-    }
-    // Windows ignora los puntos y los espacios finales: `a.lnk.` abre `a.lnk`.
-    let last = target
-        .trim_end_matches(['.', ' '])
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("");
-    match last.rsplit_once('.') {
-        Some((_, ext)) if EXEC_EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)) => {
-            Risk::Confirm(Reason::Execute)
-        }
-        _ => Risk::Allow,
-    }
+/// Riesgo de abrir `target` como URL con `ShellExecuteExW("open")` (A6).
+pub fn open_url_risk(target: &str) -> Risk {
+    // ESQUELETO (RED): devuelve `Allow` para que las pruebas nuevas fallen por la aserción.
+    let _ = target;
+    Risk::Allow
+}
+
+/// Riesgo de abrir `path` con `ShellExecuteExW("open")` (A6). `is_dir` lo resuelve quien llama.
+pub fn open_path_risk(path: &str, is_dir: bool) -> Risk {
+    // ESQUELETO (RED): devuelve `Allow` para que las pruebas nuevas fallen por la aserción.
+    let _ = (path, is_dir);
+    Risk::Allow
 }
 
 /// Si se puede mandar `path` a la papelera: no con un punto de reanálisis en el destino o en un
@@ -296,6 +264,7 @@ pub fn elevation_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::risk::Reason;
 
     const SYS32: &str = r"C:\Windows\System32";
 
@@ -318,13 +287,18 @@ mod tests {
         move |d| dirs.iter().any(|x| key(x) == key(d))
     }
 
+    /// La ruta de un `ElevatedExe` como `String`, para poder compararla como antes.
+    fn exe_path(r: Result<ElevatedExe, &'static str>) -> Result<String, &'static str> {
+        r.map(|e| e.path().to_string())
+    }
+
     fn sys_only(name: &str) -> Result<String, &'static str> {
-        sudo_exe(
+        exe_path(sudo_exe(
             name,
             &s(&[SYS32]),
             &exists_in(&[r"C:\Windows\System32\reg.exe"]),
             &admin_in(&[SYS32]),
-        )
+        ))
     }
 
     // ---- sudo_exe ----
@@ -338,12 +312,12 @@ mod tests {
         assert!(upper.eq_ignore_ascii_case(want), "{upper}");
         // Una barra final en la carpeta del PATH no duplica la separación.
         let dirs = s(&[r"C:\Windows\System32\"]);
-        let got = sudo_exe(
+        let got = exe_path(sudo_exe(
             "reg",
             &dirs,
             &exists_in(&[r"C:\Windows\System32\reg.exe"]),
             &admin_in(&[SYS32]),
-        );
+        ));
         assert_eq!(got.as_deref(), Ok(want));
     }
 
@@ -433,11 +407,11 @@ mod tests {
         // El primero que existe es el del usuario: no se salta al de System32, que sí sería válido.
         let dirs = s(&[r"C:\Users\x\bin", SYS32]);
         let exists = exists_in(&[r"C:\Users\x\bin\reg.exe", r"C:\Windows\System32\reg.exe"]);
-        let got = sudo_exe("reg", &dirs, &exists, &admin_in(&[SYS32]));
+        let got = exe_path(sudo_exe("reg", &dirs, &exists, &admin_in(&[SYS32])));
         assert_eq!(got, Err(SUDO_NOT_ADMIN_DIR));
         // La pareja: si el del usuario no existe, se llega al de System32.
         let exists = exists_in(&[r"C:\Windows\System32\reg.exe"]);
-        let got = sudo_exe("reg", &dirs, &exists, &admin_in(&[SYS32]));
+        let got = exe_path(sudo_exe("reg", &dirs, &exists, &admin_in(&[SYS32])));
         assert_eq!(got.as_deref(), Ok(r"C:\Windows\System32\reg.exe"));
     }
 
@@ -445,7 +419,7 @@ mod tests {
     fn sudo_exe_respeta_el_orden_del_path() {
         let dirs = s(&[r"C:\Windows", SYS32]);
         let exists = exists_in(&[r"C:\Windows\reg.exe", r"C:\Windows\System32\reg.exe"]);
-        let got = sudo_exe("reg", &dirs, &exists, &admin_in(&[r"C:\Windows", SYS32]));
+        let got = exe_path(sudo_exe("reg", &dirs, &exists, &admin_in(&[r"C:\Windows", SYS32])));
         assert_eq!(got.as_deref(), Ok(r"C:\Windows\reg.exe"));
     }
 
@@ -456,20 +430,20 @@ mod tests {
         let dirs = s(&["", "tools", r".\bin", r"..\x", "   ", SYS32]);
         let exists = |p: &str| p.to_lowercase().ends_with("reg.exe");
         let admin = |d: &str| d.to_lowercase().starts_with(r"c:\windows");
-        let got = sudo_exe("reg", &dirs, &exists, &admin);
+        let got = exe_path(sudo_exe("reg", &dirs, &exists, &admin));
         assert_eq!(got.as_deref(), Ok(r"C:\Windows\System32\reg.exe"));
     }
 
     #[test]
     fn sudo_exe_sin_resultado_da_no_encontrado() {
-        let got = sudo_exe("nada", &s(&[SYS32]), &exists_in(&[]), &admin_in(&[SYS32]));
+        let got = exe_path(sudo_exe("nada", &s(&[SYS32]), &exists_in(&[]), &admin_in(&[SYS32])));
         assert_eq!(got, Err(SUDO_NOT_FOUND));
-        let got = sudo_exe(
+        let got = exe_path(sudo_exe(
             "reg",
             &[],
             &exists_in(&[r"C:\Windows\System32\reg.exe"]),
             &admin_in(&[SYS32]),
-        );
+        ));
         assert_eq!(got, Err(SUDO_NOT_FOUND));
     }
 
@@ -685,20 +659,26 @@ mod tests {
 
     // ---- winget_exe ----
 
+    const PF: &str = r"C:\Program Files";
     const APPX: &str = r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.25200.0_x64__8wekyb3d8bbwe";
+
+    /// Doble de `admin_only` que acepta solo la carpeta del paquete.
+    fn admin_pkg(dir: &str) -> bool {
+        dir.eq_ignore_ascii_case(APPX)
+    }
 
     #[test]
     fn winget_exe_acepta_la_carpeta_del_paquete() {
         assert_eq!(
-            winget_exe(Some(APPX)).as_deref(),
+            exe_path(winget_exe(Some(APPX), Some(PF), &admin_pkg)).as_deref(),
             Ok(
                 r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.25200.0_x64__8wekyb3d8bbwe\winget.exe"
             )
         );
-        // Otro disco y otra arquitectura.
+        // Otro disco y otra arquitectura, con su `program_files` correspondiente.
         let other = r"D:\WindowsApps\Microsoft.DesktopAppInstaller_1.0.0.0_arm64__8wekyb3d8bbwe";
         assert_eq!(
-            winget_exe(Some(other)).as_deref(),
+            exe_path(winget_exe(Some(other), Some(r"D:\"), &|_| true)).as_deref(),
             Ok(
                 r"D:\WindowsApps\Microsoft.DesktopAppInstaller_1.0.0.0_arm64__8wekyb3d8bbwe\winget.exe"
             )
@@ -738,16 +718,47 @@ mod tests {
             Some(r"C:\Program Files\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe"),
         ];
         for dir in bad {
-            assert_eq!(winget_exe(dir), Err(WINGET_BAD_DIR), "{dir:?}");
+            assert_eq!(
+                winget_exe(dir, Some(PF), &admin_pkg),
+                Err(WINGET_BAD_DIR),
+                "{dir:?}"
+            );
         }
     }
 
-    // ---- open_risk ----
+    /// La carpeta tiene que estar exactamente bajo el `program_files` del sistema, que viene de
+    /// `SHGetKnownFolderPath`: si no, o si no se pudo leer, se rechaza.
+    #[test]
+    fn winget_exe_exige_el_program_files_del_sistema() {
+        // Un `WindowsApps\Microsoft.DesktopAppInstaller…` colocado por el usuario bajo su perfil no vale.
+        let under_user = r"C:\Users\x\WindowsApps\Microsoft.DesktopAppInstaller_1__8wekyb3d8bbwe";
+        assert_eq!(
+            winget_exe(Some(under_user), Some(PF), &|_| true),
+            Err(WINGET_BAD_DIR)
+        );
+        assert_eq!(winget_exe(Some(APPX), None, &admin_pkg), Err(WINGET_BAD_DIR));
+        assert_eq!(winget_exe(Some(APPX), Some(""), &admin_pkg), Err(WINGET_BAD_DIR));
+        assert_eq!(
+            winget_exe(Some(APPX), Some(r"D:\Program Files"), &admin_pkg),
+            Err(WINGET_BAD_DIR)
+        );
+    }
+
+    /// La carpeta del paquete tiene que ser de administradores (se comprueba su DACL fuera).
+    #[test]
+    fn winget_exe_exige_que_la_carpeta_sea_de_administradores() {
+        assert_eq!(
+            winget_exe(Some(APPX), Some(PF), &|_| false),
+            Err(SUDO_NOT_ADMIN_DIR)
+        );
+    }
+
+    // ---- open_url_risk ----
 
     const EXEC: Risk = Risk::Confirm(Reason::Execute);
 
     #[test]
-    fn open_acepta_una_url_http_o_https_valida() {
+    fn open_url_acepta_una_url_http_o_https_valida() {
         for url in [
             "http://example.com",
             "https://example.com/a?b=c#d",
@@ -755,23 +766,25 @@ mod tests {
             "HTTPS://EXAMPLE.COM/A",
             "Http://example.com",
         ] {
-            assert_eq!(open_risk(url), Risk::Allow, "{url}");
+            assert_eq!(open_url_risk(url), Risk::Allow, "{url}");
         }
     }
 
     #[test]
-    fn open_limita_la_url_a_256_caracteres() {
+    fn open_url_limita_la_url_a_256_caracteres() {
         let base = "https://a.example/";
         let at = |n: usize| format!("{base}{}", "x".repeat(n - base.len()));
         assert_eq!(at(256).chars().count(), 256);
-        assert_eq!(open_risk(&at(255)), Risk::Allow);
-        assert_eq!(open_risk(&at(256)), Risk::Allow);
-        assert_eq!(open_risk(&at(257)), Risk::Deny(OPEN_TOO_LONG));
-        assert_eq!(open_risk(&at(5000)), Risk::Deny(OPEN_TOO_LONG));
+        assert_eq!(open_url_risk(&at(255)), Risk::Allow);
+        assert_eq!(open_url_risk(&at(256)), Risk::Allow);
+        assert_eq!(open_url_risk(&at(257)), Risk::Deny(OPEN_TOO_LONG));
+        assert_eq!(open_url_risk(&at(5000)), Risk::Deny(OPEN_TOO_LONG));
     }
 
+    /// Todo lo que no tenga esquema `http(s)` se rechaza con `OPEN_SCHEME`: también las órdenes sueltas
+    /// que `ShellExecuteExW` podría interpretar como ejecución (`calc`, `cmd`, CLSID, `.exe:flujo`…).
     #[test]
-    fn open_niega_file_ms_search_ms_y_otros_esquemas() {
+    fn open_url_niega_todo_lo_que_no_sea_http_o_https() {
         for url in [
             "file:///C:/x",
             "FILE:///C:/x",
@@ -783,22 +796,26 @@ mod tests {
             "ms-msdt:/id PCWDiagnostic",
             "search-ms:query=x&crumb=location:\\\\srv\\x",
             "SEARCH-MS:query=x",
-        ] {
-            assert_eq!(open_risk(url), Risk::Deny(OPEN_SCHEME), "{url}");
-        }
-        // Otros esquemas tampoco se abren sin preguntar (steam:, ftp:, javascript:…).
-        for url in [
             "ftp://example.com/x",
             "steam://run/1",
             "javascript:alert(1)",
-            "http:/example.com",
+            "calc",
+            "cmd",
+            "powershell",
+            "regedit",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            "www.x.org/a",
+            r"C:\Users\x\payload",
+            r"C:\x\a.txt",
+            "a.exe:s",
+            "ms_x:y",
         ] {
-            assert_ne!(open_risk(url), Risk::Allow, "{url}");
+            assert_eq!(open_url_risk(url), Risk::Deny(OPEN_SCHEME), "{url}");
         }
     }
 
     #[test]
-    fn open_niega_las_rutas_de_red() {
+    fn open_url_niega_las_rutas_de_red() {
         for path in [
             r"\\srv\x",
             r"\\srv\share\doc.txt",
@@ -807,12 +824,12 @@ mod tests {
             r"\\?\UNC\srv\x",
             r"\\srv\share\a.lnk",
         ] {
-            assert_eq!(open_risk(path), Risk::Deny(OPEN_UNC), "{path}");
+            assert_eq!(open_url_risk(path), Risk::Deny(OPEN_UNC), "{path}");
         }
     }
 
     #[test]
-    fn open_niega_una_url_mal_formada() {
+    fn open_url_niega_una_url_mal_formada() {
         for url in [
             "https://exa mple.com",
             "https://example.com/a b",
@@ -823,68 +840,130 @@ mod tests {
             "http://",
             "https:///x",
         ] {
-            assert_eq!(open_risk(url), Risk::Deny(OPEN_BAD_URL), "{url:?}");
+            assert_eq!(open_url_risk(url), Risk::Deny(OPEN_BAD_URL), "{url:?}");
         }
     }
 
     /// Un espacio delante no hace «válida» la URL: como mínimo no se abre sin preguntar.
     #[test]
-    fn open_no_abre_sin_preguntar_una_url_con_espacio_delante() {
-        assert_ne!(open_risk(" https://example.com"), Risk::Allow);
+    fn open_url_no_abre_sin_preguntar_una_url_con_espacio_delante() {
+        assert_ne!(open_url_risk(" https://example.com"), Risk::Allow);
     }
 
+    /// Los caracteres que `cmd` o `ShellExecuteExW` tratan como especiales dentro de una URL: si pasan
+    /// el filtro `http(s)`, se rechazan igualmente.
     #[test]
-    fn open_pide_confirmacion_para_una_extension_ejecutable() {
+    fn open_url_niega_los_caracteres_peligrosos_de_la_url() {
+        for bad in [
+            "https://example.com/\"x\"",
+            "https://example.com/<x>",
+            "https://example.com/>x<",
+            "https://example.com/^x",
+            "https://example.com/|x",
+            "https://example.com/`x`",
+            "https://example.com/x\\y",
+        ] {
+            assert_eq!(open_url_risk(bad), Risk::Deny(OPEN_BAD_URL), "{bad}");
+        }
+        for bad in ["\u{0}", "", " \"https://example.com\""] {
+            assert_ne!(open_url_risk(bad), Risk::Allow, "{bad:?}");
+        }
+    }
+
+    // ---- open_path_risk ----
+
+    /// Vacío, controles y UNC siguen negados como hoy.
+    #[test]
+    fn open_path_niega_vacio_controles_y_unc() {
+        for path in ["", "\u{7}", "a\nb", "\u{0}"] {
+            assert!(matches!(open_path_risk(path, false), Risk::Deny(_)), "{path:?}");
+        }
+        for path in [
+            r"\\srv\x",
+            r"\\srv\share\doc.txt",
+            "//srv/x",
+            r"\/srv/x",
+            r"\\?\UNC\srv\x",
+            r"\\srv\share\a.lnk",
+        ] {
+            assert_eq!(open_path_risk(path, false), Risk::Deny(OPEN_UNC), "{path}");
+            assert_eq!(open_path_risk(path, true), Risk::Deny(OPEN_UNC), "{path}");
+        }
+    }
+
+    /// Una ruta con esquema (2+ caracteres antes de `:`) no se abre sin preguntar.
+    #[test]
+    fn open_path_niega_un_esquema_dentro_de_una_ruta() {
+        for path in [
+            "ms-settings:x",
+            "http://example.com",
+            "file:///C:/x",
+        ] {
+            assert_ne!(open_path_risk(path, false), Risk::Allow, "{path}");
+        }
+    }
+
+    /// Una carpeta sin `:` tras la unidad se abre sin preguntar; con `:` tras la unidad, no.
+    #[test]
+    fn open_path_de_carpeta_sin_flujo_se_abre() {
+        for dir in [
+            r"C:\Users\x\Documents",
+            "C:/Users/x/carpeta",
+            r"C:\x",
+        ] {
+            assert_eq!(open_path_risk(dir, true), Risk::Allow, "{dir}");
+        }
+        assert_ne!(open_path_risk(r"C:\x:flujo", true), Risk::Allow);
+    }
+
+    /// Un archivo de datos de la lista blanca se abre sin preguntar, sin distinguir mayúsculas.
+    #[test]
+    fn open_path_de_un_dato_de_la_lista_blanca_se_abre() {
         for ext in [
-            "exe",
-            "bat",
-            "cmd",
-            "ps1",
-            "lnk",
-            "scr",
-            "hta",
-            "vbs",
-            "js",
-            "msi",
-            "jar",
-            "url",
-            "cpl",
-            "library-ms",
-            "com",
-            "pif",
+            "txt", "md", "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "flac",
+            "wav", "ogg", "mp4", "mkv", "webm", "csv", "json", "log",
         ] {
             for path in [
                 format!(r"C:\Users\x\f.{ext}"),
                 format!(r"C:\Users\x\F.{}", ext.to_uppercase()),
                 format!("C:/Users/x/f.{ext}"),
-                format!("f.{ext}"),
             ] {
-                assert_eq!(open_risk(&path), EXEC, "{path}");
+                assert_eq!(open_path_risk(&path, false), Risk::Allow, "{path}");
             }
         }
-        assert_eq!(open_risk("x.lnk"), EXEC);
-        // Windows ignora los puntos y los espacios finales: `x.lnk.` abre `x.lnk`.
-        for path in [r"C:\x\a.lnk.", r"C:\x\a.exe ", r"C:\x\a.exe. ."] {
-            assert_eq!(open_risk(path), EXEC, "{path:?}");
-        }
-        // Cuenta la extensión del último componente, la última.
-        assert_eq!(open_risk(r"C:\x\a.txt.exe"), EXEC);
     }
 
+    /// Todo lo que no sea un dato de la lista blanca pide confirmación.
     #[test]
-    fn open_deja_pasar_una_ruta_local_de_datos() {
+    fn open_path_de_lo_demas_pide_confirmacion() {
+        for ext in [
+            "exe", "bat", "lnk", "wsf", "chm", "appref-ms", "settingcontent-ms", "reg", "msc",
+            "py", "docm", "xll",
+        ] {
+            for path in [
+                format!(r"C:\Users\x\f.{ext}"),
+                format!(r"C:\Users\x\F.{}", ext.to_uppercase()),
+                format!("C:/Users/x/f.{ext}"),
+            ] {
+                assert_eq!(open_path_risk(&path, false), EXEC, "{path}");
+            }
+        }
+        // Sin extensión.
         for path in [
-            r"C:\Users\x\doc.txt",
-            r"C:\Users\x\foto.PNG",
-            r"C:\Users\x\Documents",
-            r"C:\Users\x\exe",
-            r"C:\Users\x\lnk.txt",
-            r"C:\Users\x\a.exe.txt",
-            r"C:\Users\x.exe\file.txt",
-            "C:/Users/x/informe.pdf",
+            r"C:\Windows\System32\cmd",
             r"C:\Users\x\sin_extension",
         ] {
-            assert_eq!(open_risk(path), Risk::Allow, "{path}");
+            assert_eq!(open_path_risk(path, false), EXEC, "{path}");
+        }
+        // Con `:` después de la unidad (flujos NTFS).
+        for path in [r"C:\a\x.exe:s", r"C:\a\x.lnk::$DATA", r"C:\a\x.exe:s.txt"] {
+            assert_eq!(open_path_risk(path, false), EXEC, "{path}");
+        }
+        // Argumentos pegados.
+        assert_eq!(open_path_risk(r"C:\a\x.exe /c", false), EXEC);
+        // Puntos o espacios finales: siempre confirmación aunque acabe en punto o espacio.
+        for path in [r"C:\a\x.lnk.", r"C:\a\x.txt ", r"C:\a\x.txt.", r"C:\a\x.exe "] {
+            assert_eq!(open_path_risk(path, false), EXEC, "{path:?}");
         }
     }
 

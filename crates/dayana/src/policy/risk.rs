@@ -189,7 +189,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // En Windows, además, `open` solo abre sin preguntar una URL http(s) válida (A6, W-08a).
             #[cfg(windows)]
             DesktopAction::OpenUrl { url } => {
-                external.worst(super::windows::elevate::open_risk(url))
+                external.worst(super::windows::elevate::open_url_risk(url))
             }
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
             #[cfg(not(windows))]
@@ -207,7 +207,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // negando por extensión o por el `.desktop` que resuelva `opens_as`.
             DesktopAction::OpenPath { path } => {
                 #[cfg(windows)]
-                let opens = super::windows::elevate::open_risk(&path.to_string_lossy());
+                let opens = super::windows::elevate::open_path_risk(&path.to_string_lossy(), path.is_dir());
                 #[cfg(not(windows))]
                 let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)
@@ -476,6 +476,8 @@ mod tests {
         }
         let long = format!("https://a.example/{}", "x".repeat(300));
         assert!(matches!(classify(&url(&long), &env), Risk::Deny(_)));
+        // Una orden suelta no tiene esquema `http(s)`: se niega (no se abre `calc` sin preguntar).
+        assert!(matches!(classify(&url("calc"), &env), Risk::Deny(_)));
         // Con texto ajeno en la conversación, una URL válida sigue pidiendo aprobación (ADR-18).
         let tainted = PolicyEnv {
             tainted: true,
@@ -485,9 +487,9 @@ mod tests {
             classify(&url("https://example.com/a"), &tainted),
             Risk::Confirm(Reason::External)
         );
-        // Una ruta local: un `.lnk` o un `.exe` piden aprobación; una foto, no.
+        // Una ruta local: un `.wsf` pide aprobación; una foto, no.
         assert_eq!(
-            classify(&path(dir.path().join("x.lnk")), &env),
+            classify(&path(dir.path().join("x.wsf")), &env),
             Risk::Confirm(Reason::Execute)
         );
         assert_eq!(
@@ -496,6 +498,23 @@ mod tests {
         );
         assert_eq!(
             classify(&path(dir.path().join("foto.png")), &env),
+            Risk::Allow
+        );
+    }
+
+    /// A6 (W-08a): abrir una carpeta NO suma `Execute`. `classify` pasa `path.is_dir()`.
+    #[cfg(windows)]
+    #[test]
+    fn en_windows_open_de_una_carpeta_no_suma_execute() {
+        let dir = tempfile::tempdir().expect("tempdir de pruebas");
+        let env = PolicyEnv::for_tests(dir.path(), 4242);
+        let carpeta = dir.path().join("carpeta");
+        std::fs::create_dir(&carpeta).expect("crear carpeta de pruebas");
+        assert_eq!(
+            classify(
+                &Action::Desktop(DesktopAction::OpenPath { path: carpeta }),
+                &env
+            ),
             Risk::Allow
         );
     }
