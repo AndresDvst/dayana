@@ -25,6 +25,7 @@ use dayana::pipe_server::os::{
     IslandSpawner, Shared, ShellOpSpawner, WindowLauncher, serve_pipe as serve_connections,
 };
 use dayana::pipe_server::{MAX_CONNECTIONS, NonceTable};
+use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
 use dayana::platform::windows::tools::RealOs;
 use dayana::policy::approval::Approvals;
@@ -255,6 +256,7 @@ async fn serve(
     let voice_link = VoiceLink::new();
     let executor = Executor::new(RealRunner)
         .with_os(Arc::new(RealOs))
+        .with_elevator(Arc::new(RealElevator))
         .with_shell_op(Arc::new(ShellOpSpawner::new(ui_exe)));
     let state = watch::Sender::new(TurnState::Idle);
     let slot = Arc::new(TurnSlot::default());

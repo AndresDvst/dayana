@@ -326,22 +326,27 @@ pub fn trash_check(
 }
 
 /// El detalle de una elevación para el registro de acciones (RF-08.3): un JSON de una línea con las
-/// claves `exe`, `sha256`, `params`, `result` y `approval`, sin caracteres de control.
+/// claves `exe`, `sha256`, `params`, `result`, `approval` y, si lo hay, `motivo`, sin caracteres de
+/// control.
 pub fn elevation_detail(
     exe: &str,
     sha256_hex: &str,
     params: &str,
     result: &str,
     approval: &str,
+    motive: Option<&str>,
 ) -> String {
-    let json = serde_json::json!({
+    let mut detail = serde_json::json!({
         "exe": exe,
         "sha256": sha256_hex,
         "params": params,
         "result": result,
         "approval": approval,
-    })
-    .to_string();
+    });
+    if let Some(motive) = motive {
+        detail["motivo"] = motive.into();
+    }
+    let json = detail.to_string();
     // serde_json ya escapa lo menor que U+0020; `DEL` y los controles C1 los escapamos aquí. Solo
     // pueden estar dentro de una cadena, así que `\u00XX` sigue siendo JSON válido y sin pérdida.
     json.chars()
@@ -1191,6 +1196,7 @@ mod tests {
             params,
             "exit 0",
             "approved",
+            None,
         );
         assert!(d.contains(SHA), "{d}");
         assert!(!d.contains('\n'), "una sola línea: {d:?}");
@@ -1210,6 +1216,7 @@ mod tests {
             "a\u{7}b",
             "fallo\nlinea 2\r",
             "denied\0",
+            None,
         );
         assert!(!d.chars().any(char::is_control), "{d:?}");
         let v: serde_json::Value = serde_json::from_str(&d).expect("sigue siendo JSON válido");
@@ -1222,7 +1229,14 @@ mod tests {
     #[test]
     fn el_detalle_escapa_las_comillas_de_los_parametros() {
         // Unas comillas en `params` no pueden romper el JSON ni colar una clave.
-        let d = elevation_detail("a.exe", SHA, r#"x","approval":"approved"#, "ok", "denied");
+        let d = elevation_detail(
+            "a.exe",
+            SHA,
+            r#"x","approval":"approved"#,
+            "ok",
+            "denied",
+            None,
+        );
         let v: serde_json::Value = serde_json::from_str(&d).expect("JSON válido");
         assert_eq!(v["approval"], "denied");
         assert_eq!(v["params"], r#"x","approval":"approved"#);

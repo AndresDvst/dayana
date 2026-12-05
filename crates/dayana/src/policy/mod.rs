@@ -148,6 +148,17 @@ impl Authorized {
     pub fn env(&self) -> &PolicyEnv {
         &self.env
     }
+
+    /// Sin clasificar, solo en las pruebas de unidad: las de Windows corren en Linux con dobles, y ahí
+    /// `classify` usa la política de Linux.
+    #[cfg(test)]
+    pub(crate) fn for_tests(action: Action, clearance: Clearance, env: PolicyEnv) -> Self {
+        Self {
+            action,
+            clearance,
+            env,
+        }
+    }
 }
 
 /// Por qué no se autoriza una acción.

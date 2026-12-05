@@ -16,7 +16,9 @@ use crate::policy::blacklist::{
     SYSTEM_PATH, classify_command, expand, find_program, segment_risks, split_pipeline,
 };
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
+use crate::policy::windows::elevate::ElevatedExe;
 use crate::policy::{Authorized, Clearance};
+use crate::tools::sudo_windows::Elevator;
 use crate::tools::{Action, CANCELLED, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
@@ -42,8 +44,9 @@ const PKEXEC_NOT_AUTHORIZED: [i32; 2] = [126, 127];
 pub const MAX_SUDO_SHOWN_CHARS: usize = 512;
 
 /// Lo que ve la ventana de `sudo` (F2-U11): el argv ya validado, el porqué del modelo (saneado) y los
-/// paquetes de `apt`/`apt-get install|remove|purge`. Solo lo construye [`sudo_request_in`], así que
-/// siempre está validado (TD N2): construirlo a mano no compila.
+/// paquetes de `apt`/`apt-get install|remove|purge`. Solo lo construyen [`sudo_request_in`] y, en
+/// Windows, `elevated` a partir de un `ElevatedExe`, así que siempre está validado (TD N2):
+/// construirlo a mano no compila.
 ///
 /// ```compile_fail,E0451
 /// let _r = dayana::tools::command::SudoRequest {
@@ -60,7 +63,7 @@ pub struct SudoRequest {
 }
 
 impl SudoRequest {
-    /// `[ruta absoluta, args…]`: lo mismo que se ejecuta tras `pkexec`.
+    /// `[ruta absoluta, args…]`: lo mismo que se ejecuta tras `pkexec` (en Windows, por UAC).
     #[must_use]
     pub fn argv(&self) -> &[String] {
         &self.argv
@@ -74,6 +77,18 @@ impl SudoRequest {
     #[must_use]
     pub fn packages(&self) -> &[String] {
         &self.packages
+    }
+
+    /// En Windows (W-08a): `[exe, args…]`, solo desde un `.exe` ya validado. Los llama
+    /// `tools::sudo_windows`, que comprueba los argumentos.
+    pub(crate) fn elevated(exe: &ElevatedExe, args: &[String], why: &str) -> Self {
+        Self {
+            argv: std::iter::once(exe.path().to_owned())
+                .chain(args.iter().cloned())
+                .collect(),
+            why: model_text(why),
+            packages: Vec::new(),
+        }
     }
 
     /// Para las pruebas de unidad, sin validar.
@@ -194,8 +209,22 @@ fn apt_packages(prog: &str, args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// [`sudo_request_in`] con `SYSTEM_PATH`.
+/// [`sudo_request_in`] con `SYSTEM_PATH`. En Windows, sin quien eleve: falla cerrado.
 pub fn sudo_request(command: &str, why: &str, env: &PolicyEnv) -> Result<SudoRequest, String> {
+    sudo_request_with(command, why, env, None)
+}
+
+/// [`sudo_request`] con quien eleva en Windows (lo da el ejecutor); en Linux no se usa.
+pub(crate) fn sudo_request_with(
+    command: &str,
+    why: &str,
+    env: &PolicyEnv,
+    elevator: Option<&dyn Elevator>,
+) -> Result<SudoRequest, String> {
+    // `cfg!` y no `#[cfg]`, como en `run`: el código de Windows se compila y se prueba también en Linux.
+    if cfg!(windows) {
+        return super::sudo_windows::sudo_request(command, why, elevator);
+    }
     sudo_request_in(command, why, env, &system_dirs())
 }
 
@@ -213,6 +242,11 @@ pub async fn run_sudo_in<R: CommandRunner>(
     shown: &SudoRequest,
     dirs: &[PathBuf],
 ) -> ToolOutput {
+    // Windows no tiene `pkexec`: va por `sudo_windows` y, sin quien eleve, no lanza nada. El camino del
+    // turno es `Executor::run_sudo`.
+    if cfg!(windows) {
+        return super::sudo_windows::run(None, a, cancel, shown).await.0;
+    }
     let Action::Command(asked) = a.action() else {
         tracing::error!(
             action = a.action().kind(),
@@ -538,8 +572,8 @@ pub(crate) fn utf8(path: PathBuf) -> Result<String, &'static str> {
 
 /// La última línea de `render` si `left_running`.
 pub const LEFT_RUNNING_STATUS: &str = "[no se pudo parar el comando: sigue en segundo plano]";
-/// Lo que añade `run_sudo_in` tras `LEFT_RUNNING_STATUS`.
-const SUDO_LEFT_RUNNING: &str = "[el comando de administrador seguirá hasta terminar]";
+/// Lo que añade `run_sudo_in` tras `LEFT_RUNNING_STATUS` (y `sudo_windows`, si no se sabe cómo acabó).
+pub(crate) const SUDO_LEFT_RUNNING: &str = "[el comando de administrador seguirá hasta terminar]";
 
 /// El resultado dice que el comando sigue en segundo plano. Para `detail_json` de `actions`, que no
 /// tiene un estado propio para esto: lo mira por la última línea, que solo escriben `render` y
