@@ -247,29 +247,18 @@ fn has_data_ext(p: &str) -> bool {
     }
 }
 
-/// Tras `http(s)://`, la autoridad va hasta `/`, `?` o `#`. El nombre de servidor (sin usuario ni
-/// puerto) tiene que ser no vacío; un `userinfo` vacío antes de `@` también se rechaza.
+/// Tras `http(s)://`, la autoridad va hasta `/`, `?` o `#`. El nombre de servidor (sin puerto) tiene
+/// que ser no vacío y no se admite ningún `@`: el usuario engaña sobre el host real y `normalize_url`
+/// lo rechaza, así que pedir aprobación no serviría.
 fn http_url_has_server(rest: &str) -> bool {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    if authority.is_empty() {
-        return false;
-    }
-    let hostport = match authority.rfind('@') {
-        Some(i) => {
-            if authority[..i].is_empty() {
-                return false;
-            }
-            &authority[i + 1..]
-        }
-        None => authority,
-    };
-    if hostport.starts_with('[') {
-        hostport
-            .find(']')
-            .is_some_and(|i| i > 1 && !hostport[1..i].is_empty())
+    if authority.contains('@') {
+        false
+    } else if authority.starts_with('[') {
+        authority.find(']').is_some_and(|i| i > 1)
     } else {
-        !hostport.split(':').next().unwrap_or(hostport).is_empty()
+        !authority.split(':').next().unwrap_or(authority).is_empty()
     }
 }
 
@@ -292,11 +281,13 @@ pub fn open_url_risk(target: &str) -> Risk {
     } else {
         return Risk::Deny(OPEN_SCHEME);
     };
-    // Los caracteres que `cmd` o `ShellExecuteExW` ven como especiales, los de control, el espacio, y
-    // una URL sin servidor no se abren sin preguntar.
+    // Los caracteres que `cmd` o `ShellExecuteExW` ven como especiales, los de control, el espacio,
+    // una URL sin servidor y una con usuario se niegan.
     let rest = &target[prefix_len..];
     if target.contains(['"', '<', '>', '^', '|', '`', '\\'])
-        || target.chars().any(|c| c.is_control() || c == ' ')
+        || target
+            .chars()
+            .any(|c| c == ' ' || dayana_common::is_unsafe_char(c))
         || rest.is_empty()
         || rest.starts_with('/')
         || !http_url_has_server(rest)
@@ -1049,6 +1040,39 @@ mod tests {
     #[test]
     fn open_url_no_abre_sin_preguntar_una_url_con_espacio_delante() {
         assert_ne!(open_url_risk(" https://example.com"), Risk::Allow);
+    }
+
+    /// Un `@` en la autoridad (antes de `/`, `?` o `#`) engaña sobre el host real, y `normalize_url`
+    /// rechaza el usuario: se niega, sin pedir una aprobación que no se podría cumplir.
+    #[test]
+    fn open_url_niega_una_arroba_en_la_autoridad() {
+        for url in [
+            "https://google.com@evil.com/",
+            "http://a:b@host",
+            "https://user@example.com/path",
+            "https://@google.com@evil.com/",
+            "https://@a:b@evil.com",
+            "https://@@evil.com",
+        ] {
+            assert_eq!(open_url_risk(url), Risk::Deny(OPEN_BAD_URL), "{url}");
+        }
+        for url in [
+            "https://example.com/",
+            "https://example.com/a@b",
+            "https://example.com/?m=a@b.com",
+            "https://example.com#a@b",
+            "https://es.wikipedia.org/wiki/Ñandú",
+        ] {
+            assert_eq!(open_url_risk(url), Risk::Allow, "{url}");
+        }
+    }
+
+    /// Bidi, invisibles y lo que marca `is_unsafe_char` se niegan.
+    #[test]
+    fn open_url_niega_los_caracteres_inseguros_de_la_url() {
+        for url in ["http://\u{200B}/", "https://exa\u{202E}mple.com"] {
+            assert_eq!(open_url_risk(url), Risk::Deny(OPEN_BAD_URL), "{url:?}");
+        }
     }
 
     /// Los caracteres que `cmd` o `ShellExecuteExW` tratan como especiales dentro de una URL: si pasan
