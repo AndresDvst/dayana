@@ -12,8 +12,8 @@
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
-| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (unos 10 min) | 🔄 hecho por SSH ✅: conversación, **respaldo entre proveedores**, **S4**, **S5** (clic falso e `Invoke`), papelera (aprobada por ti y cancelada), abrir, notas con acentos, X sin guardar, posición de la isla, #122 y accesibilidad · antes: instalación, arranque con la sesión, S1-S3, S7, S13, S15 y RAM ✅ · falla: **#148** · **falta contigo:** voz, bandeja, `sudo` + UAC, Tab+Intro, S6 y la escala 125/150 % |
-| #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (escala 125/150 %) | 🔄 S5, foco, Alt+Tab, posición y accesibilidad ✅ en el PC |
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (unos 5 min) | 🔄 por SSH ✅: conversación, respaldo, S4, S5, papelera, abrir, notas, X sin guardar, posición de la isla, #122, accesibilidad, **bandeja (abrir y silenciar)** y **escala 125/150 % (simulada; tu pantalla solo admite 100 %)** · antes: instalación, arranque, S1-S3, S7, S13, S15 y RAM ✅ · falla: #148 · **falta contigo:** encender el micro (voz y RAM escuchando), `sudo` + UAC, Tab+Intro, S6 y desbloquear tras Win+L |
+| #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Orquestadora, en la G3 | 🔄 S5, foco, Alt+Tab, posición, accesibilidad y escala 125/150 % ✅ en el PC |
 | #46 W-11a | Ventana: historial y notas | Orquestadora, en la G3 | 🔄 notas con acentos y X sin guardar ✅ en el PC; falla el #148 |
 | #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
 | #131 | Archivos: listar, leer, buscar, escribir, mover, copiar | E7 | 🔄 2 de 3 tandas en main; la de escritura, con la sonda del PC ✅ |
