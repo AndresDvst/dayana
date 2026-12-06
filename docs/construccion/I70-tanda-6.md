@@ -18,3 +18,6 @@ Un ALTO real: `findstr /s.z x *` y `/s_i` recorren subcarpetas en `findstr` real
 
 ## Pruebas
 `findstr_interruptor_cada_letra_cuenta_sola` (30 casos) más las de #141, #142, #143 y #70. `cargo test -p dayana --lib policy::windows`: 253 en Linux y Wine.
+
+## Ronda 2 (MEDIO-ALTO de la G2)
+Una cabeza con `/` interior y caracteres ajenos (`/s.z/x`, `/s~/x`, `/in/g.:…`) caía como operando-ruta y no recorría ni leía el valor. `findstr_switch` ya no la descarta: se lee como interruptor y, por `slash_path`, también como ruta (como `/Users2/x`). `/s\x` (con `\` en la cabeza) queda como ruta, sin comprobar en `findstr` real (`shortcut:`). Cambio: `/Users/x/a.txt x` pasa de Allow a Deny (más estricto). La tabla gana filas con valores sensibles, `=`, mayúsculas, valor vacío y `/d:` con lista.

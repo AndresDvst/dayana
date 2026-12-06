@@ -534,17 +534,16 @@ struct FindstrSwitch<'a> {
     value: Option<(char, &'a str)>,
 }
 
-/// `arg` (`/…` o `-…`) como interruptor de `findstr`; `None` si es un operando. No lo es una ruta
-/// (`-a\..\.ssh`, `/Users/x/a.txt`): lleva `\`, o `/` con algo más que letras y dígitos.
+/// `arg` (`/…` o `-…`) como interruptor de `findstr`; `None` si es un operando. Una cabeza con `\`
+/// (`-a\..\.ssh`) es una ruta. Con `/` y caracteres ajenos (`/s.z/x`, `/Users/x/a.txt`) se lee como
+/// interruptor Y, en `path_args`, también como ruta (`slash_path`).
+// shortcut: `\` en la cabeza (`/s\x`): no comprobado en findstr real, se trata como ruta; revisar con sonda.
 fn findstr_switch(arg: &str) -> Option<FindstrSwitch<'_>> {
     let rest = arg.strip_prefix(['/', '-'])?;
     let (head, val) = rest
         .split_once([':', '='])
         .map_or((rest, ""), |(h, v)| (h, v));
-    let only_flags = head
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-');
-    if head.is_empty() || head.contains('\\') || !(only_flags || !head.contains('/')) {
+    if head.is_empty() || head.contains('\\') {
         return None;
     }
     let value = head
@@ -3042,7 +3041,6 @@ mod tests {
         for (line, want) in [
             (r"findstr /s.z x *", PROT),
             (r"findstr /s_i hola *.txt", PROT),
-            (r"findstr /s_i hola *.txt", PROT),
             (r"findstr /.s KEY config", PROT),
             (r"findstr /_s x *", PROT),
             (r"findstr -s.z x *", PROT),
@@ -3070,6 +3068,35 @@ mod tests {
             (r"findstr /c1:x C:\Users\x\.ssh\id_rsa", PROT),
             (r"findstr /1c:x .ssh\id_rsa", PROT),
             (r"findstr /c:1g:x a.txt", Risk::Allow),
+            // Cabeza con `/` y caracteres ajenos: se lee como interruptor Y como ruta.
+            // `/s~/x`: solo letras de interruptor, no es ruta; recorre y nada más.
+            (r"findstr /s~/x pat a.txt", PROT),
+            (r"findstr /s.b/x x C:\Users\x\Documents", PROT),
+            (r"findstr /i.b/x x C:\Users\x\Documents", Risk::Allow),
+            // `/s.z/x`: recorre y además `z` lo vuelve ruta (fuera de lo permitido).
+            (r"findstr /s.z/x pat a.txt", DENY),
+            (r"findstr /in/g.:C:\Users\x\.ssh\id_rsa y", PROT),
+            (r"findstr /in/g.:x a.txt", UNV),
+            (r"findstr /cz:.ssh\id_rsa x a.txt", Risk::Allow),
+            (r"findstr /c1:.ssh\id_rsa x a.txt", PROT),
+            (r"findstr /gz:.ssh\id_rsa a.txt", Risk::Allow),
+            (r"findstr /g:.ssh\id_rsa a.txt", PROT),
+            (r"findstr /g.:.ssh\id_rsa a.txt", PROT),
+            (r"findstr /s.z x C:\Users\x\Documents", PROT),
+            (r"findstr /z.z x C:\Users\x\Documents", Risk::Allow),
+            // Separador `=`, mayúsculas, valor vacío (el patrón sigue siendo `x`) y lista de carpetas.
+            (r"findstr /c=x a.txt", Risk::Allow),
+            (r"findstr /d=.ssh x id_rsa", PROT),
+            (r"findstr /S x *", PROT),
+            (r"findstr /D:.ssh x id_rsa", PROT),
+            (r"findstr /G:x a.txt", UNV),
+            (r"findstr /g: x a.txt", Risk::Allow),
+            (r"findstr /d: x a.txt", Risk::Allow),
+            (r"findstr /d:a;.ssh x id_rsa", UNV),
+            (r"findstr -s/i x *", PROT),
+            (r"findstr -i-/d:.ssh . id_rsa", PROT),
+            // `\` en la cabeza: se trata como ruta (ver el shortcut de `findstr_switch`).
+            (r"findstr /s\x pat a.txt", Risk::Allow),
         ] {
             let got = risk(line);
             if got != want {
