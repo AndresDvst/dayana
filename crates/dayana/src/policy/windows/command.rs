@@ -500,9 +500,17 @@ fn has_combined_s(arg: &str) -> bool {
         })
 }
 
+/// Tras el primer `/` o `-` del operando, cabeza de interruptor de `findstr`: letras, `/` y `-`.
+fn findstr_switch_flags_rest(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '/' || c == '-')
+}
+
 /// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
 /// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva);
-/// con valor, también letras sueltas en cadena (`-s/c:x`).
+/// con valor, también letras sueltas en cadena (`-s/c:x`); en `findstr`, también `-` interior (`-i-/d:`).
 /// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
 fn as_slash(eff: &str, arg: &str) -> String {
     match arg.strip_prefix('-') {
@@ -511,8 +519,13 @@ fn as_slash(eff: &str, arg: &str) -> String {
                 && r.split([':', '=']).next().is_some_and(|h| {
                     let letters =
                         |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
-                    letters(h)
-                        || (h.len() < r.len() && h.split('/').all(|s| s.len() == 1 && letters(s)))
+                    if eff == "findstr" && findstr_switch_flags_rest(h) {
+                        true
+                    } else {
+                        letters(h)
+                            || (h.len() < r.len()
+                                && h.split('/').all(|s| s.len() == 1 && letters(s)))
+                    }
                 }) =>
         {
             format!("/{r}")
@@ -521,11 +534,11 @@ fn as_slash(eff: &str, arg: &str) -> String {
     }
 }
 
-/// Las letras de un interruptor de `findstr`, pegadas o en cadena, sin el valor (`/sc:x`, `-S/I`).
+/// Las letras de un interruptor de `findstr`, pegadas o en cadena, sin el valor (`/sc:x`, `-S/I`, `-i-/d`).
 fn findstr_switch_head(arg: &str) -> Option<&str> {
     let head = arg.split_once([':', '=']).map_or(arg, |(h, _)| h);
     head.strip_prefix(['/', '-'])
-        .is_some_and(|f| f.chars().all(|c| c.is_ascii_alphabetic() || c == '/'))
+        .is_some_and(findstr_switch_flags_rest)
         .then_some(head)
 }
 
@@ -537,10 +550,14 @@ fn findstr_value_switch_letter(arg: &str) -> Option<char> {
         return None;
     }
     let flags = head.strip_prefix(['/', '-'])?;
-    if flags.is_empty() || !flags.chars().all(|c| c.is_ascii_alphabetic() || c == '/') {
+    if !findstr_switch_flags_rest(flags) {
         return None;
     }
-    flags.chars().last().map(|c| c.to_ascii_lowercase())
+    flags
+        .chars()
+        .rev()
+        .find(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
 }
 
 /// `/f:` y `/g:` en `findstr` (también `/if:`, `/ig:`…): el patrón sale de un archivo.
@@ -613,8 +630,7 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal. En
         // `git` solo `-` lo es.
         let findstr_dash_switch = eff == "findstr" && findstr_switch_head(a).is_some();
-        if is_switch(a)
-            && (!(path_prog && a.starts_with('-')) || findstr_dash_switch)
+        if (findstr_dash_switch || (is_switch(a) && !(path_prog && a.starts_with('-'))))
             && !(eff == "git" && a.starts_with('/'))
         {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
@@ -2785,11 +2801,18 @@ mod tests {
                 r"findstr -ib/d:.ssh . id_rsa",
                 r"findstr -/d:.ssh x config",
                 r"findstr -ib/d:.ssh x id_rsa",
+                r"findstr -i-/d:.ssh . id_rsa",
+                r"findstr -i-/d:.ssh x config",
+                r"findstr /i-/d:.ssh x id_rsa",
+                r"findstr -i--/d:.ssh x id_rsa",
             ],
             PROT,
         );
         assert_eq!(risk(r"findstr -ib/g:x a.txt"), UNV);
         assert_eq!(risk(r"findstr -in/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -i-/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -i-/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -a\..\.ssh x"), Risk::Allow);
     }
 
     /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
