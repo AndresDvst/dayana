@@ -17,6 +17,8 @@ windows-sys = { version = "0.61", default-features = false, features = [
     # OBJECT_ATTRIBUTES y NtCreateFile: abrir una hija relativa al handle de la madre (`open_child_dir`, #131).
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
+    # FILE_FS_DEVICE_INFORMATION y FILE_REMOTE_DEVICE (`check_local_volume`, #79).
+    "Wdk_System_SystemServices",
     # IO_STATUS_BLOCK, que pide NtCreateFile.
     "Win32_System_IO",
     # Dispositivos Bluetooth emparejados: BluetoothFindFirstDevice y compañía (W-12b).

@@ -46,8 +46,9 @@ use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtCreateFile,
+    FileFsDeviceInformation, NtCreateFile, NtQueryVolumeInformationFile,
 };
+use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GENERIC_ALL,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -1241,6 +1242,42 @@ pub fn file_owner_sid(file: &File) -> io::Result<String> {
 /// mismos errores, sin volver a resolver la ruta.
 pub fn check_file_not_writable_by_others(file: &File) -> io::Result<()> {
     check_handle_not_writable_by_others(file.as_raw_handle())
+}
+
+/// `FILE_FS_DEVICE_INFORMATION::Characteristics`: el volumen del handle es de red u otro dispositivo remoto.
+pub fn is_remote_device(characteristics: u32) -> bool {
+    characteristics & FILE_REMOTE_DEVICE != 0
+}
+
+/// Comprueba, sobre el handle ya abierto, que el archivo no vive en un volumen remoto (`FILE_REMOTE_DEVICE`).
+pub fn check_local_volume(file: &File) -> io::Result<()> {
+    // shortcut: solo mira el volumen del archivo; las carpetas superiores y las uniones intermedias siguen
+    // aceptadas (decisión de #79, opción c).
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let mut info = FILE_FS_DEVICE_INFORMATION::default();
+    // SAFETY: `file` tiene un handle válido; `iosb` e `info` son propios y del tamaño que se indica.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            file.as_raw_handle(),
+            &mut iosb,
+            (&raw mut info).cast(),
+            to_u32(std::mem::size_of::<FILE_FS_DEVICE_INFORMATION>())?,
+            FileFsDeviceInformation,
+        )
+    };
+    if status < 0 {
+        // SAFETY: solo traduce un número NTSTATUS.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        let err = io::Error::from_raw_os_error(code.cast_signed());
+        return Err(with_api("NtQueryVolumeInformationFile", err));
+    }
+    if is_remote_device(info.Characteristics) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "el archivo está en un volumen remoto",
+        ));
+    }
+    Ok(())
 }
 
 /// Firma de `VS_FIXEDFILEINFO` (`dwSignature`).
@@ -8778,6 +8815,48 @@ mod tests {
         let before = file_owner_sid(&file).expect("antes");
         std::fs::rename(&f, dir.path().join("b.txt")).expect("renombrar");
         assert_eq!(file_owner_sid(&file).expect("después"), before);
+    }
+
+    #[test]
+    fn is_remote_device_matches_the_probe_characteristics() {
+        assert!(!is_remote_device(0x0022_0020));
+        assert!(is_remote_device(0x10));
+        assert!(is_remote_device(0x0022_0030));
+    }
+
+    #[test]
+    fn check_local_volume_accepts_a_fresh_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        check_local_volume(&file).expect("un temporal local no es remoto");
+    }
+
+    #[test]
+    #[ignore = "PC real: \\localhost\\C$ solo existe en Windows de verdad"]
+    fn check_local_volume_refuses_localhost_admin_share() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let abs = f.canonicalize().expect("ruta absoluta");
+        let mut normal = abs.to_string_lossy().into_owned();
+        if let Some(rest) = normal.strip_prefix(r"\\?\") {
+            normal = rest.to_owned();
+        }
+        let (drive, suffix) = normal.split_once(':').expect("ruta con unidad");
+        let unc = format!(r"\\localhost\{drive}${suffix}");
+        let file = match File::open(&unc) {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!(
+                    "no se pudo abrir {unc} sin elevar (se da por válido en este entorno): {e}"
+                );
+                return;
+            }
+        };
+        let err = check_local_volume(&file).expect_err("admin$ vía localhost es remoto");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 
     #[test]

@@ -321,6 +321,16 @@ pub(crate) fn d95_reason(e: &std::io::Error) -> String {
     }
 }
 
+/// Windows: el motivo de un fallo de volumen local (`check_local_volume`).
+#[cfg(windows)]
+fn remote_volume_reason(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        "está en un volumen remoto".to_owned()
+    } else {
+        format!("no se pudo comprobar su volumen: {e}")
+    }
+}
+
 /// Verifica `pinned` y, SOLO si pasa, llama a `launch` con el [`Verified`] vivo. Es el patrón que
 /// usan el lanzador de hijos y la carga del modelo: nunca se ejecuta nada sin haber verificado antes.
 ///
@@ -394,6 +404,10 @@ fn open_read_only(path: &Path, name: &str) -> Result<File, VerifyError> {
             reason: "no es un archivo regular".into(),
         });
     }
+    dayana_win32::check_local_volume(&file).map_err(|e| VerifyError::NotRegular {
+        name: name.to_owned(),
+        reason: remote_volume_reason(&e),
+    })?;
     // D-95 sobre el descriptor: nadie de fuera del usuario puede escribirlo. El motivo no lleva el SID.
     dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| {
         VerifyError::NotRegular {
