@@ -12,7 +12,7 @@
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
-| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 instalado con UAC; S1, S2, S3, S13 y RAM ✅. Falta lo de a mano y reinstalar con el paquete nuevo |
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 paquete nuevo en tu PC (`paquete-g3b`, desde main 60f2b845, sumas ✅); falta que reinstales. S1, S2, S3, S13 y RAM ✅ |
 | #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
 | #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
 | #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
