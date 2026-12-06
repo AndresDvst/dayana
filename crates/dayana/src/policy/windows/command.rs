@@ -161,6 +161,7 @@ const UNVERIFIED: &[&str] = &[
     "ftp",
     "tftp",
     "telnet",
+    "finger",
     "nslookup",
     "tracert",
     "pathping",
@@ -171,6 +172,8 @@ const UNVERIFIED: &[&str] = &[
     "msedge",
     "chrome",
     "firefox",
+    // Cliente de mantenimiento de monorepos de Git (equivalente a ejecutar código vía git).
+    "scalar",
 ];
 
 /// Ajustes del sistema y persistencia (ADR-70): `Confirm(UnverifiedCommand)`, y sus rutas se miran
@@ -182,6 +185,7 @@ const SETTINGS: &[&str] = &[
     "schtasks",
     "sc",
     "net",
+    "net1",
     "netsh",
     "wmic",
     "wevtutil",
@@ -222,7 +226,7 @@ const SETTINGS: &[&str] = &[
 
 /// Archivadores: `Confirm(UnverifiedCommand)` (extraen y escriben donde quieran), y sus rutas se miran
 /// también como escritura.
-const ARCHIVERS: &[&str] = &["tar", "7z", "7za"];
+const ARCHIVERS: &[&str] = &["tar", "7z", "7za", "diantz"];
 /// Programas cuyos operandos se recorren aunque no lleven un interruptor recursivo.
 const RECURSIVE: &[&str] = &[
     "tar", "7z", "7za", "xcopy", "robocopy", "compact", "cipher", "rg", "grep", "egrep", "fgrep",
@@ -608,8 +612,13 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
                 .map(|(_, v)| absolute(v, profile)),
         );
     }
-    let (mut root_next, mut files) = (false, 0);
+    let (mut root_next, mut files, mut git_pickaxe_next) = (false, 0, false);
     for a in &args {
+        if git_pickaxe_next {
+            git_pickaxe_next = false;
+            add(resolve(a), git_access(Access::Read), !is_strict_path(a));
+            continue;
+        }
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal. En
         // `git` solo `-` lo es.
         let findstr_dash_switch = eff == "findstr" && findstr_switch_head(a).is_some();
@@ -618,7 +627,17 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             && !(eff == "git" && a.starts_with('/'))
         {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
-            if let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
+            let git_pickaxe_glued = eff == "git" && a.starts_with("-S") && a.len() > 2;
+            if eff == "git" {
+                if let Some(p) = a.strip_prefix("-S").filter(|s| !s.is_empty()) {
+                    add(resolve(p), git_access(Access::Read), !is_strict_path(p));
+                } else if *a == "-S" {
+                    git_pickaxe_next = true;
+                }
+            }
+            if !git_pickaxe_glued
+                && let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty())
+            {
                 match findstr_value_switch_letter(a).filter(|_| eff == "findstr") {
                     Some('c') => {}
                     Some('d') => add(absolute(v, profile), Access::Search, !is_strict_path(v)),
@@ -643,6 +662,15 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         }
         if pattern_next && !root_next {
             pattern_next = false;
+            if eff == "where"
+                && let Some((folder, _)) = where_dir_pattern(a)
+            {
+                add(
+                    absolute(folder, profile),
+                    Access::Search,
+                    !is_strict_path(folder),
+                );
+            }
             continue;
         }
         // Solo cuenta como carpeta de partida lo que tiene forma de ruta (`rg token` no la lleva) y
@@ -706,6 +734,36 @@ fn is_unparseable(c: char) -> bool {
 
 /// Un comodín en cualquier componente.
 const WILD: [char; 2] = ['*', '?'];
+/// En pathspecs de git, `[` y `]` también hacen de comodín de carácter.
+const GIT_WILD: [char; 4] = ['*', '?', '[', ']'];
+
+fn path_has_wild(s: &str, eff: &str) -> bool {
+    let wild: &[char] = if eff == "git" { &GIT_WILD } else { &WILD };
+    s.chars().any(|c| wild.contains(&c))
+}
+
+/// En `where`, `carpeta:patrón` busca en esa carpeta (`where $PATH:x`, `where C:\x\y:*`).
+fn where_dir_pattern(arg: &str) -> Option<(&str, &str)> {
+    let skip =
+        if arg.len() >= 2 && arg.as_bytes()[0].is_ascii_alphabetic() && arg.as_bytes()[1] == b':' {
+            2
+        } else {
+            0
+        };
+    let tail = arg.get(skip..)?;
+    let rel = tail.find(':')?;
+    let pat = tail.get(rel + 1..)?;
+    if pat.is_empty() {
+        return None;
+    }
+    let folder = arg.get(..skip + rel)?;
+    Some((folder, pat))
+}
+
+fn where_env_search_unv(args: &[&str]) -> bool {
+    args.iter()
+        .any(|a| where_dir_pattern(a).is_some_and(|(folder, _)| folder.starts_with('$')))
+}
 
 /// El patrón completo (`dir` + `last`) podría casar una raíz de «nunca»: tiene al menos tantos
 /// componentes como la raíz y los primeros casan uno a uno. Un patrón más corto es un antepasado y
@@ -713,14 +771,21 @@ const WILD: [char; 2] = ['*', '?'];
 /// primer comodín) ya resuelto, por si es una unión o un nombre 8.3. Un componente con `~` puede ser un
 /// nombre 8.3 de cualquier cosa: cuenta como `*`. En `last`, `cmd` quita `.` y espacios finales y
 /// descarta el flujo (`:x`).
-fn middle_hits_never(dir: &str, last: &str, access: Access, ctx: &CommandCtx<'_>) -> bool {
+fn middle_hits_never(
+    dir: &str,
+    last: &str,
+    access: Access,
+    git: bool,
+    ctx: &CommandCtx<'_>,
+) -> bool {
+    let eff = if git { "git" } else { "" };
     let last = last
         .split_once(':')
         .map_or(last, |(l, _)| l)
         .trim_end_matches(['.', ' ']);
     let full = format!(r"{dir}\{last}");
     let raw = components(&full);
-    let Some(first_wild) = raw.iter().position(|c| c.contains(WILD)) else {
+    let Some(first_wild) = raw.iter().position(|c| path_has_wild(c, eff)) else {
         return false;
     };
     let tilde: Vec<&str> = raw
@@ -781,9 +846,11 @@ fn wildcard_protection(
     last: &str,
     access: Access,
     lists: bool,
+    git: bool,
     ctx: &CommandCtx<'_>,
 ) -> Protection {
-    let middle = dir.contains(WILD);
+    let eff = if git { "git" } else { "" };
+    let middle = path_has_wild(dir, eff);
     let mut prot = if lists && !middle {
         Protection::Free
     } else {
@@ -794,12 +861,12 @@ fn wildcard_protection(
         // es un fallo cerrado, se afina (por ejemplo, rebajar a `Confirm` en `dir`) si molesta.
         let hits_never = dir
             .split(['\\', '/'])
-            .filter(|c| c.contains(WILD))
+            .filter(|c| path_has_wild(c, eff))
             .any(|c| glob_match(c, "secrets.bin") || glob_match(c, "gcloud"));
-        if hits_never || middle_hits_never(dir, last, access, ctx) {
+        if hits_never || middle_hits_never(dir, last, access, git, ctx) {
             prot = Protection::Never;
         }
-    } else if last.contains(WILD) {
+    } else if path_has_wild(last, eff) {
         // Una UNC no se resuelve nunca (fuga de NTLM): `text_check` la deja fuera.
         let there = if text_check(dir).is_none() {
             match ctx.resolver.resolve(dir) {
@@ -899,13 +966,17 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     }
     // Todo programa salvo los de lectura puede escribir en lo que recibe (`curl -o`).
     let writes = !matches!(eff.as_str(), "type" | "dir" | "findstr" | "where" | "git");
+    if eff == "where" && where_env_search_unv(&args) {
+        risk = risk.worst(UNV);
+    }
+    let git_paths = eff == "git";
     let mut protected = false;
     for arg in path_args(&eff, &args, ctx.kf.profile(), writes) {
         let (dir, last) = arg
             .path
             .rsplit_once(['\\', '/'])
             .map_or(("", arg.path.as_str()), |(d, l)| (d, l));
-        let wild_last = last.contains(WILD);
+        let wild_last = path_has_wild(last, &eff);
         // El resolutor no puede abrir `*.txt`: se mira la carpeta que lo contiene.
         let target = if wild_last {
             arg.path.get(..=dir.len())
@@ -922,9 +993,12 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
             prot = Protection::Confirm;
         }
         // Un comodín no se resuelve: se pregunta, salvo un `dir` que solo lista nombres.
-        if arg.path.contains(WILD) {
+        if path_has_wild(&arg.path, &eff) {
             let lists = eff == "dir" && arg.access == Access::Read;
-            prot = worst(prot, wildcard_protection(dir, last, arg.access, lists, ctx));
+            prot = worst(
+                prot,
+                wildcard_protection(dir, last, arg.access, lists, git_paths, ctx),
+            );
         }
         match prot {
             Protection::Never => return DENY,
@@ -2542,7 +2616,13 @@ mod tests {
             resolver: &resolver,
         };
         for last in ["secret?.bin ", "secret?.bin. ", "secret?.bin ::$DATA"] {
-            if !middle_hits_never(r"C:\Users\x\AppData\Local\Da*", last, Access::Read, &ctx) {
+            if !middle_hits_never(
+                r"C:\Users\x\AppData\Local\Da*",
+                last,
+                Access::Read,
+                false,
+                &ctx,
+            ) {
                 bad.push(format!("{last:?}: no se niega"));
             }
         }
@@ -3107,5 +3187,38 @@ mod tests {
         ] {
             assert_ne!(risk(line), Risk::Allow, "{line}");
         }
+    }
+
+    /// #70: LOLBins y alias que debían dar `UnverifiedCommand`.
+    #[test]
+    fn aliases_y_lolbins_de_la_tanda_70_dan_unv() {
+        for line in [
+            "net1 user x",
+            "diantz x y",
+            "finger x@host",
+            "scalar clone x",
+        ] {
+            assert_eq!(risk(line), UNV, "{line}");
+        }
+    }
+
+    /// #70: `where carpeta:patrón` y variables de entorno en la sintaxis de búsqueda.
+    #[test]
+    fn where_carpeta_patron_y_env_de_la_tanda_70() {
+        assert_eq!(risk(r"where /r C:\Users\x\.ssh *"), PROT);
+        assert_eq!(risk(r"where C:\Users\x\.ssh:*"), PROT);
+        assert_eq!(risk("where $USERPROFILE:*"), UNV);
+        assert_eq!(risk("where $PATH:*"), UNV);
+        assert_eq!(risk("where notepad"), Risk::Allow);
+        assert_eq!(risk(r"where C:\Windows\System32\notepad.exe"), Risk::Allow);
+    }
+
+    /// #70: corchetes en pathspecs de git y pickaxe en `blame`.
+    #[test]
+    fn git_corchetes_y_blame_pickaxe_tanda_70() {
+        assert_eq!(risk("git log -p -- .en[v]"), PROT);
+        assert_eq!(risk("git diff -- .ss[h]"), PROT);
+        assert_eq!(risk(r"git blame -SC:\Users\x\.ssh\id_rsa f.txt"), PROT);
+        assert_eq!(risk("git blame f.txt"), Risk::Allow);
     }
 }
