@@ -9,6 +9,9 @@
 ## Archivos
 `crates/dayana/src/policy/windows/command.rs`; `docs/arquitectura-windows.md` (ADR-68: riesgos aceptados de #70, decididos por la orquestadora el 2026-12-06).
 
+## Ronda 2 (ALTO de la G2)
+La G2 halló que `findstr /1s KEY config` (y `/s1`, `/1si`, `-1s`) daba Allow: el dígito impedía detectar la `s` de recorrido. `findstr_digit_switch_recurses` lo cubre solo si todas las letras son de interruptor de `findstr` (`abcdefgilmnoprsvx`), para no convertir `/Users2/x` en recorrido. Además: `/c1:`/`/1c:` vuelven a mirar el valor como ruta, y `glob_match` cierra `[…]` con el primer `]` (saltando `!`/`^` y un `]` inicial) y deja `[` literal si no cierra.
+
 ## Atajos
 `[` sin `]` queda como carácter literal. `[…]` se trata como un solo carácter, sin entender clases ni rangos (`[a-c]`): sobre-casa.
 
