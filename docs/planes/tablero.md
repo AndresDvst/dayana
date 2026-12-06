@@ -12,7 +12,7 @@
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
-| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 **reinstalada con el paquete nuevo** ✅ · S1, S2, S3, S7, S15, clave Run y RAM ✅ · S6 a medias (falta la sonda con el proceso restringido) · faltan S13 (cerrar sesión), S5, la RAM con el micro y lo de a mano |
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 **reinstalada** ✅ · arranca sola al iniciar sesión ✅ (demonio 26 MB, isla 24 MB) · S1, S2, S3, S7, S13, S15 y RAM ✅ · S6 a medias · faltan la voz (`--record-wake`), S5 y lo de a mano |
 | #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
 | #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
 | #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
