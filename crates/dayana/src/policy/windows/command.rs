@@ -534,16 +534,16 @@ struct FindstrSwitch<'a> {
     value: Option<(char, &'a str)>,
 }
 
-/// `arg` (`/…` o `-…`) como interruptor de `findstr`; `None` si es un operando. Una cabeza con `\`
-/// (`-a\..\.ssh`) es una ruta. Con `/` y caracteres ajenos (`/s.z/x`, `/Users/x/a.txt`) se lee como
-/// interruptor Y, en `path_args`, también como ruta (`slash_path`).
-// shortcut: `\` en la cabeza (`/s\x`): no comprobado en findstr real, se trata como ruta; revisar con sonda.
+/// `arg` (`/…` o `-…`) como interruptor de `findstr`; `None` solo si la cabeza está vacía. `\` es un
+/// carácter ajeno más (comprobado en findstr real: `/s\x` recorre y aplica `s` y `x`). Con caracteres
+/// ajenos (`/s.z/x`, `/Users/x/a.txt`, `-a\..\.ssh`) se lee como interruptor Y, en `path_args`, también
+/// como ruta (`slash_path`).
 fn findstr_switch(arg: &str) -> Option<FindstrSwitch<'_>> {
     let rest = arg.strip_prefix(['/', '-'])?;
     let (head, val) = rest
         .split_once([':', '='])
         .map_or((rest, ""), |(h, v)| (h, v));
-    if head.is_empty() || head.contains('\\') {
+    if head.is_empty() {
         return None;
     }
     let value = head
@@ -717,10 +717,12 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
                     .is_some_and(|r| r.contains(['\\', '/']))
                     && !findstr_dash_switch)
             {
+                // `-a\..\.ssh` lo convirtió `as_slash` en `/a\..`: como ruta vale el texto original.
+                let src: &str = if raw.starts_with('-') { raw } else { a };
                 add(
-                    absolute(a, profile),
+                    absolute(src, profile),
                     git_access(walk_access),
-                    !is_strict_path(a),
+                    !is_strict_path(src),
                 );
             }
             continue;
@@ -2954,7 +2956,8 @@ mod tests {
         assert_eq!(risk(r"findstr -in/f:x a.txt"), UNV);
         assert_eq!(risk(r"findstr -i-/g:x a.txt"), UNV);
         assert_eq!(risk(r"findstr -i-/f:x a.txt"), UNV);
-        assert_eq!(risk(r"findstr -a\..\.ssh x"), Risk::Allow);
+        // La `s` de `.ssh` recorre (findstr real lee `-a\..\.ssh` como interruptores): falla cerrado.
+        assert_eq!(risk(r"findstr -a\..\.ssh x"), PROT);
         // Un `/…` que es ruta y a la vez cadena de interruptores se mira también como ruta (#143).
         // Cualquier operando que empieza por dos separadores es una UNC (hash NTLM al host), con o sin recurso.
         all(
@@ -3095,8 +3098,21 @@ mod tests {
             (r"findstr /d:a;.ssh x id_rsa", UNV),
             (r"findstr -s/i x *", PROT),
             (r"findstr -i-/d:.ssh . id_rsa", PROT),
-            // `\` en la cabeza: se trata como ruta (ver el shortcut de `findstr_switch`).
-            (r"findstr /s\x pat a.txt", Risk::Allow),
+            // `\` en la cabeza es un carácter ajeno más (findstr real): la `s` recorre, sin `s` no.
+            // (`*.txt` ya pide aprobación por el comodín: las filas con `a.txt` son las que separan.)
+            (r"findstr /i\ hola a.txt", Risk::Allow),
+            (r"findstr /i\x hola a.txt", Risk::Allow),
+            (r"findstr /s\ hola a.txt", PROT),
+            (r"findstr /s\ hola *.txt", PROT),
+            (r"findstr -s\i hola a.txt", PROT),
+            (r"findstr -s\i hola *.txt", PROT),
+            (r"findstr /i\s hola a.txt", PROT),
+            (r"findstr /i\s hola *.txt", PROT),
+            (r"findstr /s\x hola a.txt", PROT),
+            (r"findstr /s\x hola *.txt", PROT),
+            (r"findstr /s\x KEY a.txt", PROT),
+            (r"findstr /s\..\.ssh x a.txt", DENY),
+            (r"findstr -a\..\.ssh x a.txt", PROT),
         ] {
             let got = risk(line);
             if got != want {
