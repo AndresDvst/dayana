@@ -463,10 +463,32 @@ struct PathArg {
     bare: bool,
 }
 
-/// Casa `pat` (con `*` y `?`) con `name`, sin distinguir mayúsculas. Sin retroceso exponencial: la
-/// línea la escribe el modelo.
+/// Casa `pat` (con `*`, `?` y `[…]` como un carácter) con `name`, sin distinguir mayúsculas. Sin
+/// retroceso exponencial: la línea la escribe el modelo.
 fn glob_match(pat: &str, name: &str) -> bool {
-    let pat: Vec<char> = pat.to_lowercase().chars().collect();
+    let pat_lower = pat.to_lowercase();
+    let pat: Vec<char> = if pat_lower.contains('[') {
+        let mut pat_chars = Vec::new();
+        let mut chars = pat_lower.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '[' {
+                let mut closed = false;
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if next == ']' {
+                        closed = true;
+                        break;
+                    }
+                }
+                pat_chars.push(if closed { '?' } else { '[' });
+            } else {
+                pat_chars.push(c);
+            }
+        }
+        pat_chars
+    } else {
+        pat_lower.chars().collect()
+    };
     let name: Vec<char> = name.to_lowercase().chars().collect();
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -512,10 +534,31 @@ fn findstr_switch_flags_rest(rest: &str) -> bool {
             .all(|c| c.is_ascii_alphabetic() || c == '/' || c == '-')
 }
 
+/// Cabeza de interruptor con valor (`/1g:`, `/i1f:`): además admite dígitos; solo decide la letra del valor.
+fn findstr_switch_value_flags_rest(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '/' || c == '-')
+}
+
 /// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
 /// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva);
 /// con valor, también letras sueltas en cadena (`-s/c:x`); en `findstr`, también `-` interior (`-i-/d:`).
 /// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
+fn findstr_dash_to_slash_head(h: &str, r: &str) -> bool {
+    if findstr_switch_flags_rest(h) {
+        return true;
+    }
+    let val = r.split([':', '=']).nth(1);
+    findstr_switch_value_flags_rest(h)
+        && val.is_some_and(|v| !v.is_empty())
+        && h.chars()
+            .rev()
+            .find(|c| c.is_ascii_alphabetic())
+            .is_some_and(|c| matches!(c.to_ascii_lowercase(), 'd' | 'f' | 'g'))
+}
+
 fn as_slash(eff: &str, arg: &str) -> String {
     match arg.strip_prefix('-') {
         Some(r)
@@ -523,7 +566,7 @@ fn as_slash(eff: &str, arg: &str) -> String {
                 && r.split([':', '=']).next().is_some_and(|h| {
                     let letters =
                         |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
-                    if eff == "findstr" && findstr_switch_flags_rest(h) {
+                    if eff == "findstr" && findstr_dash_to_slash_head(h, r) {
                         true
                     } else {
                         letters(h)
@@ -554,7 +597,7 @@ fn findstr_value_switch_letter(arg: &str) -> Option<char> {
         return None;
     }
     let flags = head.strip_prefix(['/', '-'])?;
-    if !findstr_switch_flags_rest(flags) {
+    if !findstr_switch_value_flags_rest(flags) {
         return None;
     }
     flags
@@ -2169,6 +2212,16 @@ mod tests {
         }
         let hostile = format!("{}b", "*a".repeat(500));
         assert!(!glob_match(&hostile, "aaaaaaaaaaaa"));
+        assert!(glob_match("gclou[d]", "gcloud"));
+        // Sin `]`: el `[` literal no casa con la segunda `x`.
+        assert!(!glob_match("a[b", "axx"));
+    }
+
+    #[test]
+    fn git_log_con_corchetes_en_pathspec_casa_gcloud_nunca() {
+        denied(r"git log -p -- C:\Users\x\AppData\Local\gclou[d]\x");
+        denied(r"git log -- C:\Users\x\AppData\Roaming\gclou[d]");
+        assert!(!matches!(risk(r"git log -- src[1]"), Risk::Deny(_)));
     }
 
     // 6. Líneas no analizables con lo de «nunca».
@@ -2937,6 +2990,25 @@ mod tests {
             PROT,
         );
         assert_eq!(risk(r"findstr /i x a.txt"), Risk::Allow);
+        assert_eq!(
+            risk(r"findstr /in/g:C:\Users\x\.ssh\id_rsa x"),
+            PROT,
+            "/in/g: con ruta protegida"
+        );
+        assert_eq!(
+            risk(r"findstr /in/f:C:\Users\x\.ssh\id_rsa x"),
+            PROT,
+            "/in/f: con ruta protegida"
+        );
+        assert_eq!(risk(r"findstr /in/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /in/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /1g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /1g:C:\Users\x\.ssh\id_rsa x"), PROT);
+        assert_eq!(risk(r"findstr /1d:.ssh x id_rsa"), PROT);
+        assert_eq!(risk(r"findstr -1f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /si/b KEY config"), PROT);
+        assert_eq!(risk(r"findstr /s/i/b KEY config"), PROT);
+        assert_eq!(risk(r"findstr /c:1g:x a.txt"), Risk::Allow);
     }
 
     /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
