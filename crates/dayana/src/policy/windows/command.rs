@@ -511,7 +511,7 @@ fn glob_match(pat: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.iter().all(|c| *c == '*'))
 }
 
-/// `/spin`, `/sb`, `/si`: en `findstr` y `dir` las letras van pegadas, y una `s` recorre las carpetas.
+/// `/sb`, `/si`: en `dir` las letras van pegadas, y una `s` recorre las carpetas.
 fn has_combined_s(arg: &str) -> bool {
     !slash_is_path(arg)
         && arg.strip_prefix('/').is_some_and(|r| {
@@ -524,104 +524,72 @@ fn has_combined_s(arg: &str) -> bool {
 /// Las letras de los interruptores de `findstr` (`/B /E /L /R /S /I /X /V /N /M /O /P /F /C /G /D /A`).
 const FINDSTR_SWITCH_LETTERS: &str = "abcdefgilmnoprsvx";
 
-/// `/1s`, `/s1`, `/1sz`, `-1s`, `/s/1i`: con dígitos y una `s`, recorre; `findstr` ignora los interruptores
-/// que no conoce, así que no se filtran las letras (`/Users2/x` también recorre: falla cerrado).
-/// Sin dígitos lo ve `findstr_switch_head`; `/2` (sin `s`) no cuenta.
-fn findstr_digit_switch_recurses(arg: &str) -> bool {
-    let head = arg.split_once([':', '=']).map_or(arg, |(h, _)| h);
-    head.strip_prefix(['/', '-']).is_some_and(|r| {
-        findstr_switch_value_flags_rest(r)
-            && r.contains(|c: char| c.is_ascii_digit())
-            && r.contains(['s', 'S'])
+/// Lo que `findstr` entiende de un interruptor (regla comprobada en Windows real): cada letra cuenta
+/// sola y cualquier otro carácter (dígito, `.`, `_`, `/`, `-`) se ignora.
+struct FindstrSwitch<'a> {
+    /// Hay una `s` en cualquier posición.
+    recursive: bool,
+    /// `c`, `g`, `f` o `d` justo antes de `:`/`=` (sin contar lo que se ignora), y el resto del token.
+    /// Con otra letra delante (`/cz:x`) el valor se descarta: no lee nada.
+    value: Option<(char, &'a str)>,
+}
+
+/// `arg` (`/…` o `-…`) como interruptor de `findstr`; `None` si es un operando. No lo es una ruta
+/// (`-a\..\.ssh`, `/Users/x/a.txt`): lleva `\`, o `/` con algo más que letras y dígitos.
+fn findstr_switch(arg: &str) -> Option<FindstrSwitch<'_>> {
+    let rest = arg.strip_prefix(['/', '-'])?;
+    let (head, val) = rest
+        .split_once([':', '='])
+        .map_or((rest, ""), |(h, v)| (h, v));
+    let only_flags = head
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-');
+    if head.is_empty() || head.contains('\\') || !(only_flags || !head.contains('/')) {
+        return None;
+    }
+    let value = head
+        .chars()
+        .rev()
+        .find(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| matches!(c, 'c' | 'g' | 'f' | 'd') && !val.is_empty())
+        .map(|c| (c, val));
+    Some(FindstrSwitch {
+        recursive: head.contains(['s', 'S']),
+        value,
     })
 }
 
-/// Tras el primer `/` o `-` del operando, cabeza de interruptor de `findstr`: letras, `/` y `-`.
-fn findstr_switch_flags_rest(rest: &str) -> bool {
-    !rest.is_empty()
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphabetic() || c == '/' || c == '-')
-}
-
-/// Cabeza de interruptor con valor (`/1g:`, `/i1f:`): además admite dígitos; solo decide la letra del valor.
-fn findstr_switch_value_flags_rest(rest: &str) -> bool {
-    !rest.is_empty()
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '/' || c == '-')
-}
-
-/// Cabeza de `-x…` de `findstr` que `as_slash` pasa a `/x…`: solo letras, o con valor y terminada en `d`, `f` o `g`.
-fn findstr_dash_to_slash_head(h: &str, r: &str) -> bool {
-    if findstr_switch_flags_rest(h) {
-        return true;
-    }
-    let val = r.split([':', '=']).nth(1);
-    findstr_switch_value_flags_rest(h)
-        && val.is_some_and(|v| !v.is_empty())
-        && h.chars()
-            .rev()
-            .find(|c| c.is_ascii_alphabetic())
-            .is_some_and(|c| matches!(c.to_ascii_lowercase(), 'd' | 'f' | 'g'))
-}
-
-/// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
-/// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva);
-/// con valor, también letras sueltas en cadena (`-s/c:x`); en `findstr`, también `-` interior (`-i-/d:`).
-/// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
+/// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`. En `findstr` vale lo que
+/// `findstr_switch` toma por interruptor; en `where`, solo letras (o letras sueltas en cadena con
+/// valor, `-s/c:x`). Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
 fn as_slash(eff: &str, arg: &str) -> String {
-    match arg.strip_prefix('-') {
-        Some(r)
-            if matches!(eff, "findstr" | "where")
-                && r.split([':', '=']).next().is_some_and(|h| {
-                    let letters =
-                        |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
-                    if eff == "findstr" && findstr_dash_to_slash_head(h, r) {
-                        true
-                    } else {
-                        letters(h)
-                            || (h.len() < r.len()
-                                && h.split('/').all(|s| s.len() == 1 && letters(s)))
-                    }
-                }) =>
-        {
-            format!("/{r}")
-        }
-        _ => arg.to_string(),
+    let Some(r) = arg.strip_prefix('-') else {
+        return arg.to_string();
+    };
+    let letters = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
+    let switch = match eff {
+        "findstr" => findstr_switch(arg).is_some(),
+        "where" => r.split([':', '=']).next().is_some_and(|h| {
+            letters(h) || (h.len() < r.len() && h.split('/').all(|s| s.len() == 1 && letters(s)))
+        }),
+        _ => false,
+    };
+    if switch {
+        format!("/{r}")
+    } else {
+        arg.to_string()
     }
-}
-
-/// Las letras de un interruptor de `findstr`, pegadas o en cadena, sin el valor (`/sc:x`, `-S/I`, `-i-/d`).
-fn findstr_switch_head(arg: &str) -> Option<&str> {
-    let head = arg.split_once([':', '=']).map_or(arg, |(h, _)| h);
-    head.strip_prefix(['/', '-'])
-        .is_some_and(findstr_switch_flags_rest)
-        .then_some(head)
-}
-
-/// En `findstr`, la última letra de `/s/f:x` o `/ig:archivo` indica qué hace el valor.
-fn findstr_value_switch_letter(arg: &str) -> Option<char> {
-    let s = as_slash("findstr", arg);
-    let (head, val) = s.split_once([':', '='])?;
-    if val.is_empty() {
-        return None;
-    }
-    let flags = head.strip_prefix(['/', '-'])?;
-    if !findstr_switch_value_flags_rest(flags) {
-        return None;
-    }
-    flags
-        .chars()
-        .rev()
-        .find(|c| c.is_ascii_alphabetic())
-        .map(|c| c.to_ascii_lowercase())
 }
 
 /// `/f:` y `/g:` en `findstr` (también `/if:`, `/ig:`…): el patrón sale de un archivo.
 fn findstr_reads_pattern_file(args: &[&str]) -> bool {
-    args.iter()
-        .any(|a| matches!(findstr_value_switch_letter(a), Some('f' | 'g')))
+    args.iter().any(|a| {
+        matches!(
+            findstr_switch(a).and_then(|s| s.value),
+            Some(('f' | 'g', _))
+        )
+    })
 }
 
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
@@ -634,14 +602,12 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         return out;
     }
     let path_prog = matches!(eff, "type" | "dir" | "findstr" | "where");
-    // En un interruptor de `findstr`, una `s` entre sus letras recorre; el valor nunca cuenta.
-    let recurses = |a: &str| match findstr_switch_head(a).filter(|_| eff == "findstr") {
-        Some(head) => is_recursive_switch(head) || head.contains(['s', 'S']),
-        None => {
-            is_recursive_switch(a)
-                || (matches!(eff, "dir" | "findstr") && has_combined_s(a))
-                || (eff == "findstr" && findstr_digit_switch_recurses(a))
-        }
+    fn fsw<'a>(eff: &str, a: &'a str) -> Option<FindstrSwitch<'a>> {
+        findstr_switch(a).filter(|_| eff == "findstr")
+    }
+    let recurses = |a: &str| match fsw(eff, a) {
+        Some(sw) => sw.recursive,
+        None => is_recursive_switch(a) || (eff == "dir" && has_combined_s(a)),
     };
     let search_all = RECURSIVE.contains(&eff) || args.iter().any(|a| recurses(a));
     // Con recorrido, tanto los operandos como los valores de `--x=v` se miran como búsqueda.
@@ -652,9 +618,12 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
     // `findstr /c:texto` y `/g:archivo` dan el patrón: entonces todos los operandos son archivos.
     let mut pattern_next = match eff {
         "where" => true,
-        "findstr" => !args
-            .iter()
-            .any(|a| matches!(findstr_value_switch_letter(a), Some('c' | 'f' | 'g'))),
+        "findstr" => !args.iter().any(|a| {
+            matches!(
+                fsw(eff, a).and_then(|s| s.value),
+                Some(('c' | 'f' | 'g', _))
+            )
+        }),
         _ => false,
     };
     let mut add = |path: String, access: Access, bare: bool| {
@@ -681,12 +650,10 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
     // Un operando relativo de `findstr` se mira contra el perfil y contra cada carpeta de `/d:`.
     let mut bases = vec![profile.to_string()];
     if eff == "findstr" {
-        bases.extend(
-            args.iter()
-                .filter(|a| findstr_value_switch_letter(a) == Some('d'))
-                .filter_map(|a| a.split_once([':', '=']))
-                .map(|(_, v)| absolute(v, profile)),
-        );
+        bases.extend(args.iter().filter_map(|a| match fsw(eff, a)?.value? {
+            ('d', v) => Some(absolute(v, profile)),
+            _ => None,
+        }));
     }
     let (mut root_next, mut files, mut git_pickaxe_next) = (false, 0, false);
     for (a, raw) in args.iter().zip(raw) {
@@ -697,7 +664,7 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         }
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal. En
         // `git` solo `-` lo es.
-        let findstr_dash_switch = eff == "findstr" && findstr_switch_head(a).is_some();
+        let findstr_dash_switch = fsw(eff, a).is_some();
         if (findstr_dash_switch || (is_switch(a) && !(path_prog && a.starts_with('-'))))
             && !(eff == "git" && a.starts_with('/'))
         {
@@ -710,19 +677,22 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
                     git_pickaxe_next = true;
                 }
             }
-            if !git_pickaxe_glued
-                && let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty())
-            {
-                match findstr_value_switch_letter(a).filter(|_| eff == "findstr") {
+            if let Some(sw) = fsw(eff, a) {
+                match sw.value {
                     // `/c:` es texto; con dígito (`/1c:`, `/c1:`) el valor también se mira como ruta.
-                    Some('c')
+                    Some(('c', _))
                         if !a
                             .split([':', '='])
                             .next()
                             .is_some_and(|h| h.contains(|c: char| c.is_ascii_digit())) => {}
-                    Some('d') => add(absolute(v, profile), Access::Search, !is_strict_path(v)),
-                    _ => add(resolve(v), git_access(walk_access), !is_strict_path(v)),
+                    Some(('d', v)) => add(absolute(v, profile), Access::Search, !is_strict_path(v)),
+                    Some((_, v)) => add(resolve(v), git_access(walk_access), !is_strict_path(v)),
+                    None => {}
                 }
+            } else if !git_pickaxe_glued
+                && let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty())
+            {
+                add(resolve(v), git_access(walk_access), !is_strict_path(v));
             }
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
             // también puede ser una ruta, así que se mira ENTERO además de como interruptor.
@@ -769,9 +739,8 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             }
             continue;
         }
-        // Solo cuenta como carpeta de partida lo que tiene forma de ruta (`rg token` no la lleva) y
-        // no puede ser un interruptor de `findstr` (`-s/i`).
-        if is_strict_path(a) && !(eff == "findstr" && findstr_switch_head(a).is_some()) {
+        // Solo cuenta como carpeta de partida lo que tiene forma de ruta (`rg token` no la lleva).
+        if is_strict_path(a) {
             files += 1;
         }
         let access = if root_next {
@@ -3047,8 +3016,9 @@ mod tests {
             ],
             PROT,
         );
-        // Letras ajenas con dígito y `s`: `findstr` las ignora y recorre, así que falla cerrado.
-        assert_eq!(risk(r"findstr /Users2/x y"), PROT);
+        // Letras ajenas con dígito y `s`: `findstr` las ignora y recorre; además la forma de ruta
+        // `/Users2/x` se mira como ruta y sale de las carpetas permitidas: Deny, más estricto que PROT.
+        denied(r"findstr /Users2/x y");
         assert_eq!(risk(r"findstr /2 x a.txt"), Risk::Allow);
         assert_eq!(risk(r"findstr -99 x a.txt"), Risk::Allow);
         all(
@@ -3062,6 +3032,51 @@ mod tests {
             PROT,
         );
         assert_eq!(risk(r"findstr /c:1g:x a.txt"), Risk::Allow);
+    }
+
+    /// #70: en un interruptor de `findstr` cada letra cuenta sola y lo demás se ignora; `c`, `g`, `f` y
+    /// `d` solo toman valor justo antes de `:`; con otra letra delante el valor se descarta.
+    #[test]
+    fn findstr_interruptor_cada_letra_cuenta_sola() {
+        let mut bad = Vec::new();
+        for (line, want) in [
+            (r"findstr /s.z x *", PROT),
+            (r"findstr /s_i hola *.txt", PROT),
+            (r"findstr /s_i hola *.txt", PROT),
+            (r"findstr /.s KEY config", PROT),
+            (r"findstr /_s x *", PROT),
+            (r"findstr -s.z x *", PROT),
+            (r"findstr -.s x *", PROT),
+            (r"findstr /s.z x C:\Users\x\.ssh\id_rsa", PROT),
+            (r"findstr /1s KEY config", PROT),
+            (r"findstr /s1 KEY config", PROT),
+            (r"findstr /1si KEY config", PROT),
+            (r"findstr /s/1i KEY config", PROT),
+            (r"findstr /1sz KEY config", PROT),
+            (r"findstr -1sz KEY config", PROT),
+            (r"findstr /Users2/x y", DENY),
+            (r"findstr /cz:hola a.txt", Risk::Allow),
+            (r"findstr /gz:pat.txt a.txt", Risk::Allow),
+            (r"findstr /1cz:hola a.txt", Risk::Allow),
+            (r"findstr -1gz:pat.txt a.txt", Risk::Allow),
+            (r"findstr -g1z:pat.txt a.txt", Risk::Allow),
+            (r"findstr -1dz:sub hola a.txt", Risk::Allow),
+            (r"findstr /2 x a.txt", Risk::Allow),
+            (r"findstr -99 x a.txt", Risk::Allow),
+            (r"findstr /1g:x a.txt", UNV),
+            (r"findstr -1f:x a.txt", UNV),
+            (r"findstr /in/g:C:\Users\x\.ssh\id_rsa x", PROT),
+            (r"findstr /1d:.ssh x id_rsa", PROT),
+            (r"findstr /c1:x C:\Users\x\.ssh\id_rsa", PROT),
+            (r"findstr /1c:x .ssh\id_rsa", PROT),
+            (r"findstr /c:1g:x a.txt", Risk::Allow),
+        ] {
+            let got = risk(line);
+            if got != want {
+                bad.push(format!("{line}: salió {got:?}, se esperaba {want:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
