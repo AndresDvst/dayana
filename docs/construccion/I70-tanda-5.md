@@ -12,6 +12,10 @@
 ## Ronda 2 (ALTO de la G2)
 La G2 halló que `findstr /1s KEY config` (y `/s1`, `/1si`, `-1s`) daba Allow: el dígito impedía detectar la `s` de recorrido. `findstr_digit_switch_recurses` lo cubre solo si todas las letras son de interruptor de `findstr` (`abcdefgilmnoprsvx`), para no convertir `/Users2/x` en recorrido. Además: `/c1:`/`/1c:` vuelven a mirar el valor como ruta, y `glob_match` cierra `[…]` con el primer `]` (saltando `!`/`^` y un `]` inicial) y deja `[` literal si no cierra.
 
+## Ronda 3 (2 ALTO de la re-revisión)
+- `findstr_digit_switch_recurses` ya no filtra letras: `findstr` ignora las desconocidas, así que `/1sz KEY config` recorre. Coste aceptado: `/Users2/x` pasa a recorrer (falla cerrado).
+- `/1c:x` y `/c1:x` vuelven a dar `Some('c')` (los operandos cuentan como archivos) y, con dígito, el valor se mira además como ruta.
+
 ## Atajos
 `[` sin `]` queda como carácter literal. `[…]` se trata como un solo carácter, sin entender clases ni rangos (`[a-c]`): sobre-casa.
 

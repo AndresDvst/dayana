@@ -524,17 +524,15 @@ fn has_combined_s(arg: &str) -> bool {
 /// Las letras de los interruptores de `findstr` (`/B /E /L /R /S /I /X /V /N /M /O /P /F /C /G /D /A`).
 const FINDSTR_SWITCH_LETTERS: &str = "abcdefgilmnoprsvx";
 
-/// `/1s`, `/s1`, `/1si`, `-1s`, `/s/1i`: con dígitos y solo letras de interruptor, una `s` recorre.
-/// Sin dígitos lo ve `findstr_switch_head`; `/Users2/x` (letras ajenas) y `/2` (sin letras) no cuentan.
+/// `/1s`, `/s1`, `/1sz`, `-1s`, `/s/1i`: con dígitos y una `s`, recorre; `findstr` ignora los interruptores
+/// que no conoce, así que no se filtran las letras (`/Users2/x` también recorre: falla cerrado).
+/// Sin dígitos lo ve `findstr_switch_head`; `/2` (sin `s`) no cuenta.
 fn findstr_digit_switch_recurses(arg: &str) -> bool {
     let head = arg.split_once([':', '=']).map_or(arg, |(h, _)| h);
     head.strip_prefix(['/', '-']).is_some_and(|r| {
         findstr_switch_value_flags_rest(r)
             && r.contains(|c: char| c.is_ascii_digit())
             && r.contains(['s', 'S'])
-            && r.chars()
-                .filter(char::is_ascii_alphabetic)
-                .all(|c| FINDSTR_SWITCH_LETTERS.contains(c.to_ascii_lowercase()))
     })
 }
 
@@ -613,13 +611,11 @@ fn findstr_value_switch_letter(arg: &str) -> Option<char> {
     if !findstr_switch_value_flags_rest(flags) {
         return None;
     }
-    let last = flags
+    flags
         .chars()
         .rev()
-        .find(|c| c.is_ascii_alphabetic())?
-        .to_ascii_lowercase();
-    // `/1c:` y `/c1:` (con dígitos) el valor se mira como ruta, no como texto de búsqueda.
-    (last != 'c' || !flags.contains(|c: char| c.is_ascii_digit())).then_some(last)
+        .find(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
 }
 
 /// `/f:` y `/g:` en `findstr` (también `/if:`, `/ig:`…): el patrón sale de un archivo.
@@ -718,7 +714,12 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
                 && let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty())
             {
                 match findstr_value_switch_letter(a).filter(|_| eff == "findstr") {
-                    Some('c') => {}
+                    // `/c:` es texto; con dígito (`/1c:`, `/c1:`) el valor también se mira como ruta.
+                    Some('c')
+                        if !a
+                            .split([':', '='])
+                            .next()
+                            .is_some_and(|h| h.contains(|c: char| c.is_ascii_digit())) => {}
                     Some('d') => add(absolute(v, profile), Access::Search, !is_strict_path(v)),
                     _ => add(resolve(v), git_access(walk_access), !is_strict_path(v)),
                 }
@@ -3038,16 +3039,25 @@ mod tests {
                 r"findstr /1si KEY config",
                 r"findstr /s/1i KEY config",
                 r"findstr -1s KEY config",
+                r"findstr /1sz KEY config",
+                r"findstr /s1u KEY config",
+                r"findstr /1sh KEY config",
+                r"findstr /s2t KEY config",
+                r"findstr -1sz KEY config",
             ],
             PROT,
         );
-        assert_eq!(risk(r"findstr /Users2/x y"), Risk::Allow);
+        // Letras ajenas con dígito y `s`: `findstr` las ignora y recorre, así que falla cerrado.
+        assert_eq!(risk(r"findstr /Users2/x y"), PROT);
         assert_eq!(risk(r"findstr /2 x a.txt"), Risk::Allow);
         assert_eq!(risk(r"findstr -99 x a.txt"), Risk::Allow);
         all(
             &[
                 r"findstr /c1:C:\Users\x\.ssh\id_rsa a.txt",
                 r"findstr /1c:C:\Users\x\.ssh\id_rsa a.txt",
+                r"findstr /1c:x C:\Users\x\.ssh\id_rsa",
+                r"findstr /c1:x C:\Users\x\.ssh\id_rsa",
+                r"findstr /c1:x .ssh\id_rsa",
             ],
             PROT,
         );
