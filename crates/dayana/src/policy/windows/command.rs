@@ -533,10 +533,10 @@ fn findstr_switch_head(arg: &str) -> Option<&str> {
 fn findstr_value_switch_letter(arg: &str) -> Option<char> {
     let s = as_slash("findstr", arg);
     let (head, val) = s.split_once([':', '='])?;
-    if val.is_empty() || !head.starts_with('/') {
+    if val.is_empty() {
         return None;
     }
-    let flags = &head[1..];
+    let flags = head.strip_prefix(['/', '-'])?;
     if flags.is_empty() || !flags.chars().all(|c| c.is_ascii_alphabetic() || c == '/') {
         return None;
     }
@@ -612,8 +612,9 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
     for a in &args {
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal. En
         // `git` solo `-` lo es.
+        let findstr_dash_switch = eff == "findstr" && findstr_switch_head(a).is_some();
         if is_switch(a)
-            && !(path_prog && a.starts_with('-'))
+            && (!(path_prog && a.starts_with('-')) || findstr_dash_switch)
             && !(eff == "git" && a.starts_with('/'))
         {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
@@ -630,6 +631,7 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             if head
                 .strip_prefix('-')
                 .is_some_and(|r| r.contains(['\\', '/']))
+                && !findstr_dash_switch
             {
                 add(
                     absolute(a, profile),
@@ -2778,6 +2780,16 @@ mod tests {
             risk(r"findstr /c:a.b C:\Users\x\Documents\a.txt"),
             Risk::Allow
         );
+        all(
+            &[
+                r"findstr -ib/d:.ssh . id_rsa",
+                r"findstr -/d:.ssh x config",
+                r"findstr -ib/d:.ssh x id_rsa",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr -ib/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -in/f:x a.txt"), UNV);
     }
 
     /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
