@@ -12,7 +12,7 @@
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
-| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 **reinstalada** ✅ · arranca sola al iniciar sesión ✅ (demonio 26 MB, isla 24 MB) · S1, S2, S3, S7, S13, S15 y RAM ✅ · S6 a medias · voz arrancada con tus 5 grabaciones ✅ (escuchando: demonio 55-62 MB + isla 25 MB) · ⚠ muchas detecciones de «Dayana» y luego el micro dio «acceso denegado» · faltan S5 y lo de a mano |
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 **reinstalada** ✅ · arranca sola al iniciar sesión ✅ (demonio 26 MB, isla 24 MB) · S1, S2, S3, S7, S13, S15 y RAM ✅ · S6 a medias · voz arrancada con tus 5 grabaciones ✅ (escuchando: demonio 55-62 MB + isla 25 MB) · falsas activaciones de «Dayana» → #147 · faltan S5 y lo de a mano (unos 40 min) |
 | #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
 | #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
 | #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
@@ -23,11 +23,11 @@
 | #135 | Visual C++ Redistributable en `install.ps1` | E8 | ⬜ decidido: instalarlo con aprobación (tras el #85) |
 | #128 | `gpupdate /boot`, `/logoff` y `tsdiscon` sin aprobación | E6 | ⬜ tras W-10c |
 | #133 | La descripción de `run_command` habla de «~» y de fs write | E6 | ⬜ (el #130 ya está en main) |
-| #111 | Aprobar por voz en Windows (hoy solo con clic) | **Tú decides** | ⏸ |
-| #114 | Notas «sobre ti»: ¿con aprobación? | **Tú decides** | ⏸ |
-| #110 | `--text` y `--record-wake` en una terminal: ¿lanzador `dayana.com` o botón en Ajustes? (y sus hallazgos) | **Tú decides** | ⏸ |
+| #114 | Notas «sobre ti»: crear o cambiar una pide aprobación siempre | Por asignar | ⬜ decidido por ti (falta la nota que me ibas a dar) |
+| #147 | **Voz:** falsas activaciones de «Dayana» con el micro sensible (G3) | E8 | ⬜ nuevo |
+| #110 | Botón «Grabar "Dayana"» en Ajustes y lanzador `dayana.com` para la terminal | Por asignar | ⬜ decidido por ti |
 
-**Funciones de Windows para después de la entrega 1:** **#146 (la voz sin tener que grabar «Dayana»; grabarla, solo para afinar)**, #117 (Ajustes: cuentas de Google y voces), #123 (abrir, cerrar y listar apps), #124 (firma de `claude.exe`), #125 (sesiones de Claude Code). ⬜
+**Funciones de Windows para después de la entrega 1:** #111 (aprobar por voz; por ahora solo con clic, decidido) · **#146 (la voz sin tener que grabar «Dayana»; grabarla, solo para afinar)**, #117 (Ajustes: cuentas de Google y voces), #123 (abrir, cerrar y listar apps), #124 (firma de `claude.exe`), #125 (sesiones de Claude Code). ⬜
 
 ## Deuda MEDIO/BAJO (no bloquea)
 
