@@ -644,10 +644,24 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
             // también puede ser una ruta, así que se mira ENTERO además de como interruptor.
             let head = a.split_once([':', '=']).map_or(a.as_str(), |(h, _)| h);
-            if head
-                .strip_prefix('-')
-                .is_some_and(|r| r.contains(['\\', '/']))
-                && !findstr_dash_switch
+            // En `findstr`, un `/…` que `slash_is_path` toma por ruta (`//srv/x`, `/Users/x/.ssh`) también
+            // es una lista de interruptores (`/i-/d:.ssh`): se mira de las dos maneras. Si todas sus letras
+            // son de interruptores de `findstr` (`/si/b`) no hay ruta que mirar.
+            // shortcut: una ruta con solo esas letras (`/Programs/Files`) o una UNC sin recurso (`//srv`) no
+            // se mira como ruta; `findstr` la lee como interruptores, así que no abre nada.
+            let slash_path = findstr_dash_switch
+                && a.starts_with('/')
+                && slash_is_path(a)
+                && (a.strip_prefix("//").is_some_and(|r| r.contains('/'))
+                    || head.chars().any(|c| {
+                        c.is_ascii_alphabetic()
+                            && !"abcdefgilmnoprsvx".contains(c.to_ascii_lowercase())
+                    }));
+            if slash_path
+                || (head
+                    .strip_prefix('-')
+                    .is_some_and(|r| r.contains(['\\', '/']))
+                    && !findstr_dash_switch)
             {
                 add(
                     absolute(a, profile),
@@ -2813,6 +2827,20 @@ mod tests {
         assert_eq!(risk(r"findstr -i-/g:x a.txt"), UNV);
         assert_eq!(risk(r"findstr -i-/f:x a.txt"), UNV);
         assert_eq!(risk(r"findstr -a\..\.ssh x"), Risk::Allow);
+        // Un `/…` que es ruta y a la vez cadena de interruptores se mira también como ruta (#143).
+        assert_eq!(risk(r"findstr x //srv/x"), PROT);
+        denied(r"findstr x /Users/x/AppData/Roaming/Dayana");
+        denied(r"findstr x /Users/otro/Documentos");
+        all(
+            &[
+                r"findstr x -a\..\.ssh\id_rsa",
+                r"findstr /d-:.ssh x id_rsa",
+                r"findstr -d-/d:.ssh x id_rsa",
+                r"findstr -i-/s/d:.ssh x id_rsa",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr /i x a.txt"), Risk::Allow);
     }
 
     /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
