@@ -37,9 +37,9 @@
 | Barrera y política | #70, #79, #82, #84, #107 | 5 | 🔄 E10 (Grok): 8 entregas en main y probadas en el PC (#84 ×2, #107 ×5, #82, #70 T6 + CRÍTICO #141); en curso #79 (unidades de red); lo que choca con E7 (UNC, comodines, tar/robocopy, `-c core.*`) espera a `i129`/`i131c` |
 | Voz | #80, #86, #89, #112, #118, #121 | 6 | ⬜ E8, tras el #85 (#118: el aviso ya en main) |
 | Isla y ventana | #94, #100, #113, #116, #120, #127, #134, #139 | 8 | ⬜ E6, tras W-10c (#139: la isla no dice «no hay memoria») |
-| Instalador y arranque | #81, #91, #93, #136 | 4 | 🔄 #93 y #136 (E9) fusionados en `main` local; #91 a medias |
-| Herramientas, Meet y PDF | #87, #101, #109, #138, #140 | 5 | 🔄 #87 y #109 (E9) en `main` local · #101 reabierto (a medias) · #140: lo que dejó la G2 de 63deed4 · #138: W-10c |
-| Otros | #95, #102, #103 | 3 | 🔄 #95 y #102 (E9) fusionados en `main` local |
+| Instalador y arranque | #81, #91, #93, #136 | 4 | 🔄 #93 y #136 (E9) en main; #91 a medias |
+| Herramientas, Meet y PDF | #87, #101, #109, #138, #140 | 5 | 🔄 #87 y #109 (E9) en main · #101 reabierto (a medias) · #140: lo que dejó la G2 de 63deed4 · #138: W-10c |
+| Otros | #95, #102, #103 | 3 | 🔄 #95 y #102 (E9) en main |
 
 **Grok (composer-2.5):** E9 terminó sus 10 tareas; E10 lleva 8 de barrera y política (cupo de la semana: ~30 %). **Grok de Andrés en `main`:** #84 r2, #107 t1 y la deuda del #83, #101 y #132, con la G2 de Claude hecha.
 
