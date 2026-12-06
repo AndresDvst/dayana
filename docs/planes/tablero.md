@@ -8,7 +8,7 @@
 
 ## Windows · lo que falta para cerrarlo
 
-**Plan W: 32 de 35 unidades cerradas (91 %).** Las 3 abiertas solo esperan lo de a mano o una LISTA. Lo demás salió de la G3 en el PC.
+**Plan W: 32 de 35 unidades cerradas (91 %).** Las 3 abiertas solo esperan lo de a mano o una LISTA; además entra el #150 (isla vertical en los lados). Lo demás salió de la G3 en el PC.
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
@@ -26,6 +26,7 @@
 | #114 | Notas «sobre ti»: crear o cambiar una pide aprobación siempre | Por asignar | ⬜ decidido por ti (falta la nota que me ibas a dar) |
 | #147 | **Voz:** falsas activaciones de «Dayana» con el micro sensible (G3) | E8 | ⬜ nuevo |
 | #148 | **La ventana deja de abrirse** tras un `dayana-win-ui --sudo` sin *nonce* (G3) | Por asignar | ⬜ nuevo |
+| #150 | **Isla vertical** a la izquierda y a la derecha (decidido por ti en la G3; RF-06.12 v0.43) | Por asignar (carril de la isla) | ⬜ nuevo, antes de cerrar Windows |
 | #110 | Botón «Grabar "Dayana"» en Ajustes y lanzador `dayana.com` para la terminal | Por asignar | ⬜ decidido por ti |
 
 **Funciones de Windows para después de la entrega 1:** #111 (aprobar por voz; por ahora solo con clic, decidido) · **#146 (la voz sin tener que grabar «Dayana»; grabarla, solo para afinar)**, #117 (Ajustes: cuentas de Google y voces), #123 (abrir, cerrar y listar apps), #124 (firma de `claude.exe`), #125 (sesiones de Claude Code). ⬜
