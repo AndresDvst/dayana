@@ -12,7 +12,7 @@
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
-| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 paquete nuevo en tu PC (`paquete-g3b`, desde main 60f2b845, sumas ✅); falta que reinstales. S1, S2, S3, S13 y RAM ✅ |
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 **reinstalada con el paquete nuevo** ✅ · S1, S2, S3, S7, S15, clave Run y RAM ✅ · S6 a medias (falta la sonda con el proceso restringido) · faltan S13 (cerrar sesión), S5, la RAM con el micro y lo de a mano |
 | #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
 | #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
 | #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
@@ -36,7 +36,7 @@
 | Barrera y política | #79, #82, #84, #107, #144 | 5 | 🔄 **#70 cerrado** (7 tandas de `findstr`, `where` y `git`; PC 253/253) y los de seguridad #141, #142 y #143 cerrados · #79: lo de las unidades de red ya en main, quedan MEDIO · #144: lo que espera a `i129`/`i131c` de E7 (UNC, comodines, `tar`/`robocopy`, `-c core.*`) · E10 parada |
 | Voz | #80, #86, #89, #112, #118, #121 | 6 | ⬜ E8, tras el #85 (#118: el aviso ya en main) |
 | Isla y ventana | #94, #100, #113, #116, #120, #127, #134, #139 | 8 | ⬜ E6, tras W-10c (#139: la isla no dice «no hay memoria») |
-| Instalador y arranque | #81, #91, #93, #136 | 4 | 🔄 #93 y #136 (E9) en main; #91 a medias |
+| Instalador y arranque | #81, #91, #93, #136, #145 | 5 | 🔄 #93 y #136 (E9) en main; #91 a medias · **#145: tus ideas para el instalador** (proveedor, modelo y clave juntos; 2.º y 3.º opcionales; listas numeradas; modelos de models.dev; más bonito) |
 | Herramientas, Meet y PDF | #87, #101, #109, #138, #140 | 5 | 🔄 #87 y #109 (E9) en main · #101 reabierto (a medias) · #140: lo que dejó la G2 de 63deed4 · #138: W-10c |
 | Otros | #95, #102, #103 | 3 | 🔄 #95 y #102 (E9) en main |
 
