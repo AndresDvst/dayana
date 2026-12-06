@@ -500,9 +500,17 @@ fn has_combined_s(arg: &str) -> bool {
         })
 }
 
+/// Tras el primer `/` o `-` del operando, cabeza de interruptor de `findstr`: letras, `/` y `-`.
+fn findstr_switch_flags_rest(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '/' || c == '-')
+}
+
 /// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
 /// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva);
-/// con valor, también letras sueltas en cadena (`-s/c:x`).
+/// con valor, también letras sueltas en cadena (`-s/c:x`); en `findstr`, también `-` interior (`-i-/d:`).
 /// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
 fn as_slash(eff: &str, arg: &str) -> String {
     match arg.strip_prefix('-') {
@@ -511,8 +519,13 @@ fn as_slash(eff: &str, arg: &str) -> String {
                 && r.split([':', '=']).next().is_some_and(|h| {
                     let letters =
                         |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
-                    letters(h)
-                        || (h.len() < r.len() && h.split('/').all(|s| s.len() == 1 && letters(s)))
+                    if eff == "findstr" && findstr_switch_flags_rest(h) {
+                        true
+                    } else {
+                        letters(h)
+                            || (h.len() < r.len()
+                                && h.split('/').all(|s| s.len() == 1 && letters(s)))
+                    }
                 }) =>
         {
             format!("/{r}")
@@ -521,11 +534,11 @@ fn as_slash(eff: &str, arg: &str) -> String {
     }
 }
 
-/// Las letras de un interruptor de `findstr`, pegadas o en cadena, sin el valor (`/sc:x`, `-S/I`).
+/// Las letras de un interruptor de `findstr`, pegadas o en cadena, sin el valor (`/sc:x`, `-S/I`, `-i-/d`).
 fn findstr_switch_head(arg: &str) -> Option<&str> {
     let head = arg.split_once([':', '=']).map_or(arg, |(h, _)| h);
     head.strip_prefix(['/', '-'])
-        .is_some_and(|f| f.chars().all(|c| c.is_ascii_alphabetic() || c == '/'))
+        .is_some_and(findstr_switch_flags_rest)
         .then_some(head)
 }
 
@@ -537,10 +550,14 @@ fn findstr_value_switch_letter(arg: &str) -> Option<char> {
         return None;
     }
     let flags = head.strip_prefix(['/', '-'])?;
-    if flags.is_empty() || !flags.chars().all(|c| c.is_ascii_alphabetic() || c == '/') {
+    if !findstr_switch_flags_rest(flags) {
         return None;
     }
-    flags.chars().last().map(|c| c.to_ascii_lowercase())
+    flags
+        .chars()
+        .rev()
+        .find(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
 }
 
 /// `/f:` y `/g:` en `findstr` (también `/if:`, `/ig:`…): el patrón sale de un archivo.
@@ -552,6 +569,7 @@ fn findstr_reads_pattern_file(args: &[&str]) -> bool {
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
 fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathArg> {
     let mut out: Vec<PathArg> = Vec::new();
+    let raw = args;
     let args: Vec<String> = args.iter().map(|a| as_slash(eff, a)).collect();
     // `echo` imprime: ninguno de sus argumentos es un archivo.
     if eff == "echo" {
@@ -609,12 +627,11 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         );
     }
     let (mut root_next, mut files) = (false, 0);
-    for a in &args {
+    for (a, raw) in args.iter().zip(raw) {
         // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal. En
         // `git` solo `-` lo es.
         let findstr_dash_switch = eff == "findstr" && findstr_switch_head(a).is_some();
-        if is_switch(a)
-            && (!(path_prog && a.starts_with('-')) || findstr_dash_switch)
+        if (findstr_dash_switch || (is_switch(a) && !(path_prog && a.starts_with('-'))))
             && !(eff == "git" && a.starts_with('/'))
         {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
@@ -628,10 +645,26 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
             // también puede ser una ruta, así que se mira ENTERO además de como interruptor.
             let head = a.split_once([':', '=']).map_or(a.as_str(), |(h, _)| h);
-            if head
-                .strip_prefix('-')
-                .is_some_and(|r| r.contains(['\\', '/']))
-                && !findstr_dash_switch
+            // En `findstr`, un `/…` que `slash_is_path` toma por ruta (`/Users/x/.ssh`) también es una lista
+            // de interruptores (`/i-/d:.ssh`): se mira de las dos maneras. Un operando que EMPIEZA por dos
+            // separadores (`//srv`, `\\srv`, `/\srv`) es una UNC, con o sin recurso: abrirla manda el hash
+            // NTLM al host. Se juzga el argumento original (`-/d:.ssh` pasa a `//d:.ssh`, pero no es UNC).
+            // shortcut: una ruta con solo letras de interruptor (`/Programs/Files`) no se mira como ruta;
+            // `findstr` la lee como interruptores, así que no abre nada.
+            let unc = raw.starts_with(['/', '\\']) && raw[1..].starts_with(['/', '\\']);
+            let slash_path = findstr_dash_switch
+                && a.starts_with('/')
+                && slash_is_path(a)
+                && (unc
+                    || head.chars().any(|c| {
+                        c.is_ascii_alphabetic()
+                            && !"abcdefgilmnoprsvx".contains(c.to_ascii_lowercase())
+                    }));
+            if slash_path
+                || (head
+                    .strip_prefix('-')
+                    .is_some_and(|r| r.contains(['\\', '/']))
+                    && !findstr_dash_switch)
             {
                 add(
                     absolute(a, profile),
@@ -2785,11 +2818,45 @@ mod tests {
                 r"findstr -ib/d:.ssh . id_rsa",
                 r"findstr -/d:.ssh x config",
                 r"findstr -ib/d:.ssh x id_rsa",
+                r"findstr -i-/d:.ssh . id_rsa",
+                r"findstr -i-/d:.ssh x config",
+                r"findstr /i-/d:.ssh x id_rsa",
+                r"findstr -i--/d:.ssh x id_rsa",
             ],
             PROT,
         );
         assert_eq!(risk(r"findstr -ib/g:x a.txt"), UNV);
         assert_eq!(risk(r"findstr -in/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -i-/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -i-/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -a\..\.ssh x"), Risk::Allow);
+        // Un `/…` que es ruta y a la vez cadena de interruptores se mira también como ruta (#143).
+        // Cualquier operando que empieza por dos separadores es una UNC (hash NTLM al host), con o sin recurso.
+        all(
+            &[
+                r"findstr x //srv/x",
+                r"findstr x //srv",
+                r"findstr x //host-que-no-existe",
+                r"findstr x /\srv\x",
+                r"findstr x \/srv/x",
+                r"findstr x \\srv\x",
+            ],
+            PROT,
+        );
+        // Escrito tal cual, `//d:.ssh` es una UNC con host `d:.ssh`: más estricto que PROT.
+        denied(r"findstr x //d:.ssh");
+        denied(r"findstr x /Users/x/AppData/Roaming/Dayana");
+        denied(r"findstr x /Users/otro/Documentos");
+        all(
+            &[
+                r"findstr x -a\..\.ssh\id_rsa",
+                r"findstr /d-:.ssh x id_rsa",
+                r"findstr -d-/d:.ssh x id_rsa",
+                r"findstr -i-/s/d:.ssh x id_rsa",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr /i x a.txt"), Risk::Allow);
     }
 
     /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
