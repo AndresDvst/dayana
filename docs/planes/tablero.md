@@ -12,9 +12,9 @@
 
 | Issue | Qué | Quién | Estado |
 |---|---|---|---|
-| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (45-60 min, guía `docs/guias/g3-windows-2026-12-06.md`) | 🔄 **reinstalada** ✅ · arranca sola al iniciar sesión ✅ (demonio 26 MB, isla 24 MB) · S1, S2, S3, S7, S13, S15 y RAM ✅ · S6 a medias · voz arrancada con tus 5 grabaciones ✅ (escuchando: demonio 55-62 MB + isla 25 MB) · falsas activaciones de «Dayana» → #147 · faltan S5 y lo de a mano (unos 40 min) |
-| #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (ratón real, Narrador, 125/150 %) | 🔄 hecho y probado en el PC |
-| #46 W-11a | Ventana: historial y notas | Tú, en la G3 (nota con acentos, X sin guardar) | 🔄 hecho y probado en el PC |
+| #105 G3-E1 | G3 de la entrega 1 en tu PC | **Tú** (unos 10 min) | 🔄 hecho por SSH ✅: conversación, **respaldo entre proveedores**, **S4**, **S5** (clic falso e `Invoke`), papelera (aprobada por ti y cancelada), abrir, notas con acentos, X sin guardar, posición de la isla, #122 y accesibilidad · antes: instalación, arranque con la sesión, S1-S3, S7, S13, S15 y RAM ✅ · falla: **#148** · **falta contigo:** voz, bandeja, `sudo` + UAC, Tab+Intro, S6 y la escala 125/150 % |
+| #43 W-10a | Isla: siempre visible, personaje y aprobaciones | Tú, en la G3 (escala 125/150 %) | 🔄 S5, foco, Alt+Tab, posición y accesibilidad ✅ en el PC |
+| #46 W-11a | Ventana: historial y notas | Orquestadora, en la G3 | 🔄 notas con acentos y X sin guardar ✅ en el PC; falla el #148 |
 | #45 W-10c | Fondo, captura y cerrar procesos (y #126: `taskkill` pide aprobación) | E6 | 🔄 T1-T3 (`w-10c-a`): G2 hecha (MEDIO y BAJO en #138), falta su LISTA; T4-T5 a medias |
 | #131 | Archivos: listar, leer, buscar, escribir, mover, copiar | E7 | 🔄 2 de 3 tandas en main; la de escritura, con la sonda del PC ✅ |
 | #129 | Proteger hooks, configuraciones de agentes y enlaces colgantes | E7 | 🔄 |
@@ -25,6 +25,7 @@
 | #133 | La descripción de `run_command` habla de «~» y de fs write | E6 | ⬜ (el #130 ya está en main) |
 | #114 | Notas «sobre ti»: crear o cambiar una pide aprobación siempre | Por asignar | ⬜ decidido por ti (falta la nota que me ibas a dar) |
 | #147 | **Voz:** falsas activaciones de «Dayana» con el micro sensible (G3) | E8 | ⬜ nuevo |
+| #148 | **La ventana deja de abrirse** tras un `dayana-win-ui --sudo` sin *nonce* (G3) | Por asignar | ⬜ nuevo |
 | #110 | Botón «Grabar "Dayana"» en Ajustes y lanzador `dayana.com` para la terminal | Por asignar | ⬜ decidido por ti |
 
 **Funciones de Windows para después de la entrega 1:** #111 (aprobar por voz; por ahora solo con clic, decidido) · **#146 (la voz sin tener que grabar «Dayana»; grabarla, solo para afinar)**, #117 (Ajustes: cuentas de Google y voces), #123 (abrir, cerrar y listar apps), #124 (firma de `claude.exe`), #125 (sesiones de Claude Code). ⬜
@@ -38,7 +39,7 @@
 | Isla y ventana | #94, #100, #113, #116, #120, #127, #134, #139 | 8 | ⬜ E6, tras W-10c (#139: la isla no dice «no hay memoria») |
 | Instalador y arranque | #81, #91, #93, #136, #145 | 5 | 🔄 #93 y #136 (E9) en main; #91 a medias · **#145: tus ideas para el instalador** (proveedor, modelo y clave juntos; 2.º y 3.º opcionales; listas numeradas; modelos de models.dev; más bonito) |
 | Herramientas, Meet y PDF | #87, #101, #109, #138, #140 | 5 | 🔄 #87 y #109 (E9) en main · #101 reabierto (a medias) · #140: lo que dejó la G2 de 63deed4 · #138: W-10c |
-| Otros | #95, #102, #103 | 3 | 🔄 #95 y #102 (E9) en main |
+| Otros | #95, #102, #103, #149 | 4 | 🔄 #95 y #102 (E9) en main · #149: hallazgos menores de la G3 (respaldo, rechazo, MOTW) |
 
 **Grok (composer-2.5):** E9 terminó sus 10 tareas; E10 cerró el #70 y está parada (cupo de la semana: **42 %**, se reinicia el 12-12). **Grok de Andrés en `main`:** #84 r2, #107 t1 y la deuda del #83, #101 y #132, con la G2 de Claude hecha.
 
