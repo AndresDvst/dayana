@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Accept, ClientInfo, Ctx, MeetControl, NonceTable, ReloadControl, SudoUiChild, SudoUiLauncher,
-    Transport, UiSource, accept_client, handle_connection, log_closed, supervise_instances,
+    Transport, UiSource, accept_client, handle_connection, supervise_instances,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -100,20 +100,19 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     let checked = (|| -> io::Result<ClientInfo> {
         let (process, exe) = pipe_client_exe(pipe)?;
         if !same_image(&exe, ui_exe) {
-            // `Unverified` no lleva el PID: aquí es donde se conoce (#148, H3).
-            if let Ok(pid) = process_id(&process) {
-                tracing::debug!(pid, "tubería: el cliente no es la imagen de la interfaz");
-            }
-            return Ok(ClientInfo::Unverified);
+            // El PID solo va al registro (#148, H3): si no se obtiene, queda sin él y el rechazo es el mismo.
+            let pid = process_id(&process).ok();
+            // Solo el nombre del exe, sin la ruta del usuario.
+            tracing::info!(pid, exe = ?exe.file_name(), "tubería: cliente con otra imagen; se rechaza");
+            return Ok(ClientInfo::Unverified { pid });
         }
-        Ok(ClientInfo::Verified {
-            pid: process_id(&process)?,
-            creation_time: process_creation_time(&process)?,
-        })
+        let (pid, creation_time) = (process_id(&process)?, process_creation_time(&process)?);
+        tracing::info!(pid, creation_time, "tubería: cliente verificado");
+        Ok(ClientInfo::Verified { pid, creation_time })
     })();
     checked.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "tubería: no se pudo comprobar al cliente; se rechaza");
-        ClientInfo::Unverified
+        ClientInfo::Unverified { pid: None }
     })
 }
 
@@ -543,8 +542,8 @@ pub struct Shared {
 /// `Err` solo cuando ya no queda ninguna instancia viva.
 pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::Result<()> {
     let mut instances: JoinSet<()> = JoinSet::new();
-    for pipe in pool {
-        instances.spawn(serve_instance(pipe, Arc::clone(&shared)));
+    for (index, pipe) in pool.into_iter().enumerate() {
+        instances.spawn(serve_instance(index, pipe, Arc::clone(&shared)));
     }
     supervise_instances(instances, &shared.shutdown).await
 }
@@ -553,7 +552,8 @@ pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::
 /// se puede desconectar (sin recrearla, esa instancia se pierde y las demás siguen) o al apagar. Si
 /// `connect` falla seguido, la pausa crece hasta `BACKOFF_MAX` y solo se registra de vez en cuando
 /// (`accept_client`).
-async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
+async fn serve_instance(index: usize, mut pipe: NamedPipeServer, shared: Arc<Shared>) {
+    let mut served: u32 = 0;
     let mut failures: u32 = 0;
     let mut pause = Duration::ZERO;
     loop {
@@ -570,6 +570,13 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             Accept::Retry => continue,
             Accept::Stop => return,
         }
+        served = served.saturating_add(1);
+        // `conexion` cuenta las de ESTA instancia: la 2.ª es la primera reutilización (#148).
+        tracing::info!(
+            instancia = index,
+            conexion = served,
+            "tubería: cliente conectado"
+        );
         let info = client_info(&pipe, shared.launcher.ui_exe());
         let mut transport = PipeTransport::new(pipe);
         let open = || shared.launcher.open(&shared.nonces);
@@ -587,9 +594,16 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
-        log_closed(closed);
         pipe = transport.into_inner();
-        if let Err(e) = disconnect_pipe(&pipe) {
+        let disconnected = disconnect_pipe(&pipe);
+        tracing::info!(
+            instancia = index,
+            conexion = served,
+            ?closed,
+            desconexion = ?disconnected.as_ref().map_err(ToString::to_string),
+            "tubería: instancia liberada"
+        );
+        if let Err(e) = disconnected {
             tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
             return;
         }
@@ -722,7 +736,9 @@ mod tests {
         let other = WindowLauncher::new(dir.path().join("dayana-win-ui.exe"));
         assert_eq!(
             client_info(&transport.pipe, other.ui_exe()),
-            ClientInfo::Unverified
+            ClientInfo::Unverified {
+                pid: Some(std::process::id())
+            }
         );
     }
 
@@ -1716,7 +1732,14 @@ mod tests {
         let exe = dayana_win32::final_path(&exe).expect("ruta final del exe");
         let sid = dayana_win32::current_user_sid().expect("SID del usuario");
         let name = dayana_common::pipe::pipe_name(&sid);
-        let pool = create_pipe_pool(&name, 2).expect("tubería real (¿Dayana está abierta?)");
+        // El tamaño del pool es el de producción con DAYANA_TEST_POOL=8 (#148); por defecto, 2.
+        let size = std::env::var("DAYANA_TEST_POOL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2);
+        let pool = create_pipe_pool(&name, size).expect("tubería real (¿Dayana está abierta?)");
+        let log = super::super::tests::install_global_log();
+        let _dump = DumpLogOnDrop(log);
         let shutdown = CancellationToken::new();
         let reload = ReloadControl {
             paths: dayana_common::paths::Paths::resolve_windows(
@@ -1740,6 +1763,13 @@ mod tests {
             }
         }
         let _cancel = CancelOnDrop(shutdown.clone());
+        // El rastro del servidor, a stderr al terminar (con `--nocapture` o si la prueba falla).
+        struct DumpLogOnDrop(super::super::tests::Log);
+        impl Drop for DumpLogOnDrop {
+            fn drop(&mut self) {
+                eprintln!("--- registro del servidor ---\n{}", self.0.text());
+            }
+        }
 
         let visible_of = |pids: &[u32]| -> Vec<window_list::WindowInfo> {
             window_list::visible_windows()

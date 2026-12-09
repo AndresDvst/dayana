@@ -4,7 +4,7 @@
 //! tubería es hostil: nada se concede por el contenido de un mensaje sino por la tabla de nonces
 //! (atados al PID y a la hora de creación del hijo) y por la tabla común `callers::allowed`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -103,6 +103,13 @@ pub enum Accept {
     Stop,
 }
 
+/// #148: la instancia deja de escuchar por el apagado; queda dicho en el registro (las otras salidas de
+/// `Stop` ya dejan su `error!`).
+fn stop_listening() -> Accept {
+    tracing::info!("tubería: la instancia deja de escuchar (apagado del demonio)");
+    Accept::Stop
+}
+
 /// #84: un intento de `connect` de una instancia (`connect` y `disconnect` se inyectan para probarlo sin
 /// tubería). Cuenta los fallos seguidos en `failures` y crece la pausa en `pause` (`next_backoff`); un
 /// éxito los vuelve a cero y deja en el registro cuántos fallos hubo. Nada del cliente va al registro.
@@ -115,7 +122,7 @@ pub async fn accept_client(
 ) -> Accept {
     let connected = tokio::select! {
         biased;
-        () = shutdown.cancelled() => return Accept::Stop,
+        () = shutdown.cancelled() => return stop_listening(),
         connected = connect => connected,
     };
     let Err(e) = connected else {
@@ -146,7 +153,7 @@ pub async fn accept_client(
     }
     tokio::select! {
         biased;
-        () = shutdown.cancelled() => Accept::Stop,
+        () = shutdown.cancelled() => stop_listening(),
         () = tokio::time::sleep(*pause) => Accept::Retry,
     }
 }
@@ -257,8 +264,9 @@ impl<L: SudoUiLauncher> SudoSpawner for SudoNonceSpawner<L> {
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientInfo {
-    /// El ejecutable no es el de Dayana o no se pudo comprobar (no hay PID ni hora fiables).
-    Unverified,
+    /// El ejecutable no es el de Dayana o no se pudo comprobar (no hay hora fiable). `pid` es solo para el
+    /// registro (#148): se conoce si el sistema lo dio, y no es una credencial.
+    Unverified { pid: Option<u32> },
     /// Ejecutable verificado; el PID y la hora salen del mismo *handle* que la ruta del exe.
     Verified { pid: u32, creation_time: u64 },
 }
@@ -287,6 +295,8 @@ pub struct NonceTable {
     live: Vec<Entry>,
     /// Rechazos seguidos por motivo, para no llenar el registro (W1-T9, #110).
     rejects: RejectLimiter,
+    /// Conexiones atendidas ahora, por clase: solo para el registro (#148).
+    active: BTreeMap<&'static str, u32>,
 }
 
 /// W1-T9 (#110): cuántas líneas de rechazo se escriben en el registro. Cuenta los rechazos SEGUIDOS por
@@ -360,7 +370,25 @@ impl NonceTable {
             rng: Box::new(rng),
             live: Vec::new(),
             rejects: RejectLimiter::default(),
+            active: BTreeMap::new(),
         }
+    }
+
+    /// Una conexión de la clase `label` empieza a atenderse.
+    fn conn_enter(&mut self, label: &'static str) {
+        let n = self.active.entry(label).or_default();
+        *n = n.saturating_add(1);
+    }
+
+    /// Una conexión de la clase `label` termina. Devuelve las que quedan, por clase.
+    fn conn_leave(&mut self, label: &'static str) -> BTreeMap<&'static str, u32> {
+        if let Some(n) = self.active.get_mut(label) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.active.remove(label);
+            }
+        }
+        self.active.clone()
     }
 
     /// Ver [`RejectLimiter::hit`].
@@ -446,7 +474,8 @@ impl Rejection {
 
 /// Cierra con `Rejected` dejando, como mucho, UN `warn!` con el motivo fijo (W1-T9: el limitador
 /// salta los repetidos y dice cuántos).
-fn reject(nonces: &Mutex<NonceTable>, why: Rejection) -> Closed {
+fn reject(nonces: &Mutex<NonceTable>, why: Rejection, trace: &mut Trace) -> Closed {
+    trace.why = why.as_str();
     let mut table = lock_recovering(nonces, "de los nonce de la tubería");
     let logged = if why == Rejection::Exe {
         table.limit_unverified()
@@ -650,11 +679,31 @@ pub enum Closed {
     Protocol,
 }
 
-/// Cómo se registra el cierre de una conexión, siempre con `debug!`. `Rejected` y `Protocol` ya dejaron
-/// su `warn!` (con el motivo y limitado) en `reject` y en `handle_connection`: repetirlo aquí lo
-/// duplicaba y se saltaba el límite. NUNCA se incluye lo recibido, solo el motivo.
-pub fn log_closed(closed: Closed) {
-    tracing::debug!(?closed, "tubería: conexión cerrada");
+/// Lo que `serve_connection` sabe de su conexión al cerrarla, para la línea del registro (#148): quién era,
+/// por qué se cerró y el tipo del error de E/S si lo hubo. NUNCA lleva lo recibido ni el *nonce*.
+#[derive(Default)]
+struct Trace {
+    class: Option<&'static str>,
+    why: &'static str,
+    io_kind: Option<io::ErrorKind>,
+}
+
+impl Trace {
+    /// Anota el motivo y devuelve el cierre.
+    fn end(&mut self, why: &'static str, closed: Closed) -> Closed {
+        self.why = why;
+        closed
+    }
+}
+
+/// El nombre de la clase para el registro.
+const fn class_label(class: CallerClass) -> &'static str {
+    match class {
+        CallerClass::Window => "ventana",
+        CallerClass::Island => "isla",
+        CallerClass::Terminal => "terminal",
+        CallerClass::SudoWindow(_) => "sudo",
+    }
 }
 
 async fn send<T: Transport, M: serde::Serialize>(conn: &mut T, msg: &M) -> io::Result<()> {
@@ -691,7 +740,7 @@ async fn next_line<T: Transport>(conn: &mut T, deadline: Option<Instant>) -> Nex
         Ok(None) => Next::Eof,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Next::Bad,
         Err(e) => {
-            tracing::debug!(error = %e, "tubería: fallo de lectura");
+            tracing::info!(kind = ?e.kind(), "tubería: fallo de lectura");
             Next::Eof
         }
     }
@@ -719,7 +768,13 @@ fn visible(class: CallerClass, view: Option<ApprovalView>) -> Option<ApprovalWir
 
 /// Cierra la conexión tras fallar una escritura. Si fue por el plazo (`TimedOut`) y el cliente había
 /// visto una tarjeta, se anula esa aprobación: no queda abierta 120 s para nadie más (#84, RF-05).
-fn cut(e: &io::Error, shown: &Option<ApprovalWire>, ctx: &Ctx<'_>) -> Closed {
+fn cut(e: &io::Error, shown: &Option<ApprovalWire>, ctx: &Ctx<'_>, trace: &mut Trace) -> Closed {
+    trace.io_kind = Some(e.kind());
+    trace.why = if e.kind() == io::ErrorKind::TimedOut {
+        "plazo de escritura vencido"
+    } else {
+        "falló la escritura al cliente"
+    };
     if e.kind() == io::ErrorKind::TimedOut
         && let Some(wire) = shown
         && let Some(id) = ApprovalId::new(wire.id)
@@ -739,7 +794,27 @@ pub async fn handle_connection<T: Transport>(
     client: ClientInfo,
     ctx: &Ctx<'_>,
 ) -> Closed {
-    let closed = serve_connection(conn, client, ctx).await;
+    let mut trace = Trace::default();
+    let closed = serve_connection(conn, client, ctx, &mut trace).await;
+    let pid = match client {
+        ClientInfo::Verified { pid, .. } => Some(pid),
+        ClientInfo::Unverified { pid } => pid,
+    };
+    // Una línea por conexión, siempre (la de `reject` y la de protocolo van limitadas y esta no): es el
+    // rastro para ver por qué se cierra a un cliente (#148).
+    let active = {
+        let mut table = lock_recovering(ctx.nonces, "de los nonce de la tubería");
+        trace.class.map(|label| table.conn_leave(label))
+    };
+    tracing::info!(
+        ?closed,
+        motivo = trace.why,
+        clase = trace.class,
+        pid,
+        io = ?trace.io_kind,
+        activas = ?active,
+        "tubería: conexión cerrada"
+    );
     if closed == Closed::Protocol {
         let logged = lock_recovering(ctx.nonces, "de los nonce de la tubería")
             .limit_rejection(PROTOCOL_REASON);
@@ -750,32 +825,42 @@ pub async fn handle_connection<T: Transport>(
     closed
 }
 
-async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &Ctx<'_>) -> Closed {
+async fn serve_connection<T: Transport>(
+    conn: &mut T,
+    client: ClientInfo,
+    ctx: &Ctx<'_>,
+    trace: &mut Trace,
+) -> Closed {
     let ClientInfo::Verified {
         pid: client_pid,
         creation_time: client_born,
     } = client
     else {
-        return reject(ctx.nonces, Rejection::Exe);
+        return reject(ctx.nonces, Rejection::Exe, trace);
     };
     // La cuenta empieza al aceptar: ocho conexiones mudas no pueden agotar las plazas.
     let mut deadline = Some(Instant::now() + IDLE_LIMIT);
     let first = match next_line(conn, deadline).await {
         Next::Line(line) => line,
-        Next::Eof => return Closed::Eof,
-        Next::Idle => return Closed::Idle,
-        Next::Bad => return Closed::Protocol,
+        Next::Eof => {
+            return trace.end(
+                "el cliente cerró o falló la lectura antes del saludo",
+                Closed::Eof,
+            );
+        }
+        Next::Idle => return trace.end("plazo sin saludo vencido", Closed::Idle),
+        Next::Bad => return trace.end("primera línea demasiado larga", Closed::Protocol),
     };
     let nonce = match parse_opening(&first) {
-        Err(_) => return Closed::Protocol,
+        Err(_) => return trace.end("primera línea no válida", Closed::Protocol),
         Ok(Opening::OpenWindow) => {
             if classify_pipe_client(None) != Access::OpenWindowOnly {
-                return reject(ctx.nonces, Rejection::Class);
+                return reject(ctx.nonces, Rejection::Class, trace);
             }
             if let Err(e) = (ctx.open_window)() {
                 tracing::warn!(error = %e, "no se pudo abrir la ventana");
             }
-            return Closed::Done;
+            return trace.end("OpenWindow atendido", Closed::Done);
         }
         Ok(Opening::Hello { nonce }) => nonce,
     };
@@ -787,11 +872,13 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
     );
     let role = match redeemed {
         Ok(role) => role,
-        Err(why) => return reject(ctx.nonces, why),
+        Err(why) => return reject(ctx.nonces, why, trace),
     };
     let Access::Class(class) = classify_pipe_client(Some(role)) else {
-        return reject(ctx.nonces, Rejection::Class);
+        return reject(ctx.nonces, Rejection::Class, trace);
     };
+    trace.class = Some(class_label(class));
+    lock_recovering(ctx.nonces, "de los nonce de la tubería").conn_enter(class_label(class));
     // Por la tubería nadie es `Terminal`: si `classify_pipe_client` lo diera, la tabla común lo trataría
     // como el usuario en su terminal.
     debug_assert!(class != CallerClass::Terminal);
@@ -807,7 +894,7 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
     let mut watch = ctx.approvals.watch();
     let mut shown = visible(class, watch.borrow_and_update().clone());
     if let Err(e) = send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone()))).await {
-        return cut(&e, &shown, ctx);
+        return cut(&e, &shown, ctx, trace);
     }
     // El estado, el acento y la posición solo son de la ventana y la isla: la ventana de `sudo` no los
     // recibe (RF-05).
@@ -824,10 +911,10 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
         )
         .await
         {
-            return cut(&e, &shown, ctx);
+            return cut(&e, &shown, ctx, trace);
         }
         if let Err(e) = send_ui(conn, prefs).await {
-            return cut(&e, &shown, ctx);
+            return cut(&e, &shown, ctx, trace);
         }
         last_state = Some(now);
     }
@@ -842,7 +929,7 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
             .meet
             .prop(*view.borrow_and_update(), *whole_system.borrow_and_update());
         if let Err(e) = send(conn, &ServerMsg::Prop(Prop::Meet(now.clone()))).await {
-            return cut(&e, &shown, ctx);
+            return cut(&e, &shown, ctx, trace);
         }
         last_meet = Some(now);
     }
@@ -864,19 +951,19 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
             next = next_line(conn, deadline) => Event::Line(next),
             changed = watch.changed() => {
                 if changed.is_err() {
-                    return Closed::Eof;
+                    return trace.end("se cerró la fuente de aprobaciones", Closed::Eof);
                 }
                 Event::Approval
             }
             changed = state.changed(), if wants_state => {
                 if changed.is_err() {
-                    return Closed::Eof;
+                    return trace.end("se cerró la fuente del estado", Closed::Eof);
                 }
                 Event::State
             }
             changed = ui.changed(), if wants_state => {
                 if changed.is_err() {
-                    return Closed::Eof;
+                    return trace.end("se cerró la fuente de [ui]", Closed::Eof);
                 }
                 Event::Ui
             }
@@ -897,7 +984,7 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                 Ok((id, result)) => Event::MeetDone(id, result),
                 Err(e) => {
                     tracing::error!(error = %e, "tubería: la llamada de Meet cayó");
-                    return Closed::Eof;
+                    return trace.end("la llamada de Meet cayó", Closed::Eof);
                 }
             },
         };
@@ -909,7 +996,7 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                     if let Err(e) =
                         send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone()))).await
                     {
-                        return cut(&e, &shown, ctx);
+                        return cut(&e, &shown, ctx, trace);
                     }
                 }
             }
@@ -924,14 +1011,14 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                     )
                     .await
                     {
-                        return cut(&e, &shown, ctx);
+                        return cut(&e, &shown, ctx, trace);
                     }
                 }
             }
             Event::Ui => {
                 let prefs = *ui.borrow_and_update();
                 if let Err(e) = send_ui(conn, prefs).await {
-                    return cut(&e, &shown, ctx);
+                    return cut(&e, &shown, ctx, trace);
                 }
             }
             Event::Turn(reply) => {
@@ -948,7 +1035,7 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                     },
                 };
                 if let Err(e) = send(conn, &msg).await {
-                    return cut(&e, &shown, ctx);
+                    return cut(&e, &shown, ctx, trace);
                 }
             }
             Event::Meet => {
@@ -958,22 +1045,26 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                 if last_meet.as_ref() != Some(&now) {
                     last_meet = Some(now.clone());
                     if let Err(e) = send(conn, &ServerMsg::Prop(Prop::Meet(now))).await {
-                        return cut(&e, &shown, ctx);
+                        return cut(&e, &shown, ctx, trace);
                     }
                 }
             }
             Event::MeetDone(id, result) => {
                 if let Err(e) = send(conn, &reply_to(id, result)).await {
-                    return cut(&e, &shown, ctx);
+                    return cut(&e, &shown, ctx, trace);
                 }
             }
-            Event::Line(Next::Eof) => return Closed::Eof,
-            Event::Line(Next::Idle) => return Closed::Idle,
-            Event::Line(Next::Bad) => return Closed::Protocol,
+            Event::Line(Next::Eof) => {
+                return trace.end("el cliente cerró o falló la lectura", Closed::Eof);
+            }
+            Event::Line(Next::Idle) => {
+                return trace.end("plazo sin mensajes vencido", Closed::Idle);
+            }
+            Event::Line(Next::Bad) => return trace.end("línea demasiado larga", Closed::Protocol),
             Event::Line(Next::Line(line)) => {
                 deadline = idle_from_now();
                 let Ok(call) = parse_call(&line) else {
-                    return Closed::Protocol;
+                    return trace.end("línea que no se entiende", Closed::Protocol);
                 };
                 let result = match run_call(&call.call, class, ctx) {
                     Ok(Later::Done) => Ok(()),
@@ -992,7 +1083,7 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                 // Un `ReloadConfig` aceptado: el demonio espera este aviso para soltar la tubería.
                 let restarting = result.is_ok() && matches!(call.call, CallKind::ReloadConfig);
                 if let Err(e) = send(conn, &reply_to(call.id, result)).await {
-                    return cut(&e, &shown, ctx);
+                    return cut(&e, &shown, ctx, trace);
                 }
                 if restarting {
                     ctx.reload.replied.notify_one();
