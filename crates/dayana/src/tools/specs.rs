@@ -122,6 +122,16 @@ pub fn specs_for(off: AppsOff) -> Vec<ToolSpec> {
         .collect()
 }
 
+/// Descripción de `run_command`. En Windows no hay `~` ni `fs write` (se rechaza), pero sí `sudo` con su ventana;
+/// la línea se parte por espacios y no admite comillas (`plan_for`), así que las rutas con espacios no pasan (#133).
+pub(super) fn run_command_description(windows: bool) -> &'static str {
+    if windows {
+        "Lectura directa; lo demás pide aprobación; lo prohibido se deniega. Admin: `sudo programa args` (nombre suelto, sin intérpretes; ventana y UAC). Sin comillas: rutas con espacios no."
+    } else {
+        "Lectura directa; lo demás pide aprobación; lo prohibido se deniega. En ~ crea o borra con fs write o fs trash."
+    }
+}
+
 /// Las 7 herramientas que se ofrecen al modelo (arquitectura §7).
 // Una `action` por herramienta en vez de una herramienta por acción: ahorra tokens (R-9). Como las
 // propiedades de todas las acciones van mezcladas, la descripción dice qué claves lee cada una
@@ -133,7 +143,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "run_command",
-            "Lectura directa; lo demás pide aprobación; lo prohibido se deniega. En ~ crea o borra con fs write o fs trash.",
+            run_command_description(cfg!(windows)),
             json!({
                 "type": "object",
                 "properties": {
