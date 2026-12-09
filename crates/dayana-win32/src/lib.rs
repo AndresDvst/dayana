@@ -2057,21 +2057,27 @@ pub fn create_in(dir: &File, name: &OsStr, kind: NewKind) -> io::Result<(File, P
     Ok((File::from(created), real))
 }
 
-/// Mueve `src_name` de `src_dir` a `dest_name` de `dest_dir` (ambos *handles* de carpeta), por
-/// `NtSetInformationFile(FileRenameInformation)` sobre el *handle* de `src_name`, abierto relativo a
-/// `src_dir` y sin seguir enlaces (se mueve el enlace, no su destino). `src_dir` y `dest_dir` vienen de
-/// [`reopen_for_write`]. Nunca pisa: destino ocupado,
-/// también por un enlace, da `AlreadyExists`. Nombres con las reglas de [`open_child_dir`].
+/// Mueve `src_name` de `src_dir` a `dest_name` de `dest_dir` (ambos *handles* de carpeta): abre el
+/// origen con [`open_for_rename`] y lo mueve con [`rename_open`]. Quien necesite clasificar lo abierto
+/// antes de moverlo (ruta final y enlaces) usa las dos por separado.
 pub fn rename_in(
     src_dir: &File,
     src_name: &OsStr,
     dest_dir: &File,
     dest_name: &OsStr,
 ) -> io::Result<()> {
-    let mut src = component(src_name)?;
-    let target = component(dest_name)?;
+    let (source, _, _) = open_for_rename(src_dir, src_name)?;
+    rename_open(&source, dest_dir, dest_name)
+}
+
+/// Abre `name` de la carpeta abierta en `dir` para moverlo, RELATIVO a ese *handle* y sin seguir enlaces
+/// (se abre el enlace mismo). Devuelve el *handle* (con DELETE), su ruta final y su número de enlaces: la
+/// ruta final es la que hay que clasificar, porque `name` puede ser un alias 8.3 (`SSH~1`) de otro nombre.
+/// `dir` viene de [`reopen_for_write`]; `name` sigue las reglas de [`open_child_dir`].
+pub fn open_for_rename(dir: &File, name: &OsStr) -> io::Result<(File, PathBuf, u32)> {
+    let mut src = component(name)?;
     let source = open_relative(
-        src_dir,
+        dir,
         &mut src,
         &Open {
             access: DELETE | FILE_READ_ATTRIBUTES,
@@ -2081,6 +2087,22 @@ pub fn rename_in(
             ignore_case: true,
         },
     )?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `source` es un handle abierto e `info` es una estructura propia, escribible y viva durante
+    // la llamada.
+    if unsafe { GetFileInformationByHandle(source.as_raw_handle(), &mut info) } == 0 {
+        return Err(last_error("GetFileInformationByHandle"));
+    }
+    let real = final_of(&source)?;
+    Ok((File::from(source), real, info.nNumberOfLinks))
+}
+
+/// Mueve el elemento ya abierto en `source` (de [`open_for_rename`]) a `dest_name` de `dest_dir`, por
+/// `NtSetInformationFile(FileRenameInformation)` sobre ese *handle*: se mueve el enlace, no su destino.
+/// `dest_dir` viene de [`reopen_for_write`]. Nunca pisa: destino ocupado, también por un enlace, da
+/// `AlreadyExists`. `dest_name` sigue las reglas de [`open_child_dir`].
+pub fn rename_open(source: &File, dest_dir: &File, dest_name: &OsStr) -> io::Result<()> {
+    let target = component(dest_name)?;
     let name_bytes = target.len() * 2;
     let mut bytes = vec![0u8; size_of::<FILE_RENAME_INFO>() + name_bytes];
     // `ReplaceIfExists` y `Flags` se quedan a 0: nunca se pisa.
@@ -4708,6 +4730,36 @@ mod tests {
         let err = rename_in(&d, OsStr::new("no-esta"), &d, OsStr::new("b.txt")).expect_err("falta");
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         assert!(dir.path().join("a.txt").exists() && !dir.path().join("b.txt").exists());
+    }
+
+    /// Lo que se abre para mover trae su ruta final y sus enlaces, y se mueve sobre ese mismo *handle*.
+    #[test]
+    fn open_for_rename_gives_the_final_path_and_links_and_rename_open_moves_that_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"x").expect("write");
+        std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("dos.txt")).expect("enlace");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let d = writable_dir(dir.path());
+        let (file, real, links) = open_for_rename(&d, OsStr::new("A.TXT")).expect("abrir");
+        assert_eq!(links, 2);
+        assert!(
+            real.to_string_lossy().to_lowercase().ends_with("a.txt"),
+            "{real:?}"
+        );
+        let (_, _, links) = open_for_rename(&d, OsStr::new("carpeta")).expect("carpeta");
+        assert_eq!(links, 1);
+        for bad in ["", "..", r"a\b", "a:s"] {
+            let err = open_for_rename(&d, OsStr::new(bad)).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+        let err = open_for_rename(&d, OsStr::new("no-esta")).expect_err("falta");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        rename_open(&file, &d, OsStr::new("b.txt")).expect("mover");
+        assert!(!dir.path().join("a.txt").exists());
+        assert_eq!(read_all(&dir.path().join("b.txt")), "x");
+        std::fs::write(dir.path().join("otro.txt"), b"y").expect("write");
+        let err = rename_open(&file, &d, OsStr::new("otro.txt")).expect_err("ocupado");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
     }
 
     #[test]

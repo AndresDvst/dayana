@@ -1658,6 +1658,197 @@ mod tests {
         assert!(!given.join("a.txt").exists() && !ssh.join("a.txt").exists());
     }
 
+    // -- lo abierto se reclasifica: alias 8.3 y enlaces duros del último componente --
+
+    /// Lo que NTFS abre por un alias (`SSH~1` es `.ssh`) se clasifica por su ruta final: lo protegido solo
+    /// vale aprobado y si es la ruta pedida, y lo de «nunca», jamás.
+    #[test]
+    fn what_was_opened_is_classified_by_its_final_path_not_by_the_requested_text() {
+        let f = fx();
+        let home = f.root.join("home");
+        let key = home.join(".ssh").join("id_rsa");
+        let secrets = home
+            .join("AppData")
+            .join("Local")
+            .join("Dayana")
+            .join("secrets.bin");
+        let check = |input: &Path, real: &Path, links: u32, approved: bool| {
+            let access = [Access::Search, Access::Write];
+            let wp = &f.wp;
+            write::check_opened(
+                wp,
+                input.to_str().expect("utf8"),
+                real,
+                links,
+                &access,
+                approved,
+                input,
+            )
+        };
+        for (alias, real) in [
+            (home.join("SSH~1"), home.join(".ssh")),
+            (home.join("SSH~1").join("ID_RSA~1"), key.clone()),
+            (home.join("ENV~1.LOC"), home.join(".env.local")),
+        ] {
+            for approved in [false, true] {
+                let err = check(&alias, &real, 1, approved).expect_err("alias a lo protegido");
+                is(&err, Outcome::NotExecuted, CHANGED);
+            }
+        }
+        for approved in [false, true] {
+            let err = check(&home.join("SECRET~1.BIN"), &secrets, 1, approved).expect_err("nunca");
+            is(&err, Outcome::NotExecuted, "ruta prohibida");
+        }
+        // La ruta pedida es la real: protegida, solo aprobada.
+        is(
+            &check(&key, &key, 1, false).expect_err("sin aprobar"),
+            Outcome::NotExecuted,
+            CHANGED,
+        );
+        assert!(check(&key, &key, 1, true).is_ok());
+        // Un archivo libre con otro nombre duro lleva a quién sabe qué: pide aprobación.
+        let free = home.join("docs").join("a.txt");
+        assert!(check(&free, &free, 1, false).is_ok());
+        is(
+            &check(&free, &free, 2, false).expect_err("enlaces"),
+            Outcome::NotExecuted,
+            CHANGED,
+        );
+        assert!(check(&free, &free, 2, true).is_ok());
+        // Una ruta final que no es Unicode no se puede clasificar: no se ejecuta.
+        let odd = PathBuf::from(OsString::from_wide(&[0x0043, 0x003a, 0x005c, 0xd800]));
+        is(
+            &check(&free, &odd, 1, true).expect_err("sin clasificar"),
+            Outcome::NotExecuted,
+            "no admitida",
+        );
+    }
+
+    /// Un archivo con otro nombre duro se mueve y se escribe solo aprobado (se clasificaba con 1 enlace).
+    #[test]
+    fn moving_or_writing_a_hard_linked_file_needs_approval() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let a = f.put(&["docs", "a.txt"], b"viejo\n");
+        std::fs::hard_link(&a, docs.join("dos.txt")).expect("enlace duro");
+        denied(&f.go(move_to(&a, &docs.join("b.txt")), false));
+        assert!(a.exists() && !docs.join("b.txt").exists());
+        let plan = plan_write(&a, "nuevo\n", Some(&f.wp)).expect("plan");
+        let write = FsAction::Write {
+            path: a.clone(),
+            content: "nuevo\n".to_owned(),
+            plan: Some(plan),
+        };
+        denied(&f.go(write, false));
+        assert_eq!(text(&a), "viejo\n");
+        is(
+            &f.go(move_to(&a, &docs.join("b.txt")), true),
+            Outcome::Ok,
+            "movido",
+        );
+    }
+
+    // -- cancelación a mitad de una copia --
+
+    /// Una cancelación que se activa a la `n`-ésima pregunta; cuenta cuántas se le hicieron.
+    struct CancelAt {
+        at: usize,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl CancelAt {
+        fn new(at: usize) -> Self {
+            Self {
+                at,
+                asked: std::cell::Cell::new(0),
+            }
+        }
+
+        fn ask(&self) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.asked.get() >= self.at
+        }
+    }
+
+    /// Cancelada entre dos trozos de 1 MiB: se para, no sigue y quita el archivo a medias.
+    #[test]
+    fn copy_cancelled_between_chunks_stops_and_removes_the_half_copied_file() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let big = docs.join("grande.bin");
+        std::fs::write(&big, vec![7u8; 3 * 1024 * 1024]).expect("grande");
+        let copy = docs.join("copia.bin");
+        // 1.ª y 2.ª pregunta: se copian dos trozos; la 3.ª cancela con el tercero sin copiar.
+        let cancel = CancelAt::new(3);
+        let out = write::copy_path_until(&big, &copy, Some(&f.wp), false, &|| cancel.ask())
+            .expect_err("cancelada");
+        is(&out, Outcome::Cancelled, "copia cancelada");
+        assert!(
+            out.content.contains("se quitó el archivo a medias"),
+            "{}",
+            out.content
+        );
+        assert!(!copy.exists(), "quedó la copia a medias");
+        assert_eq!(cancel.asked.get(), 3, "siguió copiando tras cancelar");
+        assert!(big.exists());
+    }
+
+    /// Cancelada en una carpeta: entre dos entradas o dentro de un archivo, queda lo ya copiado, se dice
+    /// que quedó a medias y no se copia nada más.
+    #[test]
+    fn copy_of_a_folder_cancelled_midway_says_it_was_left_half_done_and_copies_no_more() {
+        // Preguntas: 1 por entrada y 2 por archivo pequeño (antes del trozo y antes del vacío final).
+        // 4 = justo antes de la 2.ª entrada; 5 = dentro del 2.º archivo.
+        for at in [4, 5] {
+            let f = fx();
+            let src = f.dir("origen");
+            for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+                std::fs::write(src.join(name), name).expect("archivo");
+            }
+            let dest = f.root.join("home").join("copia");
+            let cancel = CancelAt::new(at);
+            let out = write::copy_path_until(&src, &dest, Some(&f.wp), false, &|| cancel.ask())
+                .expect_err("cancelada");
+            is(&out, Outcome::Cancelled, "el destino quedó a medias");
+            assert!(out.content.contains("1 archivo"), "{at}: {}", out.content);
+            let left = std::fs::read_dir(&dest).expect("destino").count();
+            assert_eq!(left, 1, "{at}: se copió de más o quedó uno a medias");
+            assert_eq!(
+                cancel.asked.get(),
+                at,
+                "{at}: siguió preguntando tras cancelar"
+            );
+        }
+    }
+
+    /// Más de `COPY_DEPTH` carpetas anidadas: se para y lo dice, sin recorrer sin fin.
+    #[test]
+    fn copy_of_folders_nested_too_deep_stops_and_says_so() {
+        let f = fx();
+        let src = f.dir("origen");
+        let mut deep = src.clone();
+        for _ in 0..40 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).expect("profundas");
+        let dest = f.root.join("home").join("copia");
+        let out = f.go(copy_to(&src, &dest), false);
+        is(&out, Outcome::Error, "copia incompleta");
+        assert!(
+            out.content.contains("demasiado profundas"),
+            "{}",
+            out.content
+        );
+        // Se bajó hasta el tope y no más.
+        let mut levels = 0;
+        let mut at = dest;
+        while at.join("d").is_dir() {
+            at.push("d");
+            levels += 1;
+        }
+        assert!(levels < 40, "{levels}");
+    }
+
     // ---- PC real: escritura ----
 
     /// Una unión que apunta a una carpeta que ya no existe: crear en ella con `FILE_CREATE` sin la marca de
@@ -1731,6 +1922,55 @@ mod tests {
         );
         assert!(real.exists() && docs.join("union2").join("dato.txt").exists());
         assert!(!docs.join("union").exists());
+    }
+
+    /// El alias 8.3 de `.ssh` (`SSH~1`) lleva a lo protegido: ni se mueve, ni se prepara, ni se escribe
+    /// por él, aprobado o no (ADR-68).
+    #[test]
+    #[ignore = "PC real: alias 8.3 (fsutil 8dot3name)"]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba, no `run_command`
+    fn an_8dot3_alias_of_a_protected_name_is_not_a_way_around_it() {
+        use std::os::windows::process::CommandExt;
+        let f = fx();
+        let home = f.root.join("home");
+        f.put(&[".ssh", "config"], b"SECRETO");
+        f.put(&[".gitconfig"], b"[user]\n");
+        let short = |long: &Path| -> PathBuf {
+            let line = format!("for %I in (\"{}\") do @echo %~sI", long.display());
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c"])
+                .raw_arg(line)
+                .output()
+                .expect("cmd");
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            home.join(Path::new(&text).file_name().expect("nombre corto"))
+        };
+        let (ssh_alias, git_alias) = (short(&home.join(".ssh")), short(&home.join(".gitconfig")));
+        assert!(
+            ssh_alias.file_name() != Some(std::ffi::OsStr::new(".ssh")),
+            "el volumen no genera nombres 8.3: {ssh_alias:?}"
+        );
+        for approved in [false, true] {
+            denied(&f.go(move_to(&ssh_alias, &home.join("pub")), approved));
+            denied(&f.go(
+                copy_to(&home.join("docs").join("x"), &ssh_alias.join("x")),
+                approved,
+            ));
+        }
+        assert!(home.join(".ssh").join("config").exists() && !home.join("pub").exists());
+        // `plan_write` sobre el alias no lee ni cuenta nada del contenido.
+        let plan = plan_write(&git_alias, "x", Some(&f.wp));
+        assert!(matches!(plan, Err(PrepareError::Forbidden(_))), "{plan:?}");
+        // `write_file` con un plan de la ruta real tampoco escribe por el alias.
+        let real_plan =
+            plan_write(&home.join(".gitconfig"), "[user]\nx\n", Some(&f.wp)).expect("plan");
+        for approved in [false, true] {
+            let out =
+                write::write_file(&git_alias, "[user]\nx\n", &real_plan, Some(&f.wp), approved)
+                    .expect_err("alias");
+            is(&out, Outcome::NotExecuted, CHANGED);
+        }
+        assert_eq!(text(&home.join(".gitconfig")), "[user]\n");
     }
 
     /// La copia de un archivo descargado sigue marcada como descargada (si no, SmartScreen deja de avisar).

@@ -6,6 +6,10 @@
 //! carpeta (`create_in`, `rename_in`, `open_child_for_write`): nada se vuelve a abrir por la ruta
 //! (TOCTOU). Nunca se pisa lo que existe, salvo `write`, que escribe sobre el mismo *handle* y solo
 //! si el archivo sigue como se aprobó.
+//!
+//! El último componente tampoco se fía del texto: `SSH~1` es `.ssh` para NTFS. Por eso el elemento
+//! se ABRE primero (origen del `move`, archivo del `write` y de su preparación) y se reclasifica con
+//! su ruta final y sus enlaces ([`check_opened`]) ANTES de moverlo, escribirlo o leer su contenido.
 
 use super::super::text::{CHANGED, MAX_VISITED, NOT_TEXT, io_fail};
 use super::super::{PrepareError, Seal, WRITE_CAP};
@@ -21,8 +25,8 @@ use crate::tools::{WritePlan, done, fingerprint};
 use dayana_common::db::Outcome;
 use dayana_win32::{
     DirEntry, FileStamp, NewKind, copy_zone_identifier, create_in, file_stamp, list_dir,
-    mark_for_deletion, open_child_dir, open_child_file, open_child_for_write, rename_in,
-    reopen_for_write,
+    mark_for_deletion, open_child_dir, open_child_file, open_child_for_write, open_for_rename,
+    rename_open, reopen_for_write,
 };
 use similar::{ChangeTag, TextDiff};
 use std::ffi::{OsStr, OsString};
@@ -110,6 +114,35 @@ fn level(wp: &WinPolicy, input: &str, real: &str, links: u32, access: &[Access])
     } else {
         Protection::Free
     }
+}
+
+/// Reclasifica el elemento ya ABIERTO con su ruta final `real` y su número de `links`, contra el texto
+/// pedido `input`: un alias 8.3 o un enlace duro que llevan a algo protegido no pasan por libres. Lo
+/// peor decide: `Never` se niega; `Confirm` solo vale aprobado y si la ruta real es la pedida.
+pub(super) fn check_opened(
+    wp: &WinPolicy,
+    input: &str,
+    real: &Path,
+    links: u32,
+    access: &[Access],
+    approved: bool,
+    path: &Path,
+) -> Result<(), ToolOutput> {
+    let Some(real) = classifiable(real) else {
+        tracing::warn!(
+            ?path,
+            ?real,
+            "fs: la ruta final abierta no se puede clasificar"
+        );
+        return Err(done(Outcome::NotExecuted, NOT_ADMITTED));
+    };
+    allow(
+        level(wp, input, real, links, access),
+        approved,
+        input,
+        real,
+        path,
+    )
 }
 
 /// La carpeta madre de `child` con permiso para añadir y borrar, sobre el mismo objeto.
@@ -216,8 +249,19 @@ pub(super) fn move_path(
     let from = child_of(from_text, &[Access::Search, Access::Write], wp, approved)?;
     let to = child_of(to_text, &[Access::Write], wp, approved)?;
     let (src_dir, dest_dir) = (writable(&from, path)?, writable(&to, dest)?);
-    rename_in(&src_dir, &from.name, &dest_dir, &to.name)
-        .map_err(|e| io_fail(path, move_text(e.kind()))(e))?;
+    let fail = |e: io::Error| io_fail(path, move_text(e.kind()))(e);
+    // El origen se abre y se reclasifica por lo abierto (alias 8.3, enlaces duros) antes de moverlo.
+    let (source, real, links) = open_for_rename(&src_dir, &from.name).map_err(fail)?;
+    check_opened(
+        loaded(wp)?,
+        from_text,
+        &real,
+        links,
+        &[Access::Search, Access::Write],
+        approved,
+        path,
+    )?;
+    rename_open(&source, &dest_dir, &to.name).map_err(fail)?;
     Ok("movido".to_owned())
 }
 
@@ -243,6 +287,17 @@ pub(super) fn copy_path(
     approved: bool,
     cancel: &CancellationToken,
 ) -> Result<String, ToolOutput> {
+    copy_path_until(path, dest, wp, approved, &|| cancel.is_cancelled())
+}
+
+/// Como [`copy_path`], con la cancelación como una pregunta: las pruebas la activan a mitad de la copia.
+pub(super) fn copy_path_until(
+    path: &Path,
+    dest: &Path,
+    wp: Option<&WinPolicy>,
+    approved: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, ToolOutput> {
     // Los dos textos, antes de abrir nada: abrir una UNC filtra NTLM.
     admitted(path)?;
     let to_text = admitted(dest)?;
@@ -254,7 +309,7 @@ pub(super) fn copy_path(
     let to = child_of(to_text, &[Access::Write], wp, approved)?;
     let dir = writable(&to, dest)?;
     if meta.is_file() {
-        let lost = copy_file(&src, &dir, &to.name, dest, cancel)?;
+        let lost = copy_file(&src, &dir, &to.name, dest, cancelled)?;
         return Ok(if lost {
             "copiado; no se pudo copiar su marca de descarga (Zone.Identifier)".to_owned()
         } else {
@@ -275,7 +330,7 @@ pub(super) fn copy_path(
         .map_err(|e| done(Outcome::Error, create_text(dest, &e)))?;
     let mut copier = Copier {
         wp,
-        cancel,
+        cancelled,
         visited: 0,
         copied: 0,
         links: 0,
@@ -303,12 +358,12 @@ fn copy_file(
     dir: &File,
     name: &OsStr,
     path: &Path,
-    cancel: &CancellationToken,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<bool, ToolOutput> {
     let (mut out, _) = create_in(dir, name, NewKind::File)
         .map_err(|e| done(Outcome::Error, create_text(path, &e)))?;
     let (outcome, why) = loop {
-        if cancel.is_cancelled() {
+        if cancelled() {
             break (Outcome::Cancelled, "copia cancelada");
         }
         match io::copy(&mut src.take(CHUNK), &mut out) {
@@ -346,7 +401,7 @@ fn copy_zone(src: &File, out: &File, path: &Path) -> bool {
 /// cuentan; una copia que se para se queda a medias y se dice cuánto es.
 struct Copier<'a> {
     wp: &'a WinPolicy,
-    cancel: &'a CancellationToken,
+    cancelled: &'a dyn Fn() -> bool,
     visited: usize,
     copied: usize,
     links: usize,
@@ -382,8 +437,8 @@ impl Copier<'_> {
         depth: usize,
         entry: &DirEntry,
     ) -> Result<(), ToolOutput> {
-        if self.cancel.is_cancelled() {
-            return Err(self.cancelled());
+        if (self.cancelled)() {
+            return Err(self.cancel_output());
         }
         self.visited += 1;
         if self.visited > MAX_VISITED {
@@ -478,9 +533,9 @@ impl Copier<'_> {
             self.protected += 1;
             return Ok(());
         }
-        let lost = copy_file(&file, dst, &entry.name, child, self.cancel).map_err(|out| {
+        let lost = copy_file(&file, dst, &entry.name, child, self.cancelled).map_err(|out| {
             if out.outcome == Outcome::Cancelled {
-                self.cancelled()
+                self.cancel_output()
             } else {
                 self.halt(&out.content)
             }
@@ -534,7 +589,7 @@ impl Copier<'_> {
     }
 
     /// Se canceló a mitad: lo copiado se queda, como en [`Copier::halt`].
-    fn cancelled(&self) -> ToolOutput {
+    fn cancel_output(&self) -> ToolOutput {
         done(
             Outcome::Cancelled,
             format!(
@@ -590,11 +645,21 @@ pub(super) fn write_file(
     let input = admitted(path)?;
     let to = child_of(input, &[Access::Write], wp, approved)?;
     let mut file = match open_child_for_write(&to.dir, &to.name) {
-        Ok((file, _)) => {
+        Ok((file, real)) => {
             let stamp = file_stamp(&file).map_err(io_fail(
                 path,
                 "no se pudo comprobar el archivo; no se escribió",
             ))?;
+            // Antes que el sello: un alias 8.3 a lo protegido no debe ni decir si «cambió».
+            check_opened(
+                loaded(wp)?,
+                input,
+                &real,
+                stamp.links,
+                &[Access::Write],
+                approved,
+                path,
+            )?;
             if plan.seal != Some(seal_of(stamp)) {
                 return Err(done(Outcome::Error, STALE));
             }
@@ -679,7 +744,8 @@ pub(in crate::tools::fs) fn plan_write(
     if content.contains('\0') {
         return Err(refused("el contenido nuevo lleva bytes nulos"));
     }
-    let (seal, old) = current(input, wp).map_err(|e| hidden(e, path, protected))?;
+    let (seal, old, protected) =
+        current(input, wp, path, protected).map_err(|e| hidden(e, path, protected))?;
     if seal.is_some() && old == content {
         return Err(hidden(refused("no hay cambios"), path, protected));
     }
@@ -702,23 +768,33 @@ pub(in crate::tools::fs) fn plan_write(
     })
 }
 
-/// El sello y el texto del original de `input` (`None` y vacío si no existe).
-fn current(input: &str, wp: &WinPolicy) -> Result<(Option<Seal>, String), PrepareError> {
+/// Un fallo de `allow` visto desde la preparación.
+fn forbidden(out: ToolOutput) -> PrepareError {
+    match out.outcome {
+        // Solo `allow` da `NotExecuted`: la ruta real es prohibida o no es la pedida.
+        Outcome::NotExecuted => {
+            PrepareError::Forbidden("la ruta real es protegida y no es la pedida")
+        }
+        _ => PrepareError::Failed(out.content),
+    }
+}
+
+/// El sello y el texto del original de `input` (`None` y vacío si no existe) y si, ya abierto, resultó
+/// protegido (alias 8.3 o enlaces duros a lo protegido): de eso no se cuenta nada al modelo.
+fn current(
+    input: &str,
+    wp: &WinPolicy,
+    path: &Path,
+    protected: bool,
+) -> Result<(Option<Seal>, String, bool), PrepareError> {
     // El diff solo va a la ventana del usuario, nunca al modelo: lo `Confirm` se lee para mostrarlo si
     // su ruta real es la pedida, como al ejecutar lo aprobado.
-    let to =
-        child_of(input, &[Access::Write, Access::Read], Some(wp), true).map_err(|out| match out
-            .outcome
-        {
-            // Solo `allow` da `NotExecuted`: la ruta real es prohibida o no es la pedida.
-            Outcome::NotExecuted => {
-                PrepareError::Forbidden("la ruta real es protegida y no es la pedida")
-            }
-            _ => PrepareError::Failed(out.content),
-        })?;
-    let (file, _, _) = match open_child_file(&to.dir, &to.name) {
+    let to = child_of(input, &[Access::Write, Access::Read], Some(wp), true).map_err(forbidden)?;
+    let (file, real, links) = match open_child_file(&to.dir, &to.name) {
         Ok(opened) => opened,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, String::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok((None, String::new(), protected));
+        }
         Err(e) if e.kind() == io::ErrorKind::IsADirectory => return Err(refused("es una carpeta")),
         // Lo aprobado sería el enlace, y lo escrito, otro sitio.
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
@@ -726,14 +802,25 @@ fn current(input: &str, wp: &WinPolicy) -> Result<(Option<Seal>, String), Prepar
         }
         Err(e) => return Err(failed(input, &e, "no se pudo leer")),
     };
-    let stamp = file_stamp(&file).map_err(|e| failed(input, &e, "no se pudo leer"))?;
+    // Antes de leer el contenido: lo abierto se clasifica con su ruta final y sus enlaces.
+    let access = [Access::Write, Access::Read];
+    check_opened(wp, input, &real, links, &access, true, path).map_err(forbidden)?;
+    let protected =
+        protected || level(wp, input, &real.to_string_lossy(), links, &access) != Protection::Free;
+    read_opened(input, &file)
+        .map(|(seal, text)| (seal, text, protected))
+        .map_err(|e| hidden(e, path, protected))
+}
+
+/// El sello y el texto del archivo ya abierto y clasificado.
+fn read_opened(input: &str, file: &File) -> Result<(Option<Seal>, String), PrepareError> {
+    let stamp = file_stamp(file).map_err(|e| failed(input, &e, "no se pudo leer"))?;
     if stamp.size > WRITE_CAP as u64 {
         return Err(refused("el archivo pasa de 256 KiB"));
     }
     let mut buf = Vec::new();
     // Un byte más que el tope: un archivo que crece tras el sello también se rechaza.
-    (&file)
-        .take(WRITE_CAP as u64 + 1)
+    file.take(WRITE_CAP as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| failed(input, &e, "no se pudo leer"))?;
     if buf.len() > WRITE_CAP {
