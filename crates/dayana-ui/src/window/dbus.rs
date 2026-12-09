@@ -749,22 +749,26 @@ mod tests {
         // PN4b: 60 s de escucha más 45 s de transcripción; el plazo de siempre la cortaría.
         assert!(limit_for(&Order::Dictate) > Duration::from_secs(105));
         let said = |e: fdo::Error| dictate_error(zbus::Error::FDO(Box::new(e)));
-        let all = [
-            said(fdo::Error::LimitsExceeded("x".into())),
-            said(fdo::Error::TimedOut("x".into())),
-            said(fdo::Error::Disconnected("x".into())),
-            said(fdo::Error::NotSupported("x".into())),
-            said(fdo::Error::Failed("x".into())),
-            said(fdo::Error::NoMemory("x".into())),
+        // Cada variante, atada a su fragmento (no basta con que algún texto lo contenga).
+        let cases = [
+            (fdo::Error::LimitsExceeded("x".into()), "ocupada"),
+            (fdo::Error::TimedOut("x".into()), "No te oí"),
+            (fdo::Error::Disconnected("x".into()), "cancelado"),
+            (
+                fdo::Error::NotSupported("x".into()),
+                "voz no está disponible",
+            ),
+            (fdo::Error::Failed("x".into()), "No se pudo transcribir"),
+            // #77 / #102: el mismo texto que dice la voz (`ui_text::NO_MEMORY`).
+            (fdo::Error::NoMemory("x".into()), NO_MEMORY),
         ];
-        assert!(all.iter().any(|t| t.contains("ocupada")), "{all:?}");
-        assert!(all.iter().any(|t| t.contains("No te oí")), "{all:?}");
-        assert!(all.iter().any(|t| t.contains("cancelado")), "{all:?}");
-        assert!(
-            all.iter().any(|t| t.contains("voz no está disponible")),
-            "{all:?}"
-        );
-        // #77 / #102: el mismo texto que dice la voz (`ui_text::NO_MEMORY`).
+        let mut all = Vec::new();
+        for (error, fragment) in cases {
+            let name = format!("{error:?}");
+            let text = said(error);
+            assert!(text.contains(fragment), "{name} → {text:?}");
+            all.push(text);
+        }
         assert_eq!(said(fdo::Error::NoMemory("x".into())), NO_MEMORY);
         let mut distinct = all.to_vec();
         distinct.sort();
