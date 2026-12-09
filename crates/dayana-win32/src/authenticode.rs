@@ -2,7 +2,11 @@
 //! Code pide aprobación. `decide` es pura y se prueba sin Windows; `verify` es la llamada a WinTrust.
 //!
 //! Sin revocación por red (`WTD_REVOKE_NONE`): un certificado revocado pasa. Es una decisión del
-//! mantenedor (#124): la comprobación no puede depender de la red ni bloquear el arranque de la terminal.
+//! mantenedor (#124). Tampoco se baja nada por red al armar la cadena (`WTD_CACHE_ONLY_URL_RETRIEVAL`): la
+//! comprobación no depende de la red ni puede colgar el arranque de la terminal. Sin red, si la cadena no
+//! se resuelve con lo que hay en la caché local, el resultado cae a `Invalid` y se pide aprobación (falla
+//! cerrado). El PC debe confirmar que el `claude.exe` real sigue dando `Trusted`
+//! (`real_claude_exe_is_trusted`); si no lo da, se revierte esa bandera y se documenta.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -18,9 +22,9 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Security::WinTrust::{
     CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-    WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
-    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
-    WTHelperProvDataFromStateData, WinVerifyTrust,
+    WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
+    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 
 use crate::{final_of, to_u32, to_wide};
@@ -95,7 +99,7 @@ fn win_verify(handle: HANDLE, path: &[u16]) -> Option<(i32, Option<String>)> {
             pFile: &raw mut file_info,
         },
         dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_REVOCATION_CHECK_NONE,
+        dwProvFlags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
         ..WINTRUST_DATA::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -263,7 +267,23 @@ mod tests {
         let profile = crate::known_folder(crate::KnownFolder::Profile).expect("perfil");
         let exe = profile.join(r".local\bin\claude.exe");
         assert!(exe.exists(), "claude.exe no está instalado en {exe:?}");
-        repeat(|| assert_eq!(sig_of(&exe), ClaudeSig::Trusted));
+        // Sonda de la red: con `WTD_CACHE_ONLY_URL_RETRIEVAL` ninguna llamada debe esperarla (se ven con
+        // `--nocapture`).
+        let timed = |what: &str, call: &dyn Fn() -> ClaudeSig| {
+            let start = std::time::Instant::now();
+            let sig = call();
+            let took = start.elapsed();
+            eprintln!("{what}: {sig:?} en {took:?}");
+            assert_eq!(sig, ClaudeSig::Trusted, "{what}");
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{what} tardó {took:?}"
+            );
+        };
+        repeat(|| {
+            timed("verify", &|| sig_of(&exe));
+            timed("claude_signature", &crate::console::claude_signature);
+        });
     }
 
     #[test]

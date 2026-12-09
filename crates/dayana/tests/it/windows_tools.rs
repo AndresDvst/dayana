@@ -3681,3 +3681,70 @@ async fn the_turn_reads_the_signature_and_asks_before_launching_an_untrusted_cla
     );
     assert_eq!(os.sig_reads.load(Ordering::SeqCst), 1);
 }
+
+// ---- carpeta protegida + firma dudosa (#124, ALTO de la G2): el reanálisis se mira por la carpeta ----
+
+/// Autoriza abrir `protected` con la firma `sig` (y la aprobación de la ventana).
+fn approved_in(
+    ex: &Executor<FakeRunner>,
+    protected: &Path,
+    sig: ClaudeSig,
+) -> dayana::policy::Authorized {
+    let env = env_with_sig(ex, sig);
+    let auth = authorize(
+        new_in(protected),
+        &env,
+        approve::approved(ApprovedBy::Window),
+    )
+    .expect("aprobada");
+    // Gana la firma, no la carpeta protegida: `authorized` ya no es `ProtectedPath`.
+    assert_eq!(auth.risk(), Risk::Confirm(Reason::ClaudeSignature(sig)));
+    auth
+}
+
+#[tokio::test]
+#[ignore = "PC real: `mklink /J` falla en Wine 10 y su symlink_dir no crea nada; una unión de verdad solo está en Windows"]
+async fn protected_folder_with_doubtful_signature_still_refuses_a_link_put_after_the_card() {
+    for sig in [ClaudeSig::Unsigned, ClaudeSig::OtherSigner] {
+        let (dir, protected) = folder(".env-proyecto");
+        let elsewhere = dir.path().join("otra");
+        std::fs::create_dir(&elsewhere).expect("otra carpeta");
+        let os = Arc::new(FakeOs::new());
+        let ex = executor(&os);
+        let auth = approved_in(&ex, &protected, sig);
+        // Tras la tarjeta, la carpeta aprobada pasa a ser una unión hacia otra.
+        std::fs::remove_dir(&protected).expect("quitar la carpeta");
+        // Una prueba de PC real: `cmd` va solo y no necesita el registro del segador.
+        #[allow(clippy::disallowed_methods)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&protected)
+            .arg(&elsewhere)
+            .output()
+            .expect("cmd");
+        assert!(made.status.success(), "mklink: {made:?}");
+        let out = ex.run(auth, &CancellationToken::new()).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{sig:?}: {}",
+            out.content
+        );
+        assert!(out.content.contains("cambió"), "{sig:?}: {}", out.content);
+        assert!(os.calls().is_empty(), "{sig:?}: {:?}", os.calls());
+    }
+}
+
+#[tokio::test]
+async fn protected_folder_with_doubtful_signature_launches_with_the_approved_signature() {
+    for sig in [ClaudeSig::Unsigned, ClaudeSig::OtherSigner] {
+        let (_dir, protected) = folder(".env-proyecto");
+        let os = Arc::new(FakeOs::new());
+        let ex = executor(&os);
+        let auth = approved_in(&ex, &protected, sig);
+        let out = ex.run(auth, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{sig:?}: {}", out.content);
+        assert_eq!(os.approved_sigs(), [sig], "{sig:?}");
+        assert_eq!(os.calls(), [format!("claude [] @ {}", protected.display())]);
+    }
+}

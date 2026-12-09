@@ -98,6 +98,8 @@ fn launch_in<T>(
     let (exe, held) = open_claude(profile)?;
     // La firma del archivo ya retenido: no puede cambiar hasta que el proceso existe. Si no es la que
     // vio quien autorizó, no se lanza nada.
+    // shortcut: aprueba la categoría de firma, no la identidad del exe (uno distinto de la misma
+    // categoría pasa); comparar FileId o fecha si llega a importar (#124, M1).
     if verify(&held) != approved {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

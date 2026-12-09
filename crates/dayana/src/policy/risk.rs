@@ -375,6 +375,14 @@ fn on_folder(folder: &FolderRef, access: Access, env: &PolicyEnv) -> Risk {
     }
 }
 
+/// El riesgo de la CARPETA sola de una acción de Claude Code, sin la firma ni el texto ajeno: lo mismo
+/// que ve `classify` para `list_sessions` (#124). Lo usa el ejecutor para saber si la carpeta es protegida
+/// aunque otro motivo, más grave, haya ganado en `worst`.
+#[cfg(windows)]
+pub(crate) fn folder_risk(folder: &Path, env: &PolicyEnv) -> Risk {
+    on_folder(&FolderRef::Path(folder.to_path_buf()), Access::Read, env)
+}
+
 /// Motivo del `Deny` de una carpeta de Claude Code que sigue siendo un nombre.
 pub(crate) const UNRESOLVED_FOLDER: &str = "carpeta sin resolver";
 
