@@ -194,7 +194,10 @@ mod tests {
     use std::thread::{self, ThreadId};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, THREAD_SYNCHRONIZE, WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
 
     use super::*;
@@ -290,21 +293,68 @@ mod tests {
         false
     }
 
+    /// Asa de espera al hilo `id`, que debe seguir vivo al abrirla: una vez acabado, `OpenThread` falla
+    /// y el id podría ser de otro hilo.
+    fn open_thread(id: u32) -> HANDLE {
+        // SAFETY: `OpenThread` solo pide un asa de espera al hilo `id`, que sigue vivo (bloqueado en `setup`).
+        let handle = unsafe { OpenThread(THREAD_SYNCHRONIZE, 0, id) };
+        assert!(
+            !handle.is_null(),
+            "OpenThread: {}",
+            io::Error::last_os_error()
+        );
+        handle
+    }
+
+    /// ¿Acaba por sí solo el hilo de `handle` (id `id`), sin que nadie le mande `WM_QUIT`? Un hilo metido
+    /// en el bucle de mensajes nunca acaba así; `thread_is_gone` no los distingue, porque su propio
+    /// `WM_QUIT` lo saca. Cierra el asa en todas las rutas.
+    fn exits_by_itself(handle: HANDLE, id: u32) -> bool {
+        // SAFETY: `handle` es un asa válida con `SYNCHRONIZE`; solo se espera.
+        let waited = unsafe { WaitForSingleObject(handle, 5_000) };
+        if waited != WAIT_OBJECT_0 {
+            // Sigue vivo (en el bucle, y es nuestro): se le manda `WM_QUIT` para no dejarlo colgado.
+            // SAFETY: `PostThreadMessageW` no toca memoria; el asa abierta evita que `id` sea de otro hilo.
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+        }
+        // SAFETY: el asa es nuestra y no se vuelve a usar.
+        unsafe { CloseHandle(handle) };
+        waited == WAIT_OBJECT_0
+    }
+
     /// Un `setup` más lento que el plazo: `spawn` se rinde con `TimedOut` y el hilo tardío acaba sin
     /// entrar en el bucle (sin él, quedaría un bucle vivo con su icono y nadie que lo pare).
+    /// Sin relojes justos: `setup` no acaba hasta que la prueba lo suelta, ya rendido `spawn`. Si con la
+    /// máquina cargada el hilo ni arrancó dentro del plazo, `setup` no corre (caso de
+    /// `a_cancelled_loop_does_not_run_setup`) y se reintenta.
     #[test]
     fn a_setup_slower_than_the_wait_times_out_and_leaves_no_loop() {
-        let (id_tx, id_rx) = mpsc::channel::<u32>();
-        let err = MessageLoop::spawn_fallible_with_wait(Duration::from_millis(50), move || {
-            // SAFETY: sin argumentos ni punteros.
-            let _ = id_tx.send(unsafe { GetCurrentThreadId() });
-            thread::sleep(Duration::from_millis(400));
-            Ok(())
-        })
-        .expect_err("setup tarda más que el plazo");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let id = id_rx.recv_timeout(TICKED_WAIT).expect("setup no corrió");
-        assert!(thread_is_gone(id), "el hilo tardío entró en el bucle");
+        for _attempt in 0..5 {
+            let (id_tx, id_rx) = mpsc::channel::<u32>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let err =
+                MessageLoop::spawn_fallible_with_wait(Duration::from_millis(500), move || {
+                    // SAFETY: sin argumentos ni punteros.
+                    let _ = id_tx.send(unsafe { GetCurrentThreadId() });
+                    let _ = release_rx.recv_timeout(TICKED_WAIT);
+                    Ok(())
+                })
+                .expect_err("setup tarda más que el plazo");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            // `Disconnected`: el hilo llegó tarde, vio `cancelled` y soltó `setup` sin ejecutarlo.
+            let Ok(id) = id_rx.recv_timeout(TICKED_WAIT) else {
+                continue;
+            };
+            // El asa se abre con el hilo aún vivo, bloqueado en `setup`; solo entonces se le suelta.
+            let handle = open_thread(id);
+            let _ = release_tx.send(());
+            assert!(
+                exits_by_itself(handle, id),
+                "el hilo tardío entró en el bucle (no acabó sin un WM_QUIT)"
+            );
+            return;
+        }
+        panic!("setup no llegó a correr en 5 intentos");
     }
 
     /// Si `spawn` ya se rindió cuando el hilo arranca, `setup` no llega a ejecutarse.

@@ -727,6 +727,7 @@ fn real_env() -> PolicyEnv {
         tainted: false,
         apps_off: dayana_common::config::AppsOff::default(),
         recent: dayana::policy::risk::Recent::default(),
+        claude_sig: dayana::policy::risk::ClaudeSig::Trusted,
     }
 }
 

@@ -35,6 +35,11 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_Security_Authorization",
     # CryptProtectData / CryptUnprotectData (DPAPI, B1).
     "Win32_Security_Cryptography",
+    # WinVerifyTrust y WTHelper*: la firma Authenticode de `claude.exe` (`authenticode`, #124). Las
+    # funciones de ayuda y `CRYPT_PROVIDER_DATA` piden además Catalog y Sip.
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
     # CreateFileW (CREATE_NEW) y GetFinalPathNameByHandleW.
     "Win32_Storage_FileSystem",
     # SHGetKnownFolderPath y las FOLDERID_* (carpetas conocidas sin variables de entorno, W-04c).

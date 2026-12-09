@@ -15,6 +15,7 @@ use crate::tools::validate::clean_field;
 use crate::tools::{CANCELLED, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_win32::audio::{self, VolumeStep};
+use dayana_win32::authenticode::ClaudeSig;
 use dayana_win32::media::{self as smtc, MediaOrder, MediaSession};
 use dayana_win32::power::{self, PowerStatus, SessionEnd};
 use dayana_win32::process::{Process, ProcessEntry};
@@ -79,8 +80,11 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// pantalla se capturó, pero no se pudo hacer el PNG. `stop` se mira en cada espera.
     fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>>;
     /// `claude.exe` del perfil en una consola nueva, con `cwd` de directorio de trabajo; no lo espera.
-    /// `NotFound`: no está instalado.
-    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()>;
+    /// `NotFound`: no está instalado. `InvalidData`: la firma de `claude.exe` ya no es `approved`, la que
+    /// se vio al autorizar (#124): no se lanzó.
+    fn claude_launch(&self, args: &[OsString], cwd: &Path, approved: ClaudeSig) -> io::Result<()>;
+    /// La firma Authenticode de `claude.exe` ahora (#124). Lee el disco: va fuera de tokio.
+    fn claude_signature(&self) -> ClaudeSig;
     /// Los `.lnk` de los menús Inicio del usuario y de todos (P2-T2, #123). El nombre de archivo es texto
     /// ajeno. `Err`: no se leyó nada.
     fn start_menu_apps(&self) -> io::Result<StartMenu>;
@@ -210,8 +214,11 @@ impl Os for RealOs {
     fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>> {
         dayana_win32::capture::screen_png(stop)
     }
-    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()> {
-        dayana_win32::console::spawn_claude(args, cwd)
+    fn claude_launch(&self, args: &[OsString], cwd: &Path, approved: ClaudeSig) -> io::Result<()> {
+        dayana_win32::console::spawn_claude(args, cwd, approved)
+    }
+    fn claude_signature(&self) -> ClaudeSig {
+        dayana_win32::console::claude_signature()
     }
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
         apps::read_start_menu()

@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     // Cada lista va ligada a un `match` sin `_ =>`: si se añade un valor, no compila hasta incluirlo.
-    const REASONS: [Reason; 10] = [
+    const REASONS: [Reason; 11] = [
         Reason::Sudo,
         Reason::Install,
         Reason::Execute,
@@ -239,6 +239,7 @@ mod tests {
         Reason::ProtectedPath,
         Reason::External,
         Reason::UnverifiedCommand,
+        Reason::ClaudeSignature(risk::ClaudeSig::Unsigned),
     ];
     const APPROVERS: [ApprovedBy; 4] = [
         ApprovedBy::Voice,
@@ -259,6 +260,7 @@ mod tests {
             Reason::ProtectedPath => 7,
             Reason::External => 8,
             Reason::UnverifiedCommand => 9,
+            Reason::ClaudeSignature(_) => 10,
         }
     }
 
@@ -382,7 +384,8 @@ mod tests {
                     | Reason::Power
                     | Reason::ProtectedPath
                     | Reason::External
-                    | Reason::UnverifiedCommand),
+                    | Reason::UnverifiedCommand
+                    | Reason::ClaudeSignature(_)),
                 ) => Ok(Some((*r, id(), by))),
             },
         }
@@ -400,7 +403,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 12 * 8);
+        assert_eq!(n, 13 * 8);
     }
 
     #[test]

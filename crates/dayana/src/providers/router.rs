@@ -67,6 +67,15 @@ impl DisableReason {
             DisableReason::ModelNotFound => false,
         }
     }
+
+    /// Qué debe hacer el usuario, según el motivo: una clave nueva no arregla un saldo agotado.
+    fn hint(self) -> &'static str {
+        match self {
+            DisableReason::Auth => "si cambiaste la clave, guárdala en Ajustes",
+            DisableReason::Payment => "revisa el saldo del proveedor",
+            DisableReason::ModelNotFound => "revisa el modelo en Ajustes",
+        }
+    }
 }
 
 /// Estado de una posición, para la propiedad D-Bus `Providers`.
@@ -100,14 +109,10 @@ impl fmt::Display for SlotState {
                 f,
                 "{reason} (se reintenta en {} min; {})",
                 minutes(*remaining),
-                if reason.needs_user_fix() {
-                    "si cambiaste la clave, guárdala en Ajustes"
-                } else {
-                    "revisa el modelo en Ajustes"
-                }
+                reason.hint()
             ),
             SlotState::MissingKey => f.write_str("sin clave"),
-            SlotState::Failed => f.write_str("fallo interno"),
+            SlotState::Failed => f.write_str("fallo interno; revisa el registro"),
         }
     }
 }
@@ -533,8 +538,8 @@ impl Router {
                 }
                 Outcome::Disable(reason) => {
                     tracing::warn!(posicion = pos, proveedor = name, motivo = %reason,
-                        "posición desactivada; se reintenta en {} min; si cambiaste la clave, \
-                         guárdala en Ajustes", minutes(DISABLED_RETRY));
+                        "posición desactivada; se reintenta en {} min; {}",
+                        minutes(DISABLED_RETRY), reason.hint());
                     *entry.health() = Health::Disabled {
                         reason,
                         until: Instant::now() + DISABLED_RETRY,
@@ -751,6 +756,29 @@ mod tests {
         assert!(!e.cool(Instant::now() + Duration::from_secs(20)));
         assert!(!e.cool(hour), "el mismo instante no cambia nada");
         assert_eq!(*e.health(), Health::CoolingUntil(hour));
+    }
+
+    // Una clave nueva no arregla un saldo agotado ni un modelo mal escrito: cada motivo dice qué hacer.
+    #[test]
+    fn cada_motivo_de_desactivacion_dice_que_hacer_y_fallo_interno_dice_donde_mirar() {
+        let state = |reason| SlotState::Disabled {
+            reason,
+            remaining: Duration::from_secs(60),
+        };
+        let auth = state(DisableReason::Auth).to_string();
+        assert!(
+            auth.ends_with("si cambiaste la clave, guárdala en Ajustes)"),
+            "{auth}"
+        );
+        let pay = state(DisableReason::Payment).to_string();
+        assert!(pay.ends_with("revisa el saldo del proveedor)"), "{pay}");
+        assert!(!pay.contains("clave"), "{pay}");
+        let model = state(DisableReason::ModelNotFound).to_string();
+        assert!(model.ends_with("revisa el modelo en Ajustes)"), "{model}");
+        assert_eq!(
+            SlotState::Failed.to_string(),
+            "fallo interno; revisa el registro"
+        );
     }
 
     #[test]

@@ -1357,6 +1357,9 @@ mod tests {
         fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
+        fn resume_session(&mut self, _id: i64, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
         fn reload_ui(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
@@ -1370,6 +1373,12 @@ mod tests {
         }
         fn next_event(&mut self) -> Result<Event, LinkError> {
             Err(LinkError::Closed)
+        }
+        fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+            None
+        }
+        fn reader(&self) -> Option<Box<dyn Link + Send>> {
+            None
         }
     }
 

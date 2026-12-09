@@ -8,6 +8,8 @@ use tokio::sync::watch;
 
 use crate::daemon::TurnState;
 use crate::exec::CommandRunner;
+#[cfg(windows)]
+use crate::platform::windows::tools::Os;
 use crate::policy::approval::{ApprovalId, Decision, DescribeError, describe_for};
 use crate::policy::caller::{SudoLaunchError, SudoRequest, SudoWindowGuard, sudo_window_launch};
 use crate::policy::recipients::{self, UnverifiedRecipients};
@@ -24,6 +26,19 @@ use super::{
     CANCELLED_RESULT, CHECK_FAILED, MAX_SUMMARY_CHARS, NOT_ASKED_AFTER_EXPIRY, RISK_CHANGED,
     SUDO_WINDOW_BUSY, SUDO_WINDOW_CLOSED, SUDO_WINDOW_FAILED, ToolCtx, TurnCtx,
 };
+
+/// `env` con la firma de `claude.exe` que ve `os`, solo para abrir Claude Code (`new`, `continue` y
+/// `resume`); para el resto, `env` queda como está. Sin `os` no se puede lanzar nada (la herramienta da
+/// `unavailable`), así que ahí no se lee.
+#[cfg(windows)]
+fn with_claude_sig(mut env: PolicyEnv, action: &Action, os: Option<&dyn Os>) -> PolicyEnv {
+    if let (Action::ClaudeCode(c), Some(os)) = (action, os)
+        && !matches!(c, tools::ClaudeAction::ListSessions { .. })
+    {
+        env.claude_sig = os.claude_signature();
+    }
+    env
+}
 
 /// Lo que decide el hilo de [`gate`] antes de preguntar.
 enum Checked {
@@ -52,6 +67,8 @@ pub(super) async fn gate<R: CommandRunner>(
     untyped: UnverifiedRecipients,
 ) -> Gate {
     let elevator = ctx.tools.executor.elevator();
+    #[cfg(windows)]
+    let os = ctx.tools.executor.os();
     let check = move || {
         // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
         // (F2-U17, D1).
@@ -60,6 +77,9 @@ pub(super) async fn gate<R: CommandRunner>(
             // No se clasificó nada: lo que había era un nombre sin resolver, que `classify` niega.
             Err(e) => return (Risk::Deny(UNRESOLVED_FOLDER), Checked::Unprepared(e)),
         };
+        // #124: la firma se lee justo antes de clasificar, y `classify` sigue siendo una función pura.
+        #[cfg(windows)]
+        let env = with_claude_sig(env, &action, os.as_deref());
         let risk = recipients::raise(classify(&action, &env), &action, &untyped);
         // Después de `classify`: lo prohibido no se lee ni para el diff (F2-U10).
         let action = match risk {
@@ -328,11 +348,15 @@ async fn approve<R: CommandRunner>(
     // que diría sin aprobación, por si se cancela antes de que conteste.
     let answer = answered(&decision);
     // Sin aprobador (`--text` en Windows) el «no» no es de nadie: se dice tal cual, sin «rechazó».
-    let no_approver = !ctx.tools.approvals.has_approver();
+    // Es el único sitio que lo decide: `authorize` solo conoce `Rejected`.
+    let rejected = if ctx.tools.approvals.has_approver() {
+        Denied::Rejected
+    } else {
+        Denied::NoApprover
+    };
     let refusal = match &decision {
         Decision::Approved(_) => None,
-        Decision::Rejected if no_approver => Some(Denied::NoApprover),
-        Decision::Rejected => Some(Denied::Rejected),
+        Decision::Rejected => Some(rejected),
         Decision::Expired => Some(Denied::Expired),
         Decision::Cancelled => Some(Denied::Cancelled),
     };
@@ -353,7 +377,7 @@ async fn approve<R: CommandRunner>(
             };
             Gate::Stop(tools::done(Outcome::NotExecuted, RISK_CHANGED), entry)
         }
-        Ok(Err(Denied::Rejected)) if no_approver => denied(Denied::NoApprover, answer, shown),
+        Ok(Err(Denied::Rejected)) => denied(rejected, answer, shown),
         Ok(Err(d)) => denied(d, answer, shown),
         Err(Halted::Cancelled) => cancelled_after_answer(refusal, answer, shown),
         Err(Halted::Failed(e)) => {
@@ -423,10 +447,13 @@ pub(super) fn denied(d: Denied, answer: Approval, risk: Risk) -> Gate {
         _ => risk,
     };
     // Aprobado y denegado al reclasificar: el porqué va en `detail_json`.
-    let motive = matches!(approval, Approval::Approved(_)).then_some(match d {
-        Denied::Forbidden(_) => "prohibida_al_reclasificar",
-        _ => "riesgo_cambiado",
-    });
+    let motive = match (approval, d) {
+        (Approval::Approved(_), Denied::Forbidden(_)) => Some("prohibida_al_reclasificar"),
+        (Approval::Approved(_), _) => Some("riesgo_cambiado"),
+        // Nadie rechazó nada: la fila lo distingue de un «no» del usuario.
+        (_, Denied::NoApprover) => Some("sin_aprobador"),
+        _ => None,
+    };
     let entry = Entry {
         risk: Some(risk),
         approval,
@@ -478,7 +505,10 @@ pub(super) fn denied_text(d: Denied) -> String {
              ni fallo. Díselo así, sin inventar motivos, y no lo intentes por otro camino"
                 .to_owned()
         }
-        Denied::NoApprover => "no hay forma de aprobar en este modo; no se ejecutó".to_owned(),
+        Denied::NoApprover => {
+            "no hay forma de aprobar en este modo; no se ejecutó y no lo intentes por otro camino"
+                .to_owned()
+        }
         Denied::WrongApprover => {
             "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()
         }

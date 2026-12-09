@@ -26,6 +26,7 @@ use dayana::platform::windows::tools::{Os, ProcHandle, StartMenu};
 use dayana::policy::approval::Approvals;
 use dayana::policy::authorize;
 use dayana::policy::caller::SudoSlot;
+use dayana::policy::risk::ClaudeSig;
 use dayana::policy::windows::process::Protected;
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::{Action, DesktopAction, SystemAction};
@@ -182,8 +183,11 @@ impl Os for MiniOs {
         }
         Ok(Ok(self.png.clone()))
     }
-    fn claude_launch(&self, _: &[OsString], _: &Path) -> io::Result<()> {
+    fn claude_launch(&self, _: &[OsString], _: &Path, _: ClaudeSig) -> io::Result<()> {
         no()
+    }
+    fn claude_signature(&self) -> ClaudeSig {
+        ClaudeSig::Trusted
     }
 }
 

@@ -1,7 +1,7 @@
 //! Identificador de aprobación, decisión del usuario y máquina de aprobaciones (ADR-12, ADR-16, §5.5).
 
 use super::recipients::UnverifiedRecipients;
-use super::risk::{Reason, Risk};
+use super::risk::{ClaudeSig, Reason, Risk};
 use super::windows::command::program_name;
 use crate::tools::command::SudoRequest;
 use crate::tools::{
@@ -242,8 +242,14 @@ pub fn boot_ms(now: rustix::time::Timespec) -> u64 {
 pub struct Approvals {
     inner: Mutex<Inner>,
     view: watch::Sender<Option<ApprovalView>>,
-    /// W-04c: sin canal de aprobación, todo lo que la pide se rechaza al instante.
-    rejecting: bool,
+    mode: Mode,
+}
+
+/// W-04c: con `Rejecting` no hay canal de aprobación y todo lo que la pide se rechaza al instante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Asking,
+    Rejecting,
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +310,7 @@ impl Approvals {
                 pending: None,
             }),
             view: watch::Sender::new(None),
-            rejecting: false,
+            mode: Mode::Asking,
         })
     }
 
@@ -317,13 +323,13 @@ impl Approvals {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             view: watch::Sender::new(None),
-            rejecting: true,
+            mode: Mode::Rejecting,
         })
     }
 
     /// `false` si es [`Approvals::rejecting`]: nadie puede contestar y un «no» no lo dio el usuario.
-    pub fn has_approver(&self) -> bool {
-        !self.rejecting
+    pub(crate) fn has_approver(&self) -> bool {
+        self.mode == Mode::Asking
     }
 
     /// Vista de la pendiente; `None` si no hay ninguna.
@@ -353,7 +359,7 @@ impl Approvals {
         if cancel.is_cancelled() {
             return Decision::Cancelled;
         }
-        if self.rejecting {
+        if self.mode == Mode::Rejecting {
             return Decision::Rejected;
         }
         let ApprovalText {
@@ -581,7 +587,8 @@ pub fn describe_for(
             | Reason::Power
             | Reason::ProtectedPath
             | Reason::External
-            | Reason::UnverifiedCommand,
+            | Reason::UnverifiedCommand
+            | Reason::ClaudeSignature(_),
         ) => ApprovalKind::Normal,
         Risk::Allow | Risk::Deny(_) => return Err(DescribeError::NotConfirm),
     };
@@ -592,6 +599,13 @@ pub fn describe_for(
         && matches!(risk, Risk::Confirm(Reason::Execute | Reason::Install))
     {
         detail.push_str("\nAtención: esto puede ejecutar o instalar algo.");
+    }
+    // #124: por qué se pregunta; en la parte del demonio, fuera del `why`.
+    if let Risk::Confirm(Reason::ClaudeSignature(sig)) = risk {
+        detail.push_str(&format!(
+            "\nclaude.exe no lleva la firma esperada de Anthropic: {}. ¿Lo abro igualmente?",
+            signature_reason(*sig)
+        ));
     }
     // RF-05.12: delante, para que se vea primero en la isla; en la parte del demonio, fuera del `why`.
     if !untyped.is_empty() {
@@ -620,6 +634,17 @@ pub fn describe_for(
         action: daemon_part,
         voice_ok: untyped.is_empty() && voice_approvable(action, said.all_pronounceable()),
     })
+}
+
+/// El motivo de la tarjeta de `claude.exe` (#124). `Trusted` no llega (no pregunta); si llegara, se dice
+/// lo más prudente.
+fn signature_reason(sig: ClaudeSig) -> &'static str {
+    match sig {
+        ClaudeSig::Unsigned => "no está firmado",
+        ClaudeSig::Invalid => "su firma no es válida o está dañada",
+        ClaudeSig::OtherSigner => "lo firmó otra persona u organización",
+        ClaudeSig::Unknown | ClaudeSig::Trusted => "no se pudo comprobar su firma",
+    }
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? `values_ok` dice si cada valor que lee la voz

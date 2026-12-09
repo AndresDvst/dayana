@@ -229,6 +229,10 @@ impl Live {
 }
 
 impl Transcriber for LocalTranscriber {
+    fn gives_no_speech(&self) -> bool {
+        true
+    }
+
     fn transcribe<'a>(
         &'a mut self,
         audio: &'a [f32],

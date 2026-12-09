@@ -127,6 +127,10 @@ pub struct Call {
 pub enum CallKind {
     SendText {
         text: String,
+        /// Retomar la sesión `id` (> 0) dentro de la vieja, como `resume` de `Send` en Linux (#117, T8).
+        /// Solo la ventana. Sin él no se escribe la clave: un demonio viejo (`deny_unknown_fields`) la rechazaría.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<i64>,
     },
     /// `digest`: el de lo que la ventana mostró (`ui_text::shown_digest`); sin él no hay aprobación.
     Approve {
