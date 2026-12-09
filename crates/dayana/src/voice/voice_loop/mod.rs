@@ -25,8 +25,8 @@ use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
 use crate::voice::text::{
-    self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_MEMORY, NO_VOICE_APPROVALS,
-    SAY_YES_NO, STT_FAILED, WINDOW_OPENED,
+    self, Answer, BUSY, HERE, IN_ISLAND, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_MEMORY,
+    NO_VOICE_APPROVALS, SAY_YES_NO, STT_FAILED, WINDOW_OPENED,
 };
 use crate::voice::tts::Cue;
 
@@ -310,6 +310,8 @@ enum State {
 pub struct VoiceLoop {
     state: State,
     stt_local: bool,
+    /// El STT da `no_speech`. Sin él, ningún «sí» se da por fiable y la voz no aprueba (RF-05).
+    stt_gives_no_speech: bool,
     /// La próxima orden abre sesión (`new_session`): verdadero desde el reposo.
     fresh: bool,
     /// Número de la última `Transcribe` (o del último reposo); lo que traiga otro es rezagado.
@@ -377,6 +379,7 @@ impl VoiceLoop {
         VoiceLoop {
             state: State::Idle,
             stt_local,
+            stt_gives_no_speech: true,
             fresh: true,
             turn: 0,
             own_turn: None,
@@ -397,6 +400,12 @@ impl VoiceLoop {
             replying: false,
             dictating: false,
         }
+    }
+
+    /// Dice si el STT en uso da `no_speech` (por defecto sí). Con `false`, la voz solo anuncia
+    /// dónde aprobar y nunca aprueba (#111).
+    pub fn set_stt_gives_no_speech(&mut self, gives: bool) {
+        self.stt_gives_no_speech = gives;
     }
 
     /// ¿Suena (o se acaba de pedir) una muestra de voz? El controlador libera el hueco de

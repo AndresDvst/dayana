@@ -42,6 +42,15 @@ pub(super) type SttResult = Option<(u64, Result<Heard, SttError>)>;
 pub(super) type SttJob = Pin<Box<dyn Future<Output = (Fallback, SttResult)> + Send>>;
 type ReplyJoin = (u64, Result<Reply, RecvError>);
 
+/// El bucle de voz según el STT. El «sí / no» siempre lo oye el Whisper local: en Linux es
+/// whisper-rs y da `no_speech`; en Windows es whisper-cli y da `None`, así que ahí la voz no puede
+/// aprobar (#111).
+fn stt_loop(stt: &Fallback) -> VoiceLoop {
+    let mut lp = VoiceLoop::new(!stt.has_remote());
+    lp.set_stt_gives_no_speech(cfg!(target_os = "linux"));
+    lp
+}
+
 impl Exec {
     /// El estado de partida, sin hilo de audio: las piezas vuelven aparte para lanzarlo.
     pub(super) fn new(c: Controller) -> (Exec, Pieces) {
@@ -65,7 +74,7 @@ impl Exec {
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
-            lp: VoiceLoop::new(!stt.has_remote()),
+            lp: stt_loop(&stt),
             launcher,
             audio,
             thread: None,
