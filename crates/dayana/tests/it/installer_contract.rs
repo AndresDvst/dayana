@@ -523,25 +523,120 @@ fn each_zip_lands_where_the_daemon_looks() {
     }
 }
 
-/// La carpeta de modelos del instalador es la que resuelve el demonio en Windows.
-#[test]
-fn the_models_dir_is_the_one_the_daemon_resolves() {
+/// Nombre de la carpeta de modelos que resuelve el demonio en Windows (cuelga de LocalAppData).
+fn models_dir_name() -> String {
     let home = std::path::Path::new("/H");
     let roaming = std::path::Path::new("/R");
     let local = std::path::Path::new("/L");
     let paths = dayana_common::paths::Paths::resolve_windows(home, roaming, local);
-    let name = paths
+    paths
         .models_dir
         .strip_prefix(local)
         .ok()
         .and_then(|p| p.to_str())
-        .expect("models_dir cuelga de LocalAppData");
+        .expect("models_dir cuelga de LocalAppData")
+        .to_owned()
+}
+
+/// Las líneas de código de `function <name>`, ya recortadas.
+fn trimmed_lines(name: &str) -> Vec<String> {
+    function_body(INSTALL_PS1, name)
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .collect()
+}
+
+/// La carpeta de modelos del instalador es la que resuelve el demonio en Windows, y sale de `Get-DataRoots`
+/// (#136: antes nada miraba que `$roots.Local` fuera LocalAppData).
+#[test]
+fn the_models_dir_is_the_one_the_daemon_resolves() {
+    let name = models_dir_name();
     let line = format!("$modelsDir = Join-Path $roots.Local '{name}'");
+    let install = trimmed_lines("Install-Dayana");
+    // Una sola asignación: si se reasignara más abajo, la prueba daría por buena la primera.
+    assert_eq!(
+        install
+            .iter()
+            .filter(|l| l.starts_with("$modelsDir ="))
+            .count(),
+        1,
+        "Install-Dayana asigna `$modelsDir` una sola vez"
+    );
     assert!(
-        function_body(INSTALL_PS1, "Install-Dayana")
-            .lines()
-            .any(|l| l.trim() == line),
+        install.contains(&line),
         "Install-Dayana debe tener la línea `{line}`"
+    );
+    assert!(
+        install.iter().any(|l| l == "$roots = Get-DataRoots"),
+        "`$roots` debe salir de Get-DataRoots"
+    );
+}
+
+/// `Get-DataRoots` entrega Roaming = ApplicationData y Local = LocalApplicationData, y falla si Windows no los da.
+#[test]
+fn data_roots_are_appdata_and_local_appdata() {
+    let lines = trimmed_lines("Get-DataRoots");
+    for expected in [
+        "$roaming = [Environment]::GetFolderPath('ApplicationData')",
+        "$local = [Environment]::GetFolderPath('LocalApplicationData')",
+        "return [pscustomobject]@{ Roaming = $roaming; Local = $local }",
+    ] {
+        assert!(
+            lines.iter().any(|l| l == expected),
+            "Get-DataRoots debe tener `{expected}`"
+        );
+    }
+    let guard = lines
+        .iter()
+        .position(|l| {
+            l.starts_with("if (")
+                && l.contains("IsNullOrWhiteSpace($roaming)")
+                && l.contains("IsNullOrWhiteSpace($local)")
+        })
+        .expect("Get-DataRoots debe comprobar las dos carpetas con IsNullOrWhiteSpace");
+    assert!(
+        lines[guard + 1].starts_with("throw "),
+        "la comprobación de Get-DataRoots debe terminar en `throw`"
+    );
+    assert!(
+        trimmed_lines("Uninstall-Dayana")
+            .iter()
+            .any(|l| l == "$roots = Get-DataRoots"),
+        "la desinstalación también parte de Get-DataRoots"
+    );
+}
+
+/// `function_body` solo quita las líneas que empiezan por `#`: un bloque `<# … #>` dejaría pasar una aserción
+/// sobre código comentado. Solo se admite el de la cabecera (línea 1).
+#[test]
+fn only_the_header_uses_a_block_comment() {
+    let opens: Vec<_> = INSTALL_PS1
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains("<#"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(opens, [0], "`<#` solo en la cabecera de install.ps1");
+}
+
+/// La desinstalación repite el literal de la carpeta de modelos; tiene que ser el que usa el demonio.
+#[test]
+fn uninstall_names_the_models_dir_the_daemon_uses() {
+    let name = models_dir_name();
+    let lines = trimmed_lines("Uninstall-Dayana");
+    let dirs = lines
+        .iter()
+        .find(|l| l.starts_with("$dataDirs = "))
+        .expect("Uninstall-Dayana debe tener `$dataDirs = …`");
+    assert!(
+        dirs.contains(&format!("(Join-Path $roots.Local '{name}')")),
+        "`$dataDirs` debe borrar `{name}` de LocalAppData"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Read-YesNo") && l.contains(&format!("{name}\\wake"))),
+        "la pregunta de borrar datos debe nombrar `{name}\\wake`"
     );
 }
 
@@ -762,4 +857,297 @@ fn the_answer_rules_are_the_daemons() {
     }
     assert!(init(&"a".repeat(200)) && !init(&"a".repeat(201)));
     assert!(!init("a b") && !init("a'b") && !init(""));
+}
+
+// --- #136 (D4-T4): contratos de las descargas y del comando elevado ---
+
+/// Posición de la primera línea de `lines` que empieza por `prefix`.
+fn line_pos(lines: &[String], prefix: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("falta una línea que empiece por `{prefix}`"))
+}
+
+/// Largo del argumento `-EncodedCommand` que arma `Invoke-ElevatedPhase`: el mismo recorte (sin comentarios ni
+/// sangrías, `[System.` → `[`), las mismas funciones y la llamada con argumentos en base64 de `path_bytes`
+/// bytes por ruta. Sin PowerShell, así que `ScriptBlock.ToString()` se aproxima por el texto entre llaves.
+fn elevated_command_len(path_bytes: usize) -> usize {
+    let b64 = |n: usize| 4 * n.div_ceil(3);
+    let list = function_body(INSTALL_PS1, "Invoke-ElevatedPhase");
+    let names = list
+        .lines()
+        .find(|l| l.trim_start().starts_with("foreach ($name in "))
+        .expect("Invoke-ElevatedPhase debe recorrer la lista de funciones");
+    let names: Vec<_> = names.split('\'').skip(1).step_by(2).collect();
+    assert!(names.contains(&"Invoke-Phase2"), "{names:?}");
+    let mut text = String::from(
+        "$env:PSModulePath = Join-Path $PSHOME 'Modules'\n$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version Latest\n",
+    );
+    for name in names {
+        let head = format!("\nfunction {name} {{\n");
+        let from = INSTALL_PS1.find(&head).expect(name) + head.len();
+        let rest = &INSTALL_PS1[from..];
+        let body = &rest[..rest.find("\n}").expect("función sin cierre")];
+        text.push_str(&format!("function {name} {{\n"));
+        for line in code_lines(body) {
+            text.push_str(
+                line.trim_start()
+                    .replace("[System.", "[")
+                    .trim_end_matches('\r'),
+            );
+            text.push('\n');
+        }
+        text.push_str("}\n");
+    }
+    // Modo más largo («uninstall»), las tres sumas de 64 caracteres y dos rutas.
+    let args = b64(9) + 3 * b64(64) + 2 * b64(path_bytes);
+    text.push_str(&"x".repeat(args + 130));
+    b64(text.encode_utf16().count() * 2)
+}
+
+/// El comando de la fase 2 cabe en la guarda de install.ps1, y esta, en la línea de órdenes de Windows (32 767
+/// caracteres menos `powershell.exe` y sus opciones). Medido en el PC: 27 100 y 30 000 pasan; 37 104 falla.
+#[test]
+fn the_elevated_command_fits_the_command_line() {
+    let list = function_body(INSTALL_PS1, "Invoke-ElevatedPhase");
+    let guard: usize = list
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("if ($encoded.Length -gt "))
+        .and_then(|l| l.split(')').next())
+        .and_then(|n| n.parse().ok())
+        .expect("Invoke-ElevatedPhase debe comparar `$encoded.Length -gt <tope>`");
+    assert!(
+        guard <= 32_000,
+        "la guarda ({guard}) pasa de lo que admite Windows"
+    );
+    // Rutas de 100 bytes (usuario con acentos incluido); más largas las frena la guarda con su mensaje.
+    let len = elevated_command_len(100);
+    assert!(
+        len > 10_000,
+        "la construcción no está midiendo las funciones ({len})"
+    );
+    assert!(
+        len <= guard,
+        "el comando elevado mide {len} caracteres y la guarda lo corta en {guard}: acortar las funciones copiadas a la fase 2"
+    );
+}
+
+/// Cada descarga se compara con su sha256 ANTES de recibir su nombre definitivo, y se baja con el que fija la tabla.
+#[test]
+fn downloads_are_verified_before_they_are_used() {
+    let save = trimmed_lines("Save-Download");
+    assert!(
+        line_pos(&save, "if ((Get-Sha256Hex $part) -ine $Sha) { throw")
+            < line_pos(&save, "[System.IO.File]::Move($part, $Path)"),
+        "Save-Download comprueba el sha256 del .part antes de moverlo"
+    );
+    let models = trimmed_lines("Install-Models");
+    assert!(
+        line_pos(&models, "if (-not (Test-FileSha $new $m.Sha)) { throw")
+            < line_pos(&models, "[System.IO.File]::Move($new, $target)"),
+        "Install-Models comprueba el sha256 de la copia antes de moverla"
+    );
+    let all = trimmed_lines("Save-Downloads");
+    assert!(
+        all.contains(&"Save-Download $d.Url (Join-Path $Stage $d.Name) $d.Size $d.Sha".to_owned())
+    );
+    assert!(
+        all.iter()
+            .any(|l| l.starts_with("$needed += @{ Name = $p.Zip;") && l.contains("Sha = $p.Sha;"))
+    );
+}
+
+/// La descarga nunca pasa del tamaño fijado: se corta antes de escribir el bloque que lo rebasa, y un archivo
+/// corto también se rechaza.
+#[test]
+fn the_download_size_is_capped() {
+    let recv = trimmed_lines("Receive-File");
+    let cap = line_pos(&recv, "if ($total -gt $Size) { throw");
+    assert!(
+        cap < line_pos(&recv, "$target.Write("),
+        "el tope va antes de escribir"
+    );
+    assert!(
+        recv.iter()
+            .any(|l| l.starts_with("if ($total -ne $Size) { throw"))
+    );
+    assert!(trimmed_lines("Save-Download").contains(&"Receive-File $Url $part $Size".to_owned()));
+}
+
+/// Solo HTTPS: la solicitud usa TLS 1.2, se rechaza una redirección fuera de HTTPS antes de leer el cuerpo y
+/// ninguna URL del script es `http://`.
+#[test]
+fn downloads_only_use_https() {
+    let recv = trimmed_lines("Receive-File");
+    assert!(
+        recv.iter()
+            .any(|l| l.contains("SecurityProtocolType]::Tls12"))
+    );
+    assert!(
+        line_pos(
+            &recv,
+            "if ($response.ResponseUri.Scheme -cne 'https') { throw"
+        ) < line_pos(&recv, "$source = $response.GetResponseStream()"),
+        "se comprueba el esquema antes de leer"
+    );
+    assert!(code_lines(INSTALL_PS1).all(|l| !l.contains("http://")));
+    let urls: Vec<_> = code_lines(INSTALL_PS1)
+        .filter_map(|l| l.split_once("Url = ").map(|(_, u)| u))
+        .filter(|u| u.starts_with(['\'', '"'])) // sin `Url = $z.Url`, que solo reenvía
+        .collect();
+    assert_eq!(urls.len(), 8, "4 zips y 4 modelos");
+    for u in urls {
+        assert!(
+            u.starts_with("'https://") || u.starts_with("\"$Voices/"),
+            "URL sin HTTPS: {u}"
+        );
+    }
+    assert!(code_lines(INSTALL_PS1).any(|l| l.starts_with("$Voices = 'https://")));
+}
+
+fn is_revision(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Cada modelo se baja de una revisión fija (40 hex o etiqueta, nunca `main`) y su URL termina en el nombre que
+/// el instalador guarda; la voz es la que configura el demonio.
+#[test]
+fn model_urls_are_pinned_and_match_their_names() {
+    let config = dayana_common::config::VoiceConfig::default();
+    let voice = config.piper_voice();
+    let mut parts = voice.split('-'); // es_AR-daniela-high
+    let (lang, speaker, quality) = (
+        parts.next().expect("idioma"),
+        parts.next().expect("voz"),
+        parts.next().expect("calidad"),
+    );
+    let family = lang.split('_').next().expect("familia");
+    let voices = code_lines(INSTALL_PS1)
+        .find_map(|l| l.strip_prefix("$Voices = "))
+        .expect("falta $Voices")
+        .trim_matches('\'');
+    let tail = format!("/{family}/{lang}/{speaker}/{quality}");
+    let base = "https://huggingface.co/rhasspy/piper-voices/resolve/";
+    let rev = voices
+        .strip_prefix(base)
+        .and_then(|r| r.strip_suffix(tail.as_str()))
+        .unwrap_or_else(|| panic!("`$Voices` debe ser {base}<revisión>{tail}: {voices}"));
+    assert!(
+        is_revision(rev),
+        "la revisión de la voz debe estar fijada (40 hex): {rev}"
+    );
+    let models = block("\n$Models = @(", ")");
+    let urls: Vec<_> = models
+        .split("@{ ")
+        .skip(1)
+        .map(|m| {
+            let name = quoted(m, "Name = ");
+            let url = m
+                .split("Url = ")
+                .nth(1)
+                .expect("Url")
+                .split(" }")
+                .next()
+                .expect("Url");
+            (
+                name,
+                url.trim_matches(['\'', '"']).replace("$Voices", voices),
+            )
+        })
+        .collect();
+    assert_eq!(urls.len(), 4);
+    for (name, url) in &urls {
+        assert!(url.ends_with(&format!("/{name}")), "{name}: {url}");
+    }
+    let whisper = &urls[0].1;
+    let rev = whisper
+        .strip_prefix("https://huggingface.co/ggerganov/whisper.cpp/resolve/")
+        .and_then(|r| r.split('/').next())
+        .expect("el modelo de Whisper sale de ggerganov/whisper.cpp");
+    assert!(is_revision(rev), "revisión de Whisper sin fijar: {rev}");
+    let tag = urls[1]
+        .1
+        .strip_prefix("https://github.com/snakers4/silero-vad/raw/")
+        .and_then(|r| r.split('/').next())
+        .expect("Silero sale de snakers4/silero-vad");
+    assert!(
+        tag.starts_with('v') && tag[1..].split('.').all(|n| n.parse::<u32>().is_ok()),
+        "etiqueta de Silero: {tag}"
+    );
+}
+
+/// Zip-slip: de un zip solo salen entradas que casan con un patrón anclado, cada tramo de su ruta es un nombre
+/// simple (sin `/`, `\`, `:` ni punto o espacio en los extremos) y la ruta se arma solo con esos tramos.
+#[test]
+fn zip_entries_cannot_escape_the_folder() {
+    let lines = trimmed_lines("Expand-Zip");
+    let check = lines
+        .iter()
+        .find(|l| l.contains("-cnotmatch '"))
+        .expect("Expand-Zip debe validar cada tramo con -cnotmatch");
+    let pattern = check
+        .split("-cnotmatch '")
+        .nth(1)
+        .and_then(|r| r.split('\'').next())
+        .expect("patrón");
+    assert!(
+        pattern.starts_with("^[") && pattern.ends_with("\\z"),
+        "patrón sin anclar: {pattern}"
+    );
+    let classes: Vec<_> = pattern
+        .split('[')
+        .skip(1)
+        .filter_map(|c| c.split(']').next())
+        .collect();
+    assert_eq!(classes.len(), 3, "{pattern}");
+    for c in &classes {
+        assert!(
+            !c.contains(['/', '\\', ':']),
+            "la clase [{c}] admite separadores"
+        );
+    }
+    for edge in [classes[0], classes[2]] {
+        assert!(
+            !edge.contains(['.', ' ']),
+            "los extremos no admiten punto ni espacio: [{edge}]"
+        );
+    }
+    assert!(lines.contains(&"$parts = $m.Groups[1].Value.Split('/')".to_owned()));
+    assert!(lines.contains(&"$path = Join-Path $To ($parts -join '\\')".to_owned()));
+    let validated = line_pos(&lines, "foreach ($part in $parts)");
+    assert!(
+        validated < line_pos(&lines, "$path = Join-Path"),
+        "se valida antes de armar la ruta"
+    );
+    assert!(
+        validated
+            < line_pos(
+                &lines,
+                "[System.IO.Compression.ZipFileExtensions]::ExtractToFile("
+            )
+    );
+    // Solo se usa el nombre completo de la entrada para casar el patrón y para el mensaje.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("$entry.FullName"))
+            .count(),
+        2
+    );
+    // Cada patrón de entrada de Get-Zips está anclado a los dos lados.
+    let entries: Vec<_> = function_body(INSTALL_PS1, "Get-Zips")
+        .lines()
+        .filter_map(|l| {
+            l.split_once("Entry = '")
+                .map(|(_, r)| r.split('\'').next().expect("Entry").to_owned())
+        })
+        .collect();
+    assert_eq!(entries.len(), 4);
+    for e in entries {
+        assert!(
+            e.starts_with('^') && e.ends_with("\\z"),
+            "Entry sin anclar: {e}"
+        );
+    }
 }
