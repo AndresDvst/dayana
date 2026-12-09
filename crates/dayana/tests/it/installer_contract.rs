@@ -18,6 +18,9 @@ const AUMID: &str = concat!("io.github.andresdvst", ".Dayana");
 /// Nombre del icono del paquete, armado aparte para no repetir el literal en cada aserción.
 const ICO: &str = concat!("dayana", ".ico");
 
+/// Nombre del lanzador de consola del paquete (#110), armado aparte como `ICO`.
+const COM: &str = concat!("dayana", ".com");
+
 /// Las líneas de código: sin las que son solo un comentario (`#`) ni las de un bloque `<# … #>` (la cabecera de
 /// install.ps1, que lista nombres y códigos), para que un nombre en un comentario o en un mensaje no haga pasar
 /// una aserción.
@@ -151,15 +154,15 @@ fn the_icon_hash_travels_to_the_elevated_phase() {
         "Invoke-ElevatedPhase",
         &["-IcoShaB64", "ConvertTo-Base64 $IcoSha"],
     );
-    // Al desinstalar no hay icono que verificar: los tres hashes van a ceros.
+    // Al desinstalar no hay nada que verificar: los cuatro hashes van a ceros.
     let zeros = concat!("('0' * ", "64)");
     let uninstall = function_body(INSTALL_PS1, "Uninstall-Dayana");
     assert!(
         uninstall
             .lines()
             .any(|l| l.contains("Invoke-Phase2OrReport 'uninstall'")
-                && l.matches(zeros).count() == 3),
-        "Uninstall-Dayana debe pasar tres hashes a ceros a la fase elevada"
+                && l.matches(zeros).count() == 4),
+        "Uninstall-Dayana debe pasar cuatro hashes a ceros a la fase elevada"
     );
 }
 
@@ -183,8 +186,8 @@ fn phase_2_copies_and_verifies_the_icon() {
         .collect();
     assert_eq!(
         names,
-        ["dayana.exe", "dayana-win-ui.exe", ICO],
-        "`$files[2]` es el icono: el orden de `$files` debe ser exe, ventana, icono"
+        ["dayana.exe", "dayana-win-ui.exe", ICO, COM],
+        "`$files[2]` es el icono y `$files[3]` el lanzador: el orden de `$files` debe ser exe, ventana, icono, lanzador"
     );
     // La suma se calcula sobre la copia ya protegida de cada archivo de `$files` (el icono incluido).
     assert_line("Invoke-Phase2", &["-ine $f.Sha", "return 14"]);
@@ -306,11 +309,19 @@ fn detect_uses_a_redirected_process() {
     );
 }
 
+/// El atributo que pasa un exe al subsistema GUI, armado con `concat!` para no casar con su propio literal.
+const GUI_ATTR: &str = concat!("#![cfg_attr(windows, windows_subsystem", " = \"windows\")]");
+
+/// `true` si `src` tiene el atributo como una línea EXACTA (sin sangría ni `//` delante): `contains` también
+/// daría por bueno el atributo comentado o dentro de un texto (#110).
+fn declares_gui_subsystem(src: &str) -> bool {
+    src.lines().any(|l| l == GUI_ATTR)
+}
+
 /// Los dos binarios con interfaz gráfica tienen que declarar el subsistema `windows`: sin él, al
-/// arrancarlos se abre una consola. Se arma la cadena con `concat!` para no casar con el propio literal.
+/// arrancarlos se abre una consola.
 #[test]
 fn gui_binaries_declare_the_windows_subsystem() {
-    let attr = concat!("windows_subsystem", " = \"windows\"");
     let sources = [
         (
             "crates/dayana/src/main.rs",
@@ -323,10 +334,163 @@ fn gui_binaries_declare_the_windows_subsystem() {
     ];
     for (name, src) in sources {
         assert!(
-            src.contains(attr),
-            "{name} debe declarar `{attr}` (si no, al arrancar se abre una consola)"
+            declares_gui_subsystem(src),
+            "{name} debe declarar `{GUI_ATTR}` en una línea propia (si no, al arrancar se abre una consola)"
         );
     }
+}
+
+/// La prueba anterior muerde: el atributo comentado, sangrado o dentro de un texto no cuenta.
+#[test]
+fn the_subsystem_check_rejects_a_disabled_attribute() {
+    assert!(declares_gui_subsystem(&format!(
+        "//! doc\n{GUI_ATTR}\nfn main() {{}}\n"
+    )));
+    for bad in [
+        format!("// {GUI_ATTR}\n"),
+        format!("    {GUI_ATTR}\n"),
+        format!("const A: &str = \"{GUI_ATTR}\";\n"),
+        String::from("#![cfg_attr(windows, windows_subsystem = \"console\")]\n"),
+        String::new(),
+    ] {
+        assert!(!declares_gui_subsystem(&bad), "no debió aceptar {bad:?}");
+    }
+}
+
+/// El lanzador es de CONSOLA: si pasara al subsistema GUI, PowerShell dejaría de esperarlo (#110). Se lee
+/// en tiempo de ejecución para que, sin el archivo, falle la prueba y no la compilación.
+#[test]
+fn the_launcher_is_a_console_program() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/dayana-com.rs");
+    let src =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("falta el lanzador {path}: {e}"));
+    let marker = concat!("windows_", "subsystem");
+    assert!(
+        !src.lines()
+            .any(|l| !l.trim_start().starts_with("//") && l.contains(marker)),
+        "dayana-com.rs no debe declarar un subsistema: tiene que ser de consola"
+    );
+}
+
+// --- #110 (W1-T8): el lanzador `dayana.com` viaja en el paquete, verificado como el resto ---
+
+#[test]
+fn the_manifest_requires_the_launcher() {
+    assert_line("Read-Manifest", &["foreach", &format!("'{COM}'")]);
+}
+
+#[test]
+fn the_package_requires_and_verifies_the_launcher() {
+    assert_line(
+        "Get-VerifiedPackage",
+        &["foreach", &format!("'{COM}'"), "SHA256SUMS"],
+    );
+    assert_line(
+        "Get-VerifiedPackage",
+        &[
+            "Assert-FileHash",
+            &format!("'{COM}'"),
+            &format!("$hashes['{COM}']"),
+        ],
+    );
+}
+
+#[test]
+fn unblock_covers_the_launcher() {
+    assert_line("Unblock-Package", &["foreach", &format!("'{COM}'")]);
+}
+
+/// La suma del lanzador viaja a la fase elevada y allí se compara contra la copia protegida.
+#[test]
+fn the_launcher_hash_travels_to_the_elevated_phase() {
+    assert_line(
+        "Install-Dayana",
+        &[
+            "Invoke-Phase2OrReport 'install'",
+            &format!("$hashes['{COM}']"),
+        ],
+    );
+    assert_line(
+        "Invoke-Phase2OrReport",
+        &["Invoke-ElevatedPhase", "-ComSha $ComSha"],
+    );
+    assert_line(
+        "Invoke-ElevatedPhase",
+        &["-ComShaB64", "ConvertTo-Base64 $ComSha"],
+    );
+    assert_line("Invoke-Phase2", &["[string]$ComShaB64"]);
+    assert_line(
+        "Invoke-Phase2",
+        &[&format!("Name = '{COM}'"), "Sha = (& $decode $ComShaB64)"],
+    );
+    assert_line("Invoke-Phase2", &["$files[3].Sha", "-cmatch"]);
+}
+
+/// build-windows.sh compila `dayana-com` (junto a `-p dayana`), lo quita de símbolos como `dayana.com` y lo
+/// mete en las sumas, en el borrado del paquete previo y en la limpieza del `trap`.
+#[test]
+fn the_build_ships_the_launcher() {
+    let bin = concat!("dayana-com", ".exe");
+    assert!(
+        code_lines(BUILD_SH).any(|l| l.contains("strip") && l.contains(bin) && l.contains(COM)),
+        "build-windows.sh debe quitar los símbolos de `{bin}` y dejarlo como `{COM}` en el paquete"
+    );
+    assert!(
+        code_lines(BUILD_SH).any(|l| l.trim_start().starts_with("exes=(") && l.contains(COM)),
+        "la lista `exes=(…)` (comprobación de DLL de MinGW y sumas) debe incluir `{COM}`"
+    );
+    let sums = code_lines(BUILD_SH)
+        .find(|l| l.contains(">SHA256SUMS"))
+        .expect("`>SHA256SUMS`");
+    assert!(
+        sums.contains(COM) || sums.contains("${exes[@]}"),
+        "SHA256SUMS debe incluir `{COM}` (a mano o por `${{exes[@]}}`): `{sums}`"
+    );
+    // Solo los borrados de archivos del paquete (`$dist`); los del zip de la release no llevan el lanzador.
+    for l in code_lines(BUILD_SH).filter(|l| l.contains("rm -f") && l.contains("$dist")) {
+        assert!(
+            l.contains(COM),
+            "la línea `rm -f` debe incluir `{COM}`: `{l}`"
+        );
+    }
+}
+
+// --- #110 (W1-T8): el stderr de dayana.exe con el código 4 y su separador ---
+
+/// Con el código 4 (entrada no válida) el instalador también muestra el stderr de dayana.exe: sin él, quien
+/// instala solo ve «no es válida» sin saber qué. El stderr de `--set-key` nunca lleva la clave (`SetupError`).
+#[test]
+fn code_4_shows_the_stderr_too() {
+    let body = function_body(INSTALL_PS1, "Save-InstallAnswers");
+    for needle in ["no aceptó la clave de", "no aceptó las respuestas"] {
+        let line = body
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("falta el mensaje del código 4 `{needle}`"));
+        assert!(
+            line.contains("$script:LastDayanaStderr"),
+            "el mensaje de `{needle}` debe añadir el stderr: `{line}`"
+        );
+    }
+}
+
+/// Todo mensaje que añade el stderr lo separa del texto anterior con un punto y un espacio: `(código 2).` +
+/// stderr pegados darían «(código 2).error…».
+#[test]
+fn the_stderr_is_separated_from_the_message() {
+    let sep = concat!(". ", "$script:LastDayanaStderr");
+    let mut seen = 0;
+    for l in code_lines(INSTALL_PS1).filter(|l| l.contains("$script:LastDayanaStderr")) {
+        if l.trim_start().starts_with("$script:LastDayanaStderr") {
+            continue; // la asignación de Invoke-DayanaStdin
+        }
+        seen += 1;
+        assert!(l.contains(sep), "falta `. ` antes del stderr: `{l}`");
+    }
+    assert!(
+        seen >= 4,
+        "se esperaban los 2 mensajes de código ≠ 0 y los 2 de código 4 ({seen})"
+    );
 }
 
 // --- W-13b-2 (#88): lo que descarga el instalador ---
@@ -1171,10 +1335,10 @@ fn elevated_command_len(path_bytes: usize) -> usize {
         }
         text.push_str("}\n");
     }
-    // Modo más largo («uninstall»), las tres sumas de 64 caracteres y dos rutas, más el texto fijo de la llamada
+    // Modo más largo («uninstall»), las cuatro sumas de 64 caracteres y dos rutas, más el texto fijo de la llamada
     // (`$r = @(Invoke-Phase2 -ModeB64 '' …)` y el `exit`, unos 130 caracteres). El relleno es aproximado: la
     // prueba que lo usa deja un 5 % de margen.
-    let args = b64(9) + 3 * b64(64) + 2 * b64(path_bytes);
+    let args = b64(9) + 4 * b64(64) + 2 * b64(path_bytes);
     text.push_str(&"x".repeat(args + 130));
     b64(text.encode_utf16().count() * 2)
 }

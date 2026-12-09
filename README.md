@@ -222,6 +222,7 @@ En Windows, `get.ps1` descargará el zip de una *release* de GitHub (solo HTTPS 
 
 - **Ningún audio anterior a «Dayana» sale de tu equipo.** La captura, el VAD y el detector son locales.
 - Las claves de API viven en un archivo aparte con permisos `600`. Dayana nunca las muestra ni las escribe en el registro.
+- El registro en disco (`dayana.log`) puede contener rutas de tus carpetas: revísalo antes de compartirlo en un issue.
 - La contraseña de `sudo` nunca pasa por el modelo de IA.
 - Todo lo que ejecuta queda en un registro, con si lo aprobaste o no.
 

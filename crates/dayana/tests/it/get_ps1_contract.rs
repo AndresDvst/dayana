@@ -78,10 +78,11 @@ fn quoted(line: &str) -> Vec<&str> {
     line.split('\'').skip(1).step_by(2).collect()
 }
 
-/// Los cinco archivos que debe llevar el paquete, en un solo sitio para las dos pruebas.
-const FILES: [&str; 5] = [
+/// Los seis archivos que debe llevar el paquete, en un solo sitio para las dos pruebas.
+const FILES: [&str; 6] = [
     "dayana.exe",
     "dayana-win-ui.exe",
+    "dayana.com",
     "dayana.ico",
     "install.ps1",
     "SHA256SUMS",
@@ -237,7 +238,7 @@ fn the_hash_is_checked_before_the_zip_is_opened_or_extracted() {
 }
 
 #[test]
-fn only_the_exact_five_files_are_accepted_before_extracting() {
+fn only_the_exact_six_files_are_accepted_before_extracting() {
     let list = code()
         .into_iter()
         .find(|l| l.starts_with(concat!("$Package", "Files = @(")))
@@ -245,7 +246,7 @@ fn only_the_exact_five_files_are_accepted_before_extracting() {
     assert_eq!(
         quoted(list),
         FILES,
-        "la lista blanca debe ser exactamente estos cinco archivos"
+        "la lista blanca debe ser exactamente estos seis archivos"
     );
     let open = line_of("ZipFile]::OpenRead");
     let extract = line_of("ZipFile]::ExtractToDirectory");
@@ -289,7 +290,7 @@ fn what_was_extracted_is_the_list_and_stays_under_the_temp_folder() {
 }
 
 #[test]
-fn the_build_script_zips_exactly_the_same_five_files() {
+fn the_build_script_zips_exactly_the_same_six_files() {
     let exes = build_code()
         .into_iter()
         .find(|l| l.starts_with(concat!("exes", "=(")))

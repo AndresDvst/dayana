@@ -38,6 +38,7 @@ mod history;
 mod icon;
 mod installer_contract;
 mod island_process;
+mod launcher;
 mod meet;
 mod net;
 mod next_meeting;
