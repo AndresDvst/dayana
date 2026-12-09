@@ -410,6 +410,7 @@
 | PW-T7 | 2026-12-09 | Buscar una carpeta por su nombre en Windows; PC `windows_tools::` 191/191 (P3) [RF-04] ([PW-T7](PW-T7.md), #125) |
 | W2-T9 | 2026-12-09 | `ReloadConfig` reinicia el demonio de Windows; PC ×20 ok (W2) [RF-05] ([W2-T9](W2-T9.md), #117) |
 | PW-T3 | 2026-12-09 | Cerrar apps en Windows con `WM_CLOSE`; PC `windows_tools::` 207/207 (P2) [RF-05] ([PW-T3](PW-T3.md), #123) |
+| PW-T3b | 2026-12-09 | Cerrar apps clásicas de System32 con lista cerrada de críticos (`refusal_for_close`) (P2) [RF-07.9, RF-05] ([PW-T3b](PW-T3b.md), #123) |
 | I142 | 2026-12-06 | `findstr` con `-` delante de interruptores pegados [RF-05] ([I142](I142.md), #142) |
 | I70-t4 | 2026-12-06 | Tanda 4 del barrido del #70: net1, diantz, finger, scalar, `where`, `git` [RF-05] ([I70-tanda-4](I70-tanda-4.md), #70) |
 | I149-D1 | 2026-12-09 | Seguimiento de D1 del #149: `NoApprover` y textos del router [RF-05] ([I149-seguimiento-D1](I149-seguimiento-D1.md), #149) |
