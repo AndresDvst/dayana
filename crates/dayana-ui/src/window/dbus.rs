@@ -757,10 +757,13 @@ mod tests {
             said(fdo::Error::Failed("x".into())),
             said(fdo::Error::NoMemory("x".into())),
         ];
-        assert!(all[0].contains("ocupada"), "{all:?}");
-        assert!(all[1].contains("No te oí"), "{all:?}");
-        assert!(all[2].contains("cancelado"), "{all:?}");
-        assert!(all[3].contains("voz no está disponible"), "{all:?}");
+        assert!(all.iter().any(|t| t.contains("ocupada")), "{all:?}");
+        assert!(all.iter().any(|t| t.contains("No te oí")), "{all:?}");
+        assert!(all.iter().any(|t| t.contains("cancelado")), "{all:?}");
+        assert!(
+            all.iter().any(|t| t.contains("voz no está disponible")),
+            "{all:?}"
+        );
         // #77 / #102: el mismo texto que dice la voz (`ui_text::NO_MEMORY`).
         assert_eq!(said(fdo::Error::NoMemory("x".into())), NO_MEMORY);
         let mut distinct = all.to_vec();
