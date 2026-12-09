@@ -31,8 +31,8 @@ use dayana_common::pipe::{
 use dayana_common::ui_text::shown_digest;
 use dayana_win_ui::{
     ApprovalView, BUSY_BUDGET, Connector, ERROR_PIPE_BUSY, Event, FIRST_PROP_TIMEOUT, Launch, Link,
-    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, SHELL_OP_TIMEOUT,
-    Transport, perform, read_nonce, read_op, retry_busy,
+    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, REPLY_TIMEOUT,
+    SHELL_OP_TIMEOUT, Transport, perform, read_nonce, read_op, retry_busy,
 };
 
 const SERVER_PID: u32 = 4242;
@@ -135,7 +135,7 @@ fn anything_but_exactly_32_bytes_is_no_nonce_and_the_error_carries_nothing() {
 fn a_reader_that_never_returns_fails_by_the_deadline() {
     let started = Instant::now();
     let err = read_nonce(Never, Duration::from_millis(50)).expect_err("sin respuesta");
-    assert_eq!(err, LinkError::NonceUnavailable);
+    assert_eq!(err, LinkError::Timeout, "el plazo no es «sin nonce»");
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "el plazo no se aplicó: {:?}",
@@ -320,6 +320,7 @@ struct Fake {
     pid: Option<u32>,
     incoming: Incoming,
     allow_fails: bool,
+    closes: Arc<AtomicUsize>,
 }
 
 impl Transport for Fake {
@@ -339,6 +340,14 @@ impl Transport for Fake {
     fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
         lock(&self.ops).push(Op::Write(line.to_vec()));
         Ok(())
+    }
+
+    fn try_clone(&self) -> Option<Self> {
+        None
+    }
+
+    fn close(&self) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
     }
 
     fn read_line(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
@@ -370,6 +379,7 @@ struct Rig {
     ops: Ops,
     incoming: Incoming,
     opens: Arc<AtomicUsize>,
+    closes: Arc<AtomicUsize>,
     connector: PipeConnector<FakeOpener>,
 }
 
@@ -387,6 +397,7 @@ fn rig_with_allow(
     let ops: Ops = Arc::default();
     let incoming: Incoming = Arc::default();
     let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
     let results = attempts
         .into_iter()
         .map(|a| {
@@ -395,6 +406,7 @@ fn rig_with_allow(
                 pid,
                 incoming: Arc::clone(&incoming),
                 allow_fails,
+                closes: Arc::clone(&closes),
             })
         })
         .collect();
@@ -406,12 +418,22 @@ fn rig_with_allow(
         ops,
         incoming,
         opens,
+        closes,
         connector: PipeConnector::new(opener).with_busy_budget(Duration::from_millis(80)),
     }
 }
 
 fn rig(pid: u32) -> Rig {
     rig_with(Some(pid), vec![Ok(())])
+}
+
+/// Como [`rig`], con otro plazo para el `Reply` de las llamadas.
+fn rig_reply_timeout(pid: u32, timeout: Duration) -> Rig {
+    let rig = rig(pid);
+    Rig {
+        connector: rig.connector.with_reply_timeout(timeout),
+        ..rig
+    }
 }
 
 impl Rig {
@@ -699,7 +721,7 @@ fn wire() -> ApprovalWire {
 }
 
 #[test]
-fn what_the_server_says_becomes_events_and_waits_without_limit() {
+fn what_the_server_says_becomes_events_and_the_wait_has_no_end() {
     let rig = rig(SERVER_PID);
     let mut link = rig.connected();
     let id = link.send_text("hola").expect("send_text");
@@ -738,8 +760,9 @@ fn what_the_server_says_becomes_events_and_waits_without_limit() {
     for want in want {
         assert_eq!(link.next_event().expect("evento"), want);
     }
-    // Las lecturas posteriores al saludo no tienen plazo: el servidor puede callar un rato.
-    assert_eq!(rig.ops().last(), Some(&Op::Read(None)));
+    // Las lecturas posteriores al saludo no esperan sin límite: con nada pendiente despiertan cada
+    // `REPLY_TIMEOUT` para vigilar los plazos, pero el servidor puede callar todo lo que quiera.
+    assert_eq!(rig.ops().last(), Some(&Op::Read(Some(REPLY_TIMEOUT))));
 }
 
 #[test]
@@ -853,6 +876,201 @@ fn what_is_not_the_protocol_closes_the_link_with_a_generic_error() {
         link.next_event().expect_err("InvalidData"),
         LinkError::Protocol
     );
+}
+
+#[test]
+fn a_failed_link_drops_the_write_queue_so_the_daemon_sees_the_disconnect() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    assert_eq!(rig.closes.load(Ordering::SeqCst), 0, "abierto no se cierra");
+    rig.say_raw(b"no es JSON".to_vec());
+    assert_eq!(link.next_event().expect_err("D7"), LinkError::Protocol);
+    assert_eq!(
+        rig.closes.load(Ordering::SeqCst),
+        1,
+        "un error cierra la cola"
+    );
+    // Un fallo de escritura de una llamada también.
+    let rig = rig_with(Some(SERVER_PID), vec![Ok(())]);
+    let mut link = rig.connected();
+    rig.fail_with(io::ErrorKind::BrokenPipe.into());
+    assert_eq!(link.next_event().expect_err("roto"), LinkError::Closed);
+    assert_eq!(rig.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_call_without_reply_in_time_becomes_a_visible_error_and_a_late_reply_is_ignored() {
+    let rig = rig_reply_timeout(SERVER_PID, Duration::ZERO);
+    let mut link = rig.connected();
+    let first = link.approve(9, [1; 32]).expect("approve");
+    let second = link.send_text("hola").expect("send_text");
+    let timed_out = |id| Event::Reply {
+        id,
+        ok: false,
+        error: Some(LinkError::Timeout.to_string()),
+    };
+    // Los dos plazos vencidos, uno por llamada y sin leer nada de la tubería.
+    let mut got = vec![
+        link.next_event().expect("plazo 1"),
+        link.next_event().expect("plazo 2"),
+    ];
+    got.sort_by_key(|e| match e {
+        Event::Reply { id, .. } => *id,
+        _ => u64::MAX,
+    });
+    assert_eq!(got, [timed_out(first), timed_out(second)]);
+    let reads = rig
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Read(_)))
+        .count();
+    assert_eq!(
+        reads, 1,
+        "solo la de la primera `Prop`: el plazo se vio sin leer"
+    );
+    // El demonio contesta tarde: no cierra el enlace, se descarta y sigue lo demás.
+    for id in [first, second] {
+        rig.say(&ServerMsg::Reply {
+            id,
+            ok: true,
+            error: None,
+        });
+    }
+    rig.say(&ServerMsg::Message {
+        role: "assistant".to_owned(),
+        text: "sigo aquí".to_owned(),
+    });
+    assert_eq!(
+        link.next_event().expect("el enlace sigue abierto"),
+        Event::Message {
+            role: MessageRole::Assistant,
+            text: "sigo aquí".to_owned()
+        }
+    );
+    assert_eq!(rig.closes.load(Ordering::SeqCst), 0);
+    // Una tardía repetida sí es un error: ya no está en la lista.
+    rig.say(&ServerMsg::Reply {
+        id: first,
+        ok: true,
+        error: None,
+    });
+    assert_eq!(
+        link.next_event().expect_err("repetida"),
+        LinkError::Protocol
+    );
+}
+
+#[test]
+fn the_read_never_waits_past_the_nearest_reply_deadline() {
+    let rig = rig_reply_timeout(SERVER_PID, Duration::from_secs(3600));
+    let mut link = rig.connected();
+    link.send_text("hola").expect("send_text");
+    let before = rig.ops().len();
+    // Sin nada que decir, el doble cierra: basta mirar con qué plazo se leyó.
+    assert_eq!(link.next_event().expect_err("EOF"), LinkError::Closed);
+    let ops = rig.ops();
+    let Some(Op::Read(Some(wait))) = ops[before..].iter().find(|op| matches!(op, Op::Read(_)))
+    else {
+        panic!("la lectura debía llevar plazo: {:?}", &ops[before..]);
+    };
+    assert!(
+        *wait > Duration::ZERO && *wait < Duration::from_secs(3600),
+        "{wait:?}"
+    );
+}
+
+#[test]
+fn an_idle_wait_that_times_out_keeps_the_link_open_and_reads_again() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    // Un despertar sin nada que leer (el plazo del doble) y después un mensaje.
+    rig.fail_with(io::ErrorKind::TimedOut.into());
+    rig.say(&ServerMsg::Message {
+        role: "assistant".to_owned(),
+        text: "después de esperar".to_owned(),
+    });
+    assert_eq!(
+        link.next_event()
+            .expect("el plazo ocioso no cierra el enlace"),
+        Event::Message {
+            role: MessageRole::Assistant,
+            text: "después de esperar".to_owned()
+        }
+    );
+    assert_eq!(rig.closes.load(Ordering::SeqCst), 0);
+    let reads = rig
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Read(Some(_))))
+        .count();
+    // La de la primera `Prop`, la que venció y la del mensaje.
+    assert_eq!(reads, 3, "debía volver a leer tras el plazo");
+}
+
+#[test]
+fn meet_calls_have_no_reply_deadline() {
+    let rig = rig_reply_timeout(SERVER_PID, Duration::ZERO);
+    let mut link = rig.connected();
+    let start = link.start_meet(77).expect("start_meet");
+    rig.say(&ServerMsg::Reply {
+        id: start,
+        ok: true,
+        error: None,
+    });
+    assert_eq!(
+        link.next_event()
+            .expect("la contestación real, no un plazo"),
+        Event::Reply {
+            id: start,
+            ok: true,
+            error: None
+        }
+    );
+}
+
+#[test]
+fn text_and_errors_from_the_server_lose_control_and_bidi_but_keep_newlines() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    let id = link.send_text("hola").expect("send_text");
+    rig.say(&ServerMsg::Reply {
+        id,
+        ok: false,
+        error: Some("fallo\u{202E}txet\u{1b}[31m\nsegunda".to_owned()),
+    });
+    rig.say(&ServerMsg::Message {
+        role: "assistant".to_owned(),
+        text: "a\u{202E}b\u{2066}c\u{7}d\ne ñ 🙂".to_owned(),
+    });
+    assert_eq!(
+        link.next_event().expect("Reply"),
+        Event::Reply {
+            id,
+            ok: false,
+            error: Some("fallotxet[31m\nsegunda".to_owned())
+        }
+    );
+    assert_eq!(
+        link.next_event().expect("Message"),
+        Event::Message {
+            role: MessageRole::Assistant,
+            text: "abcd\ne ñ 🙂".to_owned()
+        }
+    );
+}
+
+#[test]
+fn the_initial_approval_is_given_once_and_next_event_does_not_repeat_it() {
+    let rig = rig(SERVER_PID);
+    rig.say(&ServerMsg::Prop(Prop::Approval(Some(wire()))));
+    let mut link = match rig.connector.connect(&launch(SERVER_PID)) {
+        Ok(link) => link,
+        Err(e) => panic!("la conexión debía salir: {e:?}"),
+    };
+    assert_eq!(link.take_initial_approval(), Some(wire()));
+    assert_eq!(link.take_initial_approval(), None, "una sola vez");
+    // Sin más mensajes el doble cierra: ningún `Approval` repetido por el camino.
+    assert_eq!(link.next_event().expect_err("EOF"), LinkError::Closed);
 }
 
 #[test]
