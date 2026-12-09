@@ -97,6 +97,25 @@ pub fn run_play(
     open(&mut cursor)
 }
 
+/// Máscara del mono: wasapi 0.26 con `None` pone 0x1 (FRONT_LEFT) y solo suena el auricular izquierdo.
+#[cfg(any(windows, test))]
+pub(crate) fn mono_player_mask() -> u32 {
+    0x4 // SPEAKER_FRONT_CENTER = KSAUDIO_SPEAKER_MONO
+}
+
+/// Formato que se pide a WASAPI: i16 mono a `sample_rate` Hz.
+#[cfg(windows)]
+fn player_format(sample_rate: u32) -> wasapi::WaveFormat {
+    wasapi::WaveFormat::new(
+        16,
+        16,
+        &wasapi::SampleType::Int,
+        sample_rate as usize,
+        1,
+        Some(mono_player_mask()),
+    )
+}
+
 /// Bytes de una trama i16 mono.
 #[cfg(windows)]
 const FRAME_BYTES: usize = 2;
@@ -170,7 +189,7 @@ fn play_stream(
 ) -> io::Result<PlayOutcome> {
     use std::time::Instant;
 
-    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{DeviceEnumerator, Direction, StreamMode};
 
     use super::{NO_EVENT_LIMIT, wasapi_err as werr};
 
@@ -180,7 +199,7 @@ fn play_stream(
     let mut client = device
         .get_iaudioclient()
         .map_err(|e| werr("IAudioClient", e))?;
-    let format = WaveFormat::new(16, 16, &SampleType::Int, sample_rate as usize, 1, None);
+    let format = player_format(sample_rate);
     let mode = StreamMode::EventsShared {
         autoconvert: true,
         buffer_duration_hns: BUFFER_HNS,
@@ -401,7 +420,30 @@ mod tests {
         assert_eq!(r.unwrap(), PlayOutcome::Finished);
     }
 
+    // NUEVA (D2-T14): el mono del reproductor va al CENTRO (0x4 = SPEAKER_FRONT_CENTER =
+    // KSAUDIO_SPEAKER_MONO), que el mezclador de Windows reparte a los dos lados. Con 0x1
+    // (FRONT_LEFT, el valor por defecto de wasapi para 1 canal) suena solo por el izquierdo.
+    #[test]
+    fn la_mascara_mono_es_centro_y_no_izquierda() {
+        assert_eq!(
+            mono_player_mask(),
+            0x4,
+            "0x1 = FRONT_LEFT: solo el izquierdo"
+        );
+    }
+
     // --- Wine (sin audio real) ---
+
+    // NUEVA (D2-T14): el formato que se manda a WASAPI lleva la máscara central (sin abrir dispositivo).
+    #[cfg(windows)]
+    #[test]
+    fn el_formato_del_reproductor_es_mono_i16_con_mascara_central() {
+        let f = player_format(22_050);
+        assert_eq!(f.get_nchannels(), 1);
+        assert_eq!(f.get_bitspersample(), 16);
+        assert_eq!(f.get_samplespersec(), 22_050);
+        assert_eq!(f.get_dwchannelmask(), 0x4);
+    }
 
     // NUEVA: `try_new` rechaza lo mismo que la función pura.
     #[cfg(windows)]
@@ -481,6 +523,26 @@ mod tests {
             t.elapsed() < std::time::Duration::from_secs(3),
             "{:?}",
             t.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: abre el ALTAVOZ y reproduce un tono corto de 300 ms (en estéreo debe oírse por AMBOS lados); la pasa la orquestadora con Andrés delante"]
+    fn un_tono_mono_de_300_ms_acaba_y_suena_por_ambos_lados() {
+        let rate = 22_050u32;
+        let frames = usize::try_from(rate * 3 / 10).unwrap();
+        let pcm: Vec<u8> = (0..frames)
+            .flat_map(|n| {
+                let t = n as f32 / rate as f32;
+                // Amplitud moderada (~25 %) para no sobresaltar.
+                let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
+                s.to_le_bytes()
+            })
+            .collect();
+        assert_eq!(
+            WasapiPlayer::new(pcm, rate).play().unwrap(),
+            PlayOutcome::Finished
         );
     }
 
