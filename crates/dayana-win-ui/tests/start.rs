@@ -3,7 +3,7 @@
 //! Contrato (los tipos de la tubería son los del comentario de #32):
 //! - `dayana_win_ui::{Connector, Link, Nonce, Launch, LinkError, Event}`; `Nonce::new([u8; 32])` y
 //!   `as_bytes()`, `LinkError::ServerMismatch`; `Event` es lo que devuelve `Link::next_event`.
-//! - `Launch { pub nonce: Nonce, pub server_pid: u32 }`: lo que da el demonio al lanzar al hijo.
+//! - `Launch { pub nonce: Nonce, pub server_pid: NonZeroU32 }`: lo que da el demonio al lanzar al hijo.
 //!   Desde el acceso directo de Inicio no hay demonio que lance: no hay ni PID ni nonce (`None`).
 //! - `fn start(mode, launch: Option<Launch>, connector: &dyn Connector) -> Result<Start, LinkError>`.
 //! - `Connector::connect(&self, &Launch) -> Result<Box<dyn Link>, LinkError>`: con rol; exige que el
@@ -11,11 +11,15 @@
 //! - `Connector::open_window(&self) -> Result<(), LinkError>`: sin rol; solo `OpenWindow` (D-92).
 //! - `enum Start { Show(Box<dyn Link>), Exit }`: `Show` es lo único que enseña la ventana.
 
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use dayana_common::dbus_api::ApprovalWire;
 use dayana_win_ui::{Connector, Event, Launch, Link, LinkError, Mode, Nonce, Start, start};
 
 const SERVER_PID: u32 = 4242;
+// En una constante, un 0 no compila.
+const SERVER_NONZERO: NonZeroU32 = NonZeroU32::new(SERVER_PID).unwrap();
 
 // Las variantes de la tubería que `start` no usa quedan para las tandas siguientes.
 #[allow(dead_code)]
@@ -54,7 +58,7 @@ impl Connector for FakeConnector {
         push(
             &self.log,
             Call::Connect {
-                server_pid: launch.server_pid,
+                server_pid: launch.server_pid.get(),
                 nonce: *launch.nonce.as_bytes(),
             },
         );
@@ -103,6 +107,12 @@ impl Link for FakeLink {
         // No se construye ningún `Event`: ningún caso de arranque necesita uno.
         Err(LinkError::ServerMismatch)
     }
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+        None
+    }
+    fn reader(&self) -> Option<Box<dyn Link + Send>> {
+        None
+    }
 }
 
 fn fake() -> (FakeConnector, Log) {
@@ -122,7 +132,7 @@ fn calls(log: &Log) -> Vec<Call> {
 fn launch() -> Launch {
     Launch {
         nonce: Nonce::new([7; 32]),
-        server_pid: SERVER_PID,
+        server_pid: SERVER_NONZERO,
     }
 }
 

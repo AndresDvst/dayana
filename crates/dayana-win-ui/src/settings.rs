@@ -7,8 +7,8 @@
 
 use dayana_common::accent::Accent;
 use dayana_common::config::{
-    AlertsConfig, App, AppsOff, Config, ConfigDraft, ConfigError, ProviderConfig, ProviderKind,
-    SttChoice, VoiceConfig,
+    AlertsConfig, App, AppsOff, Config, ConfigDraft, ConfigError, DEFAULT_PIPER_VOICE,
+    ProviderConfig, ProviderKind, SttChoice, VoiceConfig,
 };
 use dayana_common::fsutil::Written;
 use dayana_common::island::IslandPosition;
@@ -30,6 +30,11 @@ use crate::pages::Confirm;
 /// Lo primero que se dice tras un Guardar de algo que solo se aplica al reiniciar: en Windows, todo
 /// salvo el acento y la posición de la isla.
 pub const SAVED_NOTE: &str = "Guardado; se aplicará al reiniciar Dayana";
+
+/// Lo primero que se dice si Dayana no pudo aplicar ya el acento ni la posición: lo guardado no promete
+/// nada de ellos, porque quizá ni al reiniciar se apliquen (p. ej. si `config.toml` no se lee).
+pub const NOT_APPLIED_NOTE: &str =
+    "Guardado. No se pudo aplicar ya el acento ni la posición de la isla";
 
 /// Lo que se dice mientras Dayana aplica el acento y la posición.
 pub const APPLYING_NOTE: &str = "Guardado; aplicando el acento y la posición de la isla…";
@@ -89,9 +94,15 @@ impl PendingUi {
                 format!("{APPLIED_NOTE}; lo demás se aplicará al reiniciar Dayana.")
             }
             Ok(()) => format!("{APPLIED_NOTE}."),
+            // No se promete reiniciar lo que no se aplicó: quizá `config.toml` ni se lee. Solo «lo demás».
             Err(why) => format!(
-                "{SAVED_NOTE}. No se pudo aplicar ya el acento ni la posición de la isla: {}.",
-                clean(&why)
+                "{NOT_APPLIED_NOTE}: {}.{}",
+                clean(&why),
+                if self.restart_too {
+                    " Lo demás se aplicará al reiniciar Dayana."
+                } else {
+                    ""
+                }
             ),
         };
         with_notes(&head, &self.notes)
@@ -259,13 +270,22 @@ impl SettingsModel {
             .unwrap_or_default();
         let mut notes: Vec<String> = scan.note().into_iter().collect();
         let configured = self.voice.piper_voice();
-        let mut voices = scan.voices;
-        // shortcut: Piper en Windows solo carga las voces fijadas (`verified::PINNED`); marcarlas aquí si se instalan otras.
+        // shortcut: Piper en Windows solo carga la voz fijada (`verified::PINNED`, que es la de serie);
+        // ofrecer más cuando se fijen otras voces.
+        let mut voices: Vec<String> = scan
+            .voices
+            .into_iter()
+            .filter(|v| v == DEFAULT_PIPER_VOICE)
+            .collect();
         let mut voice_labels = voices.clone();
-        // La configurada sale aunque no esté instalada, para no perderla al guardar.
+        // La configurada sale aunque no se pueda usar, para no perderla al guardar.
         if !voices.iter().any(|v| v == configured) {
             voices.push(configured.to_owned());
-            voice_labels.push(format!("{configured} (no instalada)"));
+            voice_labels.push(if configured == DEFAULT_PIPER_VOICE {
+                format!("{configured} (no instalada)")
+            } else {
+                format!("{configured} (no disponible en Windows)")
+            });
         }
         let (threshold, clamp_note) = clamp_threshold(self.voice.wake_threshold());
         notes.extend(clamp_note);

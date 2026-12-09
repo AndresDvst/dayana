@@ -320,7 +320,7 @@ export component SettingsPage inherits VerticalLayout {
                     options: SettingsForm.accents;
                     current <=> SettingsForm.accent;
                 }
-                Wrapped { text: "Con Contraste alto se usan los colores del sistema"; }
+                Wrapped { text: "Con Contraste alto se quitan el fondo translúcido (Mica) y el acento propio"; }
                 Heading { text: "Repositorios vigilados"; }
                 if SettingsForm.repos-idle-note != "" : Wrapped { text: SettingsForm.repos-idle-note; }
                 // shortcut: sin «Dayana avisa de lo nuevo en ellos»; devolverlo al quitar la nota.

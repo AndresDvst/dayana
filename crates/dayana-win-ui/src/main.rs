@@ -85,8 +85,9 @@ fn launch(args: &Args) -> ExitCode {
         ui_island, ui_sudo,
     };
 
-    let run = || -> Result<(), LinkError> {
-        let sid = dayana_win32::current_user_sid().map_err(|_| LinkError::Closed)?;
+    // Cada fallo conserva su causa (el SID, la tubería o la interfaz): no todo es «la tubería se cerró».
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let sid = dayana_win32::current_user_sid()?;
         let connector = Arc::new(PipeConnector::named(&dayana_common::pipe::pipe_name(&sid)));
         let launch = match &args.launch {
             Some(l) => {
@@ -96,7 +97,7 @@ fn launch(args: &Args) -> ExitCode {
                     .map_err(|_| LinkError::NonceUnavailable)?;
                 Some(Launch {
                     nonce: read_nonce(pipe, NONCE_TIMEOUT)?,
-                    server_pid: l.server_pid.get(),
+                    server_pid: l.server_pid,
                 })
             }
             None => None,
@@ -110,10 +111,7 @@ fn launch(args: &Args) -> ExitCode {
                 Mode::Sudo { id } => ui_sudo::run(link, id),
                 _ => ui::run_session(link),
             }
-            .map_err(|e| {
-                diag!("dayana-win-ui: {e}");
-                LinkError::Closed
-            }),
+            .map_err(Into::into),
             Start::Exit => Ok(()),
         }
     };

@@ -29,6 +29,10 @@ const NOTES_PAGE: i32 = 2;
 const ACTIONS_PAGE: i32 = 3;
 const SETTINGS_PAGE: i32 = 4;
 
+/// Lo que se dice bajo la tarjeta cuando la X no cierra porque hay algo sin guardar (#113).
+const CLOSE_HELD_NOTE: &str = "La ventana no se cierra todavía: hay cambios sin guardar. \
+     Contesta esta aprobación y te preguntaré qué hacer.";
+
 /// La base del demonio; `None` (y las páginas lo dicen) si Windows no da la carpeta.
 pub(crate) fn default_db_path() -> Option<PathBuf> {
     match known_folder(KnownFolder::LocalAppData) {
@@ -185,6 +189,7 @@ pub(crate) fn attach(
         if pages.settings.has_unsaved(&window) {
             pages.discard_asked.set(true);
             pages.on_notes(&window, |_| {});
+            hold_note(&window);
             return CloseRequestResponse::KeepWindowShown;
         }
         let mut close = true;
@@ -193,10 +198,18 @@ pub(crate) fn attach(
             CloseRequestResponse::HideWindow
         } else {
             window.set_page(NOTES_PAGE);
+            hold_note(&window);
             CloseRequestResponse::KeepWindowShown
         }
     });
     settings
+}
+
+/// Con una tarjeta a la vista la pregunta de descartar no se ve: se dice por qué no se cerró.
+fn hold_note(window: &MainWindow) {
+    if window.get_card_visible() {
+        window.set_close_note(CLOSE_HELD_NOTE.into());
+    }
 }
 
 /// La ventana, solo si no hay una tarjeta de aprobación a la vista (RF-05).
@@ -666,9 +679,11 @@ mod tests {
         assert_eq!(rejected.get(), 1);
 
         // Cerrar con la nota sin guardar y la tarjeta a la vista: no se pierde ni estorba.
+        assert_eq!(window.get_close_note(), "");
         window.window().dispatch_event(WindowEvent::CloseRequested);
         frame();
         assert!(window.window().is_visible());
+        assert_ne!(window.get_close_note(), "", "dice por qué no cierra");
         press(Key::Return);
         frame();
         assert_eq!(rejected.get(), 2, "el foco sigue en la tarjeta");
@@ -677,9 +692,10 @@ mod tests {
         assert!(window.window().is_visible(), "con tarjeta no se acepta");
         assert_ne!(window.get_ask_title(), "");
 
-        // Sin tarjeta sale la pregunta, con el foco en «Cancelar».
+        // Sin tarjeta sale la pregunta, con el foco en «Cancelar», y el aviso de la X se va con la tarjeta.
         window.set_card_visible(false);
         frame();
+        assert_eq!(window.get_close_note(), "");
         press(Key::Return);
         frame();
         assert_eq!(rejected.get(), 2);

@@ -44,6 +44,16 @@ pub fn today(db_path: Option<&Path>) -> String {
     }
 }
 
+/// El aviso de una lectura fallida. Un fallo de verdad (no un «aún no existe») va también al registro:
+/// en pantalla se ve, pero sin consola no queda rastro de por qué (#113).
+fn unread_text(e: &Unread, what: &str) -> String {
+    let said = e.text(what);
+    if let Unread::Failed(_) = e {
+        crate::diag!("dayana-win-ui: {said}");
+    }
+    said
+}
+
 /// Texto de la BD en una línea y sin caracteres invisibles.
 fn clean(text: &str) -> String {
     one_line(&strip_unsafe(text))
@@ -222,7 +232,7 @@ impl History {
                 // Sin lista no queda ninguna elegida: tampoco a la derecha.
                 self.rows.clear();
                 self.more = None;
-                self.list_notice = Some(e.text("el historial"));
+                self.list_notice = Some(unread_text(&e, "el historial"));
                 self.unselect(HISTORY_NOTHING_TO_READ);
             }
         }
@@ -254,7 +264,7 @@ impl History {
                 more: page.more.then(|| more_text(HISTORY_SHOWN)),
                 turns: page.rows.iter().map(|t| turn_view(t, today)).collect(),
             },
-            Err(e) => Reading::Notice(e.text("la conversación")),
+            Err(e) => Reading::Notice(unread_text(&e, "la conversación")),
         };
     }
 
@@ -381,7 +391,7 @@ impl Notes {
                 self.notes.clear();
                 self.rows.clear();
                 self.more = None;
-                self.list_notice = Some(e.text("las notas"));
+                self.list_notice = Some(unread_text(&e, "las notas"));
             }
         }
     }
@@ -410,14 +420,8 @@ impl Notes {
                 next.as_ref()
                     .map(|r| (r.remind_local.as_str(), r.title.as_str())),
             ),
-            Err(e) => {
-                let said = e.text("el próximo recordatorio");
-                // Sin BD todavía no es un fallo: la página ya lo dice.
-                if let Unread::Failed(_) = e {
-                    crate::diag!("dayana-win-ui: {said}");
-                }
-                said
-            }
+            // Sin BD todavía no es un fallo: la página ya lo dice y `unread_text` no lo registra.
+            Err(e) => unread_text(&e, "el próximo recordatorio"),
         };
     }
 
@@ -662,13 +666,15 @@ impl Notes {
         }
     }
 
-    /// Dice por qué falló `what`. Un `Denied` no debería pasar nunca (C6): queda en el registro.
+    /// Dice por qué falló `what`, y lo deja en el registro (un `Denied` no debería pasar nunca, C6).
     fn failed(&mut self, e: &DbError, what: &str) {
         let failure = NoteFailure::from(e);
         if failure == NoteFailure::Denied {
             crate::diag!(
                 "dayana-win-ui: el autorizador de notas negó una sentencia al {what}: {e}"
             );
+        } else {
+            crate::diag!("dayana-win-ui: no se pudo {what} la nota: {e}");
         }
         self.status = note_error_text(&failure, what);
     }
@@ -679,6 +685,7 @@ impl Notes {
             Ok(db) => Some(db),
             // Falló al abrir para escribir: no es una lectura.
             Err(Unread::Failed(why)) => {
+                crate::diag!("dayana-win-ui: no se pudo abrir la base para {what}: {why}");
                 self.status = note_error_text(&NoteFailure::Other(why), what);
                 None
             }
@@ -756,7 +763,7 @@ impl Actions {
             Err(e) => {
                 self.rows.clear();
                 self.more = None;
-                self.notice = Some(e.text("el registro"));
+                self.notice = Some(unread_text(&e, "el registro"));
             }
         }
     }

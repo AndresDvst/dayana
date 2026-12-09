@@ -209,6 +209,12 @@ impl Link for ScriptedLink {
         self.reads += 1;
         self.events.pop_front().unwrap_or(Err(LinkError::Closed))
     }
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+        None
+    }
+    fn reader(&self) -> Option<Box<dyn Link + Send>> {
+        None
+    }
 }
 
 fn updates_until_the_end(link: &mut ScriptedLink) -> (Vec<IslandUpdate>, LinkError) {
