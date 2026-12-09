@@ -30,9 +30,10 @@ use tokio_util::sync::CancellationToken;
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// `ERROR_CANCELLED`: el usuario dijo que no en UAC.
 const UAC_CANCELLED: i32 = 1223;
-/// Códigos de salida de `msiexec` y `winget` que quieren decir «hecho, falta reiniciar»
-/// (`ERROR_SUCCESS_REBOOT_REQUIRED` y `ERROR_SUCCESS_REBOOT_INITIATED`).
-const REBOOT_CODES: [u32; 2] = [3010, 1641];
+/// `ERROR_SUCCESS_REBOOT_REQUIRED`: «hecho, falta reiniciar».
+const REBOOT_REQUIRED: u32 = 3010;
+/// `ERROR_SUCCESS_REBOOT_INITIATED`: «hecho, el instalador inició un reinicio».
+const REBOOT_INITIATED: u32 = 1641;
 /// Los que elevan: no se aceptan como programa de otro `sudo`.
 const ELEVATORS: [&str; 5] = ["sudo", "runas", "gsudo", "psexec", "psexec64"];
 /// Los intérpretes: con ellos lo que muestra la ventana no es lo que se haría (ADR-66).
@@ -125,16 +126,11 @@ fn is_rtl_or_private_use(c: char) -> bool {
         || (0x100000..=0x10FFFD).contains(&u)
 }
 
-/// Un token de manifiesto local en winget (`--manifest`, `-m`, …).
+/// Un token de manifiesto local en winget: `--manifest`, `-m` o `/m`, solos o con algo pegado
+/// (`-mC:\x.yaml`, `-m:x`, `/m=x`, `--manifest:x`). Se tapa de más: cualquier palabra que empiece así.
 fn word_is_manifest(w: &str) -> bool {
-    let flag = |word: &str, any: &[&str]| any.iter().any(|a| word.eq_ignore_ascii_case(a));
-    flag(w, &["--manifest", "-m", "/manifest", "/m"])
-        || w.get(..11)
-            .is_some_and(|p| p.eq_ignore_ascii_case("--manifest="))
-        || w.get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("/manifest="))
-        || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("-m="))
-        || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("/m="))
+    let w = w.to_ascii_lowercase();
+    ["-m", "/m", "--manifest"].iter().any(|p| w.starts_with(p))
 }
 
 /// Las dos formas válidas, partidas por ` ` y tab: como no hay comillas, así no es ambiguo.
@@ -313,6 +309,7 @@ pub async fn run(
     if cancel.is_cancelled() {
         return (done(Outcome::Cancelled, CANCELLED), Some(record));
     }
+    let installer = program_name(ready.exe.path());
     let stop = cancel.clone();
     let launch = move || {
         // El *handle* sigue abierto hasta que `runas` vuelve: nadie cambia el exe entre medias.
@@ -321,7 +318,7 @@ pub async fn run(
         (!stop.is_cancelled()).then(|| el.runas(&ready.exe, &ready.params, APPROVED_TIMEOUT))
     };
     let out = match blocking(launch, cancel, CANCEL_GRACE).await {
-        Ok(Some(ended)) => report(ended),
+        Ok(Some(ended)) => report(ended, &installer),
         Ok(None) => done(Outcome::Cancelled, CANCELLED),
         // Fuera del *job* y elevado: Dayana no lo puede parar.
         Err(Halted::Cancelled) => done(
@@ -339,22 +336,23 @@ pub async fn run(
     (out, Some(record))
 }
 
-/// El resultado para el modelo: solo el código de salida (A5).
-fn report(ended: io::Result<u32>) -> ToolOutput {
+/// El resultado para el modelo: solo el código de salida (A5). 3010 y 1641 son un éxito solo en los
+/// instaladores que los usan (`msiexec`, `winget`); en cualquier otro programa son un código de error.
+fn report(ended: io::Result<u32>, program: &str) -> ToolOutput {
     match ended {
         Ok(code) => {
-            let reboot = REBOOT_CODES.contains(&code);
-            let outcome = if code == 0 || reboot {
+            let installer = matches!(program, "msiexec" | "winget");
+            let tail = match code {
+                REBOOT_REQUIRED if installer => "; hecho, falta reiniciar el equipo",
+                REBOOT_INITIATED if installer => "; hecho, el instalador inició un reinicio",
+                _ => "",
+            };
+            let outcome = if code == 0 || !tail.is_empty() {
                 Outcome::Ok
             } else {
                 Outcome::Error
             };
             let code = code.cast_signed();
-            let tail = if reboot {
-                "; hecho, falta reiniciar el equipo"
-            } else {
-                ""
-            };
             ToolOutput {
                 content: format!(
                     "[el programa de administrador acabó con código {code}{tail}; su salida no se captura]"
@@ -670,6 +668,14 @@ mod tests {
             "sudo winget install -m x.yaml",
             "sudo winget upgrade /manifest C:\\x.yaml",
             "sudo WINGET install -m=C:\\x.yaml",
+            r"sudo winget install -mC:\x.yaml",
+            "sudo winget install -m:x",
+            "sudo winget install /m:x",
+            "sudo winget install --manifest:x",
+            r"winget install -mC:\x.yaml",
+            "winget install -m:x",
+            "winget install /m:x",
+            "winget install --manifest:x",
         ] {
             assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
         }
@@ -748,7 +754,13 @@ mod tests {
             assert!(rejected(&el, &format!("sudo reg query {c}")).contains(BAD_WORD));
         }
         // Justo fuera de cada rango se acepta (armenio, devanágari, latinas de ancho completo…).
-        for cp in [0x058F, 0x0900, 0xFB1C, 0xFE00 + 0x6F, 0xFEFF + 1, 0x107FF] {
+        // Uno por cada borde: antes del inicio y después del final (el de antes de 0xE000 es un
+        // sustituto, que no es un `char`). Solo se mira este predicado: `is_unsafe_char` rechaza aparte
+        // algunos (0xFE00, 0xFEFF) con el mismo texto.
+        for cp in [
+            0x058F, 0x0900, 0xFB1C, 0xFE00, 0xFE6F, 0xFEFF, 0x107FF, 0x11000, 0x1E7FF, 0x1F000,
+            0xF900, 0xEFFFF, 0xFFFFE, 0xFFFFF, 0x10FFFE,
+        ] {
             let c = char::from_u32(cp).expect("escalar válido");
             assert!(!is_rtl_or_private_use(c), "{cp:X}");
         }
@@ -901,26 +913,55 @@ mod tests {
         }
     }
 
-    /// #107: 3010 y 1641 son «hecho, falta reiniciar» (MSI, winget), no un fallo.
-    #[tokio::test]
-    async fn los_codigos_3010_y_1641_dicen_hecho_y_falta_reiniciar() {
-        for code in [3010_u32, 1641] {
-            let el = Fake::new();
-            let shown = request(&el, LINE).expect("válida");
-            el.set(|s| s.ends = Ends::Code(code));
-            let (out, record) = launch(&el, &by_window(LINE), &shown).await;
-            assert_eq!(out.outcome, Outcome::Ok, "{code}: {out:?}");
-            assert_eq!(out.exit_code, Some(code.cast_signed()), "{code}");
-            assert!(out.content.contains("falta reiniciar"), "{code}: {out:?}");
-            assert!(record.is_some(), "{code}");
+    /// #107: 3010 y 1641 son un éxito solo en `msiexec` y `winget`, con su texto; en otro programa, un error.
+    #[test]
+    fn los_codigos_3010_y_1641_son_exito_solo_en_instaladores() {
+        for program in ["msiexec", "winget"] {
+            let out = report(Ok(3010), program);
+            assert_eq!(out.outcome, Outcome::Ok, "{program}: {out:?}");
+            assert_eq!(out.exit_code, Some(3010), "{program}");
+            assert!(
+                out.content.contains("falta reiniciar"),
+                "{program}: {out:?}"
+            );
+            let out = report(Ok(1641), program);
+            assert_eq!(out.outcome, Outcome::Ok, "{program}: {out:?}");
+            assert_eq!(out.exit_code, Some(1641), "{program}");
+            assert!(
+                out.content.contains("el instalador inició un reinicio"),
+                "{program}: {out:?}"
+            );
+            assert!(
+                !out.content.contains("falta reiniciar"),
+                "{program}: {out:?}"
+            );
         }
-        // Un código de error cualquiera sigue siendo un error.
+        for (program, code) in [
+            ("reg", 3010),
+            ("reg", 1641),
+            ("sc", 3010),
+            ("msiexec", 3011),
+        ] {
+            let out = report(Ok(code), program);
+            assert_eq!(out.outcome, Outcome::Error, "{program} {code}: {out:?}");
+            assert!(
+                !out.content.contains("reinici"),
+                "{program} {code}: {out:?}"
+            );
+        }
+        assert_eq!(report(Ok(0), "reg").outcome, Outcome::Ok);
+    }
+
+    /// #107: el programa que llega a `report` es el que se lanzó (aquí `reg`: 3010 es un error).
+    #[tokio::test]
+    async fn run_pasa_el_programa_lanzado_a_report() {
         let el = Fake::new();
         let shown = request(&el, LINE).expect("válida");
-        el.set(|s| s.ends = Ends::Code(3011));
-        let (out, _) = launch(&el, &by_window(LINE), &shown).await;
+        el.set(|s| s.ends = Ends::Code(3010));
+        let (out, record) = launch(&el, &by_window(LINE), &shown).await;
         assert_eq!(out.outcome, Outcome::Error, "{out:?}");
         assert!(!out.content.contains("reiniciar"), "{out:?}");
+        assert!(record.is_some());
     }
 
     #[tokio::test]

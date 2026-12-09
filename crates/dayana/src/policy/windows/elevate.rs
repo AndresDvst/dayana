@@ -484,6 +484,7 @@ mod tests {
     #[test]
     fn cada_error_de_elevacion_tiene_su_texto() {
         use ElevateError::*;
+        // Las 12 variantes con su constante: un `match` sin comodín obliga a añadir la nueva aquí.
         let all = [
             SudoNameInvalid,
             SudoNotExe,
@@ -498,11 +499,28 @@ mod tests {
             TrashNoBin,
             TrashBadPath,
         ];
+        for e in all {
+            let want = match e {
+                SudoNameInvalid => SUDO_NAME_INVALID,
+                SudoNotExe => SUDO_NOT_EXE,
+                SudoNotFound => SUDO_NOT_FOUND,
+                SudoNotAdminDir => SUDO_NOT_ADMIN_DIR,
+                ArgForbidden => ARG_FORBIDDEN,
+                UacDisabled => UAC_DISABLED,
+                UacConsentOff => UAC_CONSENT_OFF,
+                UacUnreadable => UAC_UNREADABLE,
+                WingetBadDir => WINGET_BAD_DIR,
+                TrashReparse => TRASH_REPARSE,
+                TrashNoBin => TRASH_NO_BIN,
+                TrashBadPath => TRASH_BAD_PATH,
+            };
+            assert_eq!(e.to_string(), want, "{e:?}");
+            assert_eq!(<&str>::from(e), want, "{e:?}");
+            assert_eq!(e.text(), want, "{e:?}");
+        }
         let texts: std::collections::HashSet<String> =
             all.iter().map(ToString::to_string).collect();
         assert_eq!(texts.len(), all.len());
-        assert_eq!(<&str>::from(WingetBadDir), WINGET_BAD_DIR);
-        assert_eq!(SudoNotAdminDir.to_string(), SUDO_NOT_ADMIN_DIR);
     }
 
     // ---- sudo_exe ----
