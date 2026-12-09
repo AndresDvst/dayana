@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::pipe::{
-    Call, CallKind, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
+    Call, CallKind, Opening, Prop, Role, ServerMsg, encode_line, parse_server_msg,
 };
 use dayana_common::shell_op::{MAX_SHELL_OP_BYTES, ShellOp};
 
@@ -384,17 +384,17 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
                 Ok(Some(Event::IslandPosition(position)))
             }
             ServerMsg::Prop(Prop::Meet(meet)) => Ok(Some(Event::Meet(meet))),
-            ServerMsg::Message { role, text } => match role.as_str() {
-                "assistant" => Ok(MessageRole::Assistant),
-                "error" => Ok(MessageRole::Error),
-                _ => Err(LinkError::Protocol),
-            }
-            .map(|role| {
-                Some(Event::Message {
+            // Un rol desconocido ya no llega aquí: `parse_server_msg` lo rechaza (`Protocol`).
+            ServerMsg::Message { role, text } => {
+                let role = match role {
+                    Role::Assistant => MessageRole::Assistant,
+                    Role::Error => MessageRole::Error,
+                };
+                Ok(Some(Event::Message {
                     role,
                     text: clean(text),
-                })
-            }),
+                }))
+            }
             ServerMsg::Reply { id, ok, error } => {
                 let mut state = self.state();
                 if state.pending.remove(&id).is_some() {

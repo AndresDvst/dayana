@@ -1,7 +1,8 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! Seguridad (RF-05, CC-03.3) de lo que en Windows falla cerrado: procesos, herramientas del PC,
-//! archivos y adjuntos todavía no existen, y ninguno puede acabar en un éxito falso.
+//! archivos y subidas de Drive todavía no existen, y ninguno puede acabar en un éxito falso. Los
+//! adjuntos solo admiten PDF (`pdf_windows`) y sin política cargada se rechazan.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -187,8 +188,10 @@ fn claude_code_is_refused_before_it_is_classified_and_the_rest_passes() {
 async fn attachments_and_drive_files_are_refused() {
     let (_dir, env) = env();
     let cancel = CancellationToken::new();
-    let read = fs::read_attachment(Path::new("C:\\Users\\x\\a.txt"), &env, &cancel);
-    assert!(read.is_err(), "un adjunto no se lee en Windows");
+    // Aquí nadie instala la política de Windows: el adjunto falla cerrado, con su propio motivo.
+    let read = fs::read_attachment(Path::new("C:\\Users\\x\\a.pdf"), &env, &cancel);
+    let why = read.err().expect("sin política no se adjunta nada");
+    assert!(why.message().contains("política"), "{}", why.message());
 
     let upload = approved(
         parse(

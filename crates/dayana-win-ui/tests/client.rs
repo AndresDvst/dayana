@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
 use dayana_common::pipe::{
-    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, ServerMsg, encode_line, parse_call,
+    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, Role, ServerMsg, encode_line, parse_call,
     parse_opening,
 };
 use dayana_common::ui_text::shown_digest;
@@ -588,7 +588,7 @@ fn the_first_message_has_to_be_a_prop() {
             error: None,
         },
         ServerMsg::Message {
-            role: "assistant".to_owned(),
+            role: Role::Assistant,
             text: "hola".to_owned(),
         },
     ];
@@ -733,11 +733,11 @@ fn what_the_server_says_becomes_events_and_the_wait_has_no_end() {
         error: Some("no permitido".to_owned()),
     });
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "Hola, soy Dayana".to_owned(),
     });
     rig.say(&ServerMsg::Message {
-        role: "error".to_owned(),
+        role: Role::Error,
         text: "el proveedor falló".to_owned(),
     });
     let want = [
@@ -937,7 +937,7 @@ fn a_call_without_reply_in_time_becomes_a_visible_error_and_a_late_reply_is_igno
         });
     }
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "sigo aquí".to_owned(),
     });
     assert_eq!(
@@ -986,7 +986,7 @@ fn an_idle_wait_that_times_out_keeps_the_link_open_and_reads_again() {
     // Un despertar sin nada que leer (el plazo del doble) y después un mensaje.
     rig.fail_with(io::ErrorKind::TimedOut.into());
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "después de esperar".to_owned(),
     });
     assert_eq!(
@@ -1039,7 +1039,7 @@ fn text_and_errors_from_the_server_lose_control_and_bidi_but_keep_newlines() {
         error: Some("fallo\u{202E}txet\u{1b}[31m\nsegunda".to_owned()),
     });
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "a\u{202E}b\u{2066}c\u{7}d\ne ñ 🙂".to_owned(),
     });
     assert_eq!(

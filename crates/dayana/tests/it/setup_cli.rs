@@ -20,9 +20,20 @@ use std::process::{Command, Output, Stdio};
 
 const KEY: &str = "fake-key-0123456789";
 
+const GOOD: &str = "provider=vertex deepseek-ai/deepseek-v4.1-flash-maas\n\
+provider=nvidia nvidia/nemotron-3.5-lightning-30b-a3b\n\
+provider=ai_studio gemini-3.6-flash\n\
+vertex_project=mi-proyecto\n\
+vertex_location=global\n\
+stt=local\n\
+ram_total_mb=16000\n";
+
 /// El binario con el entorno vacío más lo que pida la prueba y `stdin` como entrada.
 fn run(args: &[&str], stdin: &[u8], envs: &[(&str, &std::path::Path)]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dayana"))
+    // `CARGO_BIN_EXE_dayana` se fija al compilar (en la VPS); en el PC se pasa `DAYANA_EXE` con el exe de allí.
+    let exe = std::env::var_os("DAYANA_EXE")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_dayana")));
+    let mut child = Command::new(exe)
         .args(args)
         .env_clear()
         .envs(envs.iter().map(|(k, v)| (*k, *v)))
@@ -78,6 +89,41 @@ mod usage {
         }
     }
 
+    /// BAJO 11 de #93: el uso que se imprime es el de estas dos órdenes, no el del demonio.
+    #[test]
+    fn a_malformed_command_prints_the_usage_of_the_setup_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for args in [&["--set-key"][..], &["--init-config", "extra"]] {
+            let out = run(args, b"", &[("HOME", dir.path())]);
+            let err = text(&out.stderr);
+            assert!(
+                err.contains("--set-key") && err.contains("--init-config"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    /// MEDIO 9 de #93: con la entrada cerrada, `--set-key` lo atiende `setup_if_asked` (en Windows va antes
+    /// de `imp::main`). El mensaje es el de la orden (elevado, entrada vacía o E/S), nunca el uso del demonio.
+    #[test]
+    fn set_key_with_closed_stdin_is_served_by_the_setup_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = run(&["--set-key", "vertex"], b"", &[("HOME", dir.path())]);
+        let err = text(&out.stderr);
+        assert!(matches!(out.status.code(), Some(2 | 4)), "{err}");
+        assert!(err.starts_with("dayana: "), "{err}");
+        assert!(
+            ["token elevado", "la entrada está vacía", "no se pudo"]
+                .iter()
+                .any(|m| err.contains(m)),
+            "{err}"
+        );
+        assert!(
+            !err.contains("uso:"),
+            "salió un uso en vez del error de la orden: {err}"
+        );
+    }
+
     #[test]
     fn init_config_with_extra_arguments_exits_2() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -94,14 +140,6 @@ mod linux {
     use dayana_common::secrets::Secrets;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-
-    const GOOD: &str = "provider=vertex deepseek-ai/deepseek-v4.1-flash-maas\n\
-provider=nvidia nvidia/nemotron-3.5-lightning-30b-a3b\n\
-provider=ai_studio gemini-3.6-flash\n\
-vertex_project=mi-proyecto\n\
-vertex_location=global\n\
-stt=local\n\
-ram_total_mb=16000\n";
 
     /// Un `HOME` de prueba con `~/.config/dayana` ya creada (la crea el instalador).
     fn home() -> (tempfile::TempDir, PathBuf) {
@@ -282,13 +320,34 @@ mod windows {
     use super::*;
 
     #[test]
-    #[ignore = "PC de pruebas, sesión sin administrador: la entrada se valida antes de tocar disco"]
+    #[ignore = "PC, sesión SIN elevar; necesita DAYANA_EXE (ruta absoluta de dayana.exe); filtro exacto: setup_cli::windows::set_key_with_bad_stdin_exits_4_without_echoing_it"]
     fn set_key_with_bad_stdin_exits_4_without_echoing_it() {
         for input in ["", "bad key 123\n", "una\ndos\n"] {
             let out = run(&["--set-key", "vertex"], input.as_bytes(), &[]);
             assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
             assert_silent_about(&out, "bad key");
             assert_silent_about(&out, "dos");
+        }
+    }
+
+    /// Con el token elevado (SSH de administrador) las dos órdenes se niegan sin leer stdin ni tocar nada.
+    /// Sin esa sesión escribirían en las carpetas reales: por eso la prueba lo comprueba antes de lanzar nada.
+    #[test]
+    #[ignore = "PC, sesión ELEVADA (no se puede con la anterior); necesita DAYANA_EXE (ruta absoluta de dayana.exe); filtro exacto: setup_cli::windows::an_elevated_token_is_refused_by_both_commands"]
+    fn an_elevated_token_is_refused_by_both_commands() {
+        assert!(
+            dayana_win32::is_elevated().expect("saber si el token va elevado"),
+            "esta prueba exige una sesión elevada: sin ella las órdenes escribirían de verdad"
+        );
+        for (args, input) in [
+            (&["--set-key", "vertex"][..], KEY),
+            (&["--init-config"][..], GOOD),
+        ] {
+            let out = run(args, input.as_bytes(), &[]);
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+            assert!(err.contains("token elevado"), "{args:?}: {err}");
+            assert_silent_about(&out, KEY);
         }
     }
 }

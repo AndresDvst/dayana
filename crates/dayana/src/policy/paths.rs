@@ -63,7 +63,7 @@ const CONFIRM_READ: [&str; 45] = [
 /// Piden confirmación solo al escribir: lo que se ejecuta al arrancar o al usarse (CC-09.5, G2 de
 /// U02: SEC M1 y M5, y G2 de F2: SEC M2). Los antepasados con nombre van además de sus hijos: si un
 /// hijo es un enlace, solo su propia entrada protege el destino.
-const CONFIRM_WRITE: [&str; 40] = [
+pub(crate) const CONFIRM_WRITE: [&str; 40] = [
     ".config/autostart",
     ".config/systemd",
     ".config/environment.d",
@@ -629,7 +629,7 @@ fn inside_proc_pid(path: &Path) -> bool {
 
 /// `.git/hooks` o `.git/config` en cualquier repositorio, también los de submódulos
 /// (`.git/modules/x/hooks`), o la propia `.git`: moverla o copiarla entera trae sus hooks.
-fn in_git_hooks(path: &Path) -> bool {
+pub(crate) fn in_git_hooks(path: &Path) -> bool {
     let git = OsStr::new(".git");
     path.file_name() == Some(git)
         || path
@@ -643,7 +643,7 @@ fn in_git_hooks(path: &Path) -> bool {
 /// git: el `.mcp.json` y todo lo que cuelga de su `.claude` (`settings*.json`, `hooks`, `skills`,
 /// `agents`, `commands`, su `CLAUDE.md`…), o la propia `.claude`, que al moverla o copiarla entera
 /// trae todo eso (G2 de F2, SEC M2 y SEC BAJO-1).
-fn in_agent_config(path: &Path) -> bool {
+pub(crate) fn in_agent_config(path: &Path) -> bool {
     path.file_name() == Some(OsStr::new(".mcp.json")) || path.iter().any(|c| c == ".claude")
 }
 
