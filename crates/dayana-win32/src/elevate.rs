@@ -891,7 +891,7 @@ fn recycle_in_sta(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsString;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     /// `mklink /J enlace destino` con `cmd`, que no pide privilegios.
-    fn make_junction(link: &Path, target: &Path) {
+    pub(crate) fn make_junction(link: &Path, target: &Path) {
         let cmd = system_cmd_exe().expect("cmd.exe");
         let args = [
             OsString::from("/d"),
@@ -1725,7 +1725,7 @@ mod tests {
         let args = ["/d", "/c", "exit", "7"].map(OsString::from);
         let child = spawn_child(&cmd, &args, &[]).expect("lanzar cmd");
         assert_eq!(
-            wait_or_kill(&child.handle, Duration::from_secs(20)).expect("termina solo"),
+            wait_or_kill(child.handle(), Duration::from_secs(20)).expect("termina solo"),
             7
         );
     }
@@ -1736,9 +1736,9 @@ mod tests {
         let cmd = system_cmd_exe().expect("cmd.exe");
         let args = ["/d", "/c", "ping", "-n", "30", "127.0.0.1"].map(OsString::from);
         let child = spawn_child(&cmd, &args, &[]).expect("lanzar cmd");
-        let spare = child.handle.try_clone().expect("duplicar el handle");
+        let spare = child.handle().try_clone().expect("duplicar el handle");
         let started = std::time::Instant::now();
-        let err = wait_or_kill(&child.handle, Duration::from_millis(300)).expect_err("vence");
+        let err = wait_or_kill(child.handle(), Duration::from_millis(300)).expect_err("vence");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
             started.elapsed() < Duration::from_secs(10),
@@ -1759,11 +1759,11 @@ mod tests {
         let mut raw = std::ptr::null_mut();
         // SAFETY: no recibe nada; devuelve el pseudo-handle del propio proceso, que no se cierra.
         let own = unsafe { GetCurrentProcess() };
-        // SAFETY: `own` y `child.handle` están vivos y `raw` es de salida.
+        // SAFETY: `own` y `child.handle()` están vivos y `raw` es de salida.
         let ok = unsafe {
             DuplicateHandle(
                 own,
-                child.handle.as_raw_handle(),
+                child.handle().as_raw_handle(),
                 own,
                 &mut raw,
                 PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1775,7 +1775,7 @@ mod tests {
         let limited = adopt_handle(raw).expect("handle duplicado");
         let result = wait_or_kill(&limited, Duration::from_millis(300));
         // Se limpia antes de comprobar; además `TerminateProcess` solo va bien si seguía vivo.
-        terminate_process(&child.handle).expect("terminar con el handle original");
+        terminate_process(child.handle()).expect("terminar con el handle original");
         let err = result.expect_err("vence y no se puede terminar");
         // El contrato con `tools::sudo_windows`: se lanzó y puede seguir vivo.
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy, "{err}");

@@ -10,15 +10,19 @@
 
 pub mod appearance;
 pub mod audio;
+pub mod capture;
 mod com;
+pub mod console;
 pub mod elevate;
 pub mod input_guard;
 pub mod media;
 pub mod notify;
 mod pipe;
 pub mod power;
+pub mod process;
 pub mod session_lock;
 pub mod synthetic_input;
+pub mod wallpaper;
 pub mod window_list;
 pub mod window_style;
 pub mod work_area;
@@ -2084,7 +2088,7 @@ fn with_terminate(err: io::Error, terminated: io::Result<()>) -> io::Error {
 
 /// `TerminateProcess(process, 1)`.
 fn terminate_process(process: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: `process` es un handle abierto con derechos de proceso completos (viene de `CreateProcess`).
+    // SAFETY: `process` es un handle abierto; sin `PROCESS_TERMINATE` la llamada solo falla.
     let ok = unsafe { TerminateProcess(process.as_raw_handle(), 1) };
     if ok == 0 {
         return Err(last_error("TerminateProcess"));

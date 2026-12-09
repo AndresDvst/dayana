@@ -99,7 +99,7 @@ impl Drop for Island {
         if self.0.wait(Duration::ZERO).is_err()
             && let Err(e) = self.0.terminate()
         {
-            eprintln!("no se pudo matar la isla (PID {}): {e}", self.0.pid);
+            eprintln!("no se pudo matar la isla (PID {}): {e}", self.0.pid());
         }
     }
 }
@@ -143,7 +143,7 @@ fn wait_for_window(island: &Island) -> NonZeroIsize {
         let found = visible_windows()
             .expect("enumerar ventanas")
             .into_iter()
-            .find(|w| w.pid == island.0.pid && w.title == "Dayana");
+            .find(|w| w.pid == island.0.pid() && w.title == "Dayana");
         if let Some(window) = found {
             return window.hwnd;
         }

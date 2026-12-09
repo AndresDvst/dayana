@@ -194,7 +194,6 @@ fn prepare() -> Result<(Paths, PathBuf, Loaded), StartError> {
             source,
         })
     };
-    // La carpeta de documentos no se usa todavía: la necesitan las notas de W-10.
     let (profile, roaming, local) = (
         folder(KnownFolder::Profile)?,
         folder(KnownFolder::RoamingAppData)?,
@@ -239,6 +238,9 @@ fn install_policy(
         &text(&folder(KnownFolder::ProgramFiles)?),
         &text(&system),
     )
+    .map_err(invalid)?
+    // Con OneDrive, Documentos no cuelga del perfil: ahí viven los módulos y perfiles de PowerShell.
+    .with_documents(&text(&folder(KnownFolder::Documents)?))
     .map_err(invalid)?;
     let policy = WinPolicy::new(kf, paths.clone(), Box::new(RealResolver));
     wiring::install(policy).map_err(|_| StartError::Stopped("la política ya estaba instalada"))
@@ -299,6 +301,7 @@ async fn serve(
     let voice_link = VoiceLink::new();
     let executor = Executor::new(RealRunner)
         .with_os(Arc::new(RealOs))
+        .with_alerts(Arc::clone(&alerts))
         .with_elevator(Arc::new(RealElevator))
         .with_shell_op(Arc::new(ShellOpSpawner::new(ui_exe)));
     let state = watch::Sender::new(TurnState::Idle);

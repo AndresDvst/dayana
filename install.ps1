@@ -10,8 +10,9 @@ dayana-win-ui.exe, dayana.ico y SHA256SUMS), en una PowerShell SIN elevar y de 6
 
 Fase 1 (sin elevar): comprueba el UAC y el paquete, lee los SID y la RAM con "dayana.exe --detect", hace las
 preguntas de CC-05 (todas antes de cambiar nada, para que haya un solo UAC), crea y protege las carpetas de datos,
-pone las ACE del marcador en el registro y escribe la clave Run (si se quiere arrancar con la sesión).
-Tras la fase 2 registra el AUMID de los avisos (HKCU\Software\Classes\AppUserModelId): nombre e icono de los toasts.
+pone las ACE del marcador en el registro. Con Dayana en marcha no instala (hay que cerrarla antes de descargar nada).
+Tras la fase 2 y tras guardar las claves y la configuración escribe la clave Run (si se quiere arrancar con la sesión) y
+registra el AUMID de los avisos (HKCU\Software\Classes\AppUserModelId): nombre e icono de los toasts.
 También descarga (HTTPS, tamaño y sha256 fijados, unos 470 MB la primera vez) Whisper, Piper, ONNX Runtime, pdftotext
 y los modelos de voz. Lo bajado se guarda en %LOCALAPPDATA%\Dayana-descargas hasta que la instalación termina; los
 modelos van a %LOCALAPPDATA%\Dayana-models y los programas, a %ProgramFiles%\Dayana (los copia, verifica y extrae la
@@ -24,7 +25,7 @@ una por ejecución) y la configuración ("dayana.exe --init-config"); los datos 
 argv, archivos ni variables de entorno.
 
 -WhatIf no cambia nada, no descarga nada, no pregunta nada ni pide la elevación; solo ejecuta "dayana.exe --detect" (lectura).
--Uninstall quita %ProgramFiles%\Dayana, %LOCALAPPDATA%\Dayana-descargas, la clave Run, la clave del AUMID y nuestras ACE del registro; pregunta si se borran también
+-Uninstall quita %ProgramFiles%\Dayana, %LOCALAPPDATA%\Dayana-descargas, la clave Run, la clave del AUMID y nuestras ACE del registro (dayana.ico no hace falta); pregunta si se borran también
 los datos del usuario, con los modelos y las grabaciones de «Dayana» (CC-12.3, «no» por defecto), y nunca toca Documentos\Reuniones. Con Dayana en marcha se niega.
 
 Códigos de salida de la fase 2 (la fase 1 los traduce a mensajes):
@@ -73,6 +74,9 @@ $DefaultModels = @{
 }
 $SttChoices = @('local', 'groq', 'nvidia', 'openrouter')
 $DefaultStt = 'groq'
+# Plazo total de las descargas (no solo por solicitud): Save-Downloads arranca el reloj.
+$DownloadLimitMinutes = 90
+$script:DownloadClock = [Diagnostics.Stopwatch]::new()
 
 # Descargas (W-13b-2, #88). El sha256 de cada zip está en Get-Zips. Files son los archivos que se comprueban uno a
 # uno ya instalados ("nombre sha256", los de voice/verified.rs); Need, una carpeta que además tiene que estar.
@@ -151,8 +155,10 @@ function Test-IsLink {
 # 'Missing' si no existe, 'Folder' si es una carpeta real, 'Other' si es un archivo, un enlace o una unión.
 function Get-FolderState {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return 'Missing' }
-    if ((Test-IsLink $Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) { return 'Other' }
+    # GetAttributes no sigue los enlaces: uno colgante da sus propios atributos en vez de «no existe».
+    # 1024 = ReparsePoint y 16 = Directory (números, para acortar el texto que viaja a la fase 2).
+    try { $attr = [int][IO.File]::GetAttributes($Path) } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return 'Missing' }
+    if (($attr -band 1024) -or -not ($attr -band 16)) { return 'Other' }
     return 'Folder'
 }
 
@@ -237,10 +243,16 @@ function Invoke-Phase2 {
     $mode = ''
     $files = @()
     $temps = @()
+    $lost = @()
     $dest = $null
     $fail = 20
     try {
         if (-not (Test-Elevated)) { return 10 }
+        $target = Get-InstallDir
+        $state = Get-FolderState $target
+        $errorFile = Join-Path $target 'install-error.txt'
+        # Lo primero: un diagnóstico de una ejecución anterior no debe confundirse con el de esta.
+        if (($state -eq 'Folder') -and (Test-Path -LiteralPath $errorFile)) { Remove-Item -LiteralPath $errorFile -Force }
         $fail = 17
         $mode = & $decode $ModeB64
         $packageDir = & $decode $PackageDirB64
@@ -257,13 +269,9 @@ function Invoke-Phase2 {
             }
         }
         $fail = 20
-        $target = Get-InstallDir
-        $state = Get-FolderState $target
         if ($state -eq 'Other') { return 11 }
-        # Desde aquí la carpeta es real: ya se puede limpiar dentro de ella y escribir el diagnóstico.
+        # Desde aquí la carpeta es real: ya se puede escribir el diagnóstico.
         $dest = $target
-        $errorFile = Join-Path $dest 'install-error.txt'
-        if (($state -eq 'Folder') -and (Test-Path -LiteralPath $errorFile)) { Remove-Item -LiteralPath $errorFile -Force }
         if ($mode -ceq 'uninstall') {
             $fail = 16
             if ($state -eq 'Folder') { Remove-Item -LiteralPath $dest -Recurse -Force }
@@ -317,9 +325,27 @@ function Invoke-Phase2 {
             }
         }
         $fail = 15
-        # shortcut: si falla un Move-Item posterior al primero quedan archivos nuevos y viejos mezclados; mejorar con W-13b.
-        foreach ($f in $files) {
-            Move-Item -LiteralPath (Join-Path $dest ($f.Name + '.new')) -Destination (Join-Path $dest $f.Name) -Force
+        # El exe viejo se aparta a .old y, si algo falla, se devuelve: nunca queda un exe nuevo con otro viejo.
+        $swapped = @()
+        try {
+            foreach ($f in $files) {
+                $final = Join-Path $dest $f.Name
+                $old = "$final.old"
+                $temps += $old
+                if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
+                if (Test-Path -LiteralPath $final) { Move-Item -LiteralPath $final -Destination $old -Force; $swapped += $final }
+                Move-Item -LiteralPath "$final.new" -Destination $final -Force
+            }
+        } catch {
+            $err = $_
+            # Cada exe se devuelve por separado: un fallo no detiene a los demás ni deja que el finally borre el .old que no volvió.
+            foreach ($final in $swapped) {
+                try { Move-Item -LiteralPath "$final.old" -Destination $final -Force } catch {
+                    $lost += "no se pudo devolver $final; la copia vieja queda en $final.old"
+                    $temps = @($temps | Where-Object { $_ -ne "$final.old" })
+                }
+            }
+            throw $err
         }
         foreach ($p in $pending) {
             $out = Join-Path $dest ($p.Zip + '.dir.new')
@@ -330,7 +356,10 @@ function Invoke-Phase2 {
                 $temps += $old
                 if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
                 if (Test-Path -LiteralPath $final) { [System.IO.Directory]::Move($final, $old) }
-                [System.IO.Directory]::Move($out, $final)
+                try { [System.IO.Directory]::Move($out, $final) } catch {
+                    if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $final)) { [System.IO.Directory]::Move($old, $final) }
+                    throw
+                }
             } else {
                 foreach ($file in [System.IO.Directory]::GetFiles($out)) {
                     Move-Item -LiteralPath $file -Destination (Join-Path $dest ([System.IO.Path]::GetFileName($file))) -Force
@@ -339,7 +368,8 @@ function Invoke-Phase2 {
         }
         return 0
     } catch {
-        $detail = $_.Exception.Message
+        $detail = (@($_.Exception.Message) + $lost) -join ' | '
+        $detail = $detail -replace '[\x00-\x08\x0B-\x1F\x7F]', ''
         try {
             # CreateNew: si hubiera algo con ese nombre (un enlace), falla en vez de escribir a través de él.
             if ($dest -and ((Get-FolderState $dest) -eq 'Folder')) {
@@ -400,6 +430,13 @@ function Open-HkcuKey {
     return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey((Get-HkcuSubKey $Path), [Microsoft.Win32.RegistryKeyPermissionCheck]$Check, [System.Security.AccessControl.RegistryRights]$Rights)
 }
 
+# $true si la ruta existe en cualquier forma, también un enlace colgante (Test-Path da $false con ellos en PowerShell 5.1).
+function Test-PathPresent {
+    param([string]$Path)
+    try { $null = [System.IO.File]::GetAttributes($Path) } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return $false }
+    return $true
+}
+
 function Test-HkcuKey {
     param([string]$Path)
     $key = Open-HkcuKey $Path
@@ -443,7 +480,7 @@ function Get-DataRoots {
 
 # Lee SHA256SUMS (formato de sha256sum) y devuelve nombre -> hash. Cualquier línea rara es un error.
 function Read-Manifest {
-    param([string]$Path)
+    param([string]$Path, [switch]$IcoOptional)
     $hashes = @{}
     foreach ($line in @(Get-Content -LiteralPath $Path)) {
         if ($line -match '^([0-9A-Fa-f]{64}) [ *](.+)\z') {
@@ -456,6 +493,7 @@ function Read-Manifest {
         }
     }
     foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico') {
+        if ($IcoOptional -and ($name -ceq 'dayana.ico')) { continue }
         if (-not $hashes.ContainsKey($name)) { throw "SHA256SUMS no trae la entrada de $name." }
     }
     return $hashes
@@ -594,6 +632,8 @@ function Add-AclEntries {
         return
     }
     if (-not $script:Cmdlet.ShouldProcess($Path, "Añadir ACE del marcador: $($missing -join '')")) { return }
+    # shortcut: las ACE nuevas van delante de las explícitas; con una denegación explícita previa el orden canónico podría
+    # romperse (con carpetas y claves nuevas no pasa). Mejorar si hay que tocar DACL ya personalizadas.
     $sddl = 'D:' + $now.Flags + ($missing -join '') + ($now.Aces -join '')
     if ($Registry) { Write-RegistryDacl $Path $sddl } else { Write-FolderDacl $Path $sddl }
     $after = Get-CurrentDacl $Path -Registry:$Registry
@@ -610,11 +650,14 @@ function Add-AclEntries {
 function Invoke-ElevatedPhase {
     param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$Stage)
     # Lo primero que hace el proceso elevado: que no se autocarguen módulos de carpetas del usuario.
+    # shortcut: PowerShell 5.1 ya leyó PSModulePath al arrancar y Start-Process -Verb RunAs no admite -Environment, así que
+    # esto no cubre el arranque; el riesgo es bajo (las funciones propias tienen prioridad y los cmdlets son del módulo integrado). Mejorar si hay otra vía.
     $text = "`$env:PSModulePath = Join-Path `$PSHOME 'Modules'`n`$ErrorActionPreference = 'Stop'`nSet-StrictMode -Version Latest`n"
     foreach ($name in 'Get-InstallDir', 'Test-Elevated', 'Test-IsLink', 'Get-FolderState', 'Get-DaclParts', 'ConvertTo-CanonicalAces', 'Get-Sha256Hex', 'Get-Zips', 'Expand-Zip', 'Invoke-Phase2') {
         $body = (Get-Command -Name $name -CommandType Function).ScriptBlock.ToString()
         # Sin comentarios ni sangrías: la línea de órdenes tiene un tope (ninguna de estas funciones usa here-strings).
-        $body = $body -replace '(?m)^[ \t]*#[^\r\n]*\r?\n', '' -replace '(?m)^[ \t]+', ''
+        # Los tipos van sin el «System.» inicial ([System.IO.File] -> [IO.File]): PowerShell lo resuelve igual y acorta el texto.
+        $body = $body -replace '(?m)^[ \t]*#[^\r\n]*\r?\n', '' -replace '(?m)^[ \t]+', '' -replace '\[System\.', '['
         $text += "function $name {`n$body`n}`n"
     }
     # Todos los argumentos van en base64: el texto de la llamada solo lleva [A-Za-z0-9+/=].
@@ -662,7 +705,16 @@ function Get-Phase2Message {
 
 # La causa que dejó la fase 2 en Program Files\Dayana\install-error.txt, si hay (códigos 12, 13, 15, 16 y 20).
 function Get-Phase2Detail {
-    param([int]$Code)
+    param([int]$Code, [string]$Stage = '')
+    if ($Code -eq 18) {
+        # El código no dice qué zip fue: se miran los de la carpeta de descargas que no coinciden con su sha256.
+        $bad = @(foreach ($p in Get-Zips) {
+            $zip = Join-Path $Stage $p.Zip
+            if ((Test-Path -LiteralPath $zip) -and -not (Test-FileSha $zip $p.Sha)) { $p.Zip }
+        })
+        if ($bad.Count -gt 0) { return " Zip que no coincide: $($bad -join ', ')." }
+        return ' Los zip de la carpeta de descargas coinciden: lo que falló fue la copia a Program Files; repite.'
+    }
     if ($Code -notin 12, 13, 15, 16, 20) { return '' }
     $file = Join-Path (Get-InstallDir) 'install-error.txt'
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return '' }
@@ -672,7 +724,8 @@ function Get-Phase2Detail {
         return " (no se pudo leer el detalle en $file)"
     }
     if ([string]::IsNullOrWhiteSpace($raw)) { return '' }
-    $text = $raw.Trim()
+    # Sin caracteres de control: la causa puede traer partes de rutas que controla quien preparó el paquete.
+    $text = ($raw -replace '[\x00-\x08\x0B-\x1F\x7F]', '').Trim()
     if ($text.Length -gt 500) { $text = $text.Substring(0, 500) }
     return " Detalle: $text"
 }
@@ -683,7 +736,7 @@ function Invoke-Phase2OrReport {
     $action = 'Pedir permiso de administrador (UAC) y ' + $(if ($Mode -eq 'install') { 'instalar' } else { 'desinstalar' })
     if (-not $script:Cmdlet.ShouldProcess($target, $action)) { return $false }
     $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha -IcoSha $IcoSha -Stage $Stage
-    if ($code -ne 0) { throw ('Falló la parte de administrador: ' + (Get-Phase2Message $code) + (Get-Phase2Detail $code)) }
+    if ($code -ne 0) { throw ('Falló la parte de administrador: ' + (Get-Phase2Message $code) + (Get-Phase2Detail $code $Stage)) }
     return $true
 }
 
@@ -697,18 +750,19 @@ function Assert-Interactive {
     }
 }
 
-# Pregunta hasta que $IsValid ({ param($v) ... } con la respuesta ya recortada) la acepte; Enter toma $Default.
+# Pregunta hasta que $IsValid ({ param($v) ... } con la respuesta ya recortada) la acepte, como mucho 3 veces; Enter toma $Default.
 function Read-Answer {
     param([string]$Prompt, [string]$Default, [scriptblock]$IsValid, [string]$Hint)
     Assert-Interactive
     $label = $Prompt
     if ($Default) { $label = "$Prompt [$Default]" }
-    while ($true) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
         $answer = ([string](Read-Host $label)).Trim()
         if (($answer -eq '') -and $Default) { $answer = $Default }
         if (& $IsValid $answer) { return $answer }
         Write-Host "  No vale: $Hint"
     }
+    throw "No hubo una respuesta válida a «$Prompt» tras 3 intentos. No se cambió nada."
 }
 
 function Read-YesNo {
@@ -742,19 +796,25 @@ function ConvertTo-KeyBytes {
     return , $bytes
 }
 
-# Pide una clave sin eco; como mucho 3 intentos. Devuelve el SecureString, que no se vuelve a convertir hasta enviarlo.
+# Pide una clave sin eco; como mucho 3 intentos. Devuelve el SecureString, que no se vuelve a convertir hasta enviarlo,
+# o $null si se pulsa Enter sin escribir nada (ahora no: la clave se pone después en Ajustes).
 function Read-ApiKey {
     param([string]$Name)
     Assert-Interactive
     for ($attempt = 1; $attempt -le 3; $attempt++) {
-        $secure = Read-Host -Prompt "Clave de $Name (no se muestra)" -AsSecureString
+        $secure = Read-Host -Prompt "Clave de $Name (no se muestra; Enter sin escribir = ahora no, la pones en Ajustes)" -AsSecureString
+        if ($secure.Length -eq 0) {
+            $secure.Dispose()
+            Write-Host "  Sin clave de $Name por ahora: ponla en Ajustes."
+            return $null
+        }
         $bytes = ConvertTo-KeyBytes $secure
         if ($null -ne $bytes) {
             [Array]::Clear($bytes, 0, $bytes.Length)
             return $secure
         }
         $secure.Dispose()
-        Write-Host '  La clave está vacía o tiene caracteres que no admite (solo letras, números y . _ ~ + / = -).'
+        Write-Host '  La clave tiene caracteres que no admite (solo letras, números y . _ ~ + / = -).'
     }
     throw "La clave de $Name no es válida tras 3 intentos. No se cambió nada."
 }
@@ -779,27 +839,31 @@ function Confirm-Ram {
 # con secrets.bin ya hecho no pide claves. Con -WhatIf no pregunta: solo dice qué preguntaría.
 function Get-InstallAnswers {
     param($Detected, $Roots)
-    $configured = Test-Path -LiteralPath (Join-Path (Join-Path $Roots.Roaming 'Dayana') 'config.toml')
-    $hasKeys = Test-Path -LiteralPath (Join-Path (Join-Path $Roots.Local 'Dayana') 'secrets.bin')
-    $answers = [pscustomobject]@{ ConfigText = $null; ApiKeys = @(); Autostart = $true }
+    $configured = Test-PathPresent (Join-Path (Join-Path $Roots.Roaming 'Dayana') 'config.toml')
+    $hasKeys = Test-PathPresent (Join-Path (Join-Path $Roots.Local 'Dayana') 'secrets.bin')
+    $answers = [pscustomobject]@{ ConfigText = $null; ApiKeys = @(); SkippedKeys = @(); Autostart = $true }
     if ($configured) {
         Write-Host 'Ya está configurada: ajústala en Ajustes.'
         if (-not $hasKeys) { Write-Host '  Faltan las claves de API: ponlas también en Ajustes.' }
         # Se mantiene como esté: si ya arrancaba con la sesión se refresca el valor Run; si no, no se crea.
         $answers.Autostart = ($null -ne (Get-RegistryValue $RunKey 'Dayana'))
+        if (-not $answers.Autostart) { Write-Host '  No arranca con la sesión; actívalo en Ajustes.' }
         return $answers
     }
     if ($WhatIfPreference) {
         Write-Host 'Una instalación real preguntaría: 3 proveedores y sus modelos, el Whisper, las claves (sin eco) y si arrancar con la sesión.'
         return $answers
     }
+    if ($hasKeys) { Write-Host 'Ya hay un archivo de claves (de una instalación anterior): no se vuelven a pedir. Si falta alguna, ponla en Ajustes.' }
     Write-Host 'Preguntas de la instalación (Enter acepta lo que va entre corchetes):'
     $chosen = @()
     $lines = @()
     $vertexLines = @()
     for ($i = 0; $i -lt 3; $i++) {
         $taken = $chosen
-        $kind = Read-Answer "Proveedor de IA n.º $($i + 1), por orden de prioridad ($($ProviderKinds -join ', '))" $DefaultProviders[$i] {
+        # El primero de los recomendados que no esté ya elegido.
+        $defaultKind = @($DefaultProviders | Where-Object { $taken -cnotcontains $_ })[0]
+        $kind = Read-Answer "Proveedor de IA n.º $($i + 1), por orden de prioridad ($($ProviderKinds -join ', '))" $defaultKind {
             param($v) ($ProviderKinds -ccontains $v) -and ($taken -cnotcontains $v)
         } 'tiene que ser uno de la lista y distinto de los ya elegidos.'
         $default = ''
@@ -809,6 +873,7 @@ function Get-InstallAnswers {
         $chosen += $kind
         if ($kind -ceq 'vertex') {
             # La misma regla que check_vertex_chars: van en la URL de Vertex.
+            Write-Host '  El ID del proyecto sale en la consola de Google Cloud (console.cloud.google.com), en el selector de proyectos de la barra superior, columna «ID» (no es el nombre ni el número). Tienes 3 intentos; si aún no lo tienes, no se cambia nada y repites luego.'
             $project = Read-Answer 'Proyecto de Google Cloud para Vertex' '' { param($v) $v -cmatch '^[a-z0-9][a-z0-9.:-]{0,99}\z' } 'minúsculas, números y . : - (empieza por letra o número).'
             $location = Read-Answer 'Región de Vertex' 'global' { param($v) $v -cmatch '^[a-z0-9][a-z0-9-]{0,99}\z' } 'minúsculas, números y - (empieza por letra o número).'
             $vertexLines = @("vertex_project=$project", "vertex_location=$location")
@@ -823,7 +888,8 @@ function Get-InstallAnswers {
         if (($stt -cne 'local') -and ($names -cnotcontains $stt)) { $names += $stt }
         Write-Host 'Claves de API (no se muestran, no van a ningún archivo y las cifra Dayana):'
         foreach ($name in $names) {
-            $answers.ApiKeys += [pscustomobject]@{ Name = $name; Secure = (Read-ApiKey $name) }
+            $secure = Read-ApiKey $name
+            if ($null -eq $secure) { $answers.SkippedKeys += $name } else { $answers.ApiKeys += [pscustomobject]@{ Name = $name; Secure = $secure } }
         }
     }
     $answers.Autostart = Read-YesNo '¿Arrancar Dayana al iniciar sesión?' $true
@@ -845,7 +911,10 @@ function Invoke-DayanaStdin {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
+    # Una carpeta que no controla quien lanzó el instalador: el hijo no hereda la carpeta de trabajo del paquete.
+    $psi.WorkingDirectory = [Environment]::SystemDirectory
     # Sin Dispose() del proceso: cerraría el StreamWriter de StandardInput, que con una consola UTF-8 escribiría un BOM.
+    # Aun así el BOM puede llegar al hijo (comprobado en el PC): lo quita dayana (setup::strip_bom).
     $proc = [System.Diagnostics.Process]::Start($psi)
     # Se lee el stderr en paralelo: si el hijo llena su búfer mientras se escribe el stdin, no se bloquea.
     $stdin = $proc.StandardInput.BaseStream
@@ -876,16 +945,17 @@ function Save-InstallAnswers {
         try { $code = Invoke-DayanaStdin $Exe "--set-key $($entry.Name)" $bytes } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
         $entry.Secure.Dispose()
         if ($code -eq 4) { throw "Dayana no aceptó la clave de $($entry.Name) (no es válida)." }
-        if ($code -ne 0) { throw "dayana.exe --set-key $($entry.Name) falló (código $code).$script:LastDayanaStderr" }
+        if ($code -ne 0) { throw "dayana.exe --set-key $($entry.Name) falló (código $code). $script:LastDayanaStderr" }
         Write-Host "  Clave de $($entry.Name) guardada."
     }
     if ($null -ne $Answers.ConfigText) {
         $code = Invoke-DayanaStdin $Exe '--init-config' ([Text.Encoding]::ASCII.GetBytes($Answers.ConfigText))
         if ($code -eq 3) { Write-Host '  La configuración ya existía: no se toca.' }
         elseif ($code -eq 4) { throw 'dayana.exe --init-config no aceptó las respuestas (es un fallo del instalador, no tuyo).' }
-        elseif ($code -ne 0) { throw "dayana.exe --init-config falló (código $code).$script:LastDayanaStderr" }
+        elseif ($code -ne 0) { throw "dayana.exe --init-config falló (código $code). $script:LastDayanaStderr" }
         else { Write-Host '  Configuración guardada.' }
     }
+    if ($Answers.SkippedKeys.Count -gt 0) { Write-Host "  Sin clave por ahora: $($Answers.SkippedKeys -join ', '). Ponla en Ajustes." }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -923,6 +993,7 @@ function Receive-File {
     $request.UserAgent = 'Dayana-installer'
     $request.Timeout = 60000
     $request.ReadWriteTimeout = 60000
+    if ($script:DownloadClock.Elapsed.TotalMinutes -gt $DownloadLimitMinutes) { throw "se pasó el plazo total de descarga ($DownloadLimitMinutes min)." }
     $response = $request.GetResponse()
     try {
         if ($response.ResponseUri.Scheme -cne 'https') { throw 'el servidor redirigió fuera de HTTPS.' }
@@ -933,6 +1004,7 @@ function Receive-File {
             $total = [long]0
             while (($read = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
                 $total += $read
+                if ($script:DownloadClock.Elapsed.TotalMinutes -gt $DownloadLimitMinutes) { throw "se pasó el plazo total de descarga ($DownloadLimitMinutes min)." }
                 if ($total -gt $Size) { throw "la descarga pasa del tamaño fijado ($Size bytes)." }
                 $target.Write($buffer, 0, $read)
             }
@@ -951,6 +1023,9 @@ function Save-Download {
     Write-Host ('  Descargando {0} ({1:N0} MB)...' -f (Split-Path -Leaf $Path), ($Size / 1MB))
     $part = "$Path.part"
     for ($attempt = 1; $attempt -le 4; $attempt++) {
+        if ($script:DownloadClock.Elapsed.TotalMinutes -gt $DownloadLimitMinutes) {
+            throw "Se pasó el plazo total de descarga ($DownloadLimitMinutes min). Vuelve a ejecutar install.ps1: lo ya descargado no se vuelve a bajar."
+        }
         try {
             [System.IO.File]::Delete($part)
             Receive-File $Url $part $Size
@@ -962,7 +1037,7 @@ function Save-Download {
             $cause = $_.Exception.Message
             Write-Host "  Intento $attempt de 4 fallido: $cause"
         } finally {
-            [System.IO.File]::Delete($part)
+            try { [System.IO.File]::Delete($part) } catch { Write-Host "  Aviso: no se pudo borrar $part ($($_.Exception.Message)). Bórralo a mano si estorba." }
         }
         if ($attempt -lt 4) { Start-Sleep -Seconds (3 * $attempt) }
     }
@@ -986,6 +1061,7 @@ function Save-Downloads {
     }
     # La carpeta de descargas tampoco la puede escribir el marcador.
     if (Initialize-DataFolder $Stage) { Add-AclEntries -Path $Stage -Aces $StageAces }
+    $script:DownloadClock.Restart()
     foreach ($d in $needed) {
         if (-not $script:Cmdlet.ShouldProcess($d.Url, ('Descargar {0} ({1:N0} MB)' -f $d.Name, ($d.Size / 1MB)))) { continue }
         Save-Download $d.Url (Join-Path $Stage $d.Name) $d.Size $d.Sha
@@ -1009,7 +1085,11 @@ function Install-Models {
             if (-not (Test-FileSha $new $m.Sha)) { throw "El sha256 de la copia de $($m.Name) no coincide. Borra $Stage y repite." }
             [System.IO.File]::Delete($target)
             [System.IO.File]::Move($new, $target)
-        } finally { [System.IO.File]::Delete($new) }
+        } catch {
+            throw "No se pudo instalar $($m.Name): $($_.Exception.Message) Cierra lo que use el archivo (Dayana, el Explorador) y repite install.ps1; lo ya descargado no se vuelve a bajar."
+        } finally {
+            try { [System.IO.File]::Delete($new) } catch { Write-Host "  Aviso: no se pudo borrar $new ($($_.Exception.Message)). Bórralo a mano si estorba." }
+        }
         Write-Host "  $($m.Name): instalado."
     }
 }
@@ -1034,10 +1114,19 @@ function Get-KeyAces {
     return @(('(D;CI;0x000D0006;;;{0})' -f $MarkerSid), '(A;CI;RC;;;OW)')
 }
 
-# Los procesos de Dayana en marcha, por la ruta exacta de su exe. Los que no dejan leer su ruta (otro usuario o elevados) no cuentan.
+# Los procesos de Dayana en marcha, por la ruta exacta de su exe. Los que no dejan leer su ruta (otro usuario o elevados)
+# cuentan como en marcha: se falla cerrado, porque un exe abierto impide sustituirlo y borrarlo.
 function Get-RunningDayana {
     $exes = @('dayana.exe', 'dayana-win-ui.exe' | ForEach-Object { Join-Path (Get-InstallDir) $_ })
-    return @(Get-Process -Name 'dayana', 'dayana-win-ui' -ErrorAction SilentlyContinue | Where-Object { $exes -contains $_.Path })
+    return @(Get-Process -Name 'dayana', 'dayana-win-ui' -ErrorAction SilentlyContinue | Where-Object { ($null -eq $_.Path) -or ($exes -contains $_.Path) })
+}
+
+# Se niega si Dayana está abierta, antes de cambiar nada; con -WhatIf solo avisa.
+function Assert-DayanaClosed {
+    param([string]$Action)
+    if (@(Get-RunningDayana).Count -eq 0) { return }
+    if (-not $WhatIfPreference) { throw "Cierra Dayana antes de $Action (hay procesos en marcha). No se cambió nada." }
+    Write-Host "Aviso: Dayana está en marcha; una operación real se negaría hasta que la cierres."
 }
 
 # Quita de una clave de HKCU solo las ACE canónicas que puso la instalación; el resto de la DACL se queda como está.
@@ -1050,7 +1139,10 @@ function Remove-RegistryAces {
         return
     }
     $rest = @($now.Aces | Where-Object { $want -notcontains $_ })
-    if ($rest.Count -eq 0) { throw "Quitar las ACE de $Path dejaría la DACL vacía: no se toca." }
+    if ($rest.Count -eq 0) {
+        Write-Host "  Aviso: quitar las ACE de $Path dejaría la DACL vacía: no se toca y sigue la desinstalación."
+        return
+    }
     if (-not $script:Cmdlet.ShouldProcess($Path, 'Quitar las ACE del marcador')) { return }
     Write-RegistryDacl $Path ('D:' + $now.Flags + ($rest -join ''))
     $after = Get-CurrentDacl $Path -Registry
@@ -1075,6 +1167,8 @@ function Remove-TreeNoFollow {
         if (($attr -band [int][System.IO.FileAttributes]::ReadOnly) -ne 0) { [System.IO.File]::SetAttributes($entry, [System.IO.FileAttributes]::Normal) }
         if ($isDir) { [System.IO.Directory]::Delete($entry) } else { [System.IO.File]::Delete($entry) }
     }
+    # Una carpeta de solo lectura tampoco se borra.
+    if (([int][System.IO.File]::GetAttributes($Path) -band [int][System.IO.FileAttributes]::ReadOnly) -ne 0) { [System.IO.File]::SetAttributes($Path, [System.IO.FileAttributes]::Normal) }
     [System.IO.Directory]::Delete($Path)
 }
 
@@ -1087,7 +1181,9 @@ function Remove-DataFolder {
         return
     }
     if ($script:Cmdlet.ShouldProcess($Path, 'Borrar la carpeta y todo lo que hay dentro (sin seguir enlaces)')) {
-        Remove-TreeNoFollow $Path
+        try { Remove-TreeNoFollow $Path } catch {
+            throw "No se pudo borrar $Path del todo ($($_.Exception.Message)). Cierra lo que lo use (Dayana, el Explorador) y repite la orden."
+        }
         Write-Host "  ${Path}: borrada."
     }
 }
@@ -1097,31 +1193,58 @@ function Remove-DataFolder {
 # ---------------------------------------------------------------------------------------------
 
 # Comprueba el paquete (archivos y sha256 contra SHA256SUMS) ANTES de ejecutar nada de él.
+# Al desinstalar, dayana.ico no se exige (ni se verifica): solo hace falta para instalar.
 function Get-VerifiedPackage {
+    param([switch]$ForUninstall)
     $null = Get-InstallDir   # falla pronto si no es la PowerShell de 64 bits
     $package = $PSScriptRoot
     foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'SHA256SUMS') {
+        if ($ForUninstall -and ($name -ceq 'dayana.ico')) { continue }
         if (-not (Test-Path -LiteralPath (Join-Path $package $name) -PathType Leaf)) {
             throw "Falta $name en la carpeta del paquete ($package)."
         }
     }
-    $hashes = Read-Manifest (Join-Path $package 'SHA256SUMS')
+    $hashes = Read-Manifest (Join-Path $package 'SHA256SUMS') -IcoOptional:$ForUninstall
     Assert-FileHash (Join-Path $package 'dayana.exe') $hashes['dayana.exe']
     Assert-FileHash (Join-Path $package 'dayana-win-ui.exe') $hashes['dayana-win-ui.exe']
-    Assert-FileHash (Join-Path $package 'dayana.ico') $hashes['dayana.ico']
+    if (-not $ForUninstall) { Assert-FileHash (Join-Path $package 'dayana.ico') $hashes['dayana.ico'] }
     return [pscustomobject]@{ Dir = $package; Exe = (Join-Path $package 'dayana.exe'); Hashes = $hashes }
+}
+
+# Quita la marca de Internet (Zone.Identifier) a los programas del paquete, ya comprobados contra SHA256SUMS, para que
+# SmartScreen no avise al arrancar la copia instalada (#149). Un fallo solo se avisa.
+# shortcut: SHA256SUMS viaja con el paquete, así que esto confía en quien lo preparó igual que el resto del instalador; mejorar con una firma.
+function Unblock-Package {
+    param([string]$Package)
+    if (-not $script:Cmdlet.ShouldProcess($Package, 'Quitar la marca de Internet a los programas ya verificados')) { return }
+    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico') {
+        try { Unblock-File -LiteralPath (Join-Path $Package $name) } catch {
+            Write-Host "  Aviso: no se pudo quitar la marca de Internet de $name ($($_.Exception.Message)); Windows podría avisar al arrancar."
+        }
+    }
+}
+
+# Restos .new y .old en Program Files\Dayana: la fase 2 los limpia, y si no pudo se avisa en vez de ignorarlos.
+function Write-InstallLeftovers {
+    $dir = Get-InstallDir
+    if ((Get-FolderState $dir) -ne 'Folder') { return }
+    $left = @([System.IO.Directory]::GetFileSystemEntries($dir) | Where-Object { $_ -match '\.(new|old)\z' } | ForEach-Object { Split-Path -Leaf $_ })
+    if ($left.Count -gt 0) { Write-Host "  Aviso: quedaron restos de la instalación en ${dir}: $($left -join ', '). Bórralos con permisos de administrador si estorban." }
 }
 
 function Install-Dayana {
     $pkg = Get-VerifiedPackage
     $package = $pkg.Dir
     $hashes = $pkg.Hashes
+    Unblock-Package $package
     $sids = Get-DetectedSids $pkg.Exe
     $roots = Get-DataRoots
     $modelsDir = Join-Path $roots.Local 'Dayana-models'
     $stage = Join-Path $roots.Local 'Dayana-descargas'
     Assert-OwnedByUser $modelsDir $sids.User
     Assert-OwnedByUser (Join-Path $modelsDir 'wake') $sids.User
+    # Con Dayana abierta no se puede sustituir su exe: se niega ya, antes de preguntar y de descargar nada.
+    Assert-DayanaClosed 'instalar'
     # Todas las preguntas, antes de cambiar nada y de pedir el UAC.
     Confirm-Ram $sids
     $answers = Get-InstallAnswers $sids $roots
@@ -1161,11 +1284,17 @@ function Install-Dayana {
         foreach ($p in Get-Zips) {
             if (-not (Test-ThirdParty (Get-InstallDir) $p)) { throw "Lo instalado de $($p.Zip) no está completo o no coincide con sus sumas. Borra $stage y repite." }
         }
-        # Ya está todo en su sitio: las descargas sobran.
-        Remove-DataFolder $stage
+        Write-InstallLeftovers
     }
     if ($installed -or $WhatIfPreference) {
         $installedExe = Join-Path (Get-InstallDir) 'dayana.exe'
+        # Siempre con la copia instalada y verificada de Program Files, nunca con la del paquete.
+        Write-Host 'Claves y configuración:'
+        try { Save-InstallAnswers $answers $installedExe } catch {
+            throw "Dayana quedó instalada en $(Get-InstallDir), pero sin configurar: $($_.Exception.Message) Repite install.ps1 para terminar (lo ya descargado no se vuelve a bajar)."
+        }
+        # La clave Run y el AUMID, solo con todo lo anterior hecho: una instalación a medias no debe arrancar con la sesión.
+        Write-Host 'Arranque y avisos:'
         # Sin argumentos el demonio en Windows no sabe qué hacer; --pipe lanza la tubería con la ventana.
         $command = '"' + $installedExe + '" --pipe'
         $current = Get-RegistryValue $RunKey 'Dayana'
@@ -1185,13 +1314,14 @@ function Install-Dayana {
             [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey((Get-HkcuSubKey $AumidKey)).Close()
             Set-HkcuValue $AumidKey 'DisplayName' 'Dayana'
             Set-HkcuValue $AumidKey 'IconUri' (Join-Path (Get-InstallDir) 'dayana.ico')
+            # Un activador propio de una clave anterior haría que el aviso no abriera Dayana.
+            Set-HkcuValue $AumidKey 'CustomActivator' '' -Remove
             Write-Host '  AUMID de los avisos registrado.'
         }
-        # Siempre con la copia instalada y verificada de Program Files, nunca con la del paquete.
-        Write-Host 'Claves y configuración:'
-        Save-InstallAnswers $answers $installedExe
     }
     if ($installed) {
+        # Ya está todo en su sitio: las descargas sobran. Un fallo al borrarlas solo se avisa.
+        try { Remove-DataFolder $stage } catch { Write-Host "  Aviso: $($_.Exception.Message)" }
         Write-Host ''
         $start = '.'
         if ($answers.Autostart) { $start = ' y arrancará al iniciar sesión.' }
@@ -1200,14 +1330,11 @@ function Install-Dayana {
 }
 
 function Uninstall-Dayana {
-    $pkg = Get-VerifiedPackage
+    $pkg = Get-VerifiedPackage -ForUninstall
     $sids = Get-DetectedSids $pkg.Exe
     $roots = Get-DataRoots
-    $running = @(Get-RunningDayana)
-    if ($running.Count -gt 0) {
-        if (-not $WhatIfPreference) { throw 'Cierra Dayana antes de desinstalar (hay procesos en marcha). No se cambió nada.' }
-        Write-Host 'Aviso: Dayana está en marcha; una desinstalación real se negaría hasta que la cierres.'
-    }
+    # Antes de preguntar y de tocar nada: con Dayana abierta la carpeta quedaría a medio borrar (código 16) y la clave Run se quedaría.
+    Assert-DayanaClosed 'desinstalar'
     $deleteData = $false
     if ($WhatIfPreference) {
         Write-Host 'Una desinstalación real preguntaría si se borran también tus datos (configuración, claves, notas, modelos y tus grabaciones de «Dayana»).'
@@ -1224,8 +1351,12 @@ function Uninstall-Dayana {
             }
         }
         if ((Test-HkcuKey $AumidKey) -and $script:Cmdlet.ShouldProcess($AumidKey, 'Borrar la clave del AUMID de los avisos')) {
-            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree((Get-HkcuSubKey $AumidKey), $false)
-            Write-Host '  Clave del AUMID quitada.'
+            try {
+                [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree((Get-HkcuSubKey $AumidKey), $false)
+                Write-Host '  Clave del AUMID quitada.'
+            } catch {
+                Write-Host "  Aviso: no se pudo quitar la clave del AUMID ($($_.Exception.Message)); bórrala a mano ($AumidKey). Sigo con el resto."
+            }
         }
         Write-Host 'Registro:'
         foreach ($key in $EnvironmentKey, $RunKey) {

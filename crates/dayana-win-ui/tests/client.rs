@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
 use dayana_common::pipe::{
-    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, ServerMsg, encode_line, parse_call,
+    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, Role, ServerMsg, encode_line, parse_call,
     parse_opening,
 };
 use dayana_common::ui_text::shown_digest;
@@ -588,7 +588,7 @@ fn the_first_message_has_to_be_a_prop() {
             error: None,
         },
         ServerMsg::Message {
-            role: "assistant".to_owned(),
+            role: Role::Assistant,
             text: "hola".to_owned(),
         },
     ];
@@ -733,11 +733,11 @@ fn what_the_server_says_becomes_events_and_the_wait_has_no_end() {
         error: Some("no permitido".to_owned()),
     });
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "Hola, soy Dayana".to_owned(),
     });
     rig.say(&ServerMsg::Message {
-        role: "error".to_owned(),
+        role: Role::Error,
         text: "el proveedor falló".to_owned(),
     });
     let want = [
@@ -937,7 +937,7 @@ fn a_call_without_reply_in_time_becomes_a_visible_error_and_a_late_reply_is_igno
         });
     }
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "sigo aquí".to_owned(),
     });
     assert_eq!(
@@ -986,7 +986,7 @@ fn an_idle_wait_that_times_out_keeps_the_link_open_and_reads_again() {
     // Un despertar sin nada que leer (el plazo del doble) y después un mensaje.
     rig.fail_with(io::ErrorKind::TimedOut.into());
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "después de esperar".to_owned(),
     });
     assert_eq!(
@@ -1039,7 +1039,7 @@ fn text_and_errors_from_the_server_lose_control_and_bidi_but_keep_newlines() {
         error: Some("fallo\u{202E}txet\u{1b}[31m\nsegunda".to_owned()),
     });
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "a\u{202E}b\u{2066}c\u{7}d\ne ñ 🙂".to_owned(),
     });
     assert_eq!(
@@ -1278,14 +1278,24 @@ fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
     use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
     use std::cell::RefCell;
 
-    let text = r"C:\Users\x\a b.txt";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("a b.png");
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0\0\r").expect("imagen");
+    let text = file.to_str().expect("UTF-8");
     let trash = || ShellOp::Trash {
         path: text.to_owned(),
     };
     let open = || ShellOp::Open {
         target: text.to_owned(),
     };
-    for (op, want) in [(trash(), "recycle"), (open(), "open")] {
+    let wallpaper = || ShellOp::Wallpaper {
+        path: text.to_owned(),
+    };
+    for (op, want) in [
+        (trash(), "recycle"),
+        (open(), "open"),
+        (wallpaper(), "wallpaper"),
+    ] {
         for (fails, code) in [(false, EXIT_OK), (true, EXIT_FAILED)] {
             let calls = RefCell::new(Vec::new());
             let answer = |api: &str, got: &str| {
@@ -1300,6 +1310,7 @@ fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
                 op.clone(),
                 |p| answer("recycle", p.to_str().expect("UTF-8")),
                 |t| answer("open", t),
+                |p| answer("wallpaper", p.to_str().expect("UTF-8")),
             );
             assert_eq!(got, code, "{want}");
             assert_eq!(calls.into_inner(), [format!("{want} {text}")]);
@@ -1307,9 +1318,34 @@ fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
     }
 }
 
+/// El hijo no se fía de la orden: lo que no es una imagen (o es una UNC) no llega a la API.
+#[test]
+fn the_child_never_sets_a_wallpaper_that_is_not_a_local_image() {
+    use dayana_common::shell_op::{EXIT_FAILED, ShellOp};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = dir.path().join("a.png");
+    std::fs::write(&text, "no soy una imagen").expect("archivo");
+    for path in [
+        text.to_str().expect("UTF-8"),
+        dir.path().to_str().expect("UTF-8"),
+        r"\\srv\x\a.png",
+    ] {
+        let got = perform(
+            ShellOp::Wallpaper {
+                path: path.to_owned(),
+            },
+            |_| panic!("papelera"),
+            |_| panic!("abrir"),
+            |_| panic!("fondo con {path}"),
+        );
+        assert_eq!(got, EXIT_FAILED, "{path}");
+    }
+}
+
 /// `main.rs` solo compila su reparto en Windows: aquí se fija que pasa las dos API reales en su sitio.
 #[test]
-fn the_binary_hands_recycle_and_shell_open_to_perform_in_that_order() {
+fn the_binary_hands_the_real_apis_to_perform_in_order() {
     let main = include_str!("../src/main.rs");
     let production: String = main
         .split("#[cfg(test)]")
@@ -1319,7 +1355,7 @@ fn the_binary_hands_recycle_and_shell_open_to_perform_in_that_order() {
         .collect();
     let wired = concat!(
         "perform(op,dayana_win32::elevate::",
-        "recycle,dayana_win32::elevate::shell_open"
+        "recycle,dayana_win32::elevate::shell_open,dayana_win32::wallpaper::set_wallpaper"
     );
     assert!(production.contains(wired), "falta: {wired}");
 }
