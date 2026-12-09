@@ -63,6 +63,12 @@ pub fn action_from_id(id: &str) -> Option<TrayAction> {
     }
 }
 
+/// ¿Es un carácter válido en XML 1.0? Rust ya excluye los sustitutos (U+D800..U+DFFF); quedan los
+/// controles salvo tabulador, salto de línea y retorno, y los no-caracteres U+FFFE y U+FFFF.
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+}
+
 /// El XML del *toast*: plantilla `ToastGeneric`, título fijo «Dayana» y `text` escapado. Sin
 /// `<actions>`, `activationType` ni `launch`: tocar el aviso no ejecuta nada.
 #[must_use]
@@ -75,8 +81,8 @@ pub fn toast_xml(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
-            // XML 1.0 no admite estos controles y `LoadXml` fallaría.
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            // XML 1.0 no admite estos caracteres y `LoadXml` fallaría.
+            c if !is_xml_char(c) => {}
             c => escaped.push(c),
         }
     }
@@ -247,24 +253,24 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains("<text>Dayana</text>"), "{xml}");
+        assert!(xml.contains("<text></text></binding>"), "{xml}");
         assert_eq!(
             xml.matches("<text>").count(),
             xml.matches("</text>").count()
         );
     }
 
-    /// Unicode y emojis salen tal cual; los caracteres de control que XML 1.0 no admite (y con los que
-    /// `LoadXml` falla) no salen.
+    /// Unicode y emojis salen tal cual; lo que XML 1.0 no admite (controles, U+FFFE y U+FFFF, con los que
+    /// `LoadXml` falla) no sale, y el resto del texto se conserva.
     #[test]
-    fn toast_xml_keeps_unicode_and_drops_xml_invalid_controls() {
+    fn toast_xml_keeps_unicode_and_drops_xml_invalid_chars() {
         assert!(toast_xml("añá 🎉 日本").contains("añá 🎉 日本"));
-        let xml = toast_xml("a\u{0}b\u{1b}c\u{8}d");
+        let xml = toast_xml("a\u{0}b\u{1b}c\u{8}d\u{FFFE}e\u{FFFF}f\u{FFFD}g\t\n\r");
         assert!(
-            !xml.chars()
-                .any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')),
+            xml.contains("<text>abcdef\u{FFFD}g\t\n\r</text>"),
             "{xml:?}"
         );
-        assert!(xml.contains('a') && xml.contains('d'));
+        assert!(xml.chars().all(is_xml_char), "{xml:?}");
     }
 
     // ---- toast_text ----
@@ -277,7 +283,7 @@ mod tests {
         assert!(!shown.contains("banco"));
     }
 
-    /// Si `session_locked` falla, no se sabe si está bloqueada: cuenta como bloqueada.
+    /// Si `current_session_lock` falla, no se sabe si está bloqueada: cuenta como bloqueada.
     #[test]
     fn unknown_lock_state_hides_the_alert_text() {
         let secret = "Recordatorio: llamar al banco, clave 1234";
@@ -343,6 +349,15 @@ mod tests {
         let (shown, last) = pending_toasts(&more, last, false);
         assert_eq!(ids(&shown), [10]);
         assert_eq!(last, 10);
+    }
+
+    /// Desordenados y con un id repetido: salen por orden de id y el cursor es el mayor.
+    #[test]
+    fn unordered_and_repeated_ids_show_in_order_and_the_cursor_is_the_highest() {
+        let alerts = [alert(7, "g"), alert(5, "e"), alert(7, "g2"), alert(6, "f")];
+        let (shown, last) = pending_toasts(&alerts, 4, false);
+        assert_eq!(ids(&shown), [5, 6, 7, 7]);
+        assert_eq!(last, 7);
     }
 
     #[test]
