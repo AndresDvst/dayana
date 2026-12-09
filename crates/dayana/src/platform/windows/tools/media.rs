@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::{Os, call, failed, raw};
@@ -17,6 +17,7 @@ use crate::voice::MediaPauser;
 use crate::voice::paused::{Order, PausedSet, PlaybackStatus, Players, Snapshot};
 use dayana_common::db::Outcome;
 use dayana_win32::media::{MediaOrder, MediaSession, MediaStatus};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const NO_PLAYER: &str = "no hay ningún reproductor con música sonando ni en pausa";
@@ -34,6 +35,9 @@ const VOICE_WAIT: Duration = Duration::from_secs(3);
 pub struct Pauser {
     os: Arc<dyn Os>,
     paused: PausedSet,
+    /// Llamadas a SMTC que vencieron el plazo y siguen en vuelo: un `Pause` tardío no debe llegar
+    /// después de reanudar (#118), así que la reanudación las espera.
+    late: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Pauser {
@@ -41,6 +45,7 @@ impl Pauser {
         Pauser {
             os,
             paused: PausedSet::default(),
+            late: Mutex::default(),
         }
     }
 
@@ -57,11 +62,14 @@ impl Pauser {
         job: impl FnOnce(&dyn Os) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let os = Arc::clone(&self.os);
-        let task = tokio::task::spawn_blocking(move || job(&*os));
-        let result = match tokio::time::timeout(VOICE_WAIT, task).await {
+        let mut task = tokio::task::spawn_blocking(move || job(&*os));
+        let result = match tokio::time::timeout(VOICE_WAIT, &mut task).await {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => Err(io::Error::other(e)),
-            Err(_elapsed) => Err(io::Error::new(io::ErrorKind::TimedOut, "sin respuesta")),
+            Err(_elapsed) => {
+                self.keep_in_flight(task);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "sin respuesta"))
+            }
         };
         if let Err(e) = &result {
             tracing::warn!(
@@ -71,6 +79,19 @@ impl Pauser {
             );
         }
         result
+    }
+
+    /// Guarda una llamada vencida para que [`Pauser::resume_paused`] la espere.
+    fn keep_in_flight<T: Send + 'static>(&self, task: JoinHandle<io::Result<T>>) {
+        let waiter = tokio::spawn(async move {
+            if let Err(e) = task.await {
+                tracing::warn!("media: la llamada a SMTC terminó mal: {e}");
+            }
+        });
+        // Un candado envenenado no deja una lista a medias.
+        let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+        late.retain(|h| !h.is_finished());
+        late.push(waiter);
     }
 
     /// Las sesiones de este momento; vacío si SMTC falla (ya registrado).
@@ -161,7 +182,17 @@ impl MediaPauser for Pauser {
     }
 
     fn resume_paused(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async move { self.paused.resume_paused(self).await })
+        Box::pin(async move {
+            let late =
+                std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
+            for h in late {
+                // Con plazo: una llamada colgada no deja la voz esperando.
+                if tokio::time::timeout(VOICE_WAIT, h).await.is_err() {
+                    tracing::warn!("media: una llamada a SMTC sigue sin responder al reanudar");
+                }
+            }
+            self.paused.resume_paused(self).await
+        })
     }
 }
 
@@ -286,8 +317,9 @@ fn status_text(label: &str, player: &MediaSession) -> String {
 }
 
 /// Solo consta que la orden salió: lo que suena se sabe con `media_status`.
+// A2: el nombre de la app es dato ajeno, así que esta rama lleva el mismo marco que la de estado.
 fn order_text(order: &str, name: &str) -> String {
-    format!(
+    player_tool_text(format!(
         "orden {order} enviada a {name}; no sé qué suena: compruébalo con media_status antes de decirlo"
-    )
+    ))
 }

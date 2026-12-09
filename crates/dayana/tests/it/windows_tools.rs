@@ -1175,8 +1175,9 @@ async fn each_music_order_goes_to_its_own_smtc_order_and_says_so() {
         let out = run_free(&executor(&os), music(action.clone())).await;
         assert_eq!(out.outcome, Outcome::Ok, "{action:?}: {}", out.content);
         assert!(
-            out.content
-                .starts_with(&format!("orden {said} enviada a Spotify.exe")),
+            out.content.starts_with(&format!(
+                "{PLAYER_DATA}\norden {said} enviada a Spotify.exe"
+            )),
             "{action:?}: {}",
             out.content
         );
@@ -2235,6 +2236,35 @@ async fn a_rejected_or_broken_pause_is_not_resumed_and_an_unconfirmed_one_is() {
         pauser.resume_paused().await;
         assert_eq!(playing_order(&os).len(), orders, "{send:?}");
     }
+}
+
+/// #118: un `Pause` que vence el plazo y llega DESPUÉS de reanudar dejaba la música en pausa. La
+/// reanudación espera al `Pause` en vuelo y, cuando ya está en `Paused`, manda el `Play`.
+#[tokio::test]
+async fn a_late_pause_is_waited_for_before_resuming() {
+    let (os, release) = FakeOs::gated();
+    let os = Arc::new(FakeOs {
+        sessions: Ok(vec![session("Spotify.exe", "a", "x", MediaStatus::Playing)]),
+        ..os
+    });
+    let pauser = pauser(&executor(&os));
+    // Tiempo real: el plazo de la pausa vence con el `Pause` aún retenido.
+    pauser.pause_playing(false).await;
+    assert_eq!(playing_order(&os), ["media_send(Spotify.exe, Pause)"]);
+    // El `Pause` llega mientras se reanuda, no antes.
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(release);
+    });
+    pauser.resume_paused().await;
+    late.join().expect("hilo que suelta el Pause");
+    assert_eq!(
+        playing_order(&os),
+        [
+            "media_send(Spotify.exe, Pause)",
+            "media_send(Spotify.exe, Play)"
+        ]
+    );
 }
 
 #[tokio::test]
