@@ -396,6 +396,10 @@
       - los nombres reservados con extensión (`CON.txt`, `COM¹`, `LPT²`);
       - los flujos alternativos (`:` después de la unidad).
     - **Enlaces duros:** en las rutas protegidas, `FileIdInfo` / `FileStandardInfo`, y se rechaza `NumberOfLinks > 1`.
+  - **Riesgos aceptados (#70, decididos por la orquestadora el 2026-12-06; si Andrés no está de acuerdo, se reabre):**
+    - `git diff` (y `log -p`, `show`) dentro de una carpeta que tiene un `.env` **versionado**: `git diff` solo enseña archivos que git ya sigue, y `--no-index` y nombrar el `.env` ya piden confirmación. Un `.env` que alguien subió al repositorio ya está en su historia.
+    - Un repositorio de *dotfiles* dentro del perfil: `git log -p` y `git diff` sobre él dan `Allow`, igual que sobre cualquier repositorio; lo que contiene lo ha versionado el usuario.
+    - `-S` de `git` se trata como ruta en todos los subcomandos y `[`/`]` cuentan como comodín en los pathspecs de `git`: pide confirmación de más (falla cerrado).
 - **Descartado:** el Administrador de credenciales (por entrada; `keyring` no se puede usar entre hilos).
 - **Consecuencias:** cambia la firma de `write_atomic` en todas sus llamadas. Linux sigue igual (prueba de regresión de 0600).
 

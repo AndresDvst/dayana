@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher, Transport, UiSource,
-    handle_connection, log_closed, next_backoff, should_log_failure,
+    connect_failure_level, handle_connection, log_closed, next_backoff,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -92,26 +92,24 @@ impl Transport for PipeTransport {
     }
 }
 
-/// Lo que dice el sistema del cliente conectado. Falla cerrado: sin poder comprobarlo todo, `exe_ok` es
-/// `false` y `handle_connection` rechaza la conexión sin leer nada. El PID y la hora de creación salen
-/// del MISMO *handle* que la ruta del exe. `ui_exe` es la imagen esperada: la de la interfaz
-/// (`dayana-win-ui.exe`), la misma que lanza `WindowLauncher`; no la del demonio (ADR-65).
+/// Lo que dice el sistema del cliente conectado. Falla cerrado: sin poder comprobarlo todo queda
+/// [`ClientInfo::Unverified`] y `handle_connection` rechaza la conexión sin leer nada. El PID y la hora
+/// de creación salen del MISMO *handle* que la ruta del exe. `ui_exe` es la imagen esperada: la de la
+/// interfaz (`dayana-win-ui.exe`), la misma que lanza `WindowLauncher`; no la del demonio (ADR-65).
 fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     let checked = (|| -> io::Result<ClientInfo> {
         let (process, exe) = pipe_client_exe(pipe)?;
-        Ok(ClientInfo {
-            exe_ok: same_image(&exe, ui_exe),
+        if !same_image(&exe, ui_exe) {
+            return Ok(ClientInfo::Unverified);
+        }
+        Ok(ClientInfo::Verified {
             pid: process_id(&process)?,
             creation_time: process_creation_time(&process)?,
         })
     })();
     checked.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "tubería: no se pudo comprobar al cliente; se rechaza");
-        ClientInfo {
-            exe_ok: false,
-            pid: 0,
-            creation_time: 0,
-        }
+        ClientInfo::Unverified
     })
 }
 
@@ -419,6 +417,28 @@ pub struct Shared {
     pub meet: MeetControl,
 }
 
+/// #84: espera a que las tareas de instancia salgan del bucle tras cancelar `shutdown`; si no, las aborta.
+async fn drain_instances(instances: &mut JoinSet<()>) {
+    const DRAIN: Duration = Duration::from_secs(2);
+    match tokio::time::timeout(DRAIN, async {
+        while let Some(joined) = instances.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!(error = %e, "tubería: instancia al apagar");
+            }
+        }
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(_) => {
+            tracing::warn!(
+                "tubería: apagado: algunas instancias no terminaron a tiempo; se abortan"
+            );
+            instances.abort_all();
+        }
+    }
+}
+
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
 /// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
 /// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
@@ -430,7 +450,11 @@ pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::
     }
     loop {
         tokio::select! {
-            () = shared.shutdown.cancelled() => return Ok(()),
+            biased;
+            () = shared.shutdown.cancelled() => {
+                drain_instances(&mut instances).await;
+                return Ok(());
+            }
             done = instances.join_next() => match done {
                 Some(Err(e)) => {
                     tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
@@ -460,8 +484,15 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
         if let Err(e) = connected {
             failures = failures.saturating_add(1);
             pause = next_backoff(pause);
-            if should_log_failure(failures) {
-                tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
+            match connect_failure_level(failures) {
+                None => {}
+                Some(tracing::Level::ERROR) => {
+                    tracing::error!(error = %e, failures, "tubería: connect falla seguido; se reintenta");
+                }
+                Some(tracing::Level::WARN) => {
+                    tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
+                }
+                Some(_) => {}
             }
             if let Err(e) = disconnect_pipe(&pipe) {
                 tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
@@ -611,18 +642,23 @@ mod tests {
 
         let launcher = WindowLauncher::new(me);
         let info = client_info(&transport.pipe, launcher.ui_exe());
-        assert!(info.exe_ok, "la imagen esperada es la de este proceso");
-        assert_eq!(info.pid, std::process::id());
+        let ClientInfo::Verified { pid, creation_time } = info else {
+            panic!("la imagen esperada es la de este proceso");
+        };
+        assert_eq!(pid, std::process::id());
         let (process, _) = pipe_client_exe(&transport.pipe).expect("pipe_client_exe");
         assert_eq!(
-            info.creation_time,
+            creation_time,
             process_creation_time(&process).expect("hora de creación")
         );
-        assert_ne!(info.creation_time, 0);
+        assert_ne!(creation_time, 0);
 
         // Otra imagen (la del demonio en vez de la de la interfaz, por ejemplo): se rechaza.
         let other = WindowLauncher::new(dir.path().join("dayana-win-ui.exe"));
-        assert!(!client_info(&transport.pipe, other.ui_exe()).exe_ok);
+        assert_eq!(
+            client_info(&transport.pipe, other.ui_exe()),
+            ClientInfo::Unverified
+        );
     }
 
     /// Un `Shared` mínimo para `serve_pipe`: sin trabajador (la cola nadie la lee) y con una ruta de

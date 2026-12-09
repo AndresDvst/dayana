@@ -67,6 +67,23 @@ pub fn should_log_failure(failures: u32) -> bool {
     failures == 1 || failures.is_multiple_of(10)
 }
 
+/// #84: a partir de este número de fallos seguidos de `connect`, el registro espaciado pasa de
+/// `warn!` a `error!` (la instancia sigue reintentando).
+pub const CONNECT_FAIL_ERROR: u32 = 20;
+
+/// Nivel con el que registrar el fallo número `failures` de `connect` seguido (1 el primero), o
+/// `None` si en ese intento no se escribe en el registro.
+pub fn connect_failure_level(failures: u32) -> Option<tracing::Level> {
+    if !should_log_failure(failures) {
+        return None;
+    }
+    if failures >= CONNECT_FAIL_ERROR {
+        Some(tracing::Level::ERROR)
+    } else {
+        Some(tracing::Level::WARN)
+    }
+}
+
 /// El hijo `dayana-win-ui --sudo <id>` recién lanzado (W-08a, ADR-65).
 pub trait SudoUiChild: WindowChild {
     fn creation_time(&self) -> u64;
@@ -121,14 +138,12 @@ impl<L: SudoUiLauncher> SudoSpawner for SudoNonceSpawner<L> {
 }
 
 /// Lo que el servidor sabe del cliente por el sistema, no por lo que dice.
-#[derive(Debug, Clone, Copy)]
-pub struct ClientInfo {
-    /// El ejecutable del cliente es el de Dayana (`pipe_client_exe` + `same_image`).
-    pub exe_ok: bool,
-    /// PID del cliente (`GetNamedPipeClientProcessId`).
-    pub pid: u32,
-    /// Hora de creación de ese proceso (`GetProcessTimes`): un PID reutilizado tiene otra.
-    pub creation_time: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientInfo {
+    /// El ejecutable no es el de Dayana o no se pudo comprobar (no hay PID ni hora fiables).
+    Unverified,
+    /// Ejecutable verificado; el PID y la hora salen del mismo *handle* que la ruta del exe.
+    Verified { pid: u32, creation_time: u64 },
 }
 
 /// La tubería vista como líneas. `read_line` tiene que ser cancelable (lo usa un `select!`): si se
@@ -359,7 +374,10 @@ fn visible(class: CallerClass, view: Option<ApprovalView>) -> Option<ApprovalWir
     let view = view?;
     match class {
         CallerClass::SudoWindow(_) if !may_read_sudo_request(class, view.id) => None,
-        _ => Some(ApprovalWire::from(&view)),
+        CallerClass::SudoWindow(_) => Some(ApprovalWire::from(&view)),
+        CallerClass::Window | CallerClass::Island | CallerClass::Terminal => {
+            Some(ApprovalWire::from(&view))
+        }
     }
 }
 
@@ -369,9 +387,13 @@ pub async fn handle_connection<T: Transport>(
     client: ClientInfo,
     ctx: &Ctx<'_>,
 ) -> Closed {
-    if !client.exe_ok {
+    let ClientInfo::Verified {
+        pid: client_pid,
+        creation_time: client_born,
+    } = client
+    else {
         return Closed::Rejected;
-    }
+    };
     // La cuenta empieza al aceptar: ocho conexiones mudas no pueden agotar las plazas.
     let mut deadline = Some(Instant::now() + IDLE_LIMIT);
     let first = match next_line(conn, deadline).await {
@@ -395,8 +417,8 @@ pub async fn handle_connection<T: Transport>(
     };
     let role = lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem(
         &nonce,
-        client.pid,
-        client.creation_time,
+        client_pid,
+        client_born,
     );
     let Access::Class(class) = classify_pipe_client(true, role) else {
         return Closed::Rejected;

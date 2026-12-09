@@ -55,6 +55,9 @@ const BAD_WORD: &str =
 const HIDDEN_PATH: &str = "la ruta del programa lleva caracteres que la ventana de administrador no puede mostrar tal cual";
 const NO_SYSTEM_PATH: &str = "no se pudo leer el PATH del sistema";
 const NO_WINGET: &str = "no se pudo buscar el paquete de winget";
+/// #107: un manifiesto local no se enseña bien en la ventana; se rechaza.
+const NO_MANIFEST: &str =
+    "winget con --manifest o -m no está permitido; usa el id del paquete (p. ej. Git.Git)";
 const NOT_APPROVED: &str = "no lo aprobó la ventana de administrador; no se ejecutó";
 const SHOWN_DIFFERS: &str =
     "el comando no es el que mostró la ventana de administrador; no se ejecutó";
@@ -105,10 +108,37 @@ enum Target<'a> {
     Winget,
 }
 
+/// #107 (RF-05): letras RTL y caracteres de uso privado que la ventana puede reordenar u ocultar.
+fn is_rtl_or_private_use(c: char) -> bool {
+    let u = u32::from(c);
+    (0x0590..=0x08FF).contains(&u)
+        || (0xFB1D..=0xFDFF).contains(&u)
+        || (0xFE70..=0xFEFE).contains(&u)
+        || (0x10800..=0x10FFF).contains(&u)
+        || (0x1E800..=0x1EFFF).contains(&u)
+        || (0xE000..=0xF8FF).contains(&u)
+        || (0xF0000..=0xFFFFD).contains(&u)
+        || (0x100000..=0x10FFFD).contains(&u)
+}
+
+/// Un token de manifiesto local en winget (`--manifest`, `-m`, …).
+fn word_is_manifest(w: &str) -> bool {
+    let flag = |word: &str, any: &[&str]| any.iter().any(|a| word.eq_ignore_ascii_case(a));
+    flag(w, &["--manifest", "-m", "/manifest", "/m"])
+        || w.get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("--manifest="))
+        || w.get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/manifest="))
+        || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("-m="))
+        || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("/m="))
+}
+
 /// Las dos formas válidas, partidas por ` ` y tab: como no hay comillas, así no es ambiguo.
 fn parse(line: &str) -> Result<(Target<'_>, Vec<String>), &'static str> {
     let words: Vec<&str> = line.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
-    let odd = |c: char| c.is_whitespace() || c == '"' || c == '%' || is_unsafe_char(c);
+    let odd = |c: char| {
+        c.is_whitespace() || c == '"' || c == '%' || is_unsafe_char(c) || is_rtl_or_private_use(c)
+    };
     if words.iter().any(|w| w.chars().any(odd)) {
         return Err(BAD_WORD);
     }
@@ -124,11 +154,18 @@ fn parse(line: &str) -> Result<(Target<'_>, Vec<String>), &'static str> {
             if SHELLS.contains(&name.trim_end_matches('.')) || name.contains('~') {
                 return Err(SUDO_SHELL);
             }
+            // #107: `sudo winget … --manifest` no puede saltarse el rechazo de la forma winget.
+            if name.eq_ignore_ascii_case("winget") && args.iter().copied().any(word_is_manifest) {
+                return Err(NO_MANIFEST);
+            }
             Ok((Target::Program(program), owned(args)))
         }
-        [first, verb, ..]
+        [first, verb, rest @ ..]
             if is(first, &["winget"]) && is(verb, &["install", "upgrade", "uninstall"]) =>
         {
+            if rest.iter().copied().any(word_is_manifest) {
+                return Err(NO_MANIFEST);
+            }
             Ok((Target::Winget, owned(&words[1..])))
         }
         _ => Err(BAD_FORM),
@@ -168,7 +205,11 @@ fn prepare(line: &str, why: &str, el: &dyn Elevator) -> Result<Prepared, &'stati
         }
     }
     // RF-05: la ventana quitaría o reordenaría esos caracteres y mostraría otra ruta.
-    if exe.path().chars().any(is_unsafe_char) {
+    if exe
+        .path()
+        .chars()
+        .any(|c| is_unsafe_char(c) || is_rtl_or_private_use(c))
+    {
         return Err(HIDDEN_PATH);
     }
     let params = quote_args(&args)?;
@@ -581,6 +622,18 @@ mod tests {
             );
         }
         for line in [
+            "winget install --manifest C:\\x.yaml",
+            "winget install -m C:\\x.yaml",
+            "winget upgrade /manifest C:\\x.yaml",
+            "winget uninstall /m C:\\x.yaml",
+            "winget INSTALL --MANIFEST C:\\x.yaml",
+            "winget install --manifest=C:\\x.yaml",
+            "winget install -m=C:\\x.yaml",
+            "winget install /manifest=C:\\x.yaml",
+        ] {
+            assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
+        }
+        for line in [
             "sudo reg \"a b\"",
             "sudo reg %TEMP%",
             "sudo reg a\u{a0}b",
@@ -588,8 +641,40 @@ mod tests {
             "sudo reg a\u{202e}b",
             "sudo reg a\0b",
             "winget install x\u{200b}",
+            "sudo reg query \u{05d0}",
+            "sudo reg query \u{e000}",
+            "sudo reg query \u{100000}",
         ] {
             assert!(rejected(&el, line).contains(BAD_WORD), "{line:?}");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: `sudo winget …` con manifiesto no eleva winget por la rama de programa (RF-05).
+    #[test]
+    fn sudo_winget_con_manifest_no_pasa_por_elevar_programa() {
+        let el = Fake::new();
+        for line in [
+            "sudo winget install --manifest x.yaml",
+            "sudo winget install -m x.yaml",
+            "sudo winget upgrade /manifest C:\\x.yaml",
+            "sudo WINGET install -m=C:\\x.yaml",
+        ] {
+            assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: cirílico, tildes y caracteres CJK siguen válidos.
+    #[test]
+    fn sudo_acepta_letras_sin_rtl_ni_uso_privado() {
+        let el = Fake::new();
+        for line in [
+            "sudo reg query café",
+            "sudo reg query \u{043f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}",
+            "sudo reg query \u{4f60}\u{597d}",
+        ] {
+            request(&el, line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
         }
         assert!(el.runs().is_empty());
     }
@@ -874,7 +959,7 @@ mod tests {
     /// no sería lo que se ejecuta.
     #[test]
     fn an_exe_path_that_could_not_be_shown_exactly_is_refused() {
-        for odd in ['\u{202E}', '\u{200B}', '\n', '\t'] {
+        for odd in ['\u{202E}', '\u{200B}', '\n', '\t', '\u{05D0}', '\u{E000}'] {
             let el = Fake::new();
             el.set(|s| {
                 s.appx = Some(format!(

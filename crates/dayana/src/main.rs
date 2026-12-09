@@ -103,7 +103,9 @@ fn setup_if_asked() -> Option<std::process::ExitCode> {
         SetupCommand::SetKey(kind) => {
             dayana::setup::set_key(&paths, kind, std::io::stdin().lock(), elevated)
         }
-        SetupCommand::InitConfig => dayana::setup::init_config(&paths, std::io::stdin().lock()),
+        SetupCommand::InitConfig => {
+            dayana::setup::init_config(&paths, std::io::stdin().lock(), elevated)
+        }
     });
     Some(match done {
         Ok(()) => std::process::ExitCode::SUCCESS,

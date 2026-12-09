@@ -59,11 +59,32 @@ sed "s|@DAYANA_UI@|$PWD/target/release/dayana-ui|" \
 
 ### 5. Log Out and Log Back In
 
-In Wayland it's necessary for GNOME to load the extension and the `.desktop` file.
+In Wayland it's necessary for GNOME to load the extension and the `.desktop` file. After logging back in, enable it:
+
+```bash
+gnome-extensions enable dayana@andresdvst.github.io
+```
 
 > To undo: delete the symlink in `~/.local/share/gnome-shell/extensions/` and the `.desktop` file you created.
 
-### 6. First Run and Configuration
+### 6. Piper and the VAD Model
+
+On Linux the daemon does not download these by itself. Put them in place by hand (voice does not start without them):
+
+- **VAD (Silero):** the file `silero_vad.onnx` (v6.2.3, 2,327,524 bytes) in `~/.local/share/dayana/models/`. Dayana checks its SHA256 on load and rejects it if it does not match. The `libonnxruntime1.21` library is already in the packages above.
+- **Piper:** the executable at `~/.local/share/dayana/piper/piper`, owned by your user and not writable by group or others (`chmod go-w`). Voices are downloaded later from **Settings → Voice**.
+
+> These commands have not been tested on a clean machine.
+
+### 7. Start the Daemon
+
+There is no startup service yet (it will come with the phase 6 installer). Start it by hand:
+
+```bash
+./target/release/dayana &
+```
+
+### 8. First Run and Configuration
 
 1. Open the window from the application menu or click the island.
 2. Go to **Settings → Providers** and configure your 3 providers (API keys, models, order).
@@ -74,7 +95,7 @@ In Wayland it's necessary for GNOME to load the extension and the `.desktop` fil
 4. In **Settings → Apps** connect your Google account and turn apps on or off (GitHub, GitLab, etc.).
 5. In **Settings → Alerts** add repositories to watch and choose if spoken alerts are enabled.
 
-### 7. Local Whisper Model (if chosen)
+### 9. Local Whisper Model (if chosen)
 
 If you use local Whisper, download a quantized model (default: `ggml-small-q5_1.bin`) to `~/.local/share/dayana/models/` (or `$XDG_DATA_HOME/dayana/models/`).
 
@@ -86,7 +107,7 @@ If you use local Whisper, download a quantized model (default: `ggml-small-q5_1.
 
 - The package is built from Linux with `scripts/build-windows.sh` (mingw-w64).
 - Run it from the package folder, in a non-elevated 64-bit PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
-- It asks for 3 providers and their models, the Whisper option, the API keys (not shown) and auto-start at login.
+- It asks for 3 providers and their models (suggests Vertex, NVIDIA and AI Studio, in that order), the Whisper option, the API keys (not shown) and auto-start at login.
 - With a single UAC prompt it copies the program to `%ProgramFiles%\Dayana` and verifies its SHA256.
 - `-WhatIf` changes nothing; `-Uninstall` uninstalls.
 

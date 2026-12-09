@@ -25,6 +25,7 @@ use super::attach::{self, user_parts};
 use super::finish::{fail, internal, text_of};
 use super::mood::mood_for;
 use super::steps::answer;
+use super::system::{OS_NAME, fill, installed_note};
 use super::{
     COMPACT_BACKOFF, COMPACT_PROMPT, RESUME_OPEN, SUMMARY_CLOSE, SUMMARY_OPEN, SYSTEM_TEXT,
     SYSTEM_VOICE, ToolCtx, TurnCtx, TurnError, USER_DATA_UNREADABLE,
@@ -440,7 +441,8 @@ pub(super) struct AppsState {
 /// AR-11 (CC-11): sin esta línea el modelo cree que la app no existe y busca otro camino.
 pub(super) const APPS_OFF_LINE: &str = "Apagadas en Ajustes → Apps: {apps}. Si te piden algo de ellas, responde «Eso está apagado en Ajustes → Apps» y no lo intentes con otra herramienta.";
 
-/// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`, la línea
+/// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE` (con lo que añade la
+/// plataforma), la línea
 /// `APPS_OFF_LINE` con `apps.off_in_settings` y, al final, las notas «sobre ti» (F2-U18, N7).
 /// Las herramientas son las de `specs_for(apps.not_offered)`. La sesión `Compaction` no pasa por aquí: no lleva
 /// datos del usuario.
@@ -461,7 +463,7 @@ pub(super) fn session(
         TurnChannel::Text => SYSTEM_TEXT,
         TurnChannel::Voice => SYSTEM_VOICE,
     };
-    let mut prompt = base.replace("{fecha_hora}", now);
+    let mut prompt = fill(base, now, OS_NAME, installed_note());
     // Solo las de la configuración: una app sin permiso no está «apagada» (MA-01).
     if !off_in_settings.is_empty() {
         let names: Vec<&str> = off_in_settings.iter().map(|app| app.name()).collect();

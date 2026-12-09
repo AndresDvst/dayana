@@ -55,6 +55,9 @@ pub fn open_others<S>(
     notify: impl FnOnce(&'static str),
     open_system: impl FnOnce() -> io::Result<S>,
 ) -> io::Result<OpenedOthers<S>> {
+    if pid == Some(0) {
+        tracing::warn!("Meet: se pidió capturar la app 0; se usará todo el sistema");
+    }
     if let Some(pid) = pid.filter(|p| *p > 0) {
         match open_app(pid) {
             Ok(source) => {
@@ -81,15 +84,17 @@ pub fn open_others<S>(
 // shortcut: heurística por nombre de carpeta; no mira el registro de OneDrive, mejorarlo si da falsos negativos.
 #[must_use]
 pub fn under_onedrive(dir: &Path) -> bool {
-    const PREFIX: &[u8] = b"onedrive";
     dir.components().any(|c| match c {
-        Component::Normal(name) => name
-            .to_string_lossy()
-            .as_bytes()
-            .get(..PREFIX.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX)),
+        Component::Normal(name) => onedrive_folder_name(&name.to_string_lossy()),
         _ => false,
     })
+}
+
+/// Un componente de ruta que es la carpeta de OneDrive (`OneDrive`, `OneDrive - Empresa`…), no
+/// `MiOneDrive` ni `OneDriveBackup`.
+fn onedrive_folder_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "onedrive" || lower.starts_with("onedrive ") || lower.starts_with("onedrive-")
 }
 
 /// La primera vez que `dir` está bajo OneDrive, `show` con [`ONEDRIVE_TEXT`] y DESPUÉS el `marker`
