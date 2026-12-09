@@ -374,3 +374,12 @@
 | D3-T4a | 2026-12-09 | Traer al frente una ventana minimizada o fuera del área; PC `window_style::` 33/33 y `work_area::` 5/5 (D3) [RF-06] ([D3-T4a](D3-T4a.md), #100, #127, #116) |
 | D2-T7 | 2026-12-09 | Pausa tardía del reproductor y marco de datos en todas las ramas de la música (D2) [RF-04] ([D2-T7](D2-T7.md), #118, #140) |
 | D2-T3 | 2026-12-09 | Captura de audio de Windows (WASAPI) sin silencios ni cuelgues; las pruebas del micro, con Andrés (D2) [RF-02] ([D2-T3](D2-T3.md), #86, #118, #101) |
+| W1-T6 | 2026-12-09 | La barrera ya no hereda la Deny al marcador en la estación compartida que crea Chromium; PC con Cursor y Edge abiertos 22 + 5 (W1) [RF-05] ([W1-T6](W1-T6.md), #85) |
+| W1-T4 | 2026-12-09 | Micro sin permiso y compuerta de voz para «Dayana» (W1) [RF-03] ([W1-T4](W1-T4.md), #147) |
+| W1-T9 | 2026-12-09 | Límite del registro de rechazos de la tubería (W1) [RNF-04] ([W1-T9](W1-T9.md), #110) |
+| D2-T8 | 2026-12-09 | Pruebas del `.md` de la sesión de Meet; PC `on_windows` 1/1 (D2) [RF-11] ([D2-T8](D2-T8.md), #140) |
+| D1-T11 | 2026-12-09 | Se anula la aprobación pendiente al cortar a un cliente lento de la tubería (D1) [RF-05] ([D1-T11](D1-T11.md), #84) |
+| D4-T9 | 2026-12-09 | Procesos, fondo y captura en Windows: cierre cortés, plazo de `process_list` y depuradores con aprobación; PC 1 + 1 + 3 (D4) [RF-04] ([D4-T9](D4-T9.md), #138) |
+| W2-T3 | 2026-12-09 | Botón «Grabar "Dayana"» en Ajustes (W2) [RF-02] ([W2-T3](W2-T3.md), #110) |
+| PI-T5 | 2026-12-09 | `scripts/g1.sh` con mínimos de pruebas y tope por paso (P4) [CC-03] ([PI-T5](PI-T5.md), #152) |
+| PI-T8 | 2026-12-09 | Publicación: fuera las URL del repositorio viejo (P4) [CC-04] ([PI-T8](PI-T8.md), #96) |
