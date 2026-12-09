@@ -851,7 +851,8 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
         return Err("no permitido");
     }
     match call {
-        CallKind::SendText { text } => {
+        // RED (T8, #117): `resume` aún se ignora.
+        CallKind::SendText { text, .. } => {
             daemon::enqueue(ctx.requests, ctx.shutdown, text, false, TurnChannel::Text)
                 .map(|(rx, _turn)| Later::Turn(rx))
                 .map_err(|e| match e {

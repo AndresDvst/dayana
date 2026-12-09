@@ -89,6 +89,9 @@ impl Link for FakeLink {
         push(&self.log, Call::SendText(text.to_owned()));
         Ok(1)
     }
+    fn resume_session(&mut self, _id: i64, _text: &str) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }

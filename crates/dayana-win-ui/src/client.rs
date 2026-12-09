@@ -429,7 +429,13 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError> {
         self.call(true, || CallKind::SendText {
             text: text.to_owned(),
+            resume: None,
         })
+    }
+
+    // RED (T8, #117): falta mandar `resume: Some(id)`.
+    fn resume_session(&mut self, _id: i64, text: &str) -> Result<u64, LinkError> {
+        self.send_text(text)
     }
 
     fn reload_ui(&mut self) -> Result<u64, LinkError> {

@@ -723,6 +723,9 @@ mod tests {
         fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
+        fn resume_session(&mut self, _id: i64, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
         fn reload_ui(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }

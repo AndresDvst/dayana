@@ -279,6 +279,23 @@ impl History {
     pub fn reading(&self) -> &Reading {
         &self.reading
     }
+
+    /// La sesión elegida si se puede retomar (canal `text` o `voice`, `resume_offered`); `None` si no
+    /// hay ninguna elegida o es de otro canal (T8, #117). RED: siempre `None`.
+    pub fn resumable(&self) -> Option<i64> {
+        None
+    }
+}
+
+/// Envía lo escrito: con una sesión pendiente (`pending`, la que dejó «Retomar»), por
+/// `resume_session`; si no, por `send_text`. Si el envío sale bien, la pendiente se consume; si
+/// falla, se conserva para el siguiente intento (T8, #117). RED: ignora `pending`.
+pub fn send_or_resume(
+    link: &mut dyn crate::Link,
+    _pending: &mut Option<i64>,
+    text: &str,
+) -> Result<u64, crate::LinkError> {
+    link.send_text(text)
 }
 
 fn session_item(row: &SessionRow, all: &[SessionRow]) -> SessionItem {
