@@ -48,7 +48,7 @@ pub(crate) mod claude_code {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use actions::fingerprint;
 pub use actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,

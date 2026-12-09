@@ -1,18 +1,20 @@
-//! `fs.list`, `fs.read` y `fs.search` en Windows (#131; RF-05, ADR-68 M2): la ruta se abre UNA vez con
-//! el resolutor de la política, se clasifica lo abierto y se lee o se recorre con ese mismo *handle*;
-//! nunca se vuelve a abrir por la ruta (TOCTOU). `search` abre cada subcarpeta relativa al *handle* de
-//! su madre, no sigue ningún enlace y salta todo lo que no sea libre, como en Linux. `mkdir`, `move`,
-//! `copy` y `write` todavía no se ejecutan.
+//! `fs.list`, `fs.read`, `fs.search`, `fs.mkdir`, `fs.move`, `fs.copy` y `fs.write` en Windows (#131;
+//! RF-05, ADR-68 M2): la ruta se abre UNA vez con el resolutor de la política, se clasifica lo abierto
+//! y se lee o se recorre con ese mismo *handle*; nunca se vuelve a abrir por la ruta (TOCTOU).
+//! `search` abre cada subcarpeta relativa al *handle* de su madre, no sigue ningún enlace y salta todo
+//! lo que no sea libre, como en Linux. Las escrituras (`write.rs`) abren la carpeta madre del destino y
+//! operan relativas a ella. La papelera (`trash`) va por `shell_windows`.
 
-use super::PrepareError;
+mod write;
+
 use super::search::{Search, Stop};
 use super::text::{CHANGED, Listing, NOT_TEXT, TextError, bytes, clean, io_fail, read_text};
-use crate::exec::{ToolOutput, unavailable};
+use crate::exec::ToolOutput;
 use crate::policy::paths::{Access, Protection};
 use crate::policy::windows::paths::{Resolved, norm, protection_windows, text_check};
 use crate::policy::windows::wiring::{self, WinPolicy, openable};
 use crate::policy::{Authorized, Clearance};
-use crate::tools::{Action, CANCELLED, FsAction, Halted, WritePlan, blocking, done};
+use crate::tools::{Action, CANCELLED, FsAction, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_win32::DirEntry;
 use std::fs::File;
@@ -22,8 +24,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub(super) use write::plan_write;
+
 const NO_POLICY: &str = "la política de Windows no está cargada; no se ejecutó";
 const UNCHECKED: &str = "no se pudo comprobar la ruta";
+const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueba el destino";
+/// Lo que se le sigue esperando a una escritura cancelada, para saber qué hizo.
+const WRITE_GRACE: Duration = Duration::from_secs(2);
 
 /// Ejecuta una acción `fs` ya autorizada, menos `trash`, que va por `shell_windows`.
 pub async fn run(a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
@@ -38,17 +45,36 @@ pub async fn run(a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
         );
     };
     let approved = matches!(a.clearance(), Clearance::Approved(..));
+    let writes = changes_disk(action);
     let (action, stop) = (action.clone(), cancel.clone());
     let job = move || work(&action, wiring::get(), approved, &stop);
-    // Solo lecturas: al cancelar no hay nada que esperar.
-    match blocking(job, cancel, Duration::ZERO).await {
+    // Una lectura cancelada no deja nada que esperar; una escritura pudo cambiar ya el disco.
+    let grace = if writes { WRITE_GRACE } else { Duration::ZERO };
+    match blocking(job, cancel, grace).await {
         Ok(out) => out,
+        Err(Halted::Cancelled) if writes => done(Outcome::Cancelled, HALF_DONE),
         Err(Halted::Cancelled) => done(Outcome::Cancelled, CANCELLED),
         Err(Halted::Failed(e)) => {
             tracing::error!("fs: falló la tarea de disco: {e}");
-            done(Outcome::Error, "no se pudo completar")
+            let text = if writes {
+                "no se pudo completar; puede haber quedado hecho a medias: comprueba el destino"
+            } else {
+                "no se pudo completar"
+            };
+            done(Outcome::Error, text)
         }
     }
+}
+
+/// Lo que cambia el disco. `trash` no pasa por aquí (la lanza `shell_windows`).
+fn changes_disk(action: &FsAction) -> bool {
+    matches!(
+        action,
+        FsAction::Mkdir { .. }
+            | FsAction::Move { .. }
+            | FsAction::Copy { .. }
+            | FsAction::Write { .. }
+    )
 }
 
 fn work(
@@ -57,33 +83,41 @@ fn work(
     approved: bool,
     cancel: &CancellationToken,
 ) -> ToolOutput {
+    // Antes de empezar no hay nada hecho: también una escritura es solo «cancelado».
+    if changes_disk(action) && cancel.is_cancelled() {
+        return done(Outcome::Cancelled, CANCELLED);
+    }
     let result = match action {
         FsAction::Read { path } => read(path, wp, approved),
         FsAction::List { path } => list(path, wp, approved, cancel),
         FsAction::Search { path, query } => search(path, query, wp, approved, cancel),
-        FsAction::Mkdir { .. }
-        | FsAction::Move { .. }
-        | FsAction::Copy { .. }
-        | FsAction::Write { .. }
-        | FsAction::Trash { .. } => Err(unavailable()),
+        FsAction::Mkdir { path } => write::mkdir(path, wp, approved),
+        FsAction::Move { path, dest } => write::move_path(path, dest, wp, approved),
+        FsAction::Copy { path, dest } => write::copy_path(path, dest, wp, approved, cancel),
+        FsAction::Write {
+            path,
+            content,
+            plan: Some(plan),
+        } if plan.is_for(path, content) => write::write_file(path, content, plan, wp, approved),
+        // El usuario aprobó el diff de otra escritura.
+        FsAction::Write { plan: Some(_), .. } => Err(done(
+            Outcome::NotExecuted,
+            "el plan no corresponde a esta escritura; no se escribió",
+        )),
+        // Sin preparar no hay sello ni diff: no se sabría qué vio el usuario al aprobarla.
+        FsAction::Write { plan: None, .. } => {
+            Err(done(Outcome::NotExecuted, "no preparado; no se escribió"))
+        }
+        // Necesita el ejecutor de comandos: `Executor::run` la manda a `shell_windows`.
+        FsAction::Trash { .. } => Err(done(
+            Outcome::NotExecuted,
+            "la papelera no va por aquí; no se ejecutó",
+        )),
     };
     match result {
         Ok(content) => done(Outcome::Ok, content),
         Err(out) => out,
     }
-}
-
-/// Prepara un `write` antes de pedir aprobación: lee el original por su *handle*, calcula el diff
-/// (mismos topes y texto que Linux: 256 KiB, sin bytes nulos, lo prohibido ni se lee) y lo sella para
-/// detectar que cambió entre la aprobación y la escritura (R-19). Sin política, falla cerrado.
-// RED #131 tanda 3: esqueleto; `unsupported::prepare` la llamará en la GREEN.
-#[allow(dead_code)]
-pub(super) fn plan_write(
-    _path: &Path,
-    _content: &str,
-    _wp: Option<&WinPolicy>,
-) -> Result<WritePlan, PrepareError> {
-    Err(PrepareError::Failed("sin implementar (RED)".to_owned()))
 }
 
 /// La política; sin ella, nada se abre (fallo cerrado).
@@ -111,34 +145,73 @@ fn open_checked(
             "ruta no admitida; no se ejecutó",
         ));
     };
-    let resolved = wp.resolver().resolve(input).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            tracing::debug!(?path, error = %e, "fs: no existe");
-            done(Outcome::Error, "no existe")
-        } else {
-            tracing::warn!(?path, error = %e, "fs: no se pudo abrir");
-            done(Outcome::NotExecuted, format!("{UNCHECKED}; no se ejecutó"))
-        }
-    })?;
-    match protection_windows(input, &resolved, access, wp.kf(), wp.paths()) {
-        Protection::Free => {}
-        // La aprobación vale para la ruta que vio el usuario, no para otra a la que lleve un enlace.
-        Protection::Confirm if approved && norm(&resolved.final_path) == norm(input) => {}
-        Protection::Confirm => {
-            tracing::warn!(?path, real = ?resolved.final_path, "fs: lo abierto no es lo que se autorizó");
-            return Err(done(Outcome::NotExecuted, CHANGED));
-        }
-        Protection::Never => {
-            tracing::warn!(?path, real = ?resolved.final_path, "fs: ruta prohibida");
-            return Err(done(Outcome::NotExecuted, "ruta prohibida; no se ejecutó"));
-        }
-    }
+    let resolved = resolve(wp, input, path)?;
+    let level = protection_windows(input, &resolved, access, wp.kf(), wp.paths());
+    allow(level, approved, input, &resolved.final_path, path)?;
     // Sin *handle* no se reabre por la ruta (TOCTOU).
     let Some(handle) = resolved.handle else {
         tracing::error!(?path, "fs: el resolutor no dio un handle");
         return Err(done(Outcome::Error, UNCHECKED));
     };
     Ok((handle, PathBuf::from(resolved.final_path)))
+}
+
+/// Abre `input` (el texto de `path`) con el resolutor, UNA vez.
+fn resolve(wp: &WinPolicy, input: &str, path: &Path) -> Result<Resolved, ToolOutput> {
+    wp.resolver()
+        .resolve(input)
+        .map_err(|e| unresolved(path, &e))
+}
+
+/// Lo que recibe el modelo cuando el resolutor no abre `path`.
+fn unresolved(path: &Path, e: &io::Error) -> ToolOutput {
+    if e.kind() == io::ErrorKind::NotFound {
+        tracing::debug!(?path, error = %e, "fs: no existe");
+        done(Outcome::Error, "no existe")
+    } else {
+        tracing::warn!(?path, error = %e, "fs: no se pudo abrir");
+        done(Outcome::NotExecuted, format!("{UNCHECKED}; no se ejecutó"))
+    }
+}
+
+/// Decide qué se hace con la protección de una ruta: `Never` se niega siempre; lo que pide confirmación
+/// solo vale aprobado y si la ruta final es la que vio el usuario, no otra a la que lleve un enlace.
+fn allow(
+    level: Protection,
+    approved: bool,
+    input: &str,
+    real: &str,
+    path: &Path,
+) -> Result<(), ToolOutput> {
+    match level {
+        Protection::Free => Ok(()),
+        Protection::Confirm if approved && norm(real) == norm(input) => Ok(()),
+        Protection::Confirm => {
+            tracing::warn!(?path, ?real, "fs: lo abierto no es lo que se autorizó");
+            Err(done(Outcome::NotExecuted, CHANGED))
+        }
+        Protection::Never => {
+            tracing::warn!(?path, ?real, "fs: ruta prohibida");
+            Err(done(Outcome::NotExecuted, "ruta prohibida; no se ejecutó"))
+        }
+    }
+}
+
+/// `input` partido en su carpeta madre y su nombre final: lo único que se resuelve es la madre.
+fn split(input: &str) -> Option<(String, &str)> {
+    let (dir, name) = input
+        .trim_end_matches(['\\', '/'])
+        .rsplit_once(['\\', '/'])?;
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    // `C:` es la unidad actual, no su raíz.
+    let dir = if dir.ends_with(':') {
+        format!(r"{dir}\")
+    } else {
+        dir.to_owned()
+    };
+    Some((dir, name))
 }
 
 fn read(path: &Path, wp: Option<&WinPolicy>, approved: bool) -> Result<String, ToolOutput> {
@@ -333,14 +406,18 @@ impl Walk<'_> {
     fn free(&self, path: &str) -> bool {
         // `links` 1: la búsqueda solo mira nombres, así que, como en Linux, un enlace duro se nombra;
         // leerlo sí pide aprobación.
-        let resolved = Resolved {
-            final_path: path.to_owned(),
-            links: 1,
-            handle: None,
-        };
-        protection_windows(path, &resolved, Access::Read, self.wp.kf(), self.wp.paths())
-            == Protection::Free
+        is_free(self.wp, path, 1)
     }
+}
+
+/// La ruta final `path`, con `links` enlaces, se puede leer sin preguntar.
+fn is_free(wp: &WinPolicy, path: &str, links: u32) -> bool {
+    let resolved = Resolved {
+        final_path: path.to_owned(),
+        links,
+        handle: None,
+    };
+    protection_windows(path, &resolved, Access::Read, wp.kf(), wp.paths()) == Protection::Free
 }
 
 /// El texto de `path` si la política puede clasificarlo: Unicode y sin nada que Win32 lea como otra
@@ -353,6 +430,7 @@ fn classifiable(path: &Path) -> Option<&str> {
 mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
+    use super::super::PrepareError;
     use super::*;
     use crate::platform::windows::path_resolver::RealResolver;
     use crate::policy::windows::fakes::FakeResolver;
@@ -1325,6 +1403,20 @@ mod tests {
         assert!(std::fs::read_dir(&dir).expect("dir").next().is_none());
     }
 
+    /// Lo protegido de dentro de una carpeta no se copia, y se dice que se saltó.
+    #[test]
+    fn copy_of_a_folder_skips_what_is_protected_and_says_so() {
+        let f = fx();
+        let docs = f.dir("docs");
+        f.put(&["docs", "carpeta", "libre.txt"], b"libre");
+        f.put(&["docs", "carpeta", "id_rsa"], b"SECRETO");
+        let out = f.go(copy_to(&docs.join("carpeta"), &docs.join("copia")), false);
+        is(&out, Outcome::Ok, "carpeta copiada en parte");
+        assert!(out.content.contains("(protegidos): 1"), "{}", out.content);
+        assert_eq!(text(&docs.join("copia").join("libre.txt")), "libre");
+        assert!(!docs.join("copia").join("id_rsa").exists());
+    }
+
     #[test]
     fn copy_of_a_folder_into_itself_is_an_error_before_copying_anything() {
         let f = fx();
@@ -1417,19 +1509,36 @@ mod tests {
         assert_eq!(text(&file), "cambiado por otro\n");
     }
 
+    /// Se rechaza al preparar, antes de pedir la aprobación: no se aprueba lo que no se puede hacer.
     #[test]
-    fn write_into_a_missing_folder_or_over_a_folder_is_an_error() {
+    fn write_into_a_missing_folder_or_over_a_folder_is_refused_when_preparing() {
         let f = fx();
         let docs = f.dir("docs");
         let missing = docs.join("no-esta").join("a.txt");
-        assert_eq!(
-            f.go(prepared(&f, &missing, "x"), true).outcome,
-            Outcome::Error
-        );
-        assert!(!docs.join("no-esta").exists());
+        let err = plan_write(&missing, "x", Some(&f.wp)).expect_err("sin carpeta");
+        assert!(matches!(err, PrepareError::Failed(_)), "{err:?}");
         let dir = f.dir("carpeta");
-        assert_eq!(f.go(prepared(&f, &dir, "x"), true).outcome, Outcome::Error);
-        assert!(dir.is_dir());
+        let err = plan_write(&dir, "x", Some(&f.wp)).expect_err("es una carpeta");
+        assert!(matches!(err, PrepareError::Refused(_)), "{err:?}");
+        assert!(!docs.join("no-esta").exists() && dir.is_dir());
+    }
+
+    /// Si entre preparar y escribir la carpeta desaparece o el nombre pasa a ser una carpeta, es un error.
+    #[test]
+    fn write_into_a_folder_that_vanished_or_over_a_folder_is_an_error() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let sub = docs.join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        let vanished = prepared(&f, &sub.join("a.txt"), "x");
+        std::fs::remove_dir(&sub).expect("quitar sub");
+        assert_eq!(f.go(vanished, true).outcome, Outcome::Error);
+        assert!(!sub.exists());
+        let name = docs.join("b.txt");
+        let swapped = prepared(&f, &name, "x");
+        std::fs::create_dir(&name).expect("carpeta");
+        assert_eq!(f.go(swapped, true).outcome, Outcome::Error);
+        assert!(name.is_dir());
     }
 
     #[test]
@@ -1458,6 +1567,16 @@ mod tests {
             assert!(matches!(err, PrepareError::Refused(_)), "{err:?}");
         }
         assert_eq!(text(&file), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn the_write_plan_refuses_a_write_without_changes() {
+        let f = fx();
+        let file = f.put(&["docs", "a.txt"], b"igual\n");
+        let err = plan_write(&file, "igual\n", Some(&f.wp)).expect_err("sin cambios");
+        assert!(matches!(err, PrepareError::Refused(_)), "{err:?}");
+        let none = plan_write(&file, "igual\n", None).expect_err("sin política");
+        assert!(matches!(none, PrepareError::Failed(_)), "{none:?}");
     }
 
     // -- rutas protegidas (ADR-68) --
