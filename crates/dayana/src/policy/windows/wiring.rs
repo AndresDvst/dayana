@@ -1025,7 +1025,6 @@ mod tests {
             r"C:\Windows\System32",
             r"C:\Windows",
             r"C:\Users\x\Documents",
-            r"C:\Users\x\.config",
             junction,
             fresh,
         ] {
@@ -1046,6 +1045,19 @@ mod tests {
         }
     }
 
+    /// #137: `.config` es antepasado de `.config\gcloud` y `.config\dayana\secrets.toml` (la lista `NEVER`
+    /// de Linux, también bajo el perfil): moverla se llevaría un «nunca», como en Linux.
+    #[test]
+    fn writing_an_ancestor_of_a_never_path_under_the_profile_is_denied() {
+        let wp = wp_with(FakeResolver::identity());
+        let path = r"C:\Users\x\.config";
+        assert_eq!(
+            action_target_risk(Path::new(path), Some(&wp)),
+            Risk::Deny("ruta prohibida")
+        );
+        assert_eq!(path_risk(path, Access::Read, Some(&wp)), Risk::Allow);
+    }
+
     /// #129: lo que se ejecuta al abrir una consola, un editor o Claude Desktop pide confirmación al
     /// escribir, también con Documentos redirigida (OneDrive); leerlo no.
     #[test]
@@ -1057,7 +1069,6 @@ mod tests {
         for path in [
             r"C:\Users\x\AppData\Roaming\npm\codex.cmd",
             r"C:\Users\x\AppData\Roaming\Claude\claude_desktop_config.json",
-            r"C:\Users\x\AppData\Roaming\Code\User\tasks.json",
             r"C:\Users\x\AppData\Local\Microsoft\Windows Terminal\settings.json",
             r"C:\Users\x\AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
             r"D:\proyecto\.vscode\tasks.json",

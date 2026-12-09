@@ -368,6 +368,7 @@
   - **Rutas protegidas.**
     - **Nunca se leen** (igual que en Linux): `secrets.bin` y `%APPDATA%\gcloud`.
     - **Confirmación incluso para leer:**
+      - **La lista de Linux entera, bajo `%USERPROFILE%\` (cambio del 2026-12-09, #137, decidido por el mantenedor):** `CONFIRM_READ` y `NEVER` de `policy/paths.rs` se derivan, sin copiarlas, con `\` como separador (`.claude.json`, `.cargo\credentials.toml`, `.config\git\credentials`, `.vault-token`, `.password-store`, `.terraformrc`, `.gem\credentials`, `.config\rclone`, los historiales de shell…). Una prueba recorre las dos tablas, así que una entrada nueva de Linux llega sola a Windows. Además, los equivalentes de Windows: `%APPDATA%\` `rclone`, `terraform.rc`, `Thunderbird` y `Code\User`, y `%ProgramData%\Microsoft\Wlansvc` (perfiles Wi-Fi). Sin equivalente: la papelera (`$Recycle.Bin`, una por unidad);
       - `%USERPROFILE%\` `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.git-credentials`, `.claude`, `.npmrc`, `.pypirc`, `_netrc`/`.netrc` y `.config\gh`;
       - `%APPDATA%\` `Dayana`, `GitHub CLI`, `glab-cli`, `Microsoft\{Credentials,Protect,Crypto,Vault}`, `Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt`, `Bitwarden`, `KeePass`, `Slack`, `discord` y `Microsoft\Teams`;
       - `%LOCALAPPDATA%\` `Dayana`, `Dayana-tmp`, `Microsoft\{Credentials,Vault}` y los perfiles de Google Chrome, Microsoft Edge, BraveSoftware, Vivaldi y Chromium (`User Data`). También `%APPDATA%\Mozilla\Firefox\Profiles` y `Opera Software`;
