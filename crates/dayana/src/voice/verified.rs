@@ -853,4 +853,18 @@ mod tests {
         drop(held);
         std::fs::rename(&path, dir.path().join("otro.bin")).expect("soltarlo lo libera");
     }
+
+    // Texto de producción hasta el primer `#[cfg(test)]`; la cadena buscada va partida con `concat!`
+    // para que esta prueba no se encuentre a sí misma.
+    #[test]
+    fn open_read_only_de_windows_comprueba_el_volumen_local() {
+        let src = include_str!("verified.rs");
+        let prod = &src[..src
+            .find(concat!("#[cfg(", "test)]"))
+            .expect("fin del código de producción")];
+        assert!(
+            prod.contains(concat!("dayana_win32::check_", "local_volume(&file)")),
+            "open_read_only no llama a check_local_volume"
+        );
+    }
 }

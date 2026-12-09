@@ -662,6 +662,12 @@ impl Said {
     /// Sin comprobar si se pronuncia: solo lo usan `Command`, que tiene su propia lista (CC-13.6),
     /// y `Gmail`, que nunca se aprueba por voz. Todo lo demás pasa por [`Said::val`].
     fn unchecked(text: &str) -> String {
+        Self::escape(text, true)
+    }
+
+    /// `unchecked`, con la barra invertida doblada solo si `double_backslash`: una ruta de Windows se
+    /// enseña tal cual (`C:\Users\x`), y el doble solo hace falta cuando hay escapes que confundir con ella.
+    fn escape(text: &str, double_backslash: bool) -> String {
         let is_blank = |c: &char| *c == ' ' || *c == '\t';
         let mut out = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
@@ -677,7 +683,7 @@ impl Said {
                 } else {
                     out.push_str(&run.replace('\t', "\\t"));
                 }
-            } else if c == '\\' {
+            } else if c == '\\' && double_backslash {
                 out.push_str("\\\\");
             } else if is_unsafe_char(c) {
                 out.extend(c.escape_default());
@@ -696,13 +702,41 @@ impl Said {
         Self::unchecked(text)
     }
 
+    /// La ruta tal cual (RF-05: lo que se aprueba se ve fielmente). La `\` queda simple solo si la ruta
+    /// tiene forma de Windows (`C:\…` o `\\servidor\…`), no lleva control, bidi ni tabulador y ninguna
+    /// `\` va pegada a `n`, `t`, `r`, `u`, `0`, `'` o `"` (`C:\new` se confundiría con `C:<LF>ew`). En
+    /// cualquier otro caso se dobla, para que un escape literal no se confunda con el de un carácter real.
+    /// Nunca es pronunciable con `\`: `pronounceable` la rechaza.
     fn path(&self, p: &Path) -> String {
-        self.val(&p.to_string_lossy())
+        let text = p.to_string_lossy();
+        if !pronounceable(&text) {
+            self.0.set(false);
+        }
+        Self::escape(&text, !is_plain_windows_path(&text))
     }
 
     fn all_pronounceable(&self) -> bool {
         self.0.get()
     }
+}
+
+/// ¿Se puede enseñar `text` con la `\` simple sin que se lea como la salida doblada de otro texto?
+/// La salida doblada solo tiene rachas de `\` de longitud par (o impar seguidas de `n`, `t`, `r` o `u`,
+/// el inicio de un escape). Por eso va simple solo lo que tiene forma de Windows, no lleva control, bidi
+/// ni tabulador, ninguna `\` va pegada a `n`, `t`, `r`, `u`, `0`, `'` o `"`, y tiene alguna racha impar:
+/// así ninguna ruta simple puede ser la salida doblada de otra.
+fn is_plain_windows_path(text: &str) -> bool {
+    let unc = text.starts_with(r"\\");
+    let drive = text.as_bytes().get(1..3) == Some(br":\".as_slice());
+    // Las dos `\` del prefijo UNC no son escapes aunque sigan `n`, `t`…: se saltan.
+    let rest = if unc { &text[2..] } else { text };
+    (unc || drive)
+        && !text.chars().any(|c| is_unsafe_char(c) || c == '\t')
+        && !rest
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'\\' && b"ntru0'\"".contains(&w[1]))
+        && text.split(|c| c != '\\').any(|run| run.len() % 2 == 1)
 }
 
 /// No vacío y solo letras ASCII o del español, cifras ASCII, espacio, `=` y `+` (CC-13.8): lo demás
@@ -2017,5 +2051,157 @@ mod tests {
                 .expect("cabe")
                 .voice_ok()
         );
+    }
+
+    // ---- #149 punto 6: la ruta se ve tal cual, sin duplicar la `\` ----
+
+    fn read_detail(path: &str) -> (String, bool) {
+        let t = describe(
+            &Action::Fs(FsAction::Read { path: p(path) }),
+            &Risk::Confirm(Reason::UnverifiedCommand),
+            "",
+        )
+        .expect("cabe y se describe");
+        (t.detail().to_owned(), t.voice_ok())
+    }
+
+    /// La línea `Archivo:` del detalle (solo vale para rutas sin salto de línea).
+    fn file_line(detail: &str) -> &str {
+        detail
+            .lines()
+            .find(|l| l.starts_with("Archivo: "))
+            .expect("hay línea Archivo")
+    }
+
+    #[test]
+    fn a_windows_path_is_shown_with_single_backslashes() {
+        let (detail, voice_ok) = read_detail(r"C:\Users\x\a.txt");
+        assert_eq!(file_line(&detail), r"Archivo: C:\Users\x\a.txt");
+        assert!(!voice_ok, "una ruta con barra invertida no se pronuncia");
+    }
+
+    #[test]
+    fn a_unc_path_is_shown_with_single_backslashes() {
+        let (detail, _) = read_detail(r"\\server\share\f");
+        assert_eq!(file_line(&detail), r"Archivo: \\server\share\f");
+    }
+
+    #[test]
+    fn a_clean_linux_path_is_unchanged() {
+        let (detail, _) = read_detail("/home/x/a b.txt");
+        assert_eq!(file_line(&detail), "Archivo: /home/x/a b.txt");
+    }
+
+    #[test]
+    fn a_move_shows_both_windows_paths_with_single_backslashes() {
+        let t = describe(
+            &Action::Fs(FsAction::Move {
+                path: p(r"C:\a\b.txt"),
+                dest: p(r"D:\c\d.txt"),
+            }),
+            &Risk::Confirm(Reason::UnverifiedCommand),
+            "",
+        )
+        .expect("cabe y se describe");
+        assert!(
+            t.detail()
+                .contains("Desde: C:\\a\\b.txt\nHasta: D:\\c\\d.txt"),
+            "{}",
+            t.detail()
+        );
+    }
+
+    #[test]
+    fn a_path_with_control_or_bidi_chars_stays_escaped_and_not_pronounceable() {
+        let template_newlines = read_detail("/home/x/a.txt").0.matches('\n').count();
+        for (path, shown) in [
+            ("C:\\x\u{202e}gpj.exe", "C:\\\\x\\u{202e}gpj.exe"),
+            ("C:\\x\n\u{1b}a", "C:\\\\x\\n\\u{1b}a"),
+        ] {
+            let (detail, voice_ok) = read_detail(path);
+            assert!(detail.contains(shown), "{detail}");
+            assert!(
+                !detail.chars().any(|c| c != '\n' && is_unsafe_char(c)),
+                "{detail:?}"
+            );
+            // Cada `\n` crudo es de la plantilla: el de la ruta salió escapado.
+            assert_eq!(
+                detail.matches('\n').count(),
+                template_newlines,
+                "{detail:?}"
+            );
+            assert!(!voice_ok);
+        }
+    }
+
+    #[test]
+    fn a_literal_escape_looks_different_from_the_real_control_or_bidi_char() {
+        for (literal, real) in [
+            ("a\\nb", "a\nb"),
+            ("a\\tb", "a\tb"),
+            ("a\\u{202e}b", "a\u{202e}b"),
+            // Con forma de Windows: la `\` simple de `C:\new` no puede parecerse al `\n` de un LF.
+            (r"C:\new", "C:\new"),
+            (r"C:\tmp", "C:\tmp"),
+            (r"C:\u{202e}", "C:\u{202e}"),
+            (r"C:\rx", "C:\rx"),
+            (r"C:\0x", "C:\0x"),
+        ] {
+            let (lit, _) = read_detail(literal);
+            let (rea, _) = read_detail(real);
+            assert_ne!(lit, rea, "{literal:?} y {real:?} se ven igual");
+        }
+    }
+
+    #[test]
+    fn a_unc_without_share_or_with_doubled_separators_does_not_look_like_a_doubled_path() {
+        for (a, b) in [
+            (r"\\x", r"\x"),
+            (r"\\", r"\"),
+            (r"\\srv\\x", r"\srv\x"),
+            (r"\\\\x", r"\\x"),
+        ] {
+            assert_ne!(
+                read_detail(a).0,
+                read_detail(b).0,
+                "{a:?} y {b:?} se ven igual"
+            );
+        }
+    }
+
+    /// Búsqueda de contraejemplos: dos rutas distintas nunca se enseñan igual (sin espacios, que
+    /// `[N espacios]` colapsa y es una colisión anterior a este cambio).
+    #[test]
+    fn the_path_display_is_injective_over_a_small_alphabet() {
+        const ALPHABET: [char; 10] = ['\\', ':', 'C', 'n', 'u', '\'', 'x', '\n', '\t', '\u{202e}'];
+        let mut seen = std::collections::HashMap::new();
+        let mut level = vec![String::new()];
+        for _ in 0..5 {
+            let mut next = Vec::with_capacity(level.len() * ALPHABET.len());
+            for prefix in &level {
+                for c in ALPHABET {
+                    let path = format!("{prefix}{c}");
+                    let shown = Said::new().path(Path::new(&path));
+                    if let Some(other) = seen.insert(shown.clone(), path.clone()) {
+                        panic!("{other:?} y {path:?} se ven igual: {shown:?}");
+                    }
+                    next.push(path);
+                }
+            }
+            level = next;
+        }
+    }
+
+    #[test]
+    fn windows_paths_without_escape_lookalikes_stay_single() {
+        for (path, shown) in [
+            (r"C:\Users\x", r"Archivo: C:\Users\x"),
+            (r"C:\Windows\a b.txt", r"Archivo: C:\Windows\a b.txt"),
+            (r"\\srv\share\f", r"Archivo: \\srv\share\f"),
+            // El `\n` de `\\nas` es del prefijo UNC, no un escape.
+            (r"\\nas\share\f", r"Archivo: \\nas\share\f"),
+        ] {
+            assert_eq!(file_line(&read_detail(path).0), shown);
+        }
     }
 }

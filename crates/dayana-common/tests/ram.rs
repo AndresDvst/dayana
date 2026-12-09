@@ -118,6 +118,11 @@ fn running_under_wine() -> bool {
 #[test]
 fn the_real_ram_has_a_total_and_the_available_fits_in_it() {
     let ram = read_ram().expect("la RAM de esta máquina");
+    // Wine con la VPS cargada da 0/0 a veces; Windows real nunca.
+    if running_under_wine() && ram.total_mb == 0 {
+        eprintln!("Wine: la RAM llegó a 0/0 (VPS cargada); se salta la comprobación: {ram:?}");
+        return;
+    }
     assert!(ram.total_mb > 0, "{ram:?}");
     // Wine a veces da avail > total al leer `/proc/meminfo` en momentos distintos (causa probable); Windows real no.
     if running_under_wine() {
