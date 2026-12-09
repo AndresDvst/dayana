@@ -1695,3 +1695,81 @@ fn zip_entries_cannot_escape_the_folder() {
         );
     }
 }
+
+// --- #151 (W1-T11): sobrantes de una instalación anterior en whisper y piper ---
+
+/// El instalador viejo extrajo el zip de whisper entero (41 archivos, p. ej. `llama.dll`) y `verify_files`
+/// rechaza toda DLL que no esté en `PINNED`. Con solo los archivos fijados presentes, `Test-ThirdParty` decía
+/// «instalado» y «Ya está todo» no repone nada. Si la carpeta tiene algo más que lo que sale de `Expand-Zip`,
+/// cuenta como no instalada: se vuelve a bajar el zip y la fase 2 cambia la carpeta entera.
+#[test]
+fn a_third_party_folder_with_surplus_files_counts_as_not_installed() {
+    let lines = trimmed_lines("Test-ThirdParty");
+    let listing = [
+        "GetFileSystemEntries(",
+        "EnumerateFileSystemEntries(",
+        "GetFiles(",
+        "EnumerateFiles(",
+        "Get-ChildItem",
+    ];
+    let at_list = lines
+        .iter()
+        .position(|l| listing.iter().any(|t| l.contains(t)))
+        .unwrap_or_else(|| {
+            panic!("`Test-ThirdParty` debe listar el contenido de la carpeta ({listing:?}) para ver los sobrantes")
+        });
+    // Solo las carpetas propias (whisper, piper): `Dir ''` es la de dayana.exe y todo lo suyo sería «sobrante».
+    let guarded = lines[at_list.saturating_sub(3)..=at_list]
+        .iter()
+        .any(|l| l.contains("$Pkg.Dir") && !l.contains("$dir = Join-Path"));
+    assert!(
+        guarded,
+        "el listado de `Test-ThirdParty` debe ir bajo `if ($Pkg.Dir)`, o la carpeta de dayana.exe daría sobrantes"
+    );
+    // Se compara con los nombres de `Files` y se admite la carpeta `Need` (`espeak-ng-data` de piper): lo que
+    // `Expand-Zip` extrae de piper no puede contar como sobrante o se reinstalaría siempre.
+    let after = &lines[at_list..];
+    assert!(
+        after.iter().any(|l| l.contains("$source.Files")),
+        "los sobrantes se deciden contra `$source.Files`"
+    );
+    assert!(
+        after.iter().any(|l| l.contains("$source.Need")),
+        "la carpeta `Need` de piper no es un sobrante"
+    );
+    assert!(
+        after.iter().any(|l| l.contains("return $false")),
+        "un sobrante hace que `Test-ThirdParty` devuelva `$false`"
+    );
+}
+
+/// Un sobrante nunca se borra por dentro ni se mezcla con lo nuevo: la fase 2 extrae a una carpeta nueva y la
+/// cambia entera por la vieja. Con eso, el arreglo de arriba basta para limpiar whisper y piper.
+#[test]
+fn phase_2_replaces_a_third_party_folder_as_a_whole() {
+    let lines = trimmed_lines("Invoke-Phase2");
+    let swap = line_pos(&lines, "if ($p.Dir) {");
+    let branch = &lines[swap..];
+    let branch = &branch[..branch
+        .iter()
+        .position(|l| l.starts_with("} else {"))
+        .expect("la rama de `$p.Dir` tiene su `else`")];
+    assert!(
+        branch
+            .iter()
+            .any(|l| l.contains("Directory]::Move($out, $final)")),
+        "la carpeta nueva ocupa el sitio de la vieja"
+    );
+    assert!(
+        branch
+            .iter()
+            .any(|l| l.contains("Directory]::Move($final, $old)")),
+        "la vieja se aparta entera"
+    );
+    assert!(
+        !branch
+            .iter()
+            .any(|l| l.starts_with("Copy-Item") || l.starts_with("Move-Item")),
+        "nada se copia dentro de la carpeta vieja"
+    );
+}
