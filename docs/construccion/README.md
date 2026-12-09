@@ -398,3 +398,18 @@
 | W2-T8 | 2026-12-09 | «Retomar» una conversación desde el Historial; el botón real, en la G3 (W2) [RF-05] ([W2-T8](W2-T8.md), #117) |
 | D3-T5 | 2026-12-09 | Errores visibles de la ventana de Windows, menú de la bandeja al llegar una aprobación y Ajustes sin voces inexistentes (D3) [RF-06] ([D3-T5](D3-T5.md), #157) |
 | PV-T1c | 2026-12-09 | Detector openWakeWord propio (`OwwDetector`): mel, embedding y clasificador ONNX; sin cablear hasta T2 (P1) [RF-02] ([PV-T1c](PV-T1c.md), #146) |
+| PV-T3 | 2026-12-09 | Sin `no_speech` no se aprueba por voz: «Apruébalo en la isla» (P1) [RF-05] ([PV-T3](PV-T3.md), #111) |
+| PW-T4b | 2026-12-09 | Firma Authenticode de `claude.exe`; PC: `Trusted` en 1,2-2,1 s sin elevar (P3) [RF-05] ([PW-T4b](PW-T4b.md), #124) |
+| D2-T5b | 2026-12-09 | Whisper con la barrera ya no vence antes de lanzarse (D2) [RF-02] ([D2-T5b](D2-T5b.md), #151) |
+| PV-T1a | 2026-12-09 | Melspectrograma de openWakeWord en Rust (P1) [RF-02] ([PV-T1a](PV-T1a.md), #146) |
+| PW-T1 | 2026-12-09 | Las apps cerradas cuentan en la ráfaga de cierres (P2) [RF-05] ([PW-T1](PW-T1.md), #123) |
+| W1-T8 | 2026-12-09 | Lanzador de consola `dayana.com`, candado en la rotación del registro y stderr del código 4 (W1) [RF-04] ([W1-T8](W1-T8.md), #110) |
+| I144 | 2026-12-09 | Restos de la política de Windows: UNC propio, `tar -C`, `git -c core.*` y `disk_exists` (D1) [RF-05] ([I144](I144.md), #144) |
+| D2-T5c | 2026-12-09 | El plazo de Whisper cubre la primera transcripción en frío (30/45 s, ventana 85 s); PC: frío 5,7 s (D2) [RF-02] ([D2-T5c](D2-T5c.md), #151) |
+| PW-T6 | 2026-12-09 | Listar sesiones de Claude Code en Windows (P3) [RF-04] ([PW-T6](PW-T6.md), #125) |
+| PW-T7 | 2026-12-09 | Buscar una carpeta por su nombre en Windows; PC `windows_tools::` 191/191 (P3) [RF-04] ([PW-T7](PW-T7.md), #125) |
+| W2-T9 | 2026-12-09 | `ReloadConfig` reinicia el demonio de Windows; PC ×20 ok (W2) [RF-05] ([W2-T9](W2-T9.md), #117) |
+| PW-T3 | 2026-12-09 | Cerrar apps en Windows con `WM_CLOSE`; PC `windows_tools::` 207/207 (P2) [RF-05] ([PW-T3](PW-T3.md), #123) |
+| I142 | 2026-12-06 | `findstr` con `-` delante de interruptores pegados [RF-05] ([I142](I142.md), #142) |
+| I70-t4 | 2026-12-06 | Tanda 4 del barrido del #70: net1, diantz, finger, scalar, `where`, `git` [RF-05] ([I70-tanda-4](I70-tanda-4.md), #70) |
+| I149-D1 | 2026-12-09 | Seguimiento de D1 del #149: `NoApprover` y textos del router [RF-05] ([I149-seguimiento-D1](I149-seguimiento-D1.md), #149) |
