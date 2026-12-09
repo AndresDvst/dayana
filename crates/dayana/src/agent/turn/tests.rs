@@ -1143,10 +1143,12 @@ async fn gate_with_a_voided_approval_stops_as_cancelled_and_runs_nothing() {
     let void = |approvals: &Approvals, view: &crate::policy::approval::ApprovalView| {
         assert!(approvals.void(view.id), "debía anularse la pendiente");
     };
+    // `drive`/`trash` pregunta igual en Linux y en Windows (`rm` en Windows no pregunta).
+    let (base, _seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
     let (gated, view) = gate_tool_with(
-        Executor::new(NoRunner),
-        "run_command",
-        json!({"command": "rm prueba.txt", "why": "prueba"}),
+        drive_executor(&base),
+        "drive",
+        json!({"action": "trash", "id": "1aB_c-D"}),
         false,
         Some(&void),
         CancellationToken::new(),
