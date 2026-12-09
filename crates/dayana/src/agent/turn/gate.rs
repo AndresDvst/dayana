@@ -347,8 +347,11 @@ async fn approve<R: CommandRunner>(
     // `authorize` gasta la decisión: lo que la fila necesita de la respuesta se saca antes, y lo
     // que diría sin aprobación, por si se cancela antes de que conteste.
     let answer = answered(&decision);
+    // Sin aprobador (`--text` en Windows) el «no» no es de nadie: se dice tal cual, sin «rechazó».
+    let no_approver = !ctx.tools.approvals.has_approver();
     let refusal = match &decision {
         Decision::Approved(_) => None,
+        Decision::Rejected if no_approver => Some(Denied::NoApprover),
         Decision::Rejected => Some(Denied::Rejected),
         Decision::Expired => Some(Denied::Expired),
         Decision::Cancelled => Some(Denied::Cancelled),
@@ -370,6 +373,7 @@ async fn approve<R: CommandRunner>(
             };
             Gate::Stop(tools::done(Outcome::NotExecuted, RISK_CHANGED), entry)
         }
+        Ok(Err(Denied::Rejected)) if no_approver => denied(Denied::NoApprover, answer, shown),
         Ok(Err(d)) => denied(d, answer, shown),
         Err(Halted::Cancelled) => cancelled_after_answer(refusal, answer, shown),
         Err(Halted::Failed(e)) => {
@@ -469,9 +473,11 @@ pub(super) fn denied_row(d: Denied, approval: Approval) -> (Approval, Outcome) {
         // Aprobó quien no podía hacerlo: cuenta como un «no».
         Denied::WrongApprover => (Approval::Rejected, Outcome::NotExecuted),
         Denied::Cancelled => (approval, Outcome::AuthCancelled),
-        Denied::Rejected | Denied::Expired | Denied::NotAsked | Denied::Forbidden(_) => {
-            (approval, Outcome::NotExecuted)
-        }
+        Denied::Rejected
+        | Denied::NoApprover
+        | Denied::Expired
+        | Denied::NotAsked
+        | Denied::Forbidden(_) => (approval, Outcome::NotExecuted),
     }
 }
 
@@ -489,10 +495,10 @@ pub(super) fn denied_text(d: Denied) -> String {
         // hay que decir que lo rechazó el usuario.
         Denied::Rejected => {
             "el usuario rechazó esta acción a propósito; no se ejecutó, no hubo ningún error \
-             ni fallo. Díselo así, sin inventar motivos (no digas que no existe ni que falló), y \
-             no lo intentes por otro camino"
+             ni fallo. Díselo así, sin inventar motivos, y no lo intentes por otro camino"
                 .to_owned()
         }
+        Denied::NoApprover => "no hay forma de aprobar en este modo; no se ejecutó".to_owned(),
         Denied::WrongApprover => {
             "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()
         }

@@ -69,3 +69,4 @@ mod win_shell;
 mod win_short_names;
 mod win_sudo;
 mod windows_tools;
+mod windows_tools_gaps;

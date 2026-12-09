@@ -70,7 +70,7 @@ fn providers_view_has_the_exact_text_for_every_slot_state() {
         ),
         (
             disabled(DisableReason::ModelNotFound),
-            format!("modelo no encontrado {retry}"),
+            "modelo no encontrado (se reintenta en 30 min; revisa el modelo en Ajustes)".to_owned(),
         ),
         (SlotState::MissingKey, "sin clave".to_owned()),
         (SlotState::Failed, "fallo interno".to_owned()),

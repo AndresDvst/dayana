@@ -134,6 +134,9 @@ struct FakeOs {
     approved_sigs: Mutex<Vec<ClaudeSig>>,
     /// Cuántas veces se leyó la firma (`claude_signature` no se anota en `calls`).
     sig_reads: AtomicUsize,
+    /// Si lo hay, la llamada que lleva ese nombre («protected» o «processes») espera a que se suelte el
+    /// otro extremo (o a 30 s): un sistema que no contesta a la lista.
+    list_gate: Mutex<Option<(&'static str, mpsc::Receiver<()>)>>,
 }
 
 impl FakeOs {
@@ -143,6 +146,7 @@ impl FakeOs {
             sig: ClaudeSig::Trusted,
             approved_sigs: Mutex::new(Vec::new()),
             sig_reads: AtomicUsize::new(0),
+            list_gate: Mutex::new(None),
             calls: Arc::default(),
             procs: Vec::new(),
             table: Ok(()),
@@ -189,6 +193,28 @@ impl FakeOs {
             ..FakeOs::new()
         };
         (os, tx)
+    }
+
+    /// Un `FakeOs` cuya llamada `which` («protected» o «processes») no vuelve hasta soltar el `Sender`.
+    fn list_hung_in(which: &'static str) -> (FakeOs, mpsc::Sender<()>) {
+        let (tx, rx) = mpsc::channel();
+        let os = FakeOs {
+            list_gate: Mutex::new(Some((which, rx))),
+            ..FakeOs::new()
+        };
+        (os, tx)
+    }
+
+    fn hold_list(&self, which: &str) {
+        let mut gate = self.list_gate.lock().expect("puerta");
+        if gate.as_ref().is_some_and(|(name, _)| *name == which)
+            && let Some((_, rx)) = gate.take()
+        {
+            drop(gate);
+            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(30)) {
+                panic!("el FakeOs esperó 30 s en {which}");
+            }
+        }
     }
 
     fn calls(&self) -> Vec<String> {
@@ -367,6 +393,7 @@ impl Os for FakeOs {
     }
     fn processes(&self) -> io::Result<Vec<ProcessEntry>> {
         self.note("processes");
+        self.hold_list("processes");
         lift(&self.table)?;
         Ok(self
             .procs
@@ -393,6 +420,7 @@ impl Os for FakeOs {
             calls: Arc::clone(&self.calls),
             gate: self.gate.lock().expect("puerta").take(),
             kill: self.kill,
+            waits: AtomicUsize::new(0),
         }))
     }
     fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>> {
@@ -406,6 +434,7 @@ impl Os for FakeOs {
     }
     fn protected(&self) -> io::Result<Protected> {
         self.note("protected");
+        self.hold_list("protected");
         lift(&self.places)?;
         Protected::new(
             r"C:\Windows\System32",
@@ -427,6 +456,34 @@ struct FakeProc {
     open: Result<(), ErrorKind>,
     /// El PID que dice el *handle*; Windows puede abrir otro número (ignora los dos bits bajos).
     real_pid: u32,
+    /// Cuántas ventanas tiene: a ellas va el `WM_CLOSE` antes de terminarlo (0 = ninguna).
+    windows: usize,
+    /// Sale por sí mismo en la espera número `n` tras el `WM_CLOSE` (1 = la primera).
+    exits_on_wait: Option<usize>,
+    /// En la espera `n` se cancela este token (el usuario para durante la cortesía).
+    cancel_on_wait: Option<(usize, CancellationToken)>,
+    /// Si lo hay, `terminate` espera a que se suelte el otro extremo (o a 30 s).
+    hold_terminate: Option<Hold>,
+    /// `request_close` falla (p. ej. UIPI: no se pudo avisar a ninguna ventana).
+    close_fails: bool,
+    /// `wait_exit` falla.
+    wait_fails: bool,
+    /// Si lo hay, `image` de este proceso espera igual (un proceso cuya imagen no se deja leer).
+    hold_image: Option<Hold>,
+}
+
+/// Una puerta compartida entre copias del `FakeProc`: la abre quien suelta el `Sender`.
+type Hold = Arc<Mutex<Option<mpsc::Receiver<()>>>>;
+
+fn wait_hold(hold: &Option<Hold>, what: &str) {
+    let rx = hold
+        .as_ref()
+        .and_then(|slot| slot.lock().expect("puerta").take());
+    if let Some(rx) = rx
+        && let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(30))
+    {
+        panic!("el FakeHandle esperó 30 s en {what}");
+    }
 }
 
 fn proc(pid: u32, parent: u32, image: &str) -> FakeProc {
@@ -439,6 +496,13 @@ fn proc(pid: u32, parent: u32, image: &str) -> FakeProc {
         memory: Ok(u64::from(pid) * 1024 * 1024),
         open: Ok(()),
         real_pid: pid,
+        windows: 0,
+        exits_on_wait: None,
+        cancel_on_wait: None,
+        hold_terminate: None,
+        hold_image: None,
+        close_fails: false,
+        wait_fails: false,
     }
 }
 
@@ -449,6 +513,8 @@ struct FakeHandle {
     /// Si la hay, `image` espera a que se suelte el otro extremo.
     gate: Option<mpsc::Receiver<()>>,
     kill: Result<(), ErrorKind>,
+    /// Cuántas esperas de salida se han hecho.
+    waits: AtomicUsize,
 }
 
 impl FakeHandle {
@@ -471,13 +537,35 @@ impl ProcHandle for FakeHandle {
         {
             panic!("el FakeHandle esperó 30 s a que lo soltaran");
         }
+        wait_hold(&self.proc.hold_image, "image");
         lift(&self.proc.image)
     }
     fn memory(&self) -> io::Result<u64> {
         lift(&self.proc.memory)
     }
+    fn request_close(&self) -> io::Result<usize> {
+        self.note("request_close");
+        if self.proc.close_fails {
+            return Err(fail(ErrorKind::PermissionDenied));
+        }
+        Ok(self.proc.windows)
+    }
+    fn wait_exit(&self, limit: Duration) -> io::Result<bool> {
+        let n = self.waits.fetch_add(1, Ordering::SeqCst) + 1;
+        self.note(&format!("wait_exit({} ms)", limit.as_millis()));
+        if let Some((at, token)) = &self.proc.cancel_on_wait
+            && *at == n
+        {
+            token.cancel();
+        }
+        if self.proc.wait_fails {
+            return Err(fail(ErrorKind::Other));
+        }
+        Ok(self.proc.exits_on_wait == Some(n))
+    }
     fn terminate(&self) -> io::Result<()> {
         self.note("terminate");
+        wait_hold(&self.proc.hold_terminate, "terminate");
         lift(&self.kill)
     }
 }
@@ -2470,6 +2558,145 @@ async fn a_process_is_checked_and_terminated_with_the_same_handle() {
     assert_eq!(terminated(&os), ["h1.terminate"]);
 }
 
+fn waited(os: &FakeOs) -> usize {
+    os.calls()
+        .iter()
+        .filter(|c| c.starts_with("h1.wait_exit"))
+        .count()
+}
+
+/// Un proceso con ventanas, al que se le pide el cierre antes de terminarlo.
+fn with_windows(pid: u32) -> FakeProc {
+    FakeProc {
+        windows: 2,
+        ..proc(pid, EXPLORER, r"C:\Users\prueba\app\editor.exe")
+    }
+}
+
+#[tokio::test]
+async fn a_process_without_windows_is_terminated_at_once() {
+    let os = with_table(table());
+    let out = run_free(&executor(&os), sys(kill(500))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(waited(&os), 0, "{:?}", os.calls());
+    assert_eq!(terminated(&os), ["h1.terminate"]);
+}
+
+#[tokio::test]
+async fn a_process_that_closes_on_its_own_after_wm_close_is_not_terminated() {
+    let mut procs = table();
+    procs.push(FakeProc {
+        exits_on_wait: Some(3),
+        ..with_windows(540)
+    });
+    let os = with_table(procs);
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(kill(540))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "proceso 540 (editor.exe) cerrado");
+    let calls = os.calls();
+    let at = |what: &str| calls.iter().position(|c| c == what);
+    assert!(
+        at("h1.request_close") > at("h1.image"),
+        "primero se comprueba: {calls:?}"
+    );
+    assert_eq!(waited(&os), 3, "{calls:?}");
+    assert!(terminated(&os).is_empty(), "{calls:?}");
+    assert_eq!(ex.recent().kills_last_minute, 1, "salió: cuenta");
+}
+
+#[tokio::test]
+async fn when_the_courtesy_runs_out_it_is_terminated_and_counts() {
+    let mut procs = table();
+    procs.push(with_windows(540));
+    let os = with_table(procs);
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(kill(540))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let calls = os.calls();
+    assert_eq!(waited(&os), 25, "2,5 s en tramos de 100 ms: {calls:?}");
+    assert!(
+        calls.iter().any(|c| c == "h1.wait_exit(100 ms)"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some("h1.terminate"),
+        "{calls:?}"
+    );
+    assert_eq!(ex.recent().kills_last_minute, 1);
+}
+
+/// Si no se puede avisar o esperar, no se queda sin cerrar: cae al `terminate` de siempre.
+#[tokio::test]
+async fn a_failing_request_or_wait_falls_back_to_terminate() {
+    for (close_fails, wait_fails, waits) in [(true, false, 0), (false, true, 1)] {
+        let mut procs = table();
+        procs.push(FakeProc {
+            close_fails,
+            wait_fails,
+            ..with_windows(540)
+        });
+        let os = with_table(procs);
+        let ex = executor(&os);
+        let out = run_free(&ex, sys(kill(540))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(waited(&os), waits, "{:?}", os.calls());
+        assert_eq!(terminated(&os), ["h1.terminate"], "{:?}", os.calls());
+        assert_eq!(ex.recent().kills_last_minute, 1);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_the_courtesy_does_not_terminate_afterwards() {
+    let cancel = CancellationToken::new();
+    let mut procs = table();
+    procs.push(FakeProc {
+        cancel_on_wait: Some((2, cancel.clone())),
+        ..with_windows(540)
+    });
+    let os = with_table(procs);
+    let ex = executor(&os);
+    let auth = authorize(sys(kill(540)), &env_for(&ex), None).expect("libre");
+    let out = ex.run(auth, &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, "cancelado; la orden pudo llegar a ejecutarse");
+    assert!(terminated(&os).is_empty(), "{:?}", os.calls());
+    assert_eq!(waited(&os), 2, "{:?}", os.calls());
+    assert_eq!(ex.recent().kills_last_minute, 0, "cancelado: no cuenta");
+}
+
+/// `terminate` ya salió cuando llega el «para» y no vuelve a tiempo: pudo cerrarse, y el modelo lo
+/// sabe. No cuenta para los 3 cierres por minuto (CC-12.4: solo cuenta `Ok`).
+#[tokio::test]
+async fn cancelling_with_the_terminate_in_flight_is_cancelled_and_does_not_count() {
+    let (release, hold) = mpsc::channel();
+    let mut procs = table();
+    procs.push(FakeProc {
+        hold_terminate: Some(Arc::new(Mutex::new(Some(hold)))),
+        ..proc(540, EXPLORER, r"C:\Temp\a.exe")
+    });
+    let os = with_table(procs);
+    let ex = executor(&os);
+    let auth = authorize(sys(kill(540)), &env_for(&ex), None).expect("libre");
+    let cancel = CancellationToken::new();
+    let stopper = async {
+        for _ in 0..1000 {
+            if os.calls().iter().any(|c| c == "h1.terminate") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(ex.run(auth, &cancel), stopper);
+    drop(release);
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, "cancelado; la orden pudo llegar a ejecutarse");
+    assert_eq!(terminated(&os), ["h1.terminate"], "{:?}", os.calls());
+    assert_eq!(ex.recent().kills_last_minute, 0);
+}
+
 #[tokio::test]
 async fn protected_processes_the_daemon_and_its_ancestors_are_never_terminated() {
     let mut procs = table();
@@ -2478,6 +2705,10 @@ async fn protected_processes_the_daemon_and_its_ancestors_are_never_terminated()
         EXPLORER,
         r"C:\ProgramData\Microsoft\Windows Defender\Platform\1\MsMpEng.exe",
     ));
+    // Con ventanas, para que una cortesía mal colocada se note: a estos NO se les avisa de nada.
+    for p in &mut procs {
+        p.windows = 2;
+    }
     let os = with_table(procs);
     let ex = executor(&os);
     for (pid, why) in [
@@ -2494,6 +2725,15 @@ async fn protected_processes_the_daemon_and_its_ancestors_are_never_terminated()
         assert!(out.content.starts_with(why), "{pid}: {}", out.content);
     }
     assert!(terminated(&os).is_empty(), "{:?}", os.calls());
+    let touched: Vec<String> = os
+        .calls()
+        .into_iter()
+        .filter(|c| c.contains("request_close") || c.contains("wait_exit"))
+        .collect();
+    assert!(
+        touched.is_empty(),
+        "sin cortesía a los protegidos: {touched:?}"
+    );
     assert_eq!(ex.recent().kills_last_minute, 0, "lo rechazado no cuenta");
 }
 
@@ -2738,6 +2978,74 @@ async fn the_list_shows_names_and_memory_sorted_and_marks_the_protected() {
         os.calls().iter().all(|c| !c.contains(", true)")),
         "listar solo consulta"
     );
+}
+
+/// Un proceso cuya imagen no vuelve no deja la lista colgada: a los 8 s se da lo leído y el resto
+/// cuenta como ilegible. El reloj es el de tokio (con un hilo bloqueante vivo no avanza solo).
+#[tokio::test(start_paused = true)]
+async fn a_process_whose_image_never_comes_back_does_not_block_the_list() {
+    let (release, hold) = mpsc::channel();
+    let hung = FakeProc {
+        hold_image: Some(Arc::new(Mutex::new(Some(hold)))),
+        ..proc(200, 0, r"C:\Temp\colgado.exe")
+    };
+    let os = with_table(vec![
+        proc(100, 0, r"C:\Temp\a.exe"),
+        hung,
+        proc(300, 0, r"C:\Temp\c.exe"),
+    ]);
+    let ex = executor(&os);
+    let auth = authorize(sys(SystemAction::ProcessList), &env_for(&ex), None).expect("libre");
+    let cancel = CancellationToken::new();
+    let clock = async {
+        // `h2` es el colgado: el primero que se abre es el 100 y el segundo, el 200.
+        while !os.calls().iter().any(|c| c == "h2.image") {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+    };
+    let (out, ()) = tokio::join!(ex.run(auth, &cancel), clock);
+    drop(release);
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let lines: Vec<&str> = out.content.lines().collect();
+    assert_eq!(
+        lines,
+        ["100 · a.exe · 100 MB", "(2 procesos no se pudieron leer)"],
+        "{}",
+        out.content
+    );
+}
+
+/// Si el sistema no contesta ni a la lista de procesos ni a las carpetas protegidas, a los 8 s sale un
+/// fallo y NUNCA «no hay procesos tuyos», que sería falso.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_times_out_before_knowing_the_total_never_says_there_are_none() {
+    for which in ["protected", "processes"] {
+        let (os, release) = FakeOs::list_hung_in(which);
+        let os = Arc::new(FakeOs {
+            procs: vec![proc(100, 0, r"C:\Temp\a.exe")],
+            ..os
+        });
+        let ex = executor(&os);
+        let auth = authorize(sys(SystemAction::ProcessList), &env_for(&ex), None).expect("libre");
+        let cancel = CancellationToken::new();
+        let clock = async {
+            while !os.calls().iter().any(|c| c == which) {
+                std::thread::sleep(Duration::from_millis(2));
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(9)).await;
+        };
+        let (out, ()) = tokio::join!(ex.run(auth, &cancel), clock);
+        drop(release);
+        assert_error_without_detail(&out, which);
+        assert!(
+            !out.content.contains("no hay procesos"),
+            "{which}: {}",
+            out.content
+        );
+    }
 }
 
 #[tokio::test]

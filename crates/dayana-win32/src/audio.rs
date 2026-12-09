@@ -8,7 +8,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 
 use crate::com::{ComGuard, com_err};
 
@@ -137,6 +137,32 @@ pub fn toggle_speaker_mute() -> io::Result<bool> {
     })
 }
 
+/// El id del dispositivo de salida por defecto (`IMMDevice::GetId`): cambia si el usuario elige otros
+/// altavoces o auriculares. Solo lectura. Bloqueante: llamar desde `spawn_blocking`.
+pub fn default_output_id() -> io::Result<String> {
+    let _com = ComGuard::init()?;
+    // SAFETY: COM está iniciado en este hilo y el CLSID es el de `MMDeviceEnumerator`.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| com_err("CoCreateInstance(MMDeviceEnumerator)", e))?;
+    // SAFETY: `enumerator` es un objeto COM vivo; `eRender` y `eConsole` son valores válidos.
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| com_err("GetDefaultAudioEndpoint", e))?;
+    // SAFETY: `device` es un objeto COM vivo.
+    let raw = unsafe { device.GetId() }.map_err(|e| com_err("IMMDevice::GetId", e))?;
+    // SAFETY: `raw` es una cadena terminada en NUL que acaba de dar `GetId`.
+    let id = unsafe { raw.to_string() };
+    // SAFETY: la reservó `GetId` con `CoTaskMemAlloc` y no se vuelve a usar; se libera también si el
+    // texto no era UTF-16 válido.
+    unsafe { CoTaskMemFree(Some(raw.0.cast_const().cast())) };
+    id.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("id de dispositivo: {e}"),
+        )
+    })
+}
+
 /// Silencia o activa el micrófono por defecto (el *endpoint* de captura).
 /// Bloqueante: llamar desde `spawn_blocking`.
 pub fn set_microphone_mute(muted: bool) -> io::Result<()> {
@@ -223,6 +249,7 @@ mod tests {
         let _: fn(u8) -> io::Result<()> = set_speaker_volume;
         let _: fn(VolumeStep) -> io::Result<u8> = step_speaker_volume;
         let _: fn() -> io::Result<bool> = toggle_speaker_mute;
+        let _: fn() -> io::Result<String> = default_output_id;
         let _: fn(bool) -> io::Result<()> = set_microphone_mute;
     }
 

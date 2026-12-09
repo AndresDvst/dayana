@@ -376,3 +376,59 @@ pub use pipelines::{
 pub use tick::{DiskSample, DiskWatch, disk_percent, from_statvfs, remind_due, run_tick};
 #[cfg(target_os = "linux")]
 pub use unread::{restore_unread, save_unread_for_reexec, take_unread, unread_file};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_of(level: Level) -> Arc<AlertStore> {
+        let store = AlertStore::new();
+        for i in 0..CAP {
+            store.push(level, &format!("aviso {i}"));
+        }
+        store
+    }
+
+    #[test]
+    fn accepts_a_warn_always_and_an_info_only_if_there_is_room_or_an_info_to_evict() {
+        let warns = full_of(Level::Warn);
+        assert!(!warns.accepts(Level::Info), "un Info no echa a un Warn");
+        assert!(warns.accepts(Level::Warn), "un Warn siempre entra");
+        warns.push(Level::Warn, "otro");
+        assert_eq!(warns.snapshot().len(), CAP);
+
+        let mixed = full_of(Level::Warn);
+        mixed.dismiss(1);
+        mixed.push(Level::Info, "uno");
+        assert!(
+            mixed.accepts(Level::Info),
+            "con un Info dentro, otro Info entra"
+        );
+
+        assert!(AlertStore::new().accepts(Level::Info), "con hueco entra");
+    }
+
+    #[test]
+    fn try_push_says_false_when_an_info_is_dropped_by_a_full_warn_list() {
+        let warns = full_of(Level::Warn);
+        assert!(!warns.try_push(Level::Info, "no cabe"));
+        assert!(warns.try_push(Level::Warn, "sí cabe"));
+    }
+
+    #[test]
+    fn the_screen_notice_survives_sanitizing_unchanged() {
+        let store = AlertStore::new();
+        assert!(store.try_push(Level::Info, SCREEN_TAKEN));
+        let rows = store.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, SCREEN_TAKEN);
+        assert_eq!(rows[0].level, Level::Info);
+    }
+
+    #[test]
+    fn try_push_sanitizes_the_text_before_storing_it() {
+        let store = AlertStore::new();
+        assert!(store.try_push(Level::Info, "a\nb\u{202e}c"));
+        assert_eq!(store.snapshot()[0].text, "a bc");
+    }
+}

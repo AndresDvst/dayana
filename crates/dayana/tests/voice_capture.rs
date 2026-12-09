@@ -1226,6 +1226,66 @@ fn tras_una_caida_avisa_deaf_y_al_volver_el_audio_recovered() {
     );
 }
 
+/// #147: sin permiso (0x80070005 / `PermissionDenied`) el hilo no dice «sin audio» sino «micrófono
+/// apagado o sin permiso» (`MicDenied`), con el mismo ritmo de avisos que `Deaf`, y lo deja en el registro.
+#[test]
+fn un_lanzador_con_acceso_denegado_avisa_mic_denied_y_no_deaf() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let l: Launcher = Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denegado-a147",
+        ))
+    });
+    let mut run = start(l, &[], REFRACTORY_SAMPLES, 64, fast());
+    let got = collect(&mut run.events, 1);
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        got.first(),
+        Some(&AudioEvent::MicDenied { restarts: 1 }),
+        "{got:?}"
+    );
+    assert!(!got.contains(&AudioEvent::Deaf { restarts: 1 }), "{got:?}");
+    let text = log().text();
+    assert!(
+        text.lines().any(|l| l.contains("ERROR")
+            && l.contains("denegado-a147")
+            && l.contains("apagado o sin permiso")),
+        "el registro debe decir que el micrófono está apagado o sin permiso:\n{text}"
+    );
+}
+
+/// #147: la denegación también puede llegar al leer una fuente ya abierta; al volver el permiso, `Recovered`.
+#[test]
+fn un_acceso_denegado_al_leer_avisa_mic_denied_y_al_volver_el_audio_recovered() {
+    let (broken, _) = failing_read(io::ErrorKind::PermissionDenied, "denegado-al-leer");
+    let (l, _) = launcher_of(vec![Ok(broken), Ok(paced(0..40, ms(10)))]);
+    let mut run = start(l, &[], REFRACTORY_SAMPLES, 64, fast());
+    let got = collect(&mut run.events, 2);
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        got.get(..2),
+        Some(&[AudioEvent::MicDenied { restarts: 1 }, AudioEvent::Recovered][..]),
+        "{got:?}"
+    );
+}
+
+/// #147: un fallo que no es de permiso sigue siendo `Deaf` (no se confunde con el micrófono apagado).
+#[test]
+fn un_fallo_que_no_es_de_permiso_sigue_avisando_deaf() {
+    let (l, _) = launcher_of(vec![Err(io::Error::other("otro-fallo-a147"))]);
+    let mut run = start(l, &[], REFRACTORY_SAMPLES, 64, fast());
+    let got = collect(&mut run.events, 1);
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        got.first(),
+        Some(&AudioEvent::Deaf { restarts: 1 }),
+        "{got:?}"
+    );
+}
+
 /// AR-18: el bucle real del hilo suelta el VAD una sola vez tras `vad_release` seguido en
 /// `DetectorOnly`, y nunca en `Listen`. El lanzador espera a que la prueba mande `Listen`: así el
 /// hilo no pasa ni una vuelta en `DetectorOnly` antes de la fase en `Listen`.
