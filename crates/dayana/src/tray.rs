@@ -4,7 +4,7 @@
 
 use dayana_common::ui_text::TRAY_OPEN_ISLAND;
 
-use crate::alerts::Alert;
+use crate::alerts::{Alert, SCREEN_TAKEN};
 
 /// Lo único que la bandeja puede pedir. Sin Meet, sin aprobar y sin nada crítico (RF-05, M10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,12 @@ pub fn action_from_id(id: &str) -> Option<TrayAction> {
     }
 }
 
+/// ¿Es un carácter válido en XML 1.0? Rust ya excluye los sustitutos (U+D800..U+DFFF); quedan los
+/// controles salvo tabulador, salto de línea y retorno, y los no-caracteres U+FFFE y U+FFFF.
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+}
+
 /// El XML del *toast*: plantilla `ToastGeneric`, título fijo «Dayana» y `text` escapado. Sin
 /// `<actions>`, `activationType` ni `launch`: tocar el aviso no ejecuta nada.
 #[must_use]
@@ -75,8 +81,8 @@ pub fn toast_xml(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
-            // XML 1.0 no admite estos controles y `LoadXml` fallaría.
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            // XML 1.0 no admite estos caracteres y `LoadXml` fallaría.
+            c if !is_xml_char(c) => {}
             c => escaped.push(c),
         }
     }
@@ -98,15 +104,16 @@ pub fn toast_text(locked: Option<bool>, alert_text: &str) -> String {
 }
 
 /// Qué avisos toca mostrar y el último id ya tratado. Muestra una vez cada aviso con `id > last_shown`
-/// (por orden de id). Con `muted` no muestra ninguno, pero el id avanza igual: al quitar el silencio
-/// no salen de golpe los viejos.
+/// (por orden de id). Con `muted` solo muestra el de la captura de pantalla, pero el id avanza igual:
+/// al quitar el silencio no salen de golpe los viejos.
 #[must_use]
 pub fn pending_toasts(alerts: &[Alert], last_shown: u64, muted: bool) -> (Vec<&Alert>, u64) {
     let mut fresh: Vec<&Alert> = alerts.iter().filter(|a| a.id > last_shown).collect();
     fresh.sort_by_key(|a| a.id);
     let last = fresh.last().map_or(last_shown, |a| a.id);
     if muted {
-        fresh.clear();
+        // D-13: el aviso de la captura no se silencia; en Windows el *toast* es donde se ve.
+        fresh.retain(|a| a.text == SCREEN_TAKEN);
     }
     (fresh, last)
 }
@@ -210,6 +217,15 @@ mod tests {
         }
     }
 
+    /// D-13: el aviso de la captura de pantalla sale aunque Dayana esté silenciada.
+    #[test]
+    fn the_screen_capture_notice_shows_even_when_muted() {
+        let rows = [alert(1, "otra cosa"), alert(2, "Capturé la pantalla")];
+        let (shown, last) = pending_toasts(&rows, 0, true);
+        let texts: Vec<&str> = shown.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!((texts, last), (vec!["Capturé la pantalla"], 2));
+    }
+
     /// Un texto hostil no añade etiquetas, atributos ni comillas sin escapar: el XML tiene las mismas
     /// marcas que con un texto inocuo, y `&` solo aparece como inicio de una entidad.
     #[test]
@@ -247,24 +263,24 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains("<text>Dayana</text>"), "{xml}");
+        assert!(xml.contains("<text></text></binding>"), "{xml}");
         assert_eq!(
             xml.matches("<text>").count(),
             xml.matches("</text>").count()
         );
     }
 
-    /// Unicode y emojis salen tal cual; los caracteres de control que XML 1.0 no admite (y con los que
-    /// `LoadXml` falla) no salen.
+    /// Unicode y emojis salen tal cual; lo que XML 1.0 no admite (controles, U+FFFE y U+FFFF, con los que
+    /// `LoadXml` falla) no sale, y el resto del texto se conserva.
     #[test]
-    fn toast_xml_keeps_unicode_and_drops_xml_invalid_controls() {
+    fn toast_xml_keeps_unicode_and_drops_xml_invalid_chars() {
         assert!(toast_xml("añá 🎉 日本").contains("añá 🎉 日本"));
-        let xml = toast_xml("a\u{0}b\u{1b}c\u{8}d");
+        let xml = toast_xml("a\u{0}b\u{1b}c\u{8}d\u{FFFE}e\u{FFFF}f\u{FFFD}g\t\n\r");
         assert!(
-            !xml.chars()
-                .any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')),
+            xml.contains("<text>abcdef\u{FFFD}g\t\n\r</text>"),
             "{xml:?}"
         );
-        assert!(xml.contains('a') && xml.contains('d'));
+        assert!(xml.chars().all(is_xml_char), "{xml:?}");
     }
 
     // ---- toast_text ----
@@ -277,7 +293,7 @@ mod tests {
         assert!(!shown.contains("banco"));
     }
 
-    /// Si `session_locked` falla, no se sabe si está bloqueada: cuenta como bloqueada.
+    /// Si `current_session_lock` falla, no se sabe si está bloqueada: cuenta como bloqueada.
     #[test]
     fn unknown_lock_state_hides_the_alert_text() {
         let secret = "Recordatorio: llamar al banco, clave 1234";
@@ -345,6 +361,15 @@ mod tests {
         assert_eq!(last, 10);
     }
 
+    /// Desordenados y con un id repetido: salen por orden de id y el cursor es el mayor.
+    #[test]
+    fn unordered_and_repeated_ids_show_in_order_and_the_cursor_is_the_highest() {
+        let alerts = [alert(7, "g"), alert(5, "e"), alert(7, "g2"), alert(6, "f")];
+        let (shown, last) = pending_toasts(&alerts, 4, false);
+        assert_eq!(ids(&shown), [5, 6, 7, 7]);
+        assert_eq!(last, 7);
+    }
+
     #[test]
     fn no_alerts_keeps_the_cursor() {
         let (shown, last) = pending_toasts(&[], 7, false);
@@ -359,5 +384,33 @@ mod tests {
         let (shown, last) = pending_toasts(&alerts, 9, false);
         assert!(shown.is_empty());
         assert_eq!(last, 9);
+    }
+
+    /// «Abrir isla» distingue una cola llena (se descarta la pulsación, `warn`) de un supervisor muerto
+    /// (`error`, con otro texto): el menú no puede quedar mudo sin que se note. La bandeja solo se
+    /// compila en Windows, así que se lee su código de producción.
+    #[test]
+    fn open_island_tells_a_full_queue_from_a_dead_supervisor() {
+        let source = include_str!("main_windows_tray.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .unwrap_or(source);
+        let full = production
+            .find(concat!("TrySendError::", "Full("))
+            .unwrap_or_else(|| panic!("falta la rama Full"));
+        let closed = production
+            .find(concat!("TrySendError::", "Closed("))
+            .unwrap_or_else(|| panic!("falta la rama Closed"));
+        assert!(full < closed, "la rama Full va antes que la Closed");
+        let (full_arm, closed_arm) = (&production[full..closed], &production[closed..]);
+        assert!(
+            full_arm.contains(concat!("tracing::", "warn!")),
+            "Full: warn"
+        );
+        assert!(
+            closed_arm.contains(concat!("tracing::", "error!")),
+            "Closed: error"
+        );
     }
 }

@@ -75,6 +75,9 @@ pub trait SpeechDetector: Send {
     fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError>;
     /// Olvida el estado entre tramas: la siguiente empieza un flujo nuevo.
     fn reset(&mut self);
+    /// La escucha acaba (el hilo sale de `Listen`): el detector puede cerrar su diagnóstico. Por
+    /// defecto no hace nada.
+    fn end_listen(&mut self) {}
     /// Suelta lo caro (la sesión de ONNX Runtime) si el detector puede volver a cargarlo después;
     /// por defecto no hace nada.
     fn release(&mut self) {}
@@ -108,12 +111,46 @@ pub struct Vad {
     listen: ListenStats,
 }
 
-/// Probabilidad máxima y tramas medidas de una escucha, para el `debug!` del #151.
+/// Probabilidad máxima, tramas medidas y nivel de la señal de una escucha, para el `debug!` del
+/// #151. El nivel dice si lo que llega al modelo es muy bajo (Silero no es invariante a la escala,
+/// y el detector de «Dayana» sí lo es).
 #[derive(Debug, Default)]
 struct ListenStats {
     peak: f32,
     frames: u32,
     voiced: u32,
+    /// Mayor valor absoluto de las muestras vistas.
+    max_abs: f32,
+    sum_sq: f64,
+}
+
+impl ListenStats {
+    fn record(&mut self, prob: f32, voice: bool, frame: &[f32]) {
+        self.peak = self.peak.max(prob);
+        self.frames = self.frames.saturating_add(1);
+        self.voiced = self.voiced.saturating_add(u32::from(voice));
+        for s in frame {
+            self.max_abs = self.max_abs.max(s.abs());
+            self.sum_sq += f64::from(*s) * f64::from(*s);
+        }
+    }
+
+    /// Una línea con las cifras de la escucha (nunca audio), o `None` si no midió ninguna trama.
+    fn report(&self, frame_samples: usize) -> Option<String> {
+        if self.frames == 0 {
+            return None;
+        }
+        let n = f64::from(self.frames) * frame_samples as f64;
+        Some(format!(
+            "vad: escucha con probabilidad máxima {:.3}, {} de {} tramas con voz, pico de señal \
+             {:.4}, RMS {:.4}",
+            self.peak,
+            self.voiced,
+            self.frames,
+            self.max_abs,
+            (self.sum_sq / n).sqrt()
+        ))
+    }
 }
 
 impl fmt::Debug for Vad {
@@ -203,22 +240,15 @@ impl Vad {
         };
         self.stream
             .advance(frame, new_state.try_extract_tensor::<f32>().map_err(err)?.1)?;
-        self.listen.peak = self.listen.peak.max(p);
-        self.listen.frames = self.listen.frames.saturating_add(1);
-        self.listen.voiced = self.listen.voiced.saturating_add(u32::from(voice));
+        self.listen.record(p, voice, frame);
         Ok((p, voice))
     }
 
     /// `debug!` de la escucha que acaba (si midió algo) y vuelta a cero. Solo cifras, nunca audio.
     fn log_listen(&mut self) {
         let s = std::mem::take(&mut self.listen);
-        if s.frames > 0 {
-            tracing::debug!(
-                "vad: escucha con probabilidad máxima {:.3}, {} de {} tramas con voz",
-                s.peak,
-                s.voiced,
-                s.frames
-            );
+        if let Some(line) = s.report(crate::wake::FRAME_SAMPLES) {
+            tracing::debug!("{line}");
         }
     }
 }
@@ -238,6 +268,10 @@ impl SpeechDetector for Vad {
     fn reset(&mut self) {
         self.log_listen();
         self.stream.reset();
+    }
+
+    fn end_listen(&mut self) {
+        self.log_listen();
     }
 }
 
@@ -501,5 +535,47 @@ mod windows_tests {
             };
             assert!(!msg.contains("W-04c"), "{msg}");
         }
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use crate::wake::FRAME_SAMPLES;
+
+    #[test]
+    fn sin_tramas_no_hay_informe() {
+        assert!(ListenStats::default().report(FRAME_SAMPLES).is_none());
+    }
+
+    /// #151: la escucha cuenta tramas, tramas con voz, probabilidad máxima, pico y RMS.
+    #[test]
+    fn la_escucha_cuenta_prob_voz_pico_y_rms() {
+        let mut s = ListenStats::default();
+        let quiet = vec![0.1_f32; FRAME_SAMPLES];
+        let mut loud = vec![0.0_f32; FRAME_SAMPLES];
+        loud[0] = -0.5;
+        s.record(0.2, false, &quiet);
+        s.record(0.9, true, &loud);
+        assert_eq!((s.frames, s.voiced), (2, 1));
+        assert!((s.peak - 0.9).abs() < f32::EPSILON);
+        assert!((s.max_abs - 0.5).abs() < f32::EPSILON);
+        let line = s.report(FRAME_SAMPLES).expect("hay tramas");
+        assert!(line.contains("probabilidad máxima 0.900"), "{line}");
+        assert!(line.contains("1 de 2 tramas con voz"), "{line}");
+        assert!(line.contains("pico de señal 0.5000"), "{line}");
+        // RMS = sqrt((512 * 0.01 + 0.25) / 1024) = 0.0724
+        assert!(line.contains("RMS 0.0724"), "{line}");
+    }
+
+    /// `take` deja la cuenta a cero: la escucha siguiente no hereda la anterior.
+    #[test]
+    fn take_deja_la_cuenta_a_cero() {
+        let mut s = ListenStats::default();
+        s.record(0.7, true, &[0.3; FRAME_SAMPLES]);
+        let taken = std::mem::take(&mut s);
+        assert_eq!(taken.frames, 1);
+        assert!(s.report(FRAME_SAMPLES).is_none());
+        assert_eq!(s.max_abs, 0.0);
     }
 }

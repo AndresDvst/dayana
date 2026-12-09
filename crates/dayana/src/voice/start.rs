@@ -376,6 +376,12 @@ impl SpeechDetector for LazyVad {
         }
     }
 
+    fn end_listen(&mut self) {
+        if let Some(Ok(vad)) = &mut self.vad {
+            vad.end_listen();
+        }
+    }
+
     /// Suelta la sesión de Silero (AR-18); la próxima trama de `Listen` la vuelve a cargar. Un fallo
     /// guardado se conserva: así no se releería el modelo antes de su espera.
     fn release(&mut self) {

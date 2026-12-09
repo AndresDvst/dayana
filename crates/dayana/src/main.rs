@@ -67,7 +67,11 @@ fn setup_env() -> Result<(dayana_common::paths::Paths, bool), dayana::setup::Set
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("XDG_DATA_HOME").as_deref(),
     );
-    Ok((paths, false))
+    // Como root, `--set-key` escribiría en el home de root: se trata igual que un token elevado.
+    Ok((
+        paths,
+        dayana::setup::elevated_for_euid(rustix::process::geteuid().as_raw()),
+    ))
 }
 
 #[cfg(windows)]

@@ -56,11 +56,30 @@ pub struct IslandShape {
     pub body_responds: bool,
 }
 
-/// La píldora sin tarjeta; la tarjeta, ancha y alta para título, texto con desplazamiento y botones.
-pub fn island_shape(card: bool) -> IslandShape {
-    let (w, h) = if card { (440, 400) } else { (240, 40) };
+/// La columna de la isla en reposo junto a `left` y `right`: 40 px de ancho; el alto da para el
+/// personaje (18 px) y el botón compacto de Meet (28 px) con sus márgenes (RF-06.12, #150).
+const COLUMN: Size = Size { w: 40, h: 120 };
+/// La píldora de arriba y abajo.
+const PILL: Size = Size { w: 240, h: 40 };
+/// La tarjeta, ancha y alta para título, texto con desplazamiento y botones; igual en los cuatro bordes.
+const CARD: Size = Size { w: 440, h: 400 };
+
+/// Si la isla es una columna en reposo en ese borde (RF-06.12, #150).
+#[must_use]
+pub fn is_vertical(position: IslandPosition) -> bool {
+    matches!(position, IslandPosition::Left | IslandPosition::Right)
+}
+
+/// La forma sin tarjeta: la píldora arriba y abajo, y la columna a los lados; con tarjeta, la misma
+/// horizontal en los cuatro bordes, porque el texto no se recorta nunca.
+pub fn island_shape(card: bool, position: IslandPosition) -> IslandShape {
+    let size = match (card, is_vertical(position)) {
+        (true, _) => CARD,
+        (false, true) => COLUMN,
+        (false, false) => PILL,
+    };
     IslandShape {
-        size: Size { w, h },
+        size,
         activatable: card,
         body_responds: !card,
     }
