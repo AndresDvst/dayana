@@ -101,6 +101,7 @@ fn every_confirm_needs_approval_in_its_row_and_nothing_else_does() {
         Reason::ProtectedPath,
         Reason::External,
         Reason::UnverifiedCommand,
+        Reason::ClaudeSignature(crate::policy::risk::ClaudeSig::Unsigned),
     ] {
         let risk = Risk::Confirm(reason);
         assert_eq!(risk_columns(Some(risk)), (risk.as_log(), true), "{risk:?}");

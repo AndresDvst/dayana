@@ -465,6 +465,12 @@ impl<R: CommandRunner> Executor<R> {
         self.elevator.clone()
     }
 
+    /// El sistema de Windows, para que `gate` lea la firma de `claude.exe` antes de clasificar (#124).
+    #[cfg(windows)]
+    pub(crate) fn os(&self) -> Option<Arc<dyn Os>> {
+        self.os.clone()
+    }
+
     /// La música del bus de sesión, para que la voz la pause al oír «Dayana» (MA-06): la misma
     /// `Session` que usan las acciones `media_*`, para que una orden del usuario olvide la pausa.
     #[cfg(target_os = "linux")]
