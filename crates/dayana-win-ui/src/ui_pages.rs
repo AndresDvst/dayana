@@ -18,7 +18,7 @@ use dayana_common::ui_views::{
 use dayana_win32::{KnownFolder, known_folder};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
-use crate::pages::{self, Actions, Confirm, History, Notes, Reading, TurnBlock};
+use crate::pages::{self, Actions, Confirm, History, Notes, Reading, Resume, TurnBlock};
 use crate::settings::DISCARD_QUESTION;
 use crate::ui::{AttachRow, ListRow, MainWindow, PageText, TurnRow};
 use crate::ui_settings::{self, SettingsView};
@@ -60,7 +60,7 @@ pub(crate) fn attach(
     window: &MainWindow,
     db_path: Option<PathBuf>,
     paths: Option<Paths>,
-    resume: Rc<Cell<Option<i64>>>,
+    resume: Rc<RefCell<Resume>>,
 ) -> Rc<SettingsView> {
     let text = window.global::<PageText>();
     text.set_new_note(NOTE_NEW_LABEL.into());
@@ -140,7 +140,7 @@ pub(crate) fn attach(
             return;
         };
         if let Some(id) = p.history.borrow().resumable() {
-            resume.set(Some(id));
+            resume.borrow_mut().choose(id);
             window.set_page(0);
         }
     });
@@ -348,7 +348,7 @@ impl Pages {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use dayana_common::db::{
@@ -363,6 +363,7 @@ mod tests {
     };
 
     use super::{ACTIONS_PAGE, HISTORY_PAGE, MainWindow, NOTES_PAGE, attach};
+    use crate::pages::Resume;
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -446,7 +447,7 @@ mod tests {
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
         let window = MainWindow::new()?;
-        let resume = Rc::new(Cell::new(None));
+        let resume = Rc::new(RefCell::new(Resume::default()));
         attach(&window, Some(path), None, resume.clone());
         let rejected = Rc::new(Cell::new(0));
         let r = rejected.clone();
@@ -495,7 +496,8 @@ mod tests {
         assert!(window.get_can_resume());
         window.invoke_resume_requested();
         assert_eq!(window.get_page(), 0);
-        assert_eq!(resume.take(), Some(session));
+        assert_eq!(resume.borrow().pending(), Some(session));
+        resume.replace(Resume::default());
         window.set_page(HISTORY_PAGE);
         window.set_page(NOTES_PAGE);
         frame();
@@ -682,7 +684,11 @@ mod tests {
             assert_eq!(window.get_page(), page, "las pestañas no se alcanzan");
             assert_eq!(seen(&window), before, "pestaña {page}");
             assert_eq!(db.window_notes()?.rows, kept);
-            assert_eq!(resume.get(), None, "con tarjeta no se retoma nada");
+            assert_eq!(
+                resume.borrow().pending(),
+                None,
+                "con tarjeta no se retoma nada"
+            );
         }
         // Tarjeta nueva: el foco, en «Cancelar».
         window.set_approve_enabled(false);

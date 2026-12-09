@@ -11,7 +11,7 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use dayana_common::db::{Channel, Db};
-use dayana_win_ui::pages::{History, send_or_resume};
+use dayana_win_ui::pages::{History, Resume, send_or_resume};
 use dayana_win_ui::{Event, Link, LinkError};
 
 const TODAY: &str = "2026-11-17";
@@ -64,6 +64,8 @@ fn only_a_text_or_voice_session_can_be_resumed() {
 struct Recorder {
     sent: Vec<String>,
     fail: bool,
+    /// El id de la última llamada dada: cada envío recibe uno nuevo, como en el cable.
+    last_call: u64,
 }
 
 impl Recorder {
@@ -72,7 +74,8 @@ impl Recorder {
             return Err(LinkError::Closed);
         }
         self.sent.push(what);
-        Ok(1)
+        self.last_call += 1;
+        Ok(self.last_call)
     }
 }
 
@@ -138,4 +141,95 @@ fn a_failed_send_keeps_the_pending_session() {
     link.fail = false;
     send_or_resume(&mut link, &mut pending, "sigue").expect("envío");
     assert_eq!(link.sent, ["resume 9 sigue"]);
+}
+
+/// El `Ok` de `resume_session` solo dice que se escribió: la sesión no se libera hasta saber que el
+/// demonio la retomó, y un rechazo la devuelve a pendiente.
+#[test]
+fn a_resume_is_released_by_its_answer_and_restored_by_any_refusal() {
+    let mut link = Recorder::default();
+    let mut resume = Resume::default();
+    resume.choose(9);
+    let call = resume.send(&mut link, "sigue").expect("envío");
+    assert_eq!(link.sent, ["resume 9 sigue"]);
+    assert_eq!(resume.pending(), None, "ya salió: no se retoma dos veces");
+
+    // La contestación de otra llamada no toca nada: ni libera ni restaura.
+    resume.on_reply(call + 1, false);
+    // Sin `ok` del demonio todavía, un mensaje suelto no es el resultado de este turno.
+    resume.on_turn_result(true);
+    assert_eq!(resume.pending(), None);
+    // Aceptada y respondida: se libera, y nada posterior la devuelve.
+    resume.on_reply(call, true);
+    resume.on_turn_result(false);
+    resume.on_turn_result(true);
+    resume.on_reply(call, false);
+    assert_eq!(resume.pending(), None);
+    resume.send(&mut link, "otra").expect("envío");
+    assert_eq!(link.sent, ["resume 9 sigue", "send otra"]);
+
+    // Rechazada en la contestación (ocupado, id no válido…): vuelve a pendiente y se retoma otra vez.
+    resume.choose(9);
+    let busy = resume.send(&mut link, "sigue").expect("envío");
+    resume.on_reply(busy, false);
+    assert_eq!(resume.pending(), Some(9));
+    resume.send(&mut link, "sigue").expect("envío");
+    assert_eq!(link.sent.last().map(String::as_str), Some("resume 9 sigue"));
+}
+
+/// `Refused` (la sesión ya no existe o no se puede retomar) llega DESPUÉS del `ok`, como mensaje de
+/// error del turno: también devuelve la sesión a pendiente.
+#[test]
+fn a_refusal_that_arrives_as_the_turn_error_restores_the_session() {
+    let mut link = Recorder::default();
+    let mut resume = Resume::default();
+    resume.choose(9);
+    let call = resume.send(&mut link, "sigue").expect("envío");
+    resume.on_reply(call, true);
+    assert_eq!(resume.pending(), None, "mientras el turno corre");
+    resume.on_turn_result(true);
+    assert_eq!(resume.pending(), Some(9));
+    // Y una vez restaurada no queda nada en vuelo: otro error suelto no la repone tras usarla.
+    resume.send(&mut link, "sigue").expect("envío");
+    assert_eq!(resume.pending(), None);
+}
+
+/// Un rechazo tardío no pisa la sesión que se eligió después.
+#[test]
+fn a_late_refusal_does_not_override_a_newer_choice() {
+    let mut link = Recorder::default();
+    let mut resume = Resume::default();
+    resume.choose(9);
+    let call = resume.send(&mut link, "sigue").expect("envío");
+    resume.choose(4);
+    resume.on_reply(call, false);
+    assert_eq!(resume.pending(), Some(4));
+}
+
+/// Un fallo síncrono conserva la sesión y no deja nada en vuelo.
+#[test]
+fn a_failed_write_keeps_the_session_and_leaves_nothing_in_flight() {
+    let mut link = Recorder {
+        fail: true,
+        ..Recorder::default()
+    };
+    let mut resume = Resume::default();
+    resume.choose(9);
+    assert_eq!(resume.send(&mut link, "sigue"), Err(LinkError::Closed));
+    assert_eq!(resume.pending(), Some(9));
+    resume.on_reply(1, false);
+    resume.on_turn_result(true);
+    assert_eq!(resume.pending(), Some(9));
+}
+
+/// Un texto normal no deja nada en vuelo: su rechazo no inventa una sesión.
+#[test]
+fn a_plain_send_never_restores_a_session() {
+    let mut link = Recorder::default();
+    let mut resume = Resume::default();
+    let call = resume.send(&mut link, "hola").expect("envío");
+    resume.on_reply(call, false);
+    resume.on_reply(call, true);
+    resume.on_turn_result(true);
+    assert_eq!(resume.pending(), None);
 }

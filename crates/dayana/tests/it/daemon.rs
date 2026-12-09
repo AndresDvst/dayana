@@ -1156,6 +1156,67 @@ async fn a_refused_resume_leaves_the_voice_session_and_the_db_untouched() {
     tokio::join!(worker, script);
 }
 
+/// Retomar una sesión que no se puede retomar (sin turnos o inexistente; T8, #117: la ventana de Windows lo pide por la tubería): el
+/// trabajador real la rechaza con `Refused` y su texto fijo, sin crear sesión ni escribir turnos.
+#[tokio::test(start_paused = true)]
+async fn a_resume_of_a_session_with_no_turns_is_refused_and_writes_nothing() {
+    let e = env(vec![text_reply("uno")], None);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
+    // Fuera del crate no se fabrica un `SessionId` de una fila que no existe, así que se usa una sesión
+    // de texto sin turnos: `resume_target` da `None` igual que con un id inexistente (misma rama).
+    let empty = Session::new(
+        &e.db,
+        Channel::Text,
+        "sys".into(),
+        Arc::from([]),
+        "2026-11-26 10:00",
+        None,
+    )
+    .expect("sesión sin turnos")
+    .id();
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    let script = async {
+        let before = db_counts(&e.path);
+        let refused = answer(
+            enqueue_with(
+                &tx,
+                &shutdown,
+                "retoma",
+                false,
+                TurnChannel::Text,
+                Some(empty),
+            )
+            .expect("retoma")
+            .0,
+        )
+        .await;
+        let Err(TurnError::Refused(text)) = refused else {
+            panic!("se esperaba `Refused`: {refused:?}");
+        };
+        assert_eq!(
+            text,
+            "esa conversación no se puede retomar (no existe o no tiene turnos)"
+        );
+        assert_eq!(db_counts(&e.path), before, "el rechazo no escribe nada");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
+}
+
 /// Si `Session::load` falla al retomar la sesión de la voz (pasa `resume_target`, pero tiene un
 /// turno con `parts_json` que no es una lista de partes), la voz NO se suelta: la petición da error, la BD no cambia y la siguiente
 /// orden de voz sigue en la misma sesión. Con la voz soltada antes de cargar (el orden antiguo),

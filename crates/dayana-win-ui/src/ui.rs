@@ -4,7 +4,7 @@
 //! Registro, en `ui_pages` (W-11a #46, W-11b #47), y Ajustes, en `ui_settings` (W-11b); aquí queda
 //! el marco de la ventana (conversación, Mica y enlace con el demonio).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::io;
 use std::num::NonZeroIsize;
@@ -22,6 +22,7 @@ use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecMod
 
 pub(crate) use crate::card_host::hwnd_of;
 use crate::card_host::{CardHost, impl_card_window};
+use crate::pages::Resume;
 use crate::ui_settings::SettingsView;
 use crate::{
     Activation, ApprovalAction, ApprovalState, ApprovalView, Event, Link, LinkError, MessageRole,
@@ -328,7 +329,7 @@ pub struct DayanaWindow {
     messages: Rc<VecModel<Message>>,
     card: Rc<CardHost<MainWindow>>,
     /// La sesión que dejó «Retomar» y a la que irá lo próximo que se escriba (T8, #117).
-    resume: Rc<Cell<Option<i64>>>,
+    resume: Rc<RefCell<Resume>>,
 }
 
 impl DayanaWindow {
@@ -536,9 +537,16 @@ impl Session {
                     MessageRole::Assistant => Sender::Dayana,
                     MessageRole::Error => Sender::Error,
                 };
+                // El resultado del turno dice si «Retomar» prosperó (`Refused` llega como error).
+                self.window
+                    .resume
+                    .borrow_mut()
+                    .on_turn_result(matches!(role, MessageRole::Error));
                 self.window.push_message(sender, &text);
             }
             Event::Reply { id, ok, error } => {
+                // Un rechazo de `resume_session` deja la sesión pendiente (el error sale abajo).
+                self.window.resume.borrow_mut().on_reply(id, ok);
                 if self
                     .settings
                     .reload_answered(&self.window.window, id, ok, error.as_deref())
@@ -610,10 +618,11 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let s = session.clone();
     session.window.on_send_text(move |text| {
         s.window.push_message(Sender::User, &text);
-        let mut pending = s.window.resume.take();
-        let sent = crate::pages::send_or_resume(&mut **s.link.borrow_mut(), &mut pending, &text);
-        // Si falló, la sesión sigue pendiente para el siguiente intento.
-        s.window.resume.set(pending);
+        let sent = s
+            .window
+            .resume
+            .borrow_mut()
+            .send(&mut **s.link.borrow_mut(), &text);
         if let Err(e) = sent {
             s.error(&e.to_string());
         }

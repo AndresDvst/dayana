@@ -97,3 +97,37 @@ async fn without_resume_the_request_has_no_session() {
     .await;
     assert!(env.queued().expect("en la cola").resume.is_none());
 }
+
+/// El rechazo de una sesión que no existe lo decide el trabajador DESPUÉS del `ok` (`resolve_resume`):
+/// a la ventana le llega como mensaje de error del turno, con el texto fijo y sin el del cliente.
+/// (El trabajador real lo prueba `tests/it/daemon.rs`.)
+#[tokio::test(start_paused = true)]
+async fn a_resume_of_a_missing_session_arrives_as_the_turn_error() {
+    const REFUSED: &str = "esa conversación no se puede retomar (no existe o no tiene turnos)";
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |peer| {
+        peer.send(&hello(nonce));
+        assert_eq!(peer.recv().await, no_approval());
+        peer.send(&call(
+            1,
+            CallKind::SendText {
+                text: "TEXTO-SECRETO-DEL-CLIENTE".to_owned(),
+                resume: Some(999),
+            },
+        ));
+        assert_eq!(peer.recv().await, ok_reply(1));
+        let request = env.queued().expect("la petición está en la cola");
+        assert_eq!(request.resume, Some(SessionId(999)));
+        assert!(request.reply.send(Err(TurnError::Refused(REFUSED))).is_ok());
+        assert_eq!(
+            peer.recv().await,
+            ServerMsg::Message {
+                role: Role::Error,
+                text: REFUSED.to_owned()
+            }
+        );
+        peer.close();
+    })
+    .await;
+}
