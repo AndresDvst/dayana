@@ -46,6 +46,8 @@ fn desktop() -> io::Result<IDesktopWallpaper> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::DSS_SLIDESHOW;
     use windows::core::PWSTR;
@@ -141,6 +143,58 @@ mod tests {
         }
     }
 
+    /// El shell aplica el fondo de forma asíncrona (medido en el PC: `GetWallpaper` ve la imagen
+    /// nueva tras ~300 ms), así que se sondea en vez de releer una sola vez.
+    const APPLY_MAX: Duration = Duration::from_secs(2);
+    const POLL: Duration = Duration::from_millis(50);
+    /// Tiempo que se deja puesto el fondo nuevo para poder verlo en la G3.
+    const HOLD: Duration = Duration::from_secs(3);
+
+    /// Relee hasta que `expected` se cumpla o pasen `max`; dice si se cumplió.
+    fn wait_until<T>(
+        mut read: impl FnMut() -> T,
+        expected: impl Fn(&T) -> bool,
+        max: Duration,
+    ) -> bool {
+        let start = Instant::now();
+        loop {
+            if expected(&read()) {
+                return true;
+            }
+            if start.elapsed() >= max {
+                return false;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn wait_until_polls_until_the_value_changes_or_time_runs_out() {
+        let mut calls = 0;
+        let changed = wait_until(
+            || {
+                calls += 1;
+                calls
+            },
+            |n| *n == 3,
+            Duration::from_secs(5),
+        );
+        assert!(changed && calls == 3, "cambia al 3.er intento: {calls}");
+
+        let mut calls = 0;
+        let changed = wait_until(
+            || {
+                calls += 1;
+                calls
+            },
+            |n| *n == 1,
+            Duration::from_secs(5),
+        );
+        assert!(changed && calls == 1, "ya cambiado: {calls}");
+
+        assert!(!wait_until(|| 0, |n| *n == 1, Duration::from_millis(120)));
+    }
+
     #[test]
     #[ignore = "PC: cambia el fondo de pantalla del usuario y lo restaura"]
     fn sets_a_generated_image_and_restores_the_original() {
@@ -162,16 +216,25 @@ mod tests {
         {
             let _restore = Restore(before.monitors.clone());
             set_wallpaper(&file).expect("poner el fondo");
-            let now = read();
             let want = file.to_str().expect("UTF-8");
-            assert!(
-                now.monitors
-                    .iter()
-                    .all(|(_, i)| i.eq_ignore_ascii_case(want)),
-                "{now:?}"
+            let applied = wait_until(
+                read,
+                |now| {
+                    now.monitors
+                        .iter()
+                        .all(|(_, i)| i.eq_ignore_ascii_case(want))
+                },
+                APPLY_MAX,
             );
+            if applied {
+                std::thread::sleep(HOLD);
+            }
+            assert!(applied, "el fondo no cambió en {APPLY_MAX:?}: {:?}", read());
         }
-        assert_eq!(read().monitors, before.monitors, "restaurado");
+        assert!(
+            wait_until(read, |now| now.monitors == before.monitors, APPLY_MAX),
+            "el fondo original no volvió en {APPLY_MAX:?}"
+        );
     }
 
     /// Frontera del hijo: se rechaza por el texto, sin llegar a COM ni a la red.
