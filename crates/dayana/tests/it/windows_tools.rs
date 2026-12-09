@@ -57,7 +57,7 @@ use dayana_common::db::{Db, Outcome};
 use dayana_win32::audio::VolumeStep;
 use dayana_win32::media::{MediaOrder, MediaSession, MediaStatus};
 use dayana_win32::power::{PowerStatus, SessionEnd};
-use dayana_win32::{BtDevice, RadioKind, WifiNetwork};
+use dayana_win32::{BtDevice, HARDWARE_OFF, RadioKind, WifiNetwork};
 use rusqlite::Connection;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -93,10 +93,14 @@ struct FakeOs {
     bt: Result<Vec<BtDevice>, ErrorKind>,
     /// Lo que dan `bt_connect` y `bt_disconnect`: Windows no sabe hacerlo.
     bt_order: Result<(), ErrorKind>,
-    /// Si lo hay, `lock`, `suspend`, `media_send`, `wifi_list`, `wifi_connect` y `radio_set` esperan a que se suelte el otro extremo (o a 30 s).
+    /// Si lo hay, `lock`, `suspend`, `media_send`, `wifi_list`, `wifi_connect`, `radio_set`, `bt_connect` y
+    /// `bt_disconnect` esperan a que se suelte el otro extremo (o a 30 s). Con `wifi_list_nth_gate`, `wifi_list`
+    /// deja de usar esta puerta.
     gate: Mutex<Option<mpsc::Receiver<()>>>,
-    /// La lectura `n` de `wifi_list` (1 = primera) espera en esta puerta, sin gastar `gate`.
+    /// Puerta propia de `wifi_list`: solo la lectura `n` (1 = primera) espera aquí, y esta puerta no gasta `gate`.
     wifi_list_nth_gate: Option<(usize, Mutex<Option<mpsc::Receiver<()>>>)>,
+    /// La lectura `n` de `wifi_list` (1 = primera) falla con `PermissionDenied`; las demás, no.
+    wifi_list_fails_on_read: Option<usize>,
     /// Si va, esa llamada hace pánico en el hilo bloqueante (`Halted::Failed`).
     panic_on: Option<&'static str>,
 }
@@ -120,6 +124,7 @@ impl FakeOs {
             bt_order: Err(ErrorKind::Unsupported),
             gate: Mutex::new(None),
             wifi_list_nth_gate: None,
+            wifi_list_fails_on_read: None,
             panic_on: None,
         }
     }
@@ -163,10 +168,10 @@ impl FakeOs {
     }
 
     fn hold_wifi_list_read(&self, read_number: usize) {
-        let Some((from, rx_slot)) = &self.wifi_list_nth_gate else {
+        let Some((nth, rx_slot)) = &self.wifi_list_nth_gate else {
             return;
         };
-        if read_number != *from {
+        if read_number != *nth {
             return;
         }
         let rx = rx_slot.lock().expect("puerta wifi_list").take();
@@ -262,6 +267,9 @@ impl Os for FakeOs {
         } else {
             self.hold();
         }
+        if self.wifi_list_fails_on_read == Some(reads) {
+            return Err(fail(ErrorKind::PermissionDenied));
+        }
         let mut nets = lift(&self.wifi)?;
         if let Some((_, ssid)) = self.connected_from.filter(|&(from, _)| reads >= from) {
             for n in nets.iter_mut().filter(|n| n.ssid == ssid) {
@@ -293,10 +301,12 @@ impl Os for FakeOs {
     }
     fn bt_connect(&self, name: &str) -> io::Result<()> {
         self.note(format!("bt_connect({name})"));
+        self.hold();
         lift(&self.bt_order)
     }
     fn bt_disconnect(&self, name: &str) -> io::Result<()> {
         self.note(format!("bt_disconnect({name})"));
+        self.hold();
         lift(&self.bt_order)
     }
 }
@@ -1418,7 +1428,10 @@ async fn wifi_connect_without_a_wifi_adapter_says_so_and_does_not_connect() {
     let ex = executor(&os);
     let out = run_free(&ex, sys(connect("Casa"))).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
-    assert_eq!(out.content, "no hay adaptador Wi-Fi; no se conectó");
+    assert_eq!(
+        out.content,
+        "no hay adaptador Wi-Fi o está desactivado; no se conectó"
+    );
     assert_eq!(os.calls(), vec!["wifi_connect(Casa)"]);
 }
 
@@ -1482,11 +1495,26 @@ async fn wifi_connect_keeps_reading_until_the_network_shows_as_connected() {
     assert_eq!(out.content, "conectado a Casa");
     let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
     assert_eq!(reads, 3, "{:?}", os.calls());
-    assert!(
-        started.elapsed() <= Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
+    // Reloj pausado: una espera de 1 s antes de cada lectura.
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+}
+
+/// Un solo fallo pasajero de la lectura de confirmación no corta: la siguiente lectura sí la ve conectada.
+#[tokio::test(start_paused = true)]
+async fn wifi_connect_survives_one_transient_confirmation_read_failure() {
+    let os = Arc::new(FakeOs {
+        wifi: Ok(vec![net("Casa", 60, true, false)]),
+        connected_from: Some((3, "Casa")),
+        wifi_list_fails_on_read: Some(2),
+        ..FakeOs::new()
+    });
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(connect("Casa"))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "conectado a Casa");
+    assert!(!out.content.contains(MARKER), "{}", out.content);
+    let reads = os.calls().iter().filter(|c| *c == "wifi_list").count();
+    assert_eq!(reads, 3, "{:?}", os.calls());
 }
 
 /// Sin confirmación dentro del plazo (~10 s, una lectura por segundo), nunca se dice «conectado».
@@ -1517,7 +1545,7 @@ async fn wifi_connect_never_claims_a_connection_that_did_not_show_up() {
     assert_eq!(reads, 10, "{:?}", os.calls());
 }
 
-/// Si no se puede leer la lista para confirmar, no se dice «conectado» ni se sigue intentando.
+/// Dos fallos seguidos de la lista: no se dice «conectado» ni se sigue intentando.
 #[tokio::test(start_paused = true)]
 async fn wifi_connect_says_it_could_not_check_when_the_confirmation_read_fails() {
     let os = Arc::new(FakeOs {
@@ -1532,7 +1560,10 @@ async fn wifi_connect_says_it_could_not_check_when_the_confirmation_read_fails()
         "Windows aceptó la petición, pero no se pudo comprobar si está conectado a Casa"
     );
     assert!(!out.content.contains(MARKER), "{}", out.content);
-    assert_eq!(os.calls(), vec!["wifi_connect(Casa)", "wifi_list"]);
+    assert_eq!(
+        os.calls(),
+        vec!["wifi_connect(Casa)", "wifi_list", "wifi_list"]
+    );
 }
 
 /// La orden ya salió: cancelar mientras se confirma no puede decir «no se hizo».
@@ -1669,25 +1700,20 @@ async fn a_failed_radio_order_may_have_changed_part_of_the_radios() {
     }
 }
 
-/// Una radio apagada por el interruptor o el modo avión: se dice, con el texto de `dayana-win32` y limpio.
+/// Una radio apagada por el interruptor o el modo avión se dice con el texto de `dayana-win32` (la constante,
+/// no una copia). El saneado del detalle del sistema lo cubre `assert_error_without_detail` en las demás.
 #[tokio::test]
-async fn a_radio_disabled_by_hardware_is_named_and_cleaned() {
+async fn a_radio_disabled_by_hardware_is_named() {
     let os = Arc::new(FakeOs {
-        radio_set_message: Some(
-            "la radio no cambió de estado: quedó desactivada por hardware (el interruptor o el modo avión)\u{202E}\u{7}"
-                .to_owned(),
-        ),
+        radio_set_message: Some(format!(
+            "la radio no cambió de estado: quedó {HARDWARE_OFF}\u{202E}\u{7}"
+        )),
         ..FakeOs::new()
     });
     let ex = executor(&os);
     let out = run_free(&ex, sys(SystemAction::WifiOn)).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
-    assert!(
-        out.content
-            .contains("desactivada por hardware (el interruptor o el modo avión)"),
-        "{}",
-        out.content
-    );
+    assert!(out.content.contains(HARDWARE_OFF), "{}", out.content);
     assert_clean(&out);
 }
 
@@ -1736,23 +1762,22 @@ async fn an_empty_bluetooth_list_and_a_missing_adapter_say_so() {
 
     let os = Arc::new(FakeOs {
         bt: Err(ErrorKind::NotFound),
+        radio: Err(ErrorKind::NotFound),
         ..FakeOs::new()
     });
     let out = run_free(&executor(&os), sys(SystemAction::BtList)).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
-    assert_eq!(out.content, "no hay adaptador Bluetooth");
+    assert_eq!(out.content, "no hay adaptador Bluetooth o está desactivado");
 }
 
 #[tokio::test]
 async fn a_missing_bluetooth_radio_says_off_only_when_the_radio_state_says_so() {
     for (radio, said) in [
         (Ok(false), "el Bluetooth está apagado"),
-        (Err(ErrorKind::NotFound), "no hay adaptador Bluetooth"),
         (
-            Err(ErrorKind::PermissionDenied),
-            "no hay adaptador Bluetooth",
+            Err(ErrorKind::NotFound),
+            "no hay adaptador Bluetooth o está desactivado",
         ),
-        (Ok(true), "no hay adaptador Bluetooth"),
     ] {
         let os = Arc::new(FakeOs {
             bt: Err(ErrorKind::NotFound),
@@ -1766,6 +1791,69 @@ async fn a_missing_bluetooth_radio_says_off_only_when_the_radio_state_says_so() 
             os.calls(),
             vec!["bt_devices", "radio_state(Bluetooth)"],
             "{said}"
+        );
+    }
+}
+
+/// Con la radio encendida (o ilegible), «no hay adaptador» sería falso: se da como fallo de la lectura.
+#[tokio::test]
+async fn a_bluetooth_list_without_devices_but_with_the_radio_on_is_a_failure_not_a_missing_adapter()
+{
+    for radio in [Ok(true), Err(ErrorKind::PermissionDenied)] {
+        let os = Arc::new(FakeOs {
+            bt: Err(ErrorKind::NotFound),
+            radio,
+            ..FakeOs::new()
+        });
+        let out = run_free(&executor(&os), sys(SystemAction::BtList)).await;
+        assert_error_without_detail(&out, "bt_list");
+        assert!(
+            out.content.contains("ver los dispositivos Bluetooth"),
+            "{radio:?}: {}",
+            out.content
+        );
+        assert!(!out.content.contains("adaptador"), "{}", out.content);
+        assert_eq!(os.calls(), vec!["bt_devices", "radio_state(Bluetooth)"]);
+    }
+}
+
+/// La dirección también es texto del sistema: sale saneada como el nombre.
+#[tokio::test]
+async fn a_bluetooth_address_with_controls_or_bidi_is_cleaned() {
+    let os = Arc::new(FakeOs {
+        bt: Ok(vec![device(
+            "Auriculares",
+            "AA:BB\u{202E}:CC\u{1b}[31m\u{7}\u{200B}",
+            false,
+        )]),
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), sys(SystemAction::BtList)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_clean(&out);
+}
+
+/// Cancelar mientras `bt_connect` o `bt_disconnect` están en vuelo: la orden pudo salir.
+#[tokio::test]
+async fn a_bluetooth_order_cancelled_in_flight_says_it_may_have_reached_the_system() {
+    for action in [
+        SystemAction::BtConnect {
+            name: "Auriculares".to_owned(),
+        },
+        SystemAction::BtDisconnect {
+            name: "Auriculares".to_owned(),
+        },
+    ] {
+        let out = cancelled_in_flight(action.clone()).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::Cancelled,
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(
+            out.content, "cancelado; la orden pudo llegar a ejecutarse",
+            "{action:?}"
         );
     }
 }
@@ -2137,11 +2225,17 @@ fn the_real_os_lists_the_media_sessions() {
     println!("{} sesiones", sessions.len());
 }
 
-/// Solo lecturas y sin elevar: `Ok` o un `NotFound` claro (sin Wi-Fi, sin adaptador), nunca un pánico.
+/// Solo lecturas y sin elevar: `Ok` o un fallo legítimo del PC (sin Wi-Fi o adaptador, `PermissionDenied`,
+/// servicio WLAN parado, que da `WlanOpenHandle: …`); cualquier otro error es un fallo real.
 fn assert_ok_or_not_found<T: std::fmt::Debug>(result: io::Result<T>, what: &str) {
     match result {
         Ok(value) => println!("{what}: {value:?}"),
-        Err(e) if e.kind() == ErrorKind::NotFound => println!("{what}: no hay ({e})"),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+            println!("{what}: no disponible ({e})");
+        }
+        Err(e) if e.to_string().contains("WlanOpenHandle") => {
+            println!("{what}: servicio WLAN parado o ausente ({e})");
+        }
         Err(e) => panic!("{what}: {e}"),
     }
 }
