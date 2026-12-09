@@ -21,7 +21,7 @@ Proyecto Dayana/
 │   ├── dayana/             # Demonio: agente, proveedores, herramientas, aprobaciones
 │   ├── dayana-ui/          # Ventana GTK4 y modo --sudo
 │   ├── dayana-stt/         # Ayudante Whisper local (proceso separado)
-│   ├── dayana-win32/       # FFI para Windows (UAC, DPI, etc.)
+│   ├── dayana-win32/       # Biblioteca FFI para Windows (UAC, DPI, etc.)
 │   └── dayana-win-ui/      # UI para Windows (Slint)
 ├── extension/                # Extensión GNOME Shell (GJS)
 │   └── dayana@andresdvst.github.io/
@@ -54,7 +54,7 @@ Ayudante Whisper local en su propio proceso (protocolo por stdin/stdout).
 
 ### `dayana-win32` (lib)
 
-FFI para Windows: UAC, DPI, registro, bandeja de sistema, acceso a carpetas. Proceso aparte.
+FFI para Windows: UAC, DPI, registro, bandeja de sistema, acceso a carpetas. Es una biblioteca que enlazan `dayana` y `dayana-win-ui`, no un proceso.
 
 ### `dayana-win-ui` (bin)
 
