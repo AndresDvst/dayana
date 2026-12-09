@@ -114,7 +114,7 @@ fn scan(text: &str, cmd: bool, sudo_argv: bool) -> Vec<Range<usize>> {
             wrapped = true;
         } else if closes || ends(c, split) {
             if let Some(from) = start.take() {
-                order.word(text, from..i, &mut hidden, sudo_argv, split);
+                order.word(text, from..i, &mut hidden, sudo_argv);
             }
             wrapped &= !closes;
             if (split && ORDER_SEPARATORS.contains(c)) || (cmd && matches!(c, '\n' | '\r')) {
@@ -130,8 +130,7 @@ fn scan(text: &str, cmd: bool, sudo_argv: bool) -> Vec<Range<usize>> {
         }
     }
     if let Some(from) = start {
-        let split = cmd && order.argv == Argv::Split;
-        order.word(text, from..text.len(), &mut hidden, sudo_argv, split);
+        order.word(text, from..text.len(), &mut hidden, sudo_argv);
     }
     order.close(&mut hidden);
     hidden
@@ -204,18 +203,12 @@ impl Order {
         at: Range<usize>,
         hidden: &mut Vec<Range<usize>>,
         sudo_argv: bool,
-        split: bool,
     ) {
         let raw = &text[at.clone()];
         // `^` (y su salto de línea) no cambia el programa ni el subcomando para `cmd`: `n^et` es `net`.
         let word = raw.replace(['"', '^', '\r', '\n'], "").to_ascii_lowercase();
-        // Para los valores (`*`, `/`, vacío) el `^` solo se quita si `cmd` lo interpreta (`split`); en un
-        // argv literal es parte de la clave y quitarlo la destapa (`*^`, `^/x`, `/p:^`).
-        let value = if split {
-            word.clone()
-        } else {
-            raw.replace(['"', '\r', '\n'], "").to_ascii_lowercase()
-        };
+        // El valor conserva el `^`: es parte de la clave (`*^`, `^/x`, `/p:^`) y quitarlo la destapa.
+        let value = raw.replace(['"', '\r', '\n'], "").to_ascii_lowercase();
         let option = word.starts_with('/');
         let value_option = value.starts_with('/');
         if std::mem::take(&mut self.password_next) && !value_option {
@@ -1193,6 +1186,40 @@ mod tests {
         );
         // El `^` del programa o del subcomando sigue sin cambiarlo.
         assert_eq!(hide_params(net, "u^ser ana Clave"), "u^ser ana ***");
+    }
+
+    // #107: el `^` solo se quita del nombre del programa y del subcomando; en un valor (`*^^`, `^^/x`,
+    // `/p:^^`) forma parte de la clave también en modo cmd, y quitarlo la destapa.
+    #[test]
+    fn a_caret_in_a_cmd_value_stays_part_of_the_password() {
+        check(&[
+            ("net user ana *^^", "net user ana ***"),
+            ("net user ana ^^/x", "net user ana ***"),
+            ("net user ana ^/secreto", "net user ana ***"),
+            (
+                "schtasks /create /p:^^ /tn x",
+                "schtasks /create /p:*** /tn x",
+            ),
+            (
+                "schtasks /create /p:\"^\" /tn x",
+                "schtasks /create /p:*** /tn x",
+            ),
+            ("psexec -p ^/x cmd", "psexec -p *** cmd"),
+            (
+                "powershell -c \"net user ana *^\"",
+                // La comilla de cierre cae dentro de la palabra: se tapa de más, nunca de menos.
+                "powershell -c \"net user ana ***",
+            ),
+            // El `^` dentro del nombre de la opción sigue reconociéndola.
+            (
+                "schtasks /create /r^p:x /tn y",
+                "schtasks /create /r^p:*** /tn y",
+            ),
+            (
+                "sudo schtasks /create /r^p:x /tn y",
+                "sudo schtasks /create /r^p:*** /tn y",
+            ),
+        ]);
     }
 
     #[test]
