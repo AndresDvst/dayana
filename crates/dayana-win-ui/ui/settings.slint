@@ -61,6 +61,14 @@ export global SettingsForm {
     callback stt-changed();
     callback sensitivity-moved();
 
+    // Grabar «Dayana» (#110, opcional): los textos y el estado los pone `record_wake.rs`.
+    in property <string> wake-label;
+    in property <string> wake-button-name;
+    in property <bool> wake-enabled: true;
+    in property <string> wake-status;
+    in property <string> wake-status-name;
+    callback record-wake();
+
     // Apps y Avisos. `sections-read` falso: `[alerts]` y `[apps]` no se pudieron leer.
     in property <bool> sections-read: true;
     in-out property <[AppRow]> apps;
@@ -278,6 +286,18 @@ export component SettingsPage inherits VerticalLayout {
                     moved => { SettingsForm.sensitivity-moved(); }
                 }
                 if SettingsForm.sensitivity-note != "" : Wrapped { text: SettingsForm.sensitivity-note; }
+                Heading { text: "Afinar con tu voz (opcional)"; }
+                Wrapped { text: "Dayana funciona sin esto. Si grabas tu voz diciendo «Dayana», te reconoce mejor."; }
+                Button {
+                    text: SettingsForm.wake-label;
+                    enabled: SettingsForm.wake-enabled;
+                    accessible-label: SettingsForm.wake-button-name;
+                    clicked => { SettingsForm.record-wake(); }
+                }
+                if SettingsForm.wake-status != "" : Wrapped {
+                    text: SettingsForm.wake-status;
+                    accessible-label: SettingsForm.wake-status-name;
+                }
             }
         }
 

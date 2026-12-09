@@ -554,6 +554,8 @@ pub mod diag;
 pub mod pages;
 /// El botón «Grabar "Dayana"» de Ajustes sin Slint (#110): lanza `--record-wake` y cuenta cómo fue.
 pub mod record_wake;
+/// El hijo real de ese botón: `dayana.exe --record-wake` sin consola, con su texto leído en hilos.
+pub mod record_wake_proc;
 /// Los Ajustes de la ventana sin Slint (W-11b, RF-06.7): cargar, foto y guardar.
 pub mod settings;
 pub use client::{
