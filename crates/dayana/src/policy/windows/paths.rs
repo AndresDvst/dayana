@@ -596,12 +596,23 @@ pub(super) fn worst(a: Protection, b: Protection) -> Protection {
 }
 
 /// Una UNC no se abre, así que no se sabe adónde lleva (`\\localhost\c$\…` es el propio equipo): con un
-/// componente `secrets.bin` o `gcloud` es `Never`; si no, se pregunta.
-fn unc_protection(unc: &str) -> Protection {
-    let hit = components(unc)
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case("secrets.bin") || c.eq_ignore_ascii_case("gcloud"));
-    if hit {
+/// componente `secrets.bin` o `gcloud` es `Never`; escribir en un componente `Dayana` del propio equipo
+/// (`localhost` o `127.0.0.1`) también (ADR-43: la configuración y los datos de Dayana); si no, se pregunta.
+fn unc_protection(unc: &str, access: Access) -> Protection {
+    let comps = components(unc);
+    let named = |n: &str| comps.iter().any(|c| c.eq_ignore_ascii_case(n));
+    // `\\?\UNC\host\…` lleva el servidor tras `?` y `UNC`.
+    let host = match comps.as_slice() {
+        ["?", u, host, ..] if u.eq_ignore_ascii_case("UNC") => Some(*host),
+        [host, ..] => Some(*host),
+        [] => None,
+    };
+    // shortcut: el nombre real del equipo (`\\PC\c$\…`) no se reconoce como propio, así que se pregunta; mejorar leyendo el nombre del equipo.
+    let own = host.is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1");
+    if named("secrets.bin")
+        || named("gcloud")
+        || (access == Access::Write && own && named("dayana"))
+    {
         Protection::Never
     } else {
         Protection::Confirm
@@ -612,6 +623,11 @@ fn unc_protection(unc: &str) -> Protection {
 /// pide confirmación (abrirla conecta por SMB y filtra NTLM; `Never` si nombra `secrets.bin` o
 /// `gcloud`) y el resto sigue (`None`).
 pub(crate) fn text_check(input: &str) -> Option<Protection> {
+    text_check_for(input, Access::Read)
+}
+
+/// [`text_check`] sabiendo el acceso: escribir en la configuración de Dayana por una UNC del propio equipo es `Never`.
+pub(crate) fn text_check_for(input: &str, access: Access) -> Option<Protection> {
     let t = input.replace('/', "\\");
     if [r"\\?\", r"\\.\", r"\??\"].iter().any(|p| t.starts_with(p)) {
         return Some(Protection::Never);
@@ -631,7 +647,7 @@ pub(crate) fn text_check(input: &str) -> Option<Protection> {
     if bad {
         Some(Protection::Never)
     } else if unc {
-        Some(unc_protection(&t))
+        Some(unc_protection(&t, access))
     } else {
         None
     }
@@ -649,7 +665,7 @@ fn final_protection(final_path: &str, access: Access, links: u32, roots: &Roots)
     if has_drive(t) {
         classify(t, access, links, roots)
     } else if t.starts_with(r"\\") {
-        unc_protection(t)
+        unc_protection(t, access)
     } else {
         Protection::Confirm
     }
@@ -668,12 +684,15 @@ pub(crate) fn protection_windows(
     kf: &KnownFolders,
     paths: &Paths,
 ) -> Protection {
-    if let Some(p) = text_check(input) {
+    if let Some(p) = text_check_for(input, access) {
         return p;
     }
     let Some(roots) = Roots::new(kf, paths) else {
         // Sin raíces se pregunta por todo, pero `secrets.bin` y `gcloud` siguen siendo `Never` por su nombre.
-        return worst(unc_protection(input), unc_protection(&resolved.final_path));
+        return worst(
+            unc_protection(input, access),
+            unc_protection(&resolved.final_path, access),
+        );
     };
     worst(
         classify(input, access, resolved.links, &roots),
@@ -840,7 +859,7 @@ pub fn protection_via(
     paths: &Paths,
     resolver: &dyn PathResolver,
 ) -> Protection {
-    if let Some(p) = text_check(input) {
+    if let Some(p) = text_check_for(input, access) {
         return p;
     }
     match resolver.resolve(input) {
@@ -1691,6 +1710,61 @@ mod tests {
         let r = FakeResolver::identity();
         assert_eq!(
             via(r"\\localhost\c$\Users\x\Documents\a.txt", Access::Read, &r),
+            Protection::Confirm
+        );
+    }
+
+    // #144 (1): una UNC hacia el propio equipo no se abre, pero escribir en la configuración de Dayana
+    // es `Never` igual que con la ruta local (ADR-43). Leerla o llegar a otro servidor sigue pidiendo
+    // confirmación.
+    #[test]
+    fn una_unc_de_escritura_sobre_la_configuracion_de_dayana_es_never_sin_resolver() {
+        for p in [
+            r"\\localhost\c$\Users\x\AppData\Roaming\Dayana\config.toml",
+            r"\\LOCALHOST\C$\Users\x\AppData\Roaming\DAYANA\config.toml",
+            "//127.0.0.1/c$/Users/x/AppData/Roaming/Dayana/config.toml",
+            r"\\localhost\c$\Users\x\AppData\Roaming\Dayana",
+            r"\\localhost\c$\Users\x\AppData\Roaming\Dayana\sub\x",
+            r"\\localhost\c$\Users\x\AppData\Local\Dayana\dayana.db",
+        ] {
+            let r = FakeResolver::identity();
+            assert_eq!(via(p, Access::Write, &r), Protection::Never, "{p}");
+            assert_eq!(prot(p, Access::Write), Protection::Never, "{p}");
+            assert_eq!(r.calls(), 0, "{p}: una UNC no se resuelve");
+            // Leer o buscar sigue como hoy: se pregunta.
+            for access in [Access::Read, Access::Search] {
+                assert_eq!(via(p, access, &r), Protection::Confirm, "{p} ({access:?})");
+            }
+        }
+        // Otro servidor: como hoy, se pregunta.
+        let other = r"\\srv\c$\Users\x\AppData\Roaming\Dayana\config.toml";
+        let r = FakeResolver::identity();
+        assert_eq!(via(other, Access::Write, &r), Protection::Confirm);
+        // Una carpeta cualquiera del propio equipo también.
+        let docs = r"\\localhost\c$\Users\x\Documents\a.txt";
+        assert_eq!(via(docs, Access::Write, &r), Protection::Confirm);
+    }
+
+    #[test]
+    fn una_ruta_final_unc_hacia_la_configuracion_de_dayana_es_never_al_escribir() {
+        let input = r"C:\Users\x\Documents\atajo";
+        let case = |fin: &str, access: Access| {
+            let r = FakeResolver::identity().map(input, fin, 1);
+            via(input, access, &r)
+        };
+        for fin in [
+            r"\\localhost\c$\Users\x\AppData\Roaming\Dayana\config.toml",
+            r"\\?\UNC\localhost\c$\Users\x\AppData\Roaming\Dayana\config.toml",
+            r"\\?\UNC\127.0.0.1\c$\Users\x\AppData\Roaming\Dayana",
+        ] {
+            assert_eq!(case(fin, Access::Write), Protection::Never, "{fin}");
+            assert_eq!(case(fin, Access::Read), Protection::Confirm, "{fin}");
+        }
+        assert_eq!(
+            case(
+                r"\\?\UNC\srv\c$\Users\x\AppData\Roaming\Dayana",
+                Access::Write
+            ),
             Protection::Confirm
         );
     }

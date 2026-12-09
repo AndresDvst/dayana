@@ -323,10 +323,32 @@ fn git_diff_log_show_unv(rest: &[&str]) -> bool {
     rest.iter().any(|a| git_is_long(a, "no-index")) || git_has_short(rest, 'a')
 }
 
+/// `-c core.*`, `-ccore.*` y `--config-env[=| ]core.*` (`hooksPath`, `fsmonitor`, `pager`…) pisan lo que
+/// endurece `command_spec` y ejecutan código del usuario (#144). Se mira en todos los argumentos.
+fn git_sets_core(args: &[&str]) -> bool {
+    let core = |v: &str| v.to_ascii_lowercase().starts_with("core.");
+    args.iter().enumerate().any(|(i, a)| {
+        let next = || args.get(i + 1).is_some_and(|v| core(v));
+        match *a {
+            "-c" => next(),
+            a if a.eq_ignore_ascii_case("--config-env") => next(),
+            a => {
+                a.strip_prefix("-c").is_some_and(core)
+                    || a.get(..13)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("--config-env="))
+                        && core(&a[13..])
+            }
+        }
+    })
+}
+
 /// Git (CC-09): lo de solo lectura, sin preguntar; destruir y la forja, con su motivo; el resto
 /// (alias, `-c`, `config`, hooks al hacer commit…) puede ejecutar código.
 // shortcut: una opción global (`-C dir`) ya no se analiza; analizarla si estorba en el uso real.
 fn git(args: &[&str]) -> Risk {
+    if git_sets_core(args) {
+        return Risk::Deny("configuración de git que ejecuta código");
+    }
     let Some(sub) = args.first().map(|a| a.to_lowercase()) else {
         return Risk::Allow;
     };
@@ -693,7 +715,25 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         }));
     }
     let (mut root_next, mut files, mut git_pickaxe_next) = (false, 0, false);
+    // `tar`: `-C dir` fija la carpeta de los operandos que siguen; cada `-C` relativo cuenta desde el anterior.
+    // shortcut: solo `-C`, `-Cdir`, `--directory dir` y `--directory=dir` sueltos, no `-xCf dir`; mejorar si hace falta.
+    let (mut tar_dir_next, mut tar_dir) = (false, profile.to_string());
     for (a, raw) in args.iter().zip(raw) {
+        if eff == "tar" {
+            let long = a.to_ascii_lowercase();
+            let dir = if tar_dir_next {
+                Some(a.as_str())
+            } else {
+                long.strip_prefix("--directory=")
+                    .map(|_| &a[12..])
+                    .or_else(|| a.strip_prefix("-C").filter(|d| !d.is_empty()))
+            };
+            tar_dir_next = (a == "-C" || long == "--directory") && !tar_dir_next;
+            if let Some(d) = dir {
+                tar_dir = absolute(d, &tar_dir);
+                bases = vec![profile.to_string(), tar_dir.clone()];
+            }
+        }
         if git_pickaxe_next {
             git_pickaxe_next = false;
             add(resolve(a), git_access(Access::Read), !is_strict_path(a));
@@ -910,7 +950,12 @@ fn middle_hits_never(
         .any(|root| {
             !root.is_empty()
                 && candidates.iter().any(|pat| {
-                    pat.len() >= root.len() && pat.iter().zip(&root).all(|(p, r)| glob_match(p, r))
+                    // El mismo texto casa siempre: un `[` literal del perfil (`a[1]`) no es una clase.
+                    pat.len() >= root.len()
+                        && pat
+                            .iter()
+                            .zip(&root)
+                            .all(|(p, r)| p.eq_ignore_ascii_case(r) || glob_match(p, r))
                 })
         })
 }
@@ -1391,15 +1436,7 @@ mod tests {
 
     #[test]
     fn git_con_configuracion_o_un_alias_no_se_analiza() {
-        all(
-            &[
-                "git -c core.pager=calc log",
-                "git -ccore.pager=calc log",
-                "git --exec-path=C:\\x status",
-                "git lg",
-            ],
-            UNV,
-        );
+        all(&["git --exec-path=C:\\x status", "git lg"], UNV);
     }
 
     // ---- Categorías con su riesgo ----
@@ -3623,5 +3660,153 @@ mod tests {
         assert_eq!(risk("git diff -- .ss[h]"), PROT);
         assert_eq!(risk(r"git blame -SC:\Users\x\.ssh\id_rsa f.txt"), PROT);
         assert_eq!(risk("git blame f.txt"), Risk::Allow);
+    }
+
+    // ---- #144: restos del #70 y del #82 (todo se endurece) ----
+
+    /// (1) `denied` con la línea completa por un `ctx` propio (otro perfil).
+    fn risk_in(kf: &KnownFolders, paths: &Paths, line: &str) -> Risk {
+        let resolver = FakeResolver::identity();
+        let ctx = CommandCtx {
+            kf,
+            paths,
+            resolver: &resolver,
+        };
+        classify_line(line, &plan_of(line, default_image(line).as_deref()), &ctx)
+    }
+
+    #[test]
+    fn escribir_por_una_unc_del_propio_equipo_en_la_configuracion_de_dayana_se_niega() {
+        let config = r"\\localhost\c$\Users\x\AppData\Roaming\Dayana\config.toml";
+        for line in [
+            format!(r"copy x {config}"),
+            format!(r"move x {config}"),
+            format!(r"del {config}"),
+            r"copy x \\127.0.0.1\c$\Users\x\AppData\Roaming\Dayana\config.toml".to_string(),
+            r"copy x //localhost/c$/Users/x/AppData/Roaming/Dayana/config.toml".to_string(),
+        ] {
+            denied(&line);
+        }
+        // Leerla o escribir en otro servidor sigue pidiendo confirmación.
+        assert_eq!(risk(&format!(r"type {config}")), PROT);
+        assert_eq!(
+            risk(r"copy x \\srv\c$\Users\x\AppData\Roaming\Dayana\config.toml"),
+            // `copy` ya pide `WriteFile`: `ProtectedPath` solo sustituye a `Allow`.
+            Risk::Confirm(Reason::WriteFile)
+        );
+    }
+
+    #[test]
+    fn un_corchete_en_el_perfil_no_baja_un_comodin_intermedio_de_deny_a_confirmar() {
+        // `[` y `]` son válidos en una carpeta de Windows, y `glob_match` los toma por comodín del
+        // PATRÓN: la raíz de «nunca» con un `[` literal ya no casaba con su propio texto.
+        let kf = KnownFolders::new(
+            r"C:\Users\a[1]",
+            r"C:\Users\a[1]\AppData\Roaming",
+            r"C:\Users\a[1]\AppData\Local",
+            r"C:\ProgramData",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+        )
+        .expect("carpetas válidas");
+        let paths = Paths::resolve_windows(
+            std::path::Path::new(r"C:\Users\a[1]"),
+            std::path::Path::new(r"C:\Users\a[1]\AppData\Roaming"),
+            std::path::Path::new(r"C:\Users\a[1]\AppData\Local"),
+        );
+        let mut bad = Vec::new();
+        for line in [
+            r"type C:\Users\a[1]\AppData\Local\Da*\secret?.bin",
+            r"type C:\Users\a[1]\AppData\*\Dayana\secret?.bin",
+            r"copy x C:\Users\a[1]\AppData\Ro*\Dayana\config.toml",
+        ] {
+            let got = risk_in(&kf, &paths, line);
+            if !matches!(got, Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {got:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        // Lo que no toca lo de «nunca» sigue pidiendo confirmación, también con el `[`.
+        assert_eq!(risk_in(&kf, &paths, r"type C:\Users\a[1]\Doc*\a.txt"), PROT);
+    }
+
+    #[test]
+    fn tar_resuelve_sus_operandos_relativos_contra_la_carpeta_de_c() {
+        // Sin `\gcloud` literal en la línea (lo atraparía el texto): solo la resolución contra `-C` lo ve.
+        let mut bad = Vec::new();
+        for line in [
+            r"tar -C C:\Users\x\AppData\Roaming xf a.tar gcloud",
+            r"tar -C AppData\Roaming xf a.tar gcloud",
+            r"tar -C ..\x\AppData\Roaming xf a.tar gcloud",
+            r"tar -CC:\Users\x\AppData\Roaming xf a.tar gcloud",
+            r"tar --directory=C:\Users\x\AppData\Roaming xf a.tar gcloud",
+            r"tar --directory C:\Users\x\AppData\Roaming xf a.tar gcloud",
+            r"tar xf a.tar -C C:\Users\x\AppData\Roaming gcloud",
+            // Un `-C` relativo cuenta desde el anterior.
+            r"tar -C AppData -C Roaming xf a.tar gcloud",
+            // Escribir en la configuración de Dayana (se extrae ahí).
+            r"tar -C C:\Users\x\AppData\Roaming xf a.tar Dayana\config.toml",
+        ] {
+            let got = risk(line);
+            if !matches!(got, Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {got:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        // Una carpeta de `-C` que no toca lo de «nunca» no cambia lo de hoy: no se analiza.
+        for line in [
+            r"tar -C C:\Users\x\Documents xf a.tar gcloud",
+            r"tar -C Documents xf a.tar b.txt",
+            r"tar --directory=C:\Users\x\Documents xf a.tar b.txt",
+        ] {
+            assert_eq!(risk(line), UNV, "{line}");
+        }
+    }
+
+    // Se fija lo de hoy: sin `-C`, un relativo de `robocopy` es el del perfil, la carpeta de trabajo con
+    // la que lo lanza `command_spec` (`wiring::el_comando_se_lanza_en_el_perfil…`). Si algún día cambia
+    // la carpeta de trabajo, cambia también el resolutor de `absolute`.
+    #[test]
+    fn robocopy_con_relativos_se_resuelve_contra_el_perfil() {
+        denied(r"robocopy x AppData\Roaming\Dayana\sub");
+        denied(r"robocopy AppData\Roaming\Dayana x");
+        assert_eq!(
+            risk(r"robocopy Documents x"),
+            Risk::Confirm(Reason::WriteFile)
+        );
+        assert_eq!(risk(r"robocopy x .ssh"), Risk::Confirm(Reason::WriteFile));
+    }
+
+    #[test]
+    fn git_con_c_o_config_env_sobre_core_se_niega() {
+        let mut bad = Vec::new();
+        for line in [
+            "git -c core.hooksPath=X log",
+            "git -c core.pager=calc log",
+            "git -ccore.pager=calc log",
+            "git -c core.fsmonitor=calc status",
+            "git -c CORE.HooksPath=X status",
+            "git -c user.name=x -c core.editor=calc status",
+            "git --config-env=core.pager=PAGER log",
+            "git --config-env core.pager=PAGER log",
+        ] {
+            let got = risk(line);
+            if !matches!(got, Risk::Deny(_)) {
+                bad.push(format!("{line}: salió {got:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn git_con_c_sobre_otras_claves_sigue_sin_analizarse() {
+        for line in [
+            "git -c user.name=x log",
+            "git -c color.ui=always status",
+            "git -ccolor.ui=never log",
+            "git -c corex.y=1 log",
+        ] {
+            assert_eq!(risk(line), UNV, "{line}");
+        }
     }
 }
