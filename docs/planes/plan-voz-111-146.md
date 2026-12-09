@@ -177,3 +177,5 @@ Sin código de producción.
 - D4: **sí**, «solo clic» y «Apruébalo en la isla».
 - D2 se decide con la tabla de T0. D5 va con T1 (REQUERIMIENTOS v0.44 ya lo recoge).
 - **G0 aprobado (2026-12-09).** Se implementa en sesiones nuevas que da Andrés.
+
+**2026-12-09, tras T0: Andrés elige D2 = openWakeWord ya.** T0 no llegó (voces no vistas del 15 % al 70 %, con 3 a 5 falsas cada 10 min). La opción A queda descartada; T1 y T2 se rehacen con un ADR de openWakeWord (detalle en el #146).
