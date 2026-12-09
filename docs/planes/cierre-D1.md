@@ -48,3 +48,6 @@ Paralelo: como mucho 2 compilaciones a la vez. Primero T1 (sin cargo), luego T2 
 
 ---
 No comprobé en git qué hay de verdad en `main`, ni las ramas `g*`, ni el diff de `i131c`. Me fié del último comentario de cada issue y del tablero. Antes de lanzar cada tarea conviene un `grep` rápido de que el punto sigue vivo. Riesgo: que algún punto de #84 y #107 ya esté arreglado por la ronda de Grok de Andrés en `main`.
+
+## Decisiones de Andrés (2026-12-09)
+Aceptó todas las recomendadas de este plan («DECIDE ANDRÉS»). Quedan anotadas en cada issue.

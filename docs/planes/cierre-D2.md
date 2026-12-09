@@ -77,3 +77,6 @@ Cierra: #80, #86, #89, #112, #118, #121, #101 y #140. Rutas relativas a `crates/
 
 ---
 Lo que no comprobé: no he leído el cuerpo de las funciones citadas, así que algunos puntos del #86 y del #101 pueden estar ya hechos (lo comprueba cada tarea al empezar). Tampoco sé qué archivos exactos tocarán el #151 y el #147 más allá de lo que dicen sus issues. Riesgo principal: T10 y T11 quedan bloqueadas hasta que W1 se fusione.
+
+## Decisiones de Andrés (2026-12-09)
+Aceptó todas las recomendadas de este plan («DECIDE ANDRÉS»). Quedan anotadas en cada issue.

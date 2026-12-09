@@ -81,3 +81,6 @@ Cierra: #148, #150, #45, #131, #129 y #137. El #114 espera a Andrés. Recibe de 
 - **#135:** `-WhatIf` y la instalación real del VC++ con UAC.
 
 No he leído los commits de `i85`, `i129`, `i131c`, `w-10c` ni `w-10c-a` (no tengo Bash). Los puntos de partida salen de `sesiones.md` y hay que confirmarlos con `git log` antes de encargar. Tampoco he comprobado dónde está `install.ps1` ni el archivo `.slint` de la isla.
+
+## Decisiones de Andrés (2026-12-09)
+Aceptó todas las recomendadas de este plan («DECIDE ANDRÉS»). Quedan anotadas en cada issue.

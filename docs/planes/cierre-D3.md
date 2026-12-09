@@ -55,3 +55,6 @@ Orden: T1, T2, T3 y T7 en paralelo (como mucho 2 `cargo` a la vez). Después T4,
 
 Lo que no hice: no compilé nada ni leí `encargos/comun.md`, `tablero.md` ni `sesiones.md`. Tampoco miré qué toca de verdad el arreglo del #148 de W2: la dependencia de T4 hay que confirmarla con W2.
 
+
+## Decisiones de Andrés (2026-12-09)
+Aceptó todas las recomendadas de este plan («DECIDE ANDRÉS»). Quedan anotadas en cada issue.

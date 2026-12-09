@@ -81,3 +81,6 @@ Cierra: #81, #91, #93, #136, #87 y #109. Si W2 deja cerrado W-10c, también #138
 
 ---
 No he leído `install.ps1` ni el código de Rust línea a línea, ni he comprobado qué ramas de E9 están ya fusionadas (lo hace T0). Riesgo: algunas líneas citadas en los issues pueden haber cambiado desde que se abrieron. El choque de `install.ps1` con #135 (W1) hay que acordarlo antes de lanzar T3.
+
+## Decisiones de Andrés (2026-12-09)
+Aceptó todas las recomendadas de este plan («DECIDE ANDRÉS»). Quedan anotadas en cada issue.
