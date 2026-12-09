@@ -18,7 +18,14 @@ pub(super) const CAP: usize = 8192;
 // shortcut: duplicado de `MAX_DISCARD` de `exec/real.rs`; unificar con `CAP`.
 pub(super) const MAX_DISCARD: usize = 64 << 20;
 /// Margen para que los lectores lleguen al EOF una vez muerto el árbol; pasado, se sueltan.
+#[cfg(not(test))]
 const PIPE_GRACE: Duration = Duration::from_secs(1);
+/// En pruebas, más largo: con la máquina cargada los lectores de 5 MiB no acaban en 1 s y el aviso
+/// «siguen abiertas» se colaba en stderr (#82).
+// shortcut: los dobles siempre dan EOF, salvo los que retienen las tuberías a propósito (`GIVE_UP`,
+// mayor que esto); subir los dos juntos si algo más los retiene.
+#[cfg(test)]
+const PIPE_GRACE: Duration = Duration::from_secs(4);
 /// Cuánto se espera al hijo tras matarlo sin tener su código; pasado, se da por «sigue vivo».
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// `STATUS_DLL_INIT_FAILED`: el proceso murió al arrancar, típico de un escritorio o token que no le valen.
@@ -361,7 +368,9 @@ mod tests {
         shared: Arc<Shared>,
     }
 
-    const GIVE_UP: Duration = Duration::from_secs(3);
+    const GIVE_UP: Duration = Duration::from_secs(6);
+    /// Bytes de cada canal falso que llevan el patrón (el resto es relleno sin valor).
+    const FILL: usize = 1 << 20;
 
     fn reached(shared: &Shared, cond: Cond) -> bool {
         match cond {
@@ -392,8 +401,13 @@ mod tests {
                 return Ok(0);
             }
             let n = buf.len().min(self.left);
-            for (i, b) in buf.iter_mut().take(n).enumerate() {
-                *b = pattern(self.sent + i);
+            // Solo se rellena el principio: ninguna prueba guarda más de `CAP` y rellenar 64 MiB byte a
+            // byte en depuración pasaba de 10 s con la máquina cargada (#82).
+            // shortcut: pasado `FILL` el contenido es basura; subirlo si una prueba guarda más.
+            if self.sent < FILL {
+                for (i, b) in buf.iter_mut().take(n).enumerate() {
+                    *b = pattern(self.sent + i);
+                }
             }
             self.left -= n;
             self.sent += n;
@@ -631,6 +645,7 @@ mod tests {
         let (fake, _) = Fake::new(Wait::Exit(0));
         let (out, _) = run(fake.out(total).err(total), LONG, &CancellationToken::new()).await;
         assert_eq!((out.stdout.len(), out.stderr.len()), (CAP, CAP));
+        assert!(!stderr_text(&out).contains("tuberías siguen abiertas"));
         assert_eq!(out.discarded_bytes, 2 * (total - CAP));
     }
 
@@ -784,7 +799,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_kill_error_after_a_timeout_leaves_it_running_and_returns_in_bounded_time() {
-        // `kill` falla: nadie cierra las tuberías (el doble se rinde a los 3 s) y no hay código.
+        // `kill` falla: nadie cierra las tuberías (el doble se rinde a los 6 s, tras `PIPE_GRACE`) y no
+        // hay código.
         let (fake, shared) = Fake::new(Wait::Hang);
         let fake = fake.out(1).err(1).eof_only_after_kill().failing_kill();
         let (out, took) = run(fake, Duration::from_millis(100), &CancellationToken::new()).await;
@@ -798,7 +814,7 @@ mod tests {
         );
         assert!(shared.kills.load(Ordering::SeqCst) >= 1);
         assert!(
-            took < Duration::from_millis(2500),
+            took < Duration::from_millis(5500),
             "no soltó las tuberías: {took:?}"
         );
     }
@@ -876,6 +892,7 @@ mod tests {
         assert_eq!(out.exit_code, None);
         assert!(out.discarded_bytes > MAX_DISCARD);
         assert_eq!(out.stdout, expected(CAP));
+        assert!(!stderr_text(&out).contains("tuberías siguen abiertas"));
         assert!(
             stderr_text(&out).contains("salida demasiado grande"),
             "{}",
