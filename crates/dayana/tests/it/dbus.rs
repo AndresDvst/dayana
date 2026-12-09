@@ -75,7 +75,7 @@ fn providers_view_has_the_exact_text_for_every_slot_state() {
             disabled(DisableReason::ModelNotFound),
             format!(
                 "modelo no encontrado {}",
-                retry("revisa el nombre del modelo en Ajustes")
+                retry("revisa el modelo en Ajustes")
             ),
         ),
         (SlotState::MissingKey, "sin clave".to_owned()),

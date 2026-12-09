@@ -17,6 +17,7 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_voice::audio::capture::WasapiSource;
 use dayana_voice::vad::{SILERO_MODEL, SpeechDetector, Vad, ort_lib_path};
+use dayana_win32::audio::default_output_id;
 use dayana_win32::window_list::{ProcessWatch, is_shell_process, visible_windows};
 use dayana_win32::{KnownFolder, known_folder};
 use tokio::sync::{Semaphore, watch};
@@ -40,6 +41,10 @@ impl Desktop for RealDesktop {
     fn visible_pids(&self) -> io::Result<Vec<u32>> {
         // Los títulos son de terceros y aquí no hacen falta.
         Ok(visible_windows()?.into_iter().map(|w| w.pid).collect())
+    }
+
+    fn default_output_id(&self) -> io::Result<String> {
+        default_output_id()
     }
 
     fn open_mic(&self) -> io::Result<Box<dyn Source>> {

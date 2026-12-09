@@ -504,10 +504,7 @@ async fn todos_caidos_da_none_available_con_el_que_vuelve_antes() {
     );
     assert_eq!(
         err.to_string(),
-        format!(
-            "ningún proveedor disponible; vuelve {} en 1 min",
-            Groq.name()
-        )
+        "ningún proveedor disponible; vuelve Groq en 1 min"
     );
     advance(secs(5)).await;
     let err = r.complete(&s, &cancel).await.expect_err("siguen caídos");
@@ -543,10 +540,7 @@ async fn none_available_dice_los_minutos_redondeando_hacia_arriba() {
     );
     assert_eq!(
         err.to_string(),
-        format!(
-            "ningún proveedor disponible; vuelve {} en 60 min",
-            AiStudio.name()
-        )
+        "ningún proveedor disponible; vuelve Google AI Studio en 60 min"
     );
 }
 
@@ -596,8 +590,8 @@ async fn todos_desactivados_o_sin_clave_da_next_none_y_lista_los_motivos() {
     );
     assert_eq!(
         err.to_string(),
-        "ningún proveedor disponible; ai_studio: clave inválida o sin permiso (se reintenta en \
-         29 min; si cambiaste la clave, guárdala en Ajustes); groq: sin clave; openrouter: fallo interno; \
+        "ningún proveedor disponible; Google AI Studio: clave inválida o sin permiso (se reintenta en \
+         29 min; si cambiaste la clave, guárdala en Ajustes); Groq: sin clave; OpenRouter: fallo interno; \
          revisa el registro"
     );
     // Sin posiciones no hay motivo que listar.

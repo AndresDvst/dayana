@@ -13,7 +13,7 @@ Subtareas MEDIO/BAJO que dejó la G2 de D1. Sin cambio de comportamiento salvo l
 - **Tipos:** `rejecting: bool` pasa a un `enum Mode { Asking, Rejecting }` privado, y `has_approver()` es `pub(crate)`.
 - **Pruebas BAJO:** tabla `cancelled_after_answer`; sudo con `rejecting` (solo Linux); `denied_rows_follow_the_answer`.
 - **`dayana-ui/src/window/dbus.rs`:** se quita el `assert_eq!(said(NoMemory), NO_MEMORY)` redundante.
-- **Router:** `DisableReason::hint()` con textos para Payment («revisa el saldo del proveedor») y ModelNotFound («revisa el nombre del modelo en Ajustes», un paso más de lo pedido), y `SlotState::Failed` («fallo interno; revisa el registro»).
+- **Router:** `DisableReason::hint()` con textos para Payment («revisa el saldo del proveedor») y ModelNotFound («revisa el modelo en Ajustes», un paso más de lo pedido), y `SlotState::Failed` («fallo interno; revisa el registro»).
 
 ## Archivos cambiados
 

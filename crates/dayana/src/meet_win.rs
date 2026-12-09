@@ -45,7 +45,8 @@ pub const ONEDRIVE_TEXT: &str =
 pub const APP_GONE_TEXT: &str =
     "La app de la reunión se ha cerrado: termino la transcripción en un minuto";
 
-/// Con un PID válido (> 0) intenta `open_app`; si falla, y `may_fall_back` aún lo permite, o no hay PID, `notify` con
+/// Con `Some(pid)` intenta `open_app`; `Some(0)` es un error (`InvalidInput`), nunca cae al sistema. Si
+/// `open_app` falla, y `may_fall_back` aún lo permite, o no hay PID (`None`), `notify` con
 /// [`WHOLE_SYSTEM_TEXT`] y solo DESPUÉS `open_system`: nunca se graba todo el sistema sin avisar
 /// (RF-07.13). El error de `open_app` no se traga: se registra, sin el PID ni títulos.
 pub fn open_others<S>(
@@ -55,10 +56,15 @@ pub fn open_others<S>(
     notify: impl FnOnce(&'static str),
     open_system: impl FnOnce() -> io::Result<S>,
 ) -> io::Result<OpenedOthers<S>> {
+    // Fallo cerrado (RF-05): el 0 no es «sin app», es un PID inválido; nunca cae a todo el sistema.
+    // El número no va al mensaje: lo manda otro proceso.
     if pid == Some(0) {
-        tracing::warn!("Meet: se pidió capturar la app 0; se usará todo el sistema");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el PID de la app de la reunión no es válido",
+        ));
     }
-    if let Some(pid) = pid.filter(|p| *p > 0) {
+    if let Some(pid) = pid {
         match open_app(pid) {
             Ok(source) => {
                 return Ok(OpenedOthers {
@@ -138,6 +144,9 @@ pub trait Desktop: Send + Sync {
     fn is_shell(&self, pid: u32) -> io::Result<bool>;
     /// Los PID con una ventana visible, leídos ahora.
     fn visible_pids(&self) -> io::Result<Vec<u32>>;
+    /// El id del dispositivo de salida por defecto, leído ahora (D2-T9, #101): con todo el sistema,
+    /// si cambia, «Otros» sigue en la salida vieja y hay que reabrirlo.
+    fn default_output_id(&self) -> io::Result<String>;
     fn open_mic(&self) -> io::Result<Box<dyn Source>>;
     /// El loopback del proceso y sus hijos.
     fn open_app(&self, pid: u32) -> io::Result<Box<dyn Source>>;
@@ -154,15 +163,46 @@ pub struct AppPresence {
     alerts: Arc<AlertStore>,
     /// Se la vio viva y aún no se avisó de que se cerró.
     seen: bool,
+    desktop: Arc<dyn Desktop>,
+    /// `true` mientras «Otros» graba todo el sistema (el loopback por app no depende de la salida).
+    whole_system: watch::Receiver<bool>,
+    /// La última salida por defecto leída con todo el sistema.
+    output: Option<String>,
+    /// Sube cuando la salida cambia: es el identificador que ve la sesión y la hace relanzar «Otros».
+    generation: u32,
 }
 
+impl AppPresence {
+    /// Con todo el sistema, anota si la salida por defecto cambió. Si no se puede leer, no relanza
+    /// en falso: se conserva la última conocida y se registra.
+    fn track_output(&mut self) {
+        if !*self.whole_system.borrow() {
+            self.output = None;
+            return;
+        }
+        match self.desktop.default_output_id() {
+            Ok(id) => {
+                if self.output.as_ref().is_some_and(|last| *last != id) {
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                self.output = Some(id);
+            }
+            Err(e) => tracing::warn!("meet: no se pudo leer la salida de audio por defecto: {e}"),
+        }
+    }
+}
+
+/// El serial que ve la sesión (trait `Presence`): generación en los 32 bits altos y PID en los bajos.
 impl Presence for AppPresence {
     async fn find(&mut self, _cancel: &CancellationToken) -> Result<Option<u64>, String> {
         let alive = (self.alive)()
             .map_err(|e| format!("no se pudo comprobar la app de la reunión: {e}"))?;
         if alive {
             self.seen = true;
-            return Ok(Some(u64::from(self.pid)));
+            self.track_output();
+            return Ok(Some(
+                (u64::from(self.generation) << 32) | u64::from(self.pid),
+            ));
         }
         if std::mem::take(&mut self.seen) {
             self.alerts.push(Level::Warn, APP_GONE_TEXT);
@@ -233,6 +273,10 @@ impl<'a> WinMeet<'a> {
             alive: Arc::clone(&alive),
             alerts: Arc::clone(&self.alerts),
             seen: false,
+            desktop: Arc::clone(&self.desktop),
+            whole_system: self.whole_system.subscribe(),
+            output: None,
+            generation: 0,
         };
         let mic = Arc::clone(&self.desktop);
         let desktop = Arc::clone(&self.desktop);
@@ -242,9 +286,7 @@ impl<'a> WinMeet<'a> {
         Ok(SessionDeps {
             presence,
             launch_me: Box::new(move || mic.open_mic()),
-            // El identificador es el de `presence`: este mismo `pid`.
-            // shortcut: con todo el sistema, un cambio de la salida por defecto deja «Otros» en la
-            // salida vieja sin avisar; reabrir o avisar cuando la isla enseñe la salud (tanda B2).
+            // El identificador es el de `presence`; `launch_others` solo usa el `pid` de arriba.
             launch_others: Box::new(move |_| {
                 // Antes de abrir y antes de caer a «todo el sistema»: una app cerrada no cae.
                 let still_there = || match alive()? {

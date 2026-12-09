@@ -740,7 +740,19 @@ pub fn create_private_file(dir: &Path) -> io::Result<(File, PathBuf)> {
 /// prefijos `\\?\`, ni nombres reservados). No resuelve enlaces de `dir`: eso es de `final_path`.
 pub fn create_private_file_named(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     check_file_name(name)?;
-    create_new_file(dir.join(name), &private_file_sddl(&current_user_sid()?))
+    create_new_file(dir.join(name), &private_file_sddl(&current_user_sid()?), 0)
+}
+
+/// Igual que [`create_private_file_named`] pero se abre con `FILE_SHARE_READ` (sin WRITE ni DELETE):
+/// otro handle puede LEER el archivo mientras este `File` viva, pero nadie lo escribe, renombra ni
+/// borra hasta soltarlo. Lo usa el `.md` de Meet (#140). La DACL privada es la misma.
+pub fn create_private_file_shared_read(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+    check_file_name(name)?;
+    create_new_file(
+        dir.join(name),
+        &private_file_sddl(&current_user_sid()?),
+        FILE_SHARE_READ,
+    )
 }
 
 /// `name` es un único componente normal; si no, `InvalidInput`.
@@ -786,11 +798,16 @@ pub fn create_child_input_dir(parent: &Path) -> io::Result<PathBuf> {
 /// Se abre sin compartir: hay que soltar el `File` antes de lanzar al hijo.
 pub fn create_child_input_file(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     check_file_name(name)?;
-    create_new_file(dir.join(name), &child_input_file_sddl(&current_user_sid()?))
+    create_new_file(
+        dir.join(name),
+        &child_input_file_sddl(&current_user_sid()?),
+        0,
+    )
 }
 
-/// `CREATE_NEW` de `path` (validado aquí) con la DACL `sddl` puesta al crear.
-fn create_new_file(path: PathBuf, sddl: &str) -> io::Result<(File, PathBuf)> {
+/// `CREATE_NEW` de `path` (validado aquí) con la DACL `sddl` puesta al crear y el modo de
+/// compartición `share` (`0` = sin compartir).
+fn create_new_file(path: PathBuf, sddl: &str, share: u32) -> io::Result<(File, PathBuf)> {
     check_input_path(&path)?;
     let wide_path = to_wide(path.as_os_str())?;
     let sd = sddl_to_descriptor(sddl)?;
@@ -805,7 +822,7 @@ fn create_new_file(path: PathBuf, sddl: &str) -> io::Result<(File, PathBuf)> {
         CreateFileW(
             wide_path.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
-            0,
+            share,
             &attrs,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -4615,6 +4632,30 @@ mod tests {
             again.expect_err("CREATE_NEW debe fallar").kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    /// #140: el modo de compartición. `named` sigue en 0 (dayana.db); `shared_read` deja LEER y nada más.
+    #[test]
+    fn shared_read_file_can_be_read_but_not_written_or_deleted_while_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, path) = create_private_file_shared_read(dir.path(), "r.md").expect("crear");
+        assert!(std::fs::read(&path).is_ok(), "leer en caliente debe poder");
+        let w = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect_err("escribir debe fallar");
+        assert_eq!(w.raw_os_error(), Some(32), "{w}");
+        let d = std::fs::remove_file(&path).expect_err("borrar debe fallar");
+        assert_eq!(d.raw_os_error(), Some(32), "{d}");
+        let r = std::fs::rename(&path, dir.path().join("otro.md")).expect_err("renombrar");
+        assert_eq!(r.raw_os_error(), Some(32), "{r}");
+        drop(file);
+        std::fs::remove_file(&path).expect("soltado, ya se borra");
+
+        let (file, path) = create_private_file_named(dir.path(), "n.md").expect("crear");
+        let e = std::fs::read(&path).expect_err("named sigue en modo 0");
+        assert_eq!(e.raw_os_error(), Some(32), "{e}");
+        drop(file);
     }
 
     // --- replace_file (W-04a) ---
