@@ -1,5 +1,6 @@
 //! Vigilante del hilo de audio (R-30), puro, y el límite de avisos del VAD.
 
+use std::io;
 use std::time::{Duration, Instant};
 
 use super::VAD_WARN_EVERY;
@@ -29,6 +30,16 @@ impl Default for WatchdogTiming {
     }
 }
 
+/// Tope de la espera entre relanzamientos cuando el micrófono está apagado o sin permiso (#147).
+pub const DENIED_MAX_WAIT: Duration = Duration::from_secs(300);
+
+/// ¿El error es «acceso denegado»? `with_api` (dayana-win32) conserva el `ErrorKind` pero pierde el
+/// código del SO, y WASAPI da el HRESULT `E_ACCESSDENIED` (0x80070005) tal cual.
+pub(super) fn is_access_denied(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+        || e.raw_os_error() == Some(0x8007_0005_u32.cast_signed())
+}
+
 /// Qué debe hacer el hilo tras `Watchdog::check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -51,6 +62,8 @@ pub struct Watchdog {
     restarts: u32,
     /// Inicio de la racha de tramas en curso.
     streak: Option<Instant>,
+    /// El último motivo fue «acceso denegado»: la espera se duplica en cada relanzamiento (#147).
+    denied: bool,
 }
 
 impl Watchdog {
@@ -62,7 +75,14 @@ impl Watchdog {
             since: now,
             restarts: 0,
             streak: None,
+            denied: false,
         }
+    }
+
+    /// Apunta si el último fallo fue de permiso. Con `true`, la espera es `silence * 2^relanzamientos`
+    /// con tope `DENIED_MAX_WAIT`: sin permiso no sirve reintentar cada 3 s.
+    pub fn set_denied(&mut self, denied: bool) {
+        self.denied = denied;
     }
 
     /// Llegó una trama en `now`. `true` si con ella se recupera una caída (había relanzamientos y
@@ -76,6 +96,7 @@ impl Watchdog {
         self.since = now;
         if self.restarts > 0 && now.saturating_duration_since(start) >= self.timing.recovery {
             self.restarts = 0;
+            self.denied = false;
             return true;
         }
         false
@@ -83,10 +104,17 @@ impl Watchdog {
 
     /// `Restart` si toca (y apunta `now` como último relanzamiento); si no, `Wait`.
     pub fn check(&mut self, now: Instant) -> Verdict {
-        let wait = match self.restarts {
-            0 => self.timing.silence,
-            1 => self.timing.second,
-            _ => self.timing.then,
+        let wait = if self.denied {
+            self.timing
+                .silence
+                .saturating_mul(1 << self.restarts.min(16))
+                .min(DENIED_MAX_WAIT)
+        } else {
+            match self.restarts {
+                0 => self.timing.silence,
+                1 => self.timing.second,
+                _ => self.timing.then,
+            }
         };
         if now.saturating_duration_since(self.since) < wait {
             return Verdict::Wait;
@@ -291,6 +319,130 @@ mod tests {
         assert!(!w.frame(at(t0, 2_000)), "sin caída no hay recuperación");
         assert_eq!(w.check(at(t0, 4_999)), Verdict::Wait);
         assert_eq!(w.check(at(t0, 5_000)), restart(1, true));
+    }
+
+    // ---- #147: micrófono apagado o sin permiso (0x80070005) ----
+
+    #[test]
+    fn el_acceso_denegado_se_reconoce_por_el_tipo_y_por_el_hresult() {
+        // `with_api` (dayana-win32) conserva el `ErrorKind` pero pierde el código del SO.
+        let envuelto = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IAudioClient::Initialize: x",
+        );
+        assert!(is_access_denied(&envuelto));
+        assert!(is_access_denied(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        // E_ACCESSDENIED tal cual lo da WASAPI (HRESULT 0x80070005).
+        assert!(is_access_denied(&io::Error::from_raw_os_error(
+            0x8007_0005_u32.cast_signed()
+        )));
+        #[cfg(windows)]
+        assert!(is_access_denied(&io::Error::from_raw_os_error(5)));
+    }
+
+    #[test]
+    fn otros_fallos_de_captura_no_son_acceso_denegado() {
+        assert!(!is_access_denied(&io::Error::other(
+            "pw-record no manda tramas"
+        )));
+        assert!(!is_access_denied(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!is_access_denied(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
+        // AUDCLNT_E_DEVICE_INVALIDATED (0x88890004): el dispositivo se fue, no es un permiso.
+        assert!(!is_access_denied(&io::Error::from_raw_os_error(
+            0x8889_0004_u32.cast_signed()
+        )));
+    }
+
+    #[test]
+    fn sin_permiso_la_espera_crece_al_doble_hasta_el_tope() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(WatchdogTiming::default(), t0);
+        w.set_denied(true);
+        // 3, 6, 12, 24, 48, 96 y 192 s; después, el tope (5 min).
+        let mut t = 0u64;
+        for n in 0..12u32 {
+            let wait = (3_000u64 << n.min(10)).min(DENIED_MAX_WAIT.as_millis() as u64);
+            assert_eq!(
+                w.check(at(t0, t + wait - 1)),
+                Verdict::Wait,
+                "antes del {}.º",
+                n + 1
+            );
+            t += wait;
+            let log = n == 0 || (n + 1) % 10 == 3;
+            assert_eq!(
+                w.check(at(t0, t)),
+                restart(n + 1, log),
+                "{}.º relanzamiento",
+                n + 1
+            );
+        }
+        assert_eq!(DENIED_MAX_WAIT, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn sin_permiso_no_hay_bucle_apretado_en_una_hora() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(WatchdogTiming::default(), t0);
+        w.set_denied(true);
+        let mut restarts = Vec::new();
+        for s in 0..=3_600u64 {
+            if let Verdict::Restart { .. } = w.check(at(t0, s * 1_000)) {
+                restarts.push(s);
+            }
+        }
+        // 3 + 6 + … + 192 s son 7 relanzamientos, y luego uno cada 5 min: unos 17 en la hora
+        // (con el calendario de siempre, 3 s + 3 s + cada 30 s, serían ~120).
+        assert!(
+            restarts.len() <= 20,
+            "{} relanzamientos: {restarts:?}",
+            restarts.len()
+        );
+        let gaps: Vec<u64> = restarts.windows(2).map(|p| p[1] - p[0]).collect();
+        assert!(
+            gaps.windows(2).all(|g| g[0] <= g[1]),
+            "la espera nunca baja: {gaps:?}"
+        );
+    }
+
+    #[test]
+    fn dejar_de_estar_denegado_vuelve_al_calendario_de_siempre() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(WatchdogTiming::default(), t0);
+        w.set_denied(true);
+        assert_eq!(w.check(at(t0, 3_000)), restart(1, true));
+        assert_eq!(w.check(at(t0, 9_000)), restart(2, false), "6 s");
+        w.set_denied(false);
+        // Con 2 relanzamientos y sin denegación, el siguiente es a los `then` (30 s), no a los 12.
+        assert_eq!(
+            w.check(at(t0, 21_000)),
+            Verdict::Wait,
+            "con denegación habría tocado a los 12 s"
+        );
+        assert_eq!(w.check(at(t0, 39_000)), restart(3, true));
+    }
+
+    #[test]
+    fn recuperarse_borra_la_denegacion() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(WatchdogTiming::default(), t0);
+        w.set_denied(true);
+        assert_eq!(w.check(at(t0, 3_000)), restart(1, true));
+        assert_eq!(w.check(at(t0, 9_000)), restart(2, false));
+        let mut recovered = false;
+        for ms in (10_000..=11_100).step_by(32) {
+            recovered |= w.frame(at(t0, ms));
+        }
+        assert!(recovered, "1 s de tramas seguidas");
+        // Última trama a los 11 088 ms: una caída nueva (sin `set_denied`) vuelve a los 3 s, no a los 6.
+        assert_eq!(w.check(at(t0, 14_087)), Verdict::Wait);
+        assert_eq!(w.check(at(t0, 14_088)), restart(1, true));
+        // El 2.º a los `second` (3 s); con la denegación vigente habría esperado 6 s.
+        assert_eq!(w.check(at(t0, 17_088)), restart(2, false));
     }
 
     // ---- límite de avisos del VAD ----

@@ -8,7 +8,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::com::{ComGuard, com_err};
+use crate::com::{ComGuard, com_code_err};
 use crate::elevate::has_reparse_in_path;
 
 /// Pone `path` de fondo en todos los monitores. Solo una ruta local sin puntos de reanálisis: una
@@ -34,14 +34,14 @@ pub fn set_wallpaper(path: &Path) -> io::Result<()> {
     // SAFETY: `desktop` está vivo; el monitor nulo son todos y `wide` termina en NUL y vive durante
     // la llamada.
     unsafe { desktop.SetWallpaper(PCWSTR::null(), &wide) }
-        .map_err(|e| com_err("IDesktopWallpaper::SetWallpaper", e))
+        .map_err(|e| com_code_err("SetWallpaper", &e))
 }
 
 /// El objeto del shell. Hace falta un [`ComGuard`] vivo en el hilo.
 fn desktop() -> io::Result<IDesktopWallpaper> {
     // SAFETY: quien llama tiene COM iniciado y el CLSID es el de la implementación del shell.
     unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }
-        .map_err(|e| com_err("CoCreateInstance(DesktopWallpaper)", e))
+        .map_err(|e| com_code_err("CoCreateInstance", &e))
 }
 
 #[cfg(test)]

@@ -5,9 +5,11 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, STILL_ACTIVE,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, HWND, STILL_ACTIVE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -15,7 +17,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
 
 use crate::{last_error, owned_handle, process_image, terminate_process, to_u32, with_api};
@@ -72,9 +77,13 @@ impl Process {
         Process::with_access(pid, PROCESS_QUERY_LIMITED_INFORMATION)
     }
 
-    /// Para consultarlo y terminarlo.
+    /// Para consultarlo, pedirle que cierre ([`Process::request_close`]), esperar su salida
+    /// ([`Process::wait_exit`]) y terminarlo.
     pub fn open_to_terminate(pid: u32) -> io::Result<Process> {
-        Process::with_access(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+        Process::with_access(
+            pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+        )
     }
 
     fn with_access(pid: u32, access: u32) -> io::Result<Process> {
@@ -136,6 +145,56 @@ impl Process {
         }
         // `usize → u64` no pierde nada.
         Ok(counters.WorkingSetSize as u64)
+    }
+
+    /// Manda `WM_CLOSE` a las ventanas visibles con título de este proceso (el cierre normal, que le deja
+    /// guardar su trabajo) y da cuántas se avisaron. No espera ni cierra nada a la fuerza.
+    // shortcut: solo las ventanas visibles y con título; una app que cierra desde una oculta o la
+    // bandeja recibe `TerminateProcess` al vencer la cortesía. Ampliar si molesta en el PC.
+    pub fn request_close(&self) -> io::Result<usize> {
+        // El PID sale del handle, que lo fija: no puede ser otro proceso.
+        let pid = self.pid()?;
+        let (mut present, mut asked) = (0usize, 0usize);
+        for window in crate::window_list::visible_windows()? {
+            if window.pid != pid {
+                continue;
+            }
+            // El HWND viene de `EnumWindows` y pudo pasar a otro proceso desde entonces: se vuelve a
+            // mirar de quién es justo antes de avisar. Con el handle abierto el PID no se reutiliza.
+            let hwnd = window.hwnd.get() as HWND;
+            let mut owner = 0u32;
+            // SAFETY: `owner` es un `u32` válido para escribir; un HWND ya destruido deja 0.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+            if owner != pid {
+                continue;
+            }
+            present += 1;
+            // SAFETY: `PostMessageW` solo encola; con un HWND ya destruido falla sin más.
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+                asked += 1;
+            }
+        }
+        // Con ventanas pero sin ningún aviso entregado (p. ej. UIPI: el proceso es de más integridad)
+        // se dice, para que quien llama lo registre y siga al `TerminateProcess`.
+        if present > 0 && asked == 0 {
+            return Err(last_error("PostMessageW"));
+        }
+        Ok(asked)
+    }
+
+    /// Espera hasta `limit` a que el proceso salga: `true` si salió. Necesita [`Process::open_to_terminate`].
+    pub fn wait_exit(&self, limit: Duration) -> io::Result<bool> {
+        // `INFINITE` es u32::MAX: un plazo mayor que cabe se recorta justo debajo.
+        let ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: handle abierto con `SYNCHRONIZE`.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => Err(last_error("WaitForSingleObject")),
+            other => Err(io::Error::other(format!(
+                "WaitForSingleObject: respuesta inesperada ({other})"
+            ))),
+        }
     }
 
     /// Lo corta sin pedirle nada. Necesita [`Process::open_to_terminate`].
@@ -226,6 +285,28 @@ mod tests {
         if let Err(e) = p.image_path() {
             assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
         }
+    }
+
+    #[test]
+    #[ignore = "crea un ping.exe PROPIO (sin ventanas) y espera su salida; se pasa en el PC con --include-ignored"]
+    fn un_hijo_propio_sin_ventanas_no_recibe_wm_close_y_se_espera_su_salida() {
+        let child = Own::ping();
+        let p = Process::open_to_terminate(child.0.id()).unwrap_or_else(|e| panic!("abrir: {e}"));
+        assert_eq!(
+            p.request_close().unwrap_or_else(|e| panic!("cierre: {e}")),
+            0
+        );
+        assert!(
+            !p.wait_exit(Duration::from_millis(100))
+                .unwrap_or_else(|e| panic!("espera: {e}")),
+            "vivo"
+        );
+        p.terminate().unwrap_or_else(|e| panic!("terminar: {e}"));
+        assert!(
+            p.wait_exit(Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("espera: {e}")),
+            "terminado"
+        );
     }
 
     #[test]

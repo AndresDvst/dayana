@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use dayana_common::config::{AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::paths::Paths;
@@ -18,9 +19,11 @@ use dayana_common::ui_settings::{
 use dayana_common::ui_text::provider_label;
 use dayana_common::ui_views::app_label;
 use dayana_win32::{KnownFolder, known_folder};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::LinkError;
+use crate::record_wake::{WAKE_BUTTON_LABEL, WAKE_BUTTON_NAME, WakeRecordUi};
+use crate::record_wake_proc::DayanaLauncher;
 use crate::settings::{
     ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, STT_OPTIONS, Screen, SettingsModel, Shown,
     WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index, kind_index,
@@ -28,6 +31,9 @@ use crate::settings::{
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
+
+/// Cada cuánto se mira al hijo de «Grabar "Dayana"» mientras graba.
+const WAKE_POLL: Duration = Duration::from_millis(250);
 
 /// Una fila de proveedor: sus campos y la clave tecleada.
 type Row = (ProviderFields, SharedString);
@@ -43,6 +49,10 @@ pub(crate) struct SettingsView {
     pending: RefCell<Option<(u64, PendingUi)>>,
     apps: Rc<VecModel<AppRow>>,
     repos: Rc<VecModel<SharedString>>,
+    /// «Grabar "Dayana"» (#110). Al soltar la vista se suelta el hijo y se corta.
+    wake: Rc<RefCell<WakeRecordUi>>,
+    /// Solo corre mientras graba: en reposo no hay despertares.
+    wake_timer: Rc<Timer>,
 }
 
 /// Las rutas del demonio (`Paths::resolve_windows` con las tres carpetas); `None` (y la pestaña lo
@@ -72,8 +82,12 @@ pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsVi
         pending: RefCell::default(),
         apps: Rc::default(),
         repos: Rc::default(),
+        wake: Rc::new(RefCell::new(WakeRecordUi::new(Box::new(DayanaLauncher)))),
+        wake_timer: Rc::new(Timer::default()),
     });
     let form = window.global::<SettingsForm>();
+    form.set_wake_label(WAKE_BUTTON_LABEL.into());
+    form.set_wake_button_name(WAKE_BUTTON_NAME.into());
     form.set_kinds(texts(
         ProviderKind::ALL.map(|k| provider_label(k.name()).to_owned()),
     ));
@@ -139,6 +153,7 @@ pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsVi
     });
     on!(on_stt_changed, |v, w| v.refresh(w));
     on!(on_sensitivity_moved, |v, w| v.refresh(w));
+    on!(on_record_wake, |v, w| v.record_wake(w));
     view
 }
 
@@ -281,6 +296,32 @@ impl SettingsView {
         }
     }
 
+    /// El botón «Grabar "Dayana"»: lanza el hijo y lo vigila con un temporizador hasta que termina.
+    fn record_wake(&self, window: &MainWindow) {
+        let started = self.wake.borrow_mut().press();
+        paint_wake(window, &self.wake.borrow());
+        if !started {
+            return;
+        }
+        let (wake, weak, timer) = (
+            self.wake.clone(),
+            window.as_weak(),
+            Rc::downgrade(&self.wake_timer),
+        );
+        self.wake_timer
+            .start(TimerMode::Repeated, WAKE_POLL, move || {
+                let changed = wake.borrow_mut().poll();
+                if changed && let Some(window) = weak.upgrade() {
+                    paint_wake(&window, &wake.borrow());
+                }
+                if wake.borrow().button_enabled()
+                    && let Some(timer) = timer.upgrade()
+                {
+                    timer.stop();
+                }
+            });
+    }
+
     /// Por dónde se pide a Dayana que aplique el acento y la posición.
     pub(crate) fn on_reload_ui(&self, reload: impl Fn() -> Result<u64, LinkError> + 'static) {
         *self.reload.borrow_mut() = Some(Box::new(reload));
@@ -324,6 +365,13 @@ impl SettingsView {
             say(window, &pending.finished(Err(why)));
         }
     }
+}
+
+fn paint_wake(window: &MainWindow, wake: &WakeRecordUi) {
+    let form = window.global::<SettingsForm>();
+    form.set_wake_enabled(wake.button_enabled());
+    form.set_wake_status(wake.status().into());
+    form.set_wake_status_name(wake.status_name().into());
 }
 
 fn say(window: &MainWindow, message: &str) {

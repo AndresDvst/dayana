@@ -38,6 +38,9 @@ pub const UAC_CONSENT_OFF: &str = "UAC no pide consentimiento en este equipo; su
 pub const UAC_UNREADABLE: &str = "no se pudo leer la configuración de UAC; sudo no se ejecuta";
 /// La carpeta de `winget` no es la del paquete `Microsoft.DesktopAppInstaller` de `WindowsApps`.
 pub const WINGET_BAD_DIR: &str = "winget no está en la carpeta del paquete de Windows";
+/// La carpeta del paquete de `winget` la puede escribir un usuario sin privilegios.
+pub const WINGET_NOT_ADMIN_DIR: &str =
+    "la carpeta de winget no solo la escriben los administradores";
 /// URL con más de 256 caracteres.
 pub const OPEN_TOO_LONG: &str = "la URL tiene más de 256 caracteres";
 /// Un esquema que no es `http(s)` (`file:`, `ms-*:`, `search-ms:`…).
@@ -68,6 +71,7 @@ pub enum ElevateError {
     UacConsentOff,
     UacUnreadable,
     WingetBadDir,
+    WingetNotAdminDir,
     TrashReparse,
     TrashNoBin,
     TrashBadPath,
@@ -85,6 +89,7 @@ impl ElevateError {
             Self::UacConsentOff => UAC_CONSENT_OFF,
             Self::UacUnreadable => UAC_UNREADABLE,
             Self::WingetBadDir => WINGET_BAD_DIR,
+            Self::WingetNotAdminDir => WINGET_NOT_ADMIN_DIR,
             Self::TrashReparse => TRASH_REPARSE,
             Self::TrashNoBin => TRASH_NO_BIN,
             Self::TrashBadPath => TRASH_BAD_PATH,
@@ -251,7 +256,7 @@ pub fn winget_exe(
     }
     // La carpeta del paquete (donde vive `winget.exe`) tiene que ser de administradores.
     if !admin_only(dir) {
-        return Err(ElevateError::SudoNotAdminDir);
+        return Err(ElevateError::WingetNotAdminDir);
     }
     Ok(ElevatedExe {
         path: format!("{dir}\\winget.exe"),
@@ -484,7 +489,7 @@ mod tests {
     #[test]
     fn cada_error_de_elevacion_tiene_su_texto() {
         use ElevateError::*;
-        // Las 12 variantes con su constante: un `match` sin comodín obliga a añadir la nueva aquí.
+        // Las 13 variantes con su constante: un `match` sin comodín obliga a añadir la nueva aquí.
         let all = [
             SudoNameInvalid,
             SudoNotExe,
@@ -495,6 +500,7 @@ mod tests {
             UacConsentOff,
             UacUnreadable,
             WingetBadDir,
+            WingetNotAdminDir,
             TrashReparse,
             TrashNoBin,
             TrashBadPath,
@@ -510,6 +516,7 @@ mod tests {
                 UacConsentOff => UAC_CONSENT_OFF,
                 UacUnreadable => UAC_UNREADABLE,
                 WingetBadDir => WINGET_BAD_DIR,
+                WingetNotAdminDir => WINGET_NOT_ADMIN_DIR,
                 TrashReparse => TRASH_REPARSE,
                 TrashNoBin => TRASH_NO_BIN,
                 TrashBadPath => TRASH_BAD_PATH,
@@ -1024,8 +1031,10 @@ mod tests {
     fn winget_exe_exige_que_la_carpeta_sea_de_administradores() {
         assert_eq!(
             winget_exe(Some(APPX), Some(PF), &|_| false),
-            Err(ElevateError::SudoNotAdminDir)
+            Err(ElevateError::WingetNotAdminDir)
         );
+        // El mensaje es de winget: no habla de `sudo`.
+        assert!(!ElevateError::WingetNotAdminDir.text().contains("sudo"));
     }
 
     // ---- open_url_risk ----
