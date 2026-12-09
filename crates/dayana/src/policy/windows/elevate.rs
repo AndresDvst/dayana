@@ -16,31 +16,8 @@
 
 use crate::policy::risk::{Reason, Risk};
 
-// Motivos de rechazo. Son constantes para que las pruebas distingan POR QUÉ se rechaza.
+// Motivos de rechazo de `open` (con `Risk::Deny`). Los de elevación y papelera viven en `ElevateError::text`.
 
-/// El nombre de `sudo` no es un nombre suelto (lleva `\`, `/`, `:`, controles, o acaba en punto o espacio).
-pub const SUDO_NAME_INVALID: &str = "el programa de sudo tiene que ser un nombre suelto, sin ruta";
-/// `sudo` solo eleva un `.exe`.
-pub const SUDO_NOT_EXE: &str = "sudo solo puede elevar un .exe";
-/// No hay ese `.exe` en el PATH del sistema.
-pub const SUDO_NOT_FOUND: &str = "no hay ese programa en el PATH del sistema";
-/// El exe está en una carpeta que escribe un usuario sin privilegios.
-pub const SUDO_NOT_ADMIN_DIR: &str =
-    "el programa está en una carpeta que no solo escriben los administradores";
-/// Un argumento lleva `"`, `%`, NUL o un salto de línea.
-pub const ARG_FORBIDDEN: &str =
-    "un argumento lleva un carácter no permitido (\", %, NUL o salto de línea)";
-/// `EnableLUA = 0`: UAC está desactivado (D-93).
-pub const UAC_DISABLED: &str = "UAC está desactivado en este equipo; sudo no se ejecuta";
-/// `ConsentPromptBehaviorAdmin = 0`: la elevación no pide consentimiento (D-93).
-pub const UAC_CONSENT_OFF: &str = "UAC no pide consentimiento en este equipo; sudo no se ejecuta";
-/// No se pudo leer la configuración de UAC (falla cerrado).
-pub const UAC_UNREADABLE: &str = "no se pudo leer la configuración de UAC; sudo no se ejecuta";
-/// La carpeta de `winget` no es la del paquete `Microsoft.DesktopAppInstaller` de `WindowsApps`.
-pub const WINGET_BAD_DIR: &str = "winget no está en la carpeta del paquete de Windows";
-/// La carpeta del paquete de `winget` la puede escribir un usuario sin privilegios.
-pub const WINGET_NOT_ADMIN_DIR: &str =
-    "la carpeta de winget no solo la escriben los administradores";
 /// URL con más de 256 caracteres.
 pub const OPEN_TOO_LONG: &str = "la URL tiene más de 256 caracteres";
 /// Un esquema que no es `http(s)` (`file:`, `ms-*:`, `search-ms:`…).
@@ -49,17 +26,12 @@ pub const OPEN_SCHEME: &str = "solo se abren URL http o https";
 pub const OPEN_UNC: &str = "no se abren rutas de red";
 /// Una URL mal formada (controles, espacios, sin servidor).
 pub const OPEN_BAD_URL: &str = "la URL no es válida";
-/// El destino o un antepasado es un punto de reanálisis.
-pub const TRASH_REPARSE: &str = "la ruta pasa por un enlace o punto de reanálisis; no se borra";
-/// El volumen no tiene papelera: borrar sería definitivo.
-pub const TRASH_NO_BIN: &str = "el volumen no tiene papelera; no se borra";
 /// Ruta vacía o con caracteres de control al abrirla con `ShellExecuteExW("open")`.
 pub const OPEN_BAD_PATH: &str = "la ruta no es válida";
-/// Ruta vacía o relativa.
-pub const TRASH_BAD_PATH: &str = "la ruta tiene que ser absoluta";
 
 /// Por qué se rechaza una elevación o un borrado a la papelera (#107). Cada variante tiene su texto
-/// (las constantes de arriba); a `&'static str` se convierte con `From` para el mensaje al modelo.
+/// (en [`ElevateError::text`], la única fuente del texto); a `&'static str` se convierte con `From`
+/// para el mensaje al modelo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevateError {
     SudoNameInvalid,
@@ -72,6 +44,7 @@ pub enum ElevateError {
     UacUnreadable,
     WingetBadDir,
     WingetNotAdminDir,
+    WingetVerb,
     TrashReparse,
     TrashNoBin,
     TrashBadPath,
@@ -80,19 +53,28 @@ pub enum ElevateError {
 impl ElevateError {
     pub const fn text(self) -> &'static str {
         match self {
-            Self::SudoNameInvalid => SUDO_NAME_INVALID,
-            Self::SudoNotExe => SUDO_NOT_EXE,
-            Self::SudoNotFound => SUDO_NOT_FOUND,
-            Self::SudoNotAdminDir => SUDO_NOT_ADMIN_DIR,
-            Self::ArgForbidden => ARG_FORBIDDEN,
-            Self::UacDisabled => UAC_DISABLED,
-            Self::UacConsentOff => UAC_CONSENT_OFF,
-            Self::UacUnreadable => UAC_UNREADABLE,
-            Self::WingetBadDir => WINGET_BAD_DIR,
-            Self::WingetNotAdminDir => WINGET_NOT_ADMIN_DIR,
-            Self::TrashReparse => TRASH_REPARSE,
-            Self::TrashNoBin => TRASH_NO_BIN,
-            Self::TrashBadPath => TRASH_BAD_PATH,
+            Self::SudoNameInvalid => "el programa de sudo tiene que ser un nombre suelto, sin ruta",
+            Self::SudoNotExe => "sudo solo puede elevar un .exe",
+            Self::SudoNotFound => "no hay ese programa en el PATH del sistema",
+            Self::SudoNotAdminDir => {
+                "el programa está en una carpeta que no solo escriben los administradores"
+            }
+            Self::ArgForbidden => {
+                "un argumento lleva un carácter no permitido (\", %, NUL o salto de línea)"
+            }
+            Self::UacDisabled => "UAC está desactivado en este equipo; sudo no se ejecuta",
+            Self::UacConsentOff => "UAC no pide consentimiento en este equipo; sudo no se ejecuta",
+            Self::UacUnreadable => "no se pudo leer la configuración de UAC; sudo no se ejecuta",
+            Self::WingetBadDir => "winget no está en la carpeta del paquete de Windows",
+            Self::WingetNotAdminDir => {
+                "la carpeta de winget no solo la escriben los administradores"
+            }
+            Self::WingetVerb => {
+                "sudo winget solo instala, actualiza o desinstala: usa «sudo winget install|upgrade|uninstall <id>»"
+            }
+            Self::TrashReparse => "la ruta pasa por un enlace o punto de reanálisis; no se borra",
+            Self::TrashNoBin => "el volumen no tiene papelera; no se borra",
+            Self::TrashBadPath => "la ruta tiene que ser absoluta",
         }
     }
 }
@@ -489,7 +471,7 @@ mod tests {
     #[test]
     fn cada_error_de_elevacion_tiene_su_texto() {
         use ElevateError::*;
-        // Las 13 variantes con su constante: un `match` sin comodín obliga a añadir la nueva aquí.
+        // Las 14 variantes con un trozo de su texto: un `match` sin comodín obliga a añadir la nueva aquí.
         let all = [
             SudoNameInvalid,
             SudoNotExe,
@@ -501,29 +483,31 @@ mod tests {
             UacUnreadable,
             WingetBadDir,
             WingetNotAdminDir,
+            WingetVerb,
             TrashReparse,
             TrashNoBin,
             TrashBadPath,
         ];
         for e in all {
-            let want = match e {
-                SudoNameInvalid => SUDO_NAME_INVALID,
-                SudoNotExe => SUDO_NOT_EXE,
-                SudoNotFound => SUDO_NOT_FOUND,
-                SudoNotAdminDir => SUDO_NOT_ADMIN_DIR,
-                ArgForbidden => ARG_FORBIDDEN,
-                UacDisabled => UAC_DISABLED,
-                UacConsentOff => UAC_CONSENT_OFF,
-                UacUnreadable => UAC_UNREADABLE,
-                WingetBadDir => WINGET_BAD_DIR,
-                WingetNotAdminDir => WINGET_NOT_ADMIN_DIR,
-                TrashReparse => TRASH_REPARSE,
-                TrashNoBin => TRASH_NO_BIN,
-                TrashBadPath => TRASH_BAD_PATH,
+            let part = match e {
+                SudoNameInvalid => "nombre suelto",
+                SudoNotExe => "elevar un .exe",
+                SudoNotFound => "PATH del sistema",
+                SudoNotAdminDir => "el programa está en una carpeta",
+                ArgForbidden => "carácter no permitido",
+                UacDisabled => "UAC está desactivado",
+                UacConsentOff => "no pide consentimiento",
+                UacUnreadable => "no se pudo leer",
+                WingetBadDir => "carpeta del paquete",
+                WingetNotAdminDir => "carpeta de winget",
+                WingetVerb => "solo instala, actualiza o desinstala",
+                TrashReparse => "punto de reanálisis",
+                TrashNoBin => "no tiene papelera",
+                TrashBadPath => "tiene que ser absoluta",
             };
-            assert_eq!(e.to_string(), want, "{e:?}");
-            assert_eq!(<&str>::from(e), want, "{e:?}");
-            assert_eq!(e.text(), want, "{e:?}");
+            assert!(e.text().contains(part), "{e:?}");
+            assert_eq!(e.to_string(), e.text(), "{e:?}");
+            assert_eq!(<&str>::from(e), e.text(), "{e:?}");
         }
         let texts: std::collections::HashSet<String> =
             all.iter().map(ToString::to_string).collect();
@@ -906,7 +890,11 @@ mod tests {
                 "{lua:?} {consent:?}"
             );
         }
-        let texts = [UAC_DISABLED, UAC_CONSENT_OFF, UAC_UNREADABLE];
+        let texts = [
+            ElevateError::UacDisabled.text(),
+            ElevateError::UacConsentOff.text(),
+            ElevateError::UacUnreadable.text(),
+        ];
         for (i, a) in texts.iter().enumerate() {
             for b in &texts[i + 1..] {
                 assert_ne!(a, b, "cada motivo tiene su texto");

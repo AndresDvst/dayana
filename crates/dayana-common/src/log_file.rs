@@ -4,6 +4,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Tope de tamaño del registro en producción (ADR-77): al pasar de aquí se rota a `<path>.1`.
 pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -12,19 +13,44 @@ pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// final. Si al añadir se pasaría de `max_bytes`, el archivo se renombra a `<path>.1` (se reemplaza
 /// el anterior si lo hubiera) y el evento abre un archivo nuevo. Un evento mayor que `max_bytes`
 /// se escribe igual, en un archivo recién abierto.
+///
+/// La comprobación de tamaño, la rotación y la escritura van bajo un candado de archivo
+/// (`<path>.lock`) que vale entre instancias y entre procesos (la isla y la ventana comparten
+/// `dayana-ui.log`): sin él, dos rotaciones seguidas moverían el archivo NUEVO sobre el `.1` y
+/// perderían el viejo.
 pub struct LogFile {
     path: PathBuf,
     max_bytes: u64,
+    /// Ya se avisó (una vez por instancia) de que la rotación falla.
+    rotate_warned: AtomicBool,
 }
 
 impl LogFile {
     pub fn new(path: PathBuf, max_bytes: u64) -> Self {
-        Self { path, max_bytes }
+        Self {
+            path,
+            max_bytes,
+            rotate_warned: AtomicBool::new(false),
+        }
     }
 
     /// Añade `data` al final del archivo, rotando antes si hiciera falta.
     /// Si `path` es un enlace simbólico, devuelve error y no escribe nada.
+    /// Si la rotación falla, el evento se escribe igual en el archivo actual y la rotación se
+    /// reintenta en el siguiente.
+    // shortcut: si `rename` falla siempre (p. ej. `.1` bloqueado), el archivo crece sin límite;
+    // mejorar si se ve en la práctica (truncar o borrar el `.1`).
     pub fn append(&self, data: &[u8]) -> io::Result<()> {
+        let mut lock_path = self.path.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(PathBuf::from(lock_path))?;
+        lock.lock()?; // se suelta al cerrar `lock` (al salir de la función)
+
+        let mut event = Vec::new();
         // Un enlace simbólico podría apuntar fuera de la carpeta privada (RF-05).
         // `symlink_metadata` no sigue el enlace; `NotFound` es un archivo que aún no existe.
         match std::fs::symlink_metadata(&self.path) {
@@ -33,18 +59,28 @@ impl LogFile {
             }
             Ok(meta) => {
                 // El evento más lo que ya hay: si pasaría del tope, se rota antes de escribir.
-                if meta.len() + data.len() as u64 > self.max_bytes {
-                    self.rotate()?;
+                if meta.len() + data.len() as u64 > self.max_bytes
+                    && let Err(e) = self.rotate()
+                    // El registro no se corta por esto, pero el fallo se deja dicho (una vez).
+                    && !self.rotate_warned.swap(true, Ordering::Relaxed)
+                {
+                    event.extend_from_slice(
+                        format!(
+                            "aviso: no se pudo rotar el registro ({e}); sigue en este archivo\n"
+                        )
+                        .as_bytes(),
+                    );
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        event.extend_from_slice(data);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
-        file.write_all(data)
+        file.write_all(&event)
     }
 
     /// Renombra el archivo actual a `<path>.1` (reemplaza el anterior si lo hubiera).
@@ -147,6 +183,86 @@ mod tests {
         assert_eq!(
             std::fs::read(tmp.path().join("dayana.log")).expect("lee"),
             b"demasiado largo"
+        );
+    }
+
+    /// Varias instancias (la isla y la ventana comparten `dayana-ui.log`; aquí, hilos con su propia
+    /// `LogFile`) no pueden rotar a la vez: la segunda rotación movería el archivo NUEVO sobre el `.1` y
+    /// perdería el viejo. Con 90 bytes viejos, tope 100 y 5 eventos de 20, solo hay UNA rotación.
+    #[test]
+    fn concurrent_instances_rotate_once_and_lose_nothing() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..300 {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("dayana.log");
+            std::fs::write(&path, [b'o'; 90]).expect("viejo");
+            let barrier = Arc::new(Barrier::new(5));
+            std::thread::scope(|s| {
+                for i in 0..5u8 {
+                    let barrier = Arc::clone(&barrier);
+                    let path = path.clone();
+                    s.spawn(move || {
+                        let f = LogFile::new(path, 100);
+                        barrier.wait();
+                        f.append(&[b'a' + i; 20]).expect("append");
+                    });
+                }
+            });
+            assert_eq!(
+                std::fs::read(tmp.path().join("dayana.log.1")).expect("copia"),
+                vec![b'o'; 90],
+                "ronda {round}: el `.1` debe ser el archivo viejo, intacto"
+            );
+            let log = std::fs::read(&path).expect("log");
+            assert_eq!(log.len(), 100, "ronda {round}: los 5 eventos, completos");
+            let mut seen: Vec<u8> = log
+                .chunks(20)
+                .map(|c| {
+                    assert!(c.iter().all(|b| *b == c[0]), "evento partido: {c:?}");
+                    c[0]
+                })
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(seen, b"abcde", "ronda {round}: un evento por hilo");
+        }
+    }
+
+    /// Si `rename` falla (aquí, `.1` es una carpeta con algo dentro) el evento se escribe igual en el archivo
+    /// actual y `append` da `Ok`: el registro no se corta para siempre. El fallo no se traga: queda UNA línea
+    /// que dice que no se pudo «rotar» (no una por evento), y la rotación se reintenta en el siguiente evento.
+    #[test]
+    fn a_failed_rotation_does_not_stop_the_log_and_is_retried() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let f = logfile(tmp.path(), 10);
+        let backup = tmp.path().join("dayana.log.1");
+        std::fs::create_dir(&backup).expect("estorbo");
+        std::fs::write(backup.join("x"), b"x").expect("estorbo lleno");
+        f.append(b"1234567890").expect("justo al tope");
+
+        f.append(b"abc").expect("la rotación falla, el evento no");
+        f.append(b"def").expect("sigue registrando");
+        let log = std::fs::read_to_string(tmp.path().join("dayana.log")).expect("lee");
+        assert!(log.starts_with("1234567890"), "lo anterior sigue: {log:?}");
+        assert!(log.ends_with("def"), "el último evento llegó: {log:?}");
+        assert!(log.contains("abc"), "el primero también: {log:?}");
+        assert_eq!(
+            log.lines().filter(|l| l.contains("rotar")).count(),
+            1,
+            "el fallo se avisa una sola vez: {log:?}"
+        );
+
+        // Se quita el estorbo: el siguiente evento rota de verdad.
+        std::fs::remove_file(backup.join("x")).expect("quita");
+        std::fs::remove_dir(&backup).expect("quita");
+        f.append(b"ghi").expect("rota");
+        let old = std::fs::read_to_string(&backup).expect("copia");
+        assert!(
+            old.starts_with("1234567890") && old.ends_with("def"),
+            "{old:?}"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("dayana.log")).expect("nuevo"),
+            b"ghi"
         );
     }
 
