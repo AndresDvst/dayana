@@ -56,12 +56,14 @@ Al pie de la barra lateral: **Silenciar / Activar escucha** y **proveedor en uso
 
 **Máximo 3 activos a la vez** en orden: **principal → secundario → terciario**. Configurable en Ajustes → Proveedores (y en el instalador).
 
-**Configuración inicial ("gratis primero"):**
+**Propuesta inicial del instalador de Windows (`install.ps1`):**
 | Prioridad | Proveedor |
 |-----------|-----------|
-| Principal | AI Studio |
-| Secundario | Groq |
-| Terciario | OpenRouter |
+| Principal | Vertex |
+| Secundario | NVIDIA |
+| Terciario | AI Studio |
+
+Puedes cambiarla al instalar o en Ajustes → Proveedores.
 
 **Respaldo automático:** si el proveedor activo agota cuota o falla, Dayana pasa al siguiente **sin intervención del usuario**.
 
