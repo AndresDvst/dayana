@@ -26,7 +26,7 @@ use dayana_common::pipe::{
 };
 use dayana_common::secrets::SecretsError;
 use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -494,6 +494,9 @@ pub struct ReloadControl {
     pub paths: Paths,
     pub tx: mpsc::Sender<ReloadRequest>,
     pub reloading: AtomicBool,
+    /// Avisa de que la respuesta `Ok` de `ReloadConfig` ya salió por la tubería: hasta entonces el
+    /// demonio no la suelta, o la ventana vería «la tubería se cerró» en vez del aviso de reinicio.
+    pub replied: Arc<Notify>,
 }
 
 /// `ReloadConfig` (#117, T9), en el orden de `reload_config` de D-Bus: ya pedido → archivos → ocupado →
@@ -516,7 +519,12 @@ fn request_reload(ctx: &Ctx<'_>) -> Result<(), &'static str> {
     // `try_send`: nunca bloquea. Con la bandera, `Full` no debería darse.
     reload.tx.try_send(ReloadRequest).map_err(|e| match e {
         mpsc::error::TrySendError::Full(_) => RELOAD_ALREADY,
-        mpsc::error::TrySendError::Closed(_) => "Dayana se está cerrando",
+        mpsc::error::TrySendError::Closed(_) => {
+            // Nadie reiniciará: la bandera no se queda puesta ni el motivo sin registrar.
+            reload.reloading.store(false, Ordering::SeqCst);
+            tracing::warn!("ReloadConfig: el demonio ya se está cerrando; no se reinicia");
+            "Dayana se está cerrando"
+        }
     })?;
     tracing::info!("ReloadConfig: Dayana se reinicia");
     Ok(())
@@ -947,8 +955,13 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                     }
                     Err(why) => Err(why),
                 };
+                // Un `ReloadConfig` aceptado: el demonio espera este aviso para soltar la tubería.
+                let restarting = result.is_ok() && matches!(call.call, CallKind::ReloadConfig);
                 if let Err(e) = send(conn, &reply_to(call.id, result)).await {
                     return cut(&e, &shown, ctx);
+                }
+                if restarting {
+                    ctx.reload.replied.notify_one();
                 }
             }
         }

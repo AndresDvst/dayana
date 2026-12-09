@@ -1477,6 +1477,25 @@ pub fn open_then_clear<T>(
     Ok(opened)
 }
 
+/// Hasta `attempts` intentos de `f` con `pause` entre ellos; devuelve el primer éxito o el último error.
+pub fn retry<T, E>(
+    attempts: u32,
+    pause: Duration,
+    mut f: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut tried = 1;
+    loop {
+        match f() {
+            Err(_) if tried < attempts => {
+                tried += 1;
+                // Hilo bloqueante a propósito: se usa tras soltar el runtime de tokio.
+                std::thread::sleep(pause);
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Quita una entrada sin seguir enlaces ni uniones: se borran ellos, nunca su destino.
 fn remove_entry(path: &Path) -> io::Result<()> {
     let kind = std::fs::symlink_metadata(path)?.file_type();
@@ -1499,6 +1518,54 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).expect("metadata").permissions().mode() & 0o7777
+    }
+
+    /// #117 T9: relanzar el demonio reintenta (el hijo recibe el error 5 hasta ~18 ms después de que el
+    /// padre suelta la tubería), para al primer éxito y devuelve el último error si todos fallan.
+    #[test]
+    fn retry_tries_again_stops_at_the_first_success_and_gives_the_last_error() {
+        let mut calls = 0;
+        let ok = retry(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 { Err(calls) } else { Ok(calls) }
+        });
+        assert_eq!((ok, calls), (Ok(3), 3));
+
+        let mut calls = 0;
+        let first = retry(3, Duration::ZERO, || {
+            calls += 1;
+            Ok::<_, u32>(calls)
+        });
+        assert_eq!((first, calls), (Ok(1), 1), "no sigue tras el éxito");
+
+        let mut calls = 0;
+        let all_fail = retry(3, Duration::ZERO, || -> Result<(), u32> {
+            calls += 1;
+            Err(calls)
+        });
+        assert_eq!((all_fail, calls), (Err(3), 3), "el último error, y no más");
+
+        let mut calls = 0;
+        let once = retry(1, Duration::ZERO, || -> Result<(), u32> {
+            calls += 1;
+            Err(calls)
+        });
+        assert_eq!((once, calls), (Err(1), 1));
+    }
+
+    /// La pausa se hace entre intentos, no antes del primero ni después del último.
+    #[test]
+    fn retry_pauses_between_attempts_only() {
+        let start = std::time::Instant::now();
+        let pause = Duration::from_millis(40);
+        let first = retry(3, pause, || Ok::<_, ()>(()));
+        assert!(first.is_ok() && start.elapsed() < pause, "pausó sin fallar");
+        let start = std::time::Instant::now();
+        let failed = retry(3, pause, || Err::<(), _>(()));
+        assert!(failed.is_err());
+        let took = start.elapsed();
+        assert!(took >= pause * 2, "menos de 2 pausas: {took:?}");
+        assert!(took < pause * 6, "pausó tras el último intento: {took:?}");
     }
 
     /// W-07b T3: restos de una ejecución anterior en `Dayana-tmp`.

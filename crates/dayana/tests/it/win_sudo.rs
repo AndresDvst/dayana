@@ -365,6 +365,7 @@ impl Rig {
             ),
             tx: tokio::sync::mpsc::channel(1).0,
             reloading: AtomicBool::new(false),
+            replied: Arc::default(),
         };
         let ctx = Ctx {
             nonces: &self.nonces,

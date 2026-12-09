@@ -235,3 +235,83 @@ async fn the_already_under_way_check_comes_before_validating() {
     refused_with(&reload_as(&env, NonceRole::Window).await, 1, RELOAD_ALREADY);
     assert_eq!(env.requested_restarts(), 1);
 }
+
+/// La respuesta `Ok` sale entera ANTES de que el demonio pueda soltar la tubería: `serve` espera este
+/// aviso, y sin él, al cancelar `serve_pipe` la tarea de la conexión se aborta y la ventana vería «la
+/// tubería se cerró» en lugar de que Dayana se reinicia. Solo avisa una petición aceptada: un rechazo
+/// dejaría un aviso suelto que adelantaría el siguiente reinicio.
+#[tokio::test(start_paused = true)]
+async fn the_reply_is_announced_only_when_a_restart_was_accepted_and_after_it_was_sent() {
+    let announced = |env: &Env| {
+        let replied = std::sync::Arc::clone(&env.reload.replied);
+        async move {
+            tokio::time::timeout(Duration::ZERO, replied.notified())
+                .await
+                .is_ok()
+        }
+    };
+    // Rechazos (ocupado, archivos que no valen, clase que no puede): ningún aviso.
+    let env = Env::new();
+    env.good_files();
+    env.set_state(TurnState::Thinking, VoiceState::Idle);
+    refused_with(&reload_as(&env, NonceRole::Window).await, 1, RELOAD_BUSY);
+    assert!(!announced(&env).await, "un rechazo por ocupado avisó");
+    assert_refused(&reload_as(&env, NonceRole::Island).await, 1);
+    assert!(!announced(&env).await, "una clase no permitida avisó");
+    // Aceptada: el aviso llega con la respuesta ya enviada al cliente.
+    env.set_state(TurnState::Idle, VoiceState::Idle);
+    assert_eq!(reload_as(&env, NonceRole::Window).await, ok_reply(1));
+    assert!(announced(&env).await, "la respuesta Ok no se anunció");
+    // Una sola vez: la petición repetida da «ya hay un reinicio» y no deja otro aviso.
+    refused_with(&reload_as(&env, NonceRole::Window).await, 1, RELOAD_ALREADY);
+    assert!(!announced(&env).await, "la repetida avisó otra vez");
+}
+
+/// Con el receptor cerrado (el demonio ya se está cerrando) se dice y NO se queda la bandera puesta: si
+/// no, la siguiente llamada diría «ya hay un reinicio en marcha» sin que lo haya.
+#[tokio::test(start_paused = true)]
+async fn a_closed_restart_queue_is_refused_and_does_not_leave_the_flag_up() {
+    let env = Env::new();
+    env.good_files();
+    env.reload_rx.lock().expect("candado").close();
+    let reply = reload_as(&env, NonceRole::Window).await;
+    refused_with(&reply, 1, "Dayana se está cerrando");
+    assert!(
+        !env.reload
+            .reloading
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "la bandera se quedó puesta"
+    );
+}
+
+/// Sin `secrets.bin` (quien nunca guardó una clave) el reinicio vale: el arranque degradado lo acepta.
+#[tokio::test(start_paused = true)]
+async fn missing_secrets_with_a_valid_config_are_allowed() {
+    let env = Env::new();
+    env.good_files();
+    std::fs::remove_file(&env.reload.paths.secrets_file).expect("quitar secrets.bin");
+    assert_eq!(reload_as(&env, NonceRole::Window).await, ok_reply(1));
+    assert_eq!(env.requested_restarts(), 1);
+}
+
+/// Un `secrets.bin` que existe y no se puede leer (aquí, una carpeta: otro error de E/S, no `NotFound`)
+/// NO se toma por «sin secretos»: el demonio nuevo no arrancaría con ellos.
+#[tokio::test(start_paused = true)]
+async fn secrets_that_exist_but_cannot_be_read_are_refused() {
+    let env = Env::new();
+    env.good_files();
+    let secrets = &env.reload.paths.secrets_file;
+    std::fs::remove_file(secrets).expect("quitar secrets.bin");
+    std::fs::create_dir(secrets).expect("una carpeta en su lugar");
+    refused_with(&reload_as(&env, NonceRole::Window).await, 1, RELOAD_INVALID);
+    assert_eq!(env.requested_restarts(), 0);
+}
+
+/// Secretos de 0 bytes: valen hoy (`good_files` los usa). En Windows el real es un sobre de DPAPI, y
+/// que un archivo vacío valga ahí se comprueba en el PC, no aquí.
+#[tokio::test(start_paused = true)]
+async fn empty_secrets_are_allowed() {
+    let env = Env::new();
+    env.write_files(GOOD_CONFIG, b"");
+    assert_eq!(reload_as(&env, NonceRole::Window).await, ok_reply(1));
+}

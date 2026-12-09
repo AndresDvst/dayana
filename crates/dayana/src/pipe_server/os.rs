@@ -656,6 +656,23 @@ mod tests {
     /// Un `Shared` mínimo para `serve_pipe`: sin trabajador (la cola nadie la lee) y con una ruta de
     /// interfaz que no existe (estas pruebas no abren ninguna ventana).
     fn shared(shutdown: &CancellationToken) -> Arc<Shared> {
+        shared_with(
+            shutdown,
+            ReloadControl {
+                paths: dayana_common::paths::Paths::resolve_windows(
+                    Path::new(r"C:\no\existe"),
+                    Path::new(r"C:\no\existe\Roaming"),
+                    Path::new(r"C:\no\existe\Local"),
+                ),
+                tx: mpsc::channel(1).0,
+                reloading: std::sync::atomic::AtomicBool::new(false),
+                replied: Arc::default(),
+            },
+        )
+    }
+
+    /// Lo mismo con el `ReloadControl` que se le dé.
+    fn shared_with(shutdown: &CancellationToken, reload: ReloadControl) -> Arc<Shared> {
         let (requests, _rx) = mpsc::channel(1);
         let (_state_tx, state) = watch::channel(State::Idle);
         Arc::new(Shared {
@@ -681,16 +698,171 @@ mod tests {
                 whole_system: watch::channel(false).1,
                 off: false,
             },
-            reload: ReloadControl {
-                paths: dayana_common::paths::Paths::resolve_windows(
-                    Path::new(r"C:\no\existe"),
-                    Path::new(r"C:\no\existe\Roaming"),
-                    Path::new(r"C:\no\existe\Local"),
-                ),
-                tx: mpsc::channel(1).0,
-                reloading: std::sync::atomic::AtomicBool::new(false),
-            },
+            reload,
         })
+    }
+
+    /// #117 T9: con la tubería de verdad, la respuesta `Ok` de `ReloadConfig` llega ENTERA al cliente
+    /// aunque el demonio suelte la tubería en cuanto recibe el aviso (lo que hace `serve`), 20 veces.
+    /// Usa la conexión real (`connected`) y `handle_connection` con un cliente ya verificado: no abre
+    /// micrófono, cámara ni altavoz, ni lanza ninguna ventana.
+    #[tokio::test]
+    #[ignore = "PC real: tubería nombrada de verdad, sin micrófono ni ventanas"]
+    async fn twenty_reload_config_replies_arrive_whole_when_the_pipe_is_dropped_on_the_signal() {
+        use dayana_common::pipe::{
+            Call, CallKind, Opening, ServerMsg, encode_line, parse_server_msg,
+        };
+        use std::io::BufRead;
+
+        let dir = tempfile::tempdir().expect("carpeta");
+        let paths = dayana_common::paths::Paths::resolve_windows(
+            dir.path(),
+            &dir.path().join("Roaming"),
+            &dir.path().join("Local"),
+        );
+        std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+        std::fs::create_dir_all(&paths.data_dir).expect("data_dir");
+        // Sin `secrets.bin`: vale (arranque degradado) y no depende de DPAPI.
+        std::fs::write(
+            &paths.config_file,
+            "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n",
+        )
+        .expect("config.toml");
+        for i in 0..20 {
+            let (tx, _restarts) = mpsc::channel(1);
+            let shutdown = CancellationToken::new();
+            let shared = shared_with(
+                &shutdown,
+                ReloadControl {
+                    paths: paths.clone(),
+                    tx,
+                    reloading: std::sync::atomic::AtomicBool::new(false),
+                    replied: Arc::default(),
+                },
+            );
+            let nonce = lock_recovering(&shared.nonces, "de la prueba")
+                .issue(NonceRole::Window, 4242, 1)
+                .expect("nonce");
+            let (mut transport, client) = connected(&format!("recarga{i}"), move |file| {
+                let mut lines = encode_line(&Opening::Hello { nonce }).expect("hello");
+                let ask = Call {
+                    id: 1,
+                    call: CallKind::ReloadConfig,
+                };
+                lines.extend(encode_line(&ask).expect("llamada"));
+                (&file).write_all(&lines).expect("escribir");
+                let mut reader = std::io::BufReader::new(file);
+                loop {
+                    let mut line = Vec::new();
+                    reader
+                        .read_until(b'\n', &mut line)
+                        .map_err(|e| e.to_string())?;
+                    if !line.ends_with(b"\n") {
+                        return Err(format!("línea truncada o cierre: {line:?}"));
+                    }
+                    match parse_server_msg(&line[..line.len() - 1]) {
+                        Ok(reply @ ServerMsg::Reply { .. }) => return Ok(reply),
+                        Ok(_prop) => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            })
+            .await;
+            let info = ClientInfo::Verified {
+                pid: 4242,
+                creation_time: 1,
+            };
+            let open = || -> io::Result<()> { Ok(()) };
+            let ctx = Ctx {
+                nonces: &shared.nonces,
+                approvals: &shared.approvals,
+                requests: &shared.requests,
+                shutdown: &shared.shutdown,
+                slot: &shared.slot,
+                voice: &shared.voice,
+                state: &shared.state,
+                ui: &shared.ui,
+                meet: &shared.meet,
+                reload: &shared.reload,
+                open_window: &open,
+            };
+            let signalled = shared.reload.replied.clone();
+            tokio::select! {
+                closed = handle_connection(&mut transport, info, &ctx) => {
+                    panic!("{i}: la conexión se cerró antes de avisar: {closed:?}");
+                }
+                () = signalled.notified() => {}
+            }
+            // Lo que hace `serve` al recibir el aviso: soltar la tubería ya.
+            drop(transport);
+            let got = client.join().expect("el cliente termina");
+            assert_eq!(
+                got,
+                Ok(ServerMsg::Reply {
+                    id: 1,
+                    ok: true,
+                    error: None
+                }),
+                "{i}: la respuesta no llegó entera"
+            );
+        }
+    }
+
+    /// El nombre fijo de la sonda de abajo: no lleva el PID porque el hijo no es quien lo eligió.
+    const PROBE_PIPE: &str = r"\\.\pipe\dayana-t9-sonda-reinicio";
+
+    /// El hijo de la sonda de abajo (también `#[ignore]`: solo la lanza ella). Solo intenta crear la
+    /// tubería de `PROBE_PIPE`; no abre nada más. Sale con 0 si primero recibió el error 5 y luego pudo
+    /// crearla, con 3 si pudo desde el primer intento (arrancó tras la suelta: sonda no válida) y con 4
+    /// si nunca pudo. Lanzado por separado, sin padre, la crea y sale con 3 sin hacer daño.
+    #[tokio::test]
+    #[ignore = "PC real: hijo de la sonda del reinicio; no se lanza solo"]
+    async fn pipe_probe_child() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_busy = false;
+        let code = loop {
+            match create_pipe_pool(PROBE_PIPE, 1) {
+                Ok(_pool) => break if saw_busy { 0 } else { 3 },
+                Err(e) if e.raw_os_error() == Some(5) => saw_busy = true,
+                Err(_) => break 4,
+            }
+            if std::time::Instant::now() > deadline {
+                break 4;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        std::process::exit(code);
+    }
+
+    /// #117 T9: sonda del PC. Con `FILE_FLAG_FIRST_PIPE_INSTANCE`, otro proceso recibe el error 5
+    /// mientras el demonio tiene la tubería y la crea al soltarla. El hijo es este mismo exe de
+    /// pruebas ([`pipe_probe_child`]). Se imprime lo que tarda el hijo en crearla y salir desde la
+    /// suelta (cota superior; la sonda a mano dio 12-18 ms), con un tope de 3 s para no dar falsos rojos.
+    #[tokio::test]
+    #[ignore = "PC real: lanza este exe de pruebas como hijo; crea una tubería con nombre propio"]
+    async fn a_second_process_gets_error_5_while_the_pipe_is_held_and_gets_it_right_after() {
+        let pool = create_pipe_pool(PROBE_PIPE, 1).expect("el padre crea la tubería");
+        let me = std::env::current_exe().expect("exe de pruebas");
+        let args = [
+            "--exact",
+            "pipe_server::os::tests::pipe_probe_child",
+            "--ignored",
+        ]
+        .map(OsString::from);
+        let child = spawn_child(&me, &args, &[]).expect("lanzar el hijo");
+        // Tiempo de sobra para que el hijo arranque y reciba el error 5 antes de soltarla.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let released = std::time::Instant::now();
+        drop(pool);
+        let code = child.wait(Duration::from_secs(3)).expect("el hijo termina");
+        println!(
+            "el hijo creó la tubería y salió {:?} después de soltarla",
+            released.elapsed()
+        );
+        assert_eq!(
+            code, 0,
+            "3 = arrancó tarde, 4 = nunca pudo crearla, otro = falló"
+        );
     }
 
     /// #84: cancelar `shutdown` hace que `serve_pipe` vuelva con `Ok`, aunque todas las instancias estén

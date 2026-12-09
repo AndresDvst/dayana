@@ -372,8 +372,10 @@ impl SettingsView {
     /// La tubería se cerró: lo que se esperaba no va a llegar. Devuelve lo que se dice (tras un
     /// reinicio aceptado, que se reinició y no un error).
     pub(crate) fn link_closed(&self, window: &MainWindow, error: &LinkError) -> String {
-        let note = closed_note(self.restarting.get(), error);
-        if self.restarting.get() {
+        // `replace`: solo el primer cierre tras el reinicio dice «se reinició»; los siguientes son normales.
+        let restarting = self.restarting.replace(false);
+        let note = closed_note(restarting, error);
+        if restarting {
             say(window, &note);
         } else if let Some((_, pending)) = self.pending.borrow_mut().take() {
             say(window, &pending.finished(Err(&note)));
@@ -501,6 +503,8 @@ mod tests {
         ComponentHandle, LogicalPosition, Model, PhysicalSize, PlatformError, Rgb8Pixel,
         SharedString,
     };
+
+    use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 
     use crate::settings::{
         ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, NOT_APPLIED_NOTE,
@@ -805,6 +809,28 @@ accent = "#112233"
         form.invoke_save();
         assert_eq!(asked.get(), 3);
         assert!(form.get_message().starts_with(SAVED_NOTE));
+
+        // #117 T9: un reinicio aceptado hace que el PRIMER cierre de la tubería diga que Dayana se
+        // reinició; un cierre posterior ya es un cierre normal (la bandera se consume).
+        let restarts = Rc::new(std::cell::Cell::new(0_u64));
+        let count = restarts.clone();
+        view.on_reload(move |kind| {
+            assert_eq!(kind, ReloadKind::Config, "cambió algo más que [ui]");
+            count.set(count.get() + 1);
+            Ok(100 + count.get())
+        });
+        let mut row = form.get_row0();
+        row.model = "reiniciar".into();
+        form.set_row0(row);
+        form.invoke_save();
+        assert_eq!(restarts.get(), 1, "{}", form.get_message());
+        assert!(view.reload_answered(&window, 101, true, None));
+        assert!(form.get_message().starts_with(RESTARTING_NOTE));
+        let closed = view.link_closed(&window, &LinkError::Closed);
+        assert_eq!(closed, RESTARTED_NOTE, "el primer cierre: se reinició");
+        let closed = view.link_closed(&window, &LinkError::Closed);
+        assert_eq!(closed, LinkError::Closed.to_string(), "el segundo: normal");
+        assert_ne!(closed, RESTARTED_NOTE);
 
         // Al volver a entrar sin cambios se relee el archivo.
         std::fs::write(&paths.config_file, CONFIG)?;

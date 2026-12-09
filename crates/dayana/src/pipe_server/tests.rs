@@ -429,6 +429,7 @@ impl Env {
                 paths,
                 tx: reload_tx,
                 reloading: AtomicBool::new(false),
+                replied: Arc::default(),
             },
             reload_rx: Mutex::new(reload_rx),
             meet: MeetControl {
