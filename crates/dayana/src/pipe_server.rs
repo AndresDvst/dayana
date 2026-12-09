@@ -43,7 +43,8 @@ pub const MAX_CONNECTIONS: usize = 8;
 pub const IDLE_LIMIT: Duration = Duration::from_secs(300);
 
 /// #84: plazo de cada escritura al cliente. Una ventana o isla que deja de leer no retiene su instancia
-/// más tiempo: al vencer, la conexión se cierra (`Closed::Eof`) con un `warn!` sin datos del cliente.
+/// más tiempo: al vencer, la conexión se cierra (`Closed::Eof`) con un `warn!` sin datos del cliente y la aprobación
+/// que ese cliente tenía a la vista se anula (`Decision::Cancelled`), sin esperar a que caduque.
 pub const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 /// #84: pausa tras el primer fallo de `connect` y tope de la pausa creciente.
@@ -559,6 +560,22 @@ fn visible(class: CallerClass, view: Option<ApprovalView>) -> Option<ApprovalWir
     }
 }
 
+/// Cierra la conexión tras fallar una escritura. Si fue por el plazo (`TimedOut`) y el cliente había
+/// visto una tarjeta, se anula esa aprobación: no queda abierta 120 s para nadie más (#84, RF-05).
+fn cut(e: &io::Error, shown: &Option<ApprovalWire>, ctx: &Ctx<'_>) -> Closed {
+    if e.kind() == io::ErrorKind::TimedOut
+        && let Some(wire) = shown
+        && let Some(id) = ApprovalId::new(wire.id)
+    {
+        let voided = ctx.approvals.void(id);
+        tracing::debug!(
+            voided,
+            "tubería: aprobación anulada al cortar al cliente lento"
+        );
+    }
+    Closed::Eof
+}
+
 /// Atiende una conexión hasta que se cierra.
 pub async fn handle_connection<T: Transport>(
     conn: &mut T,
@@ -618,11 +635,8 @@ pub async fn handle_connection<T: Transport>(
 
     let mut watch = ctx.approvals.watch();
     let mut shown = visible(class, watch.borrow_and_update().clone());
-    if send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone())))
-        .await
-        .is_err()
-    {
-        return Closed::Eof;
+    if let Err(e) = send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone()))).await {
+        return cut(&e, &shown, ctx);
     }
     // El estado, el acento y la posición solo son de la ventana y la isla: la ventana de `sudo` no los
     // recibe (RF-05).
@@ -633,15 +647,16 @@ pub async fn handle_connection<T: Transport>(
     if wants_state {
         let now = *state.borrow_and_update();
         let prefs = *ui.borrow_and_update();
-        if send(
+        if let Err(e) = send(
             conn,
             &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
         )
         .await
-        .is_err()
-            || send_ui(conn, prefs).await.is_err()
         {
-            return Closed::Eof;
+            return cut(&e, &shown, ctx);
+        }
+        if let Err(e) = send_ui(conn, prefs).await {
+            return cut(&e, &shown, ctx);
         }
         last_state = Some(now);
     }
@@ -655,11 +670,8 @@ pub async fn handle_connection<T: Transport>(
         let now = ctx
             .meet
             .prop(*view.borrow_and_update(), *whole_system.borrow_and_update());
-        if send(conn, &ServerMsg::Prop(Prop::Meet(now.clone())))
-            .await
-            .is_err()
-        {
-            return Closed::Eof;
+        if let Err(e) = send(conn, &ServerMsg::Prop(Prop::Meet(now.clone()))).await {
+            return cut(&e, &shown, ctx);
         }
         last_meet = Some(now);
     }
@@ -723,11 +735,10 @@ pub async fn handle_connection<T: Transport>(
                 let now = visible(class, watch.borrow_and_update().clone());
                 if now != shown {
                     shown = now;
-                    if send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone())))
-                        .await
-                        .is_err()
+                    if let Err(e) =
+                        send(conn, &ServerMsg::Prop(Prop::Approval(shown.clone()))).await
                     {
-                        return Closed::Eof;
+                        return cut(&e, &shown, ctx);
                     }
                 }
             }
@@ -736,21 +747,20 @@ pub async fn handle_connection<T: Transport>(
                 // Un valor repetido no es un cambio.
                 if last_state != Some(now) {
                     last_state = Some(now);
-                    if send(
+                    if let Err(e) = send(
                         conn,
                         &ServerMsg::Prop(Prop::State(state_str(now).to_owned())),
                     )
                     .await
-                    .is_err()
                     {
-                        return Closed::Eof;
+                        return cut(&e, &shown, ctx);
                     }
                 }
             }
             Event::Ui => {
                 let prefs = *ui.borrow_and_update();
-                if send_ui(conn, prefs).await.is_err() {
-                    return Closed::Eof;
+                if let Err(e) = send_ui(conn, prefs).await {
+                    return cut(&e, &shown, ctx);
                 }
             }
             Event::Turn(reply) => {
@@ -766,8 +776,8 @@ pub async fn handle_connection<T: Transport>(
                         text: e.to_string(),
                     },
                 };
-                if send(conn, &msg).await.is_err() {
-                    return Closed::Eof;
+                if let Err(e) = send(conn, &msg).await {
+                    return cut(&e, &shown, ctx);
                 }
             }
             Event::Meet => {
@@ -776,14 +786,14 @@ pub async fn handle_connection<T: Transport>(
                     .prop(*view.borrow_and_update(), *whole_system.borrow_and_update());
                 if last_meet.as_ref() != Some(&now) {
                     last_meet = Some(now.clone());
-                    if send(conn, &ServerMsg::Prop(Prop::Meet(now))).await.is_err() {
-                        return Closed::Eof;
+                    if let Err(e) = send(conn, &ServerMsg::Prop(Prop::Meet(now))).await {
+                        return cut(&e, &shown, ctx);
                     }
                 }
             }
             Event::MeetDone(id, result) => {
-                if send(conn, &reply_to(id, result)).await.is_err() {
-                    return Closed::Eof;
+                if let Err(e) = send(conn, &reply_to(id, result)).await {
+                    return cut(&e, &shown, ctx);
                 }
             }
             Event::Line(Next::Eof) => return Closed::Eof,
@@ -808,8 +818,8 @@ pub async fn handle_connection<T: Transport>(
                     }
                     Err(why) => Err(why),
                 };
-                if send(conn, &reply_to(call.id, result)).await.is_err() {
-                    return Closed::Eof;
+                if let Err(e) = send(conn, &reply_to(call.id, result)).await {
+                    return cut(&e, &shown, ctx);
                 }
             }
         }

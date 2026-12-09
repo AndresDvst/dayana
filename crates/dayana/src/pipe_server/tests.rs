@@ -363,7 +363,7 @@ impl Peer {
 
     /// El siguiente mensaje, sea cual sea.
     async fn recv_raw(&mut self) -> ServerMsg {
-        let bytes = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
+        let bytes = tokio::time::timeout(Duration::from_secs(11), self.rx.recv())
             .await
             .expect("el servidor tenía que contestar")
             .expect("el servidor cerró sin contestar");

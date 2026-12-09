@@ -788,13 +788,15 @@ async fn gate_tool(
     gate_tool_with(executor, tool, args, tainted, respond.as_deref(), cancel).await
 }
 
+type RespondFn = dyn Fn(&Approvals, &crate::policy::approval::ApprovalView);
+
 /// Como [`gate_tool`], con lo que hace quien contesta (`respond`) a mano. Sin él, nadie contesta.
 async fn gate_tool_with(
     executor: Executor<NoRunner>,
     tool: &str,
     args: serde_json::Value,
     tainted: bool,
-    respond: Option<&dyn Fn(&Approvals, &crate::policy::approval::ApprovalView)>,
+    respond: Option<&RespondFn>,
     cancel: CancellationToken,
 ) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
     let dir = tempfile::tempdir().expect("tempdir");

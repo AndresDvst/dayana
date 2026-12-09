@@ -473,9 +473,21 @@ impl Approvals {
     }
 
     /// Anula la pendiente `id` (`Cancelled`): no se ejecuta lo que pedía. `true` solo si era ella.
-    // RED (#84, D1-T11): esqueleto; la implementación llega con la fase GREEN.
-    pub fn void(&self, _id: ApprovalId) -> bool {
-        false
+    ///
+    /// Como `answer`, pero sin `may_answer`: lo usa el demonio, no un cliente (#84, la tubería corta
+    /// al cliente que no lee y la tarjeta que había visto no puede quedar abierta para otro).
+    pub fn void(&self, id: ApprovalId) -> bool {
+        // Envenenado: falla cerrado; la pendiente caduca sola.
+        let Ok(mut inner) = self.inner.lock() else {
+            tracing::error!("candado de aprobaciones envenenado: no se anula la pendiente");
+            return false;
+        };
+        let Some(pending) = inner.pending.take_if(|p| p.id == id) else {
+            return false;
+        };
+        self.view.send_replace(None);
+        // Falla solo si se soltó `request` sin retirar la pendiente: entonces no anuló nada.
+        pending.reply.send(Decision::Cancelled).is_ok()
     }
 }
 
