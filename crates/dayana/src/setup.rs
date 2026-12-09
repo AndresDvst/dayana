@@ -6,10 +6,11 @@ use std::ffi::OsString;
 use std::io::Read;
 
 use dayana_common::config::{
-    ConfigDraft, ProviderConfig, ProviderKind, SttChoice, VoiceConfig, check_vertex_chars,
+    ConfigDraft, ProviderConfig, ProviderKind, SaveConfigError, SttChoice, VERTEX_LOCATION_SIGNS,
+    VERTEX_PROJECT_SIGNS, VoiceConfig, check_vertex_chars,
 };
 use dayana_common::paths::Paths;
-use dayana_common::secrets::{SaveKeyError, is_valid_key, save_key};
+use dayana_common::secrets::{ApiKey, SaveKeyError, is_valid_key, save_key};
 
 pub use crate::daemon::UsageError;
 
@@ -53,7 +54,7 @@ pub enum InputError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
-    #[error(transparent)]
+    #[error("uso: dayana --set-key <proveedor> | dayana --init-config")]
     Usage(#[from] UsageError),
     #[error("Dayana no escribe claves ni configuración con un token elevado")]
     Elevated,
@@ -81,9 +82,9 @@ impl SetupError {
 /// (con `project` y `location` solo en Vertex), el Whisper elegido y la RAM informativa.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitConfig {
-    pub providers: Vec<ProviderConfig>,
-    pub stt: SttChoice,
-    pub ram_total_mb: Option<u64>,
+    pub(crate) providers: Vec<ProviderConfig>,
+    pub(crate) stt: SttChoice,
+    pub(crate) ram_total_mb: Option<u64>,
 }
 
 /// `None` si el primer argumento no es de estas órdenes (sigue el camino normal). `Some(Err)` si
@@ -115,14 +116,20 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<SetupCommand, UsageError>>
 pub fn read_limited(input: impl Read) -> Result<Vec<u8>, SetupError> {
     let mut buf = Vec::new();
     // `take` con un byte de más: así se distingue «justo en el límite» de «se pasa».
-    input
-        .take(MAX_INPUT_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| SetupError::Io(format!("no se pudo leer la entrada: {e}")))?;
-    if buf.len() > MAX_INPUT_BYTES {
-        return Err(InputError::TooLarge.into());
+    let read = input.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut buf);
+    // Puede llevar una clave: se borra lo leído en los caminos de error (en el bueno, quien llama).
+    let failed = match read {
+        Err(e) => Some(SetupError::Io(format!("no se pudo leer la entrada: {e}"))),
+        Ok(_) if buf.len() > MAX_INPUT_BYTES => Some(InputError::TooLarge.into()),
+        Ok(_) => None,
+    };
+    match failed {
+        Some(e) => {
+            buf.fill(0);
+            Err(e)
+        }
+        None => Ok(buf),
     }
-    Ok(buf)
 }
 
 /// Windows PowerShell 5.1 puede escribir un BOM UTF-8 al redirigir stdin.
@@ -132,7 +139,7 @@ fn strip_bom(input: &[u8]) -> &[u8] {
 
 /// La clave de `--set-key`: se quita UN salto final (`\n` o `\r\n`) y lo que queda es una sola línea
 /// que pasa `secrets::is_valid_key`.
-pub fn parse_key(input: &[u8]) -> Result<String, InputError> {
+pub fn parse_key(input: &[u8]) -> Result<ApiKey, InputError> {
     let text = std::str::from_utf8(strip_bom(input)).map_err(|_| InputError::NotUtf8)?;
     let key = text
         .strip_suffix("\r\n")
@@ -145,7 +152,7 @@ pub fn parse_key(input: &[u8]) -> Result<String, InputError> {
     } else if !is_valid_key(key) {
         Err(InputError::InvalidKey)
     } else {
-        Ok(key.to_owned())
+        Ok(ApiKey::new(key.to_owned()))
     }
 }
 
@@ -159,6 +166,7 @@ fn is_model(model: &str) -> bool {
 }
 
 fn stt_from_name(name: &str) -> Option<SttChoice> {
+    // Un `match` sobre cada variante: añadir una a `SttChoice` obliga a revisar esta lista.
     [
         SttChoice::Groq,
         SttChoice::Local,
@@ -166,6 +174,9 @@ fn stt_from_name(name: &str) -> Option<SttChoice> {
         SttChoice::OpenRouter,
     ]
     .into_iter()
+    .inspect(|s| match s {
+        SttChoice::Groq | SttChoice::Local | SttChoice::Nvidia | SttChoice::OpenRouter => {}
+    })
     .find(|s| s.name() == name)
 }
 
@@ -209,9 +220,9 @@ pub fn parse_init(input: &[u8]) -> Result<InitConfig, InputError> {
             }
             "vertex_project" | "vertex_location" => {
                 let (slot, field, signs) = if key == "vertex_project" {
-                    (&mut project, "vertex_project", ".:-")
+                    (&mut project, "vertex_project", VERTEX_PROJECT_SIGNS)
                 } else {
-                    (&mut location, "vertex_location", "-")
+                    (&mut location, "vertex_location", VERTEX_LOCATION_SIGNS)
                 };
                 if slot.is_some() || check_vertex_chars(0, field, value, signs).is_err() {
                     return Err(at(line, Some(field)));
@@ -279,6 +290,11 @@ pub fn parse_init(input: &[u8]) -> Result<InitConfig, InputError> {
     })
 }
 
+/// Si el token va elevado, para `main`: un error al preguntarlo es de E/S, no «elevado» (BAJO 10 de #93).
+pub fn elevation_or_io(result: Result<bool, impl std::fmt::Display>) -> Result<bool, SetupError> {
+    result.map_err(|e| SetupError::Io(format!("no se pudo saber si el token va elevado: {e}")))
+}
+
 /// `--set-key`: con `elevated` no lee ni escribe nada. Guarda con `secrets::save_key` en
 /// `paths.secrets_file`, sin imprimir nada.
 pub fn set_key(
@@ -290,9 +306,13 @@ pub fn set_key(
     if elevated {
         return Err(SetupError::Elevated);
     }
-    let key = parse_key(&read_limited(stdin)?)?;
+    let mut raw = read_limited(stdin)?;
+    let parsed = parse_key(&raw);
+    // El `Vec` de stdin tenía la clave en claro: se borra pase lo que pase.
+    raw.fill(0);
+    let key = parsed?;
     // shortcut: `Written::dir_synced` no se mira; un corte de luz justo ahora devolvería la clave de antes y el instalador la vuelve a pedir.
-    save_key(&paths.secrets_file, kind, &key)
+    save_key(&paths.secrets_file, kind, key.expose())
         .map(|_| ())
         .map_err(|e| match e {
             SaveKeyError::BadKey => InputError::InvalidKey.into(),
@@ -316,7 +336,7 @@ pub fn init_config(paths: &Paths, stdin: impl Read, elevated: bool) -> Result<()
     let init = parse_init(&read_limited(stdin)?)?;
     let mut voice = VoiceConfig::default();
     voice.stt = init.stt;
-    // shortcut: entre mirar y guardar otro proceso podría crear `config.toml`; `save` lo pasaría a `.bak`. El instalador es el único que lo llama, una vez.
+    // `save_new`: si otro proceso crea `config.toml` mientras se lee stdin, no se pisa ni se deja `.bak`.
     ConfigDraft {
         providers: &init.providers,
         voice: &voice,
@@ -326,9 +346,16 @@ pub fn init_config(paths: &Paths, stdin: impl Read, elevated: bool) -> Result<()
         accent: None,
         ram_total_mb: init.ram_total_mb,
     }
-    .save(&paths.config_file)
+    .save_new(&paths.config_file)
     .map(|_| ())
-    .map_err(|e| SetupError::Io(e.to_string()))
+    .map_err(|e| match e {
+        SaveConfigError::Write { ref source, .. }
+            if source.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            SetupError::ConfigExists
+        }
+        other => SetupError::Io(other.to_string()),
+    })
 }
 
 #[cfg(test)]

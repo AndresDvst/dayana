@@ -140,6 +140,13 @@ export function transcriptText(text) {
     return typeof text === 'string' ? clean(text, TRANSCRIPT_MAX, true) : '';
 }
 
+// #139 (ADR-73): el demonio publica este aviso como Transcript cuando el Whisper local no tiene RAM. Es copia
+// de `NO_MEMORY` de crates/dayana-common/src/ui_text.rs.
+export const NO_MEMORY = 'No hay memoria para entenderte ahora';
+
+// ¿Es el aviso de falta de memoria? Entonces la isla despliega el panel un momento: con el ratón fuera no se vería.
+export const isNoMemory = transcript => transcriptText(transcript) === NO_MEMORY;
+
 // Todo lo que muestra el panel; island.js solo lo aplica.
 export function panelFor(props) {
     const connected = !props.busError && props.owner !== null && props.owner !== undefined;

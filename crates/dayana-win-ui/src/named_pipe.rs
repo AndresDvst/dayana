@@ -19,6 +19,9 @@ use crate::client::{Opener, PipeConnector, Transport};
 
 /// Como mucho se espera esto a escribir una línea: un servidor que no lee no cuelga la salida.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tras un fallo de escritura, como mucho se sigue leyendo esto para no perder lo que el servidor ya
+/// mandó (p. ej. un `Reply` de error antes de cerrar); pasado el plazo, el lector se aborta.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Lo que el hilo de E/S cuenta al abrir: `Err` si no se pudo abrir (con su código, para `ERROR_PIPE_BUSY`),
 /// y si abrió, el PID del servidor o por qué no se leyó.
@@ -31,19 +34,22 @@ pub struct NamedPipeOpener {
     name: String,
 }
 
-/// Lo que comparten el transporte y sus clones ([`Transport::try_clone`]). Al soltarse el último se
-/// cierra la cola de escritura; el hilo escribe lo que quedaba y termina, y se le espera para que
+/// Lo que comparten el transporte y sus clones ([`Transport::try_clone`]). Al soltarse el último (o al
+/// llamar a [`Transport::close`]) se cierra la cola de escritura; el hilo escribe lo que quedaba y termina, y se le espera para que
 /// la última línea (p. ej. `open_window`) salga antes de que acabe el proceso.
 struct Inner {
     lines: Mutex<mpsc::Receiver<Incoming>>,
-    writes: Option<UnboundedSender<Vec<u8>>>,
+    writes: Mutex<Option<UnboundedSender<Vec<u8>>>>,
     pid: Result<u32, io::ErrorKind>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.writes = None;
+        *self
+            .writes
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let thread = self
             .thread
             .get_mut()
@@ -88,7 +94,7 @@ impl Opener for NamedPipeOpener {
             Ok(Ok(pid)) => Ok(NamedPipeTransport {
                 inner: Arc::new(Inner {
                     lines: Mutex::new(lines_rx),
-                    writes: Some(writes_tx),
+                    writes: Mutex::new(Some(writes_tx)),
                     pid,
                     thread: Mutex::new(Some(thread)),
                 }),
@@ -116,8 +122,9 @@ impl Transport for NamedPipeTransport {
         let writes = self
             .inner
             .writes
-            .as_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?;
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let writes = writes.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         // La cola no tiene tope ni espera: el hilo de la interfaz nunca se bloquea en la tubería.
         writes
             .send(line.to_vec())
@@ -146,6 +153,14 @@ impl Transport for NamedPipeTransport {
         Some(Self {
             inner: Arc::clone(&self.inner),
         })
+    }
+
+    fn close(&self) {
+        *self
+            .inner
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Cede al proceso servidor el permiso de poner una ventana en primer plano
@@ -187,10 +202,20 @@ fn run(
             dayana_win32::pipe_server_pid(&client).map_err(|e| e.kind())
         ));
         let (read, write) = tokio::io::split(client);
-        let reader = tokio::spawn(read_lines(read, lines));
-        write_lines(write, writes).await;
-        // Sin más escrituras (se soltó el transporte o falló una): la lectura ya no hace falta.
-        reader.abort();
+        let mut reader = tokio::spawn(read_lines(read, lines));
+        if write_lines(write, writes).await {
+            // Falló una escritura: el servidor puede haber mandado ya el motivo y cerrar. Se le deja
+            // llegar hasta el plazo y se aborta solo si no cierra.
+            if tokio::time::timeout(DRAIN_TIMEOUT, &mut reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
+        } else {
+            // Se cerró la cola (se soltó el transporte o falló el enlace): la lectura ya no hace falta.
+            reader.abort();
+        }
     });
 }
 
@@ -223,8 +248,12 @@ async fn read_lines(read: ReadHalf<NamedPipeClient>, lines: mpsc::Sender<Incomin
     }
 }
 
-/// Escribe las líneas en el orden en que llegan, hasta que se cierra la cola o una falla.
-async fn write_lines(mut write: WriteHalf<NamedPipeClient>, mut queue: UnboundedReceiver<Vec<u8>>) {
+/// Escribe las líneas en el orden en que llegan, hasta que se cierra la cola o una falla. Da `true` si
+/// terminó por un fallo de escritura.
+async fn write_lines(
+    mut write: WriteHalf<NamedPipeClient>,
+    mut queue: UnboundedReceiver<Vec<u8>>,
+) -> bool {
     while let Some(line) = queue.recv().await {
         let sent = tokio::time::timeout(WRITE_TIMEOUT, async {
             write.write_all(&line).await?;
@@ -235,14 +264,17 @@ async fn write_lines(mut write: WriteHalf<NamedPipeClient>, mut queue: Unbounded
             Ok(Ok(())) => {}
             // Solo el tipo de fallo: la línea puede llevar el *nonce* o texto del usuario.
             Ok(Err(e)) => {
-                return crate::diag!(
+                crate::diag!(
                     "dayana-win-ui: no se pudo escribir en la tubería ({:?})",
                     e.kind()
                 );
+                return true;
             }
             Err(_) => {
-                return crate::diag!("dayana-win-ui: la tubería no aceptó la escritura a tiempo");
+                crate::diag!("dayana-win-ui: la tubería no aceptó la escritura a tiempo");
+                return true;
             }
         }
     }
+    false
 }

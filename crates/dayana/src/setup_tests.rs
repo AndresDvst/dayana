@@ -11,7 +11,9 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::Path;
 
-use dayana_common::config::{Config, ProviderKind, SttChoice};
+use dayana_common::config::{
+    Config, ProviderKind, SttChoice, VERTEX_LOCATION_SIGNS, VERTEX_PROJECT_SIGNS,
+};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 
@@ -144,7 +146,8 @@ fn read_limited_accepts_exactly_the_limit_and_rejects_one_more() {
 #[test]
 fn parse_key_strips_exactly_one_trailing_newline() {
     for input in [KEY, "fake-key-0123456789\n", "fake-key-0123456789\r\n"] {
-        assert_eq!(parse_key(input.as_bytes()).as_deref(), Ok(KEY), "{input:?}");
+        let got = parse_key(input.as_bytes()).map(|k| k.expose().to_owned());
+        assert_eq!(got.as_deref(), Ok(KEY), "{input:?}");
     }
 }
 
@@ -187,8 +190,8 @@ fn parse_key_rejects_characters_the_secrets_file_cannot_hold() {
     ] {
         let e = parse_key(input.as_bytes()).expect_err(input);
         assert_eq!(e, InputError::InvalidKey, "{input:?}");
-        // El mensaje no repite lo que se pegó.
-        assert!(!e.to_string().contains("bad"), "{e}");
+        // El mensaje no repite lo que se pegó (la entrada entera, no una subcadena corta).
+        assert!(!e.to_string().contains(input), "{e}");
     }
     assert_eq!(parse_key(&[0xff, 0xfe, b'a']), Err(InputError::NotUtf8));
 }
@@ -344,19 +347,25 @@ fn parse_init_needs_exactly_three_distinct_known_providers() {
     let unknown = "provider=nvidia a\nprovider=gemini b\nprovider=groq c\nstt=groq\n";
     let no_model = "provider=nvidia\nprovider=groq b\nprovider=openai c\nstt=groq\n";
     let two_words = "provider=nvidia a b\nprovider=groq b\nprovider=openai c\nstt=groq\n";
-    for text in [
-        "",
-        "\n",
-        "stt=groq\n",
-        two,
-        four,
-        repeated,
-        unknown,
-        no_model,
-        two_words,
+    let provider = |line| InputError::Line {
+        line,
+        field: Some("provider"),
+    };
+    // Cada fallo dice la línea y el campo: el instalador los enseña tal cual.
+    for (text, want) in [
+        ("", InputError::Empty),
+        ("\n", InputError::Empty),
+        // Faltan proveedores: se señala la última línea.
+        ("stt=groq\n", provider(1)),
+        (two, provider(3)),
+        // El cuarto sobra: se señala su línea.
+        (four, provider(4)),
+        (repeated, provider(2)),
+        (unknown, provider(2)),
+        (no_model, provider(1)),
+        (two_words, provider(1)),
     ] {
-        let e = parse_init(text.as_bytes());
-        assert!(e.is_err(), "{text:?}");
+        assert_eq!(parse_init(text.as_bytes()), Err(want), "{text:?}");
     }
 }
 
@@ -601,7 +610,9 @@ fn set_key_when_elevated_refuses_without_reading_or_writing() {
 fn set_key_write_failure_exits_2_and_does_not_leak_the_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
-    // Carpeta donde iría el archivo: falla por E/S al escribir; no hay contenido previo que filtrar.
+    // Carpeta donde iría el archivo: falla al cargar lo que hay (E/S), antes de escribir nada; el
+    // fallo de escritura de verdad está en `set_key_with_an_unwritable_folder_exits_2_...`, y el de un
+    // archivo con claves previas, en la prueba del `secrets` corrupto.
     std::fs::create_dir(&paths.secrets_file).expect("carpeta");
     let e = set_key(
         &paths,
@@ -642,6 +653,8 @@ fn set_key_with_corrupt_secrets_exits_2_without_leaking_keys_or_touching_the_fil
     .expect_err("secrets inválido");
     assert_eq!(code(&e), 2, "{e}");
     let shown = setup_error_shown(&e);
+    // El motivo sí se dice (para que el usuario sepa qué arreglar), sin ningún valor del archivo.
+    assert!(shown.contains("TOML válido"), "{shown}");
     for leaked in [KEY, OLD_KEY] {
         assert!(!shown.contains(leaked), "{shown}");
     }
@@ -828,4 +841,315 @@ fn init_config_ignores_a_leading_utf8_bom() {
     let input = [&b"\xEF\xBB\xBF"[..], GOOD.as_bytes()].concat();
     init_config(&paths, &input[..], false).expect("con BOM");
     assert!(paths.config_file.exists());
+}
+
+// ---------------------------------------------------------------- #93 (D4-T1): deuda MEDIO/BAJO de W-13b-1
+
+const USER_CONFIG: &[u8] = b"# lo mio\n[[providers]]\nkind = \"groq\"\nmodel = \"x\"\n";
+
+/// Un stdin que, al leerse por primera vez, crea el `config.toml` del usuario: lo que haría otro
+/// proceso entre que `init_config` mira y guarda (`init_config` lee stdin justo en medio).
+struct CreatesConfigOnRead<'a> {
+    path: &'a Path,
+    created: bool,
+    rest: &'a [u8],
+}
+impl Read for CreatesConfigOnRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.created {
+            std::fs::write(self.path, USER_CONFIG)?;
+            self.created = true;
+        }
+        self.rest.read(buf)
+    }
+}
+
+// MEDIO 3: no pisar un config.toml que aparece entre mirar y guardar.
+#[test]
+fn init_config_does_not_overwrite_a_config_created_while_it_was_reading_stdin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let stdin = CreatesConfigOnRead {
+        path: &paths.config_file,
+        created: false,
+        rest: GOOD.as_bytes(),
+    };
+    let e = init_config(&paths, stdin, false).expect_err("apareció a mitad");
+    assert!(matches!(e, SetupError::ConfigExists), "{e}");
+    assert_eq!(code(&e), 3);
+    assert_eq!(
+        std::fs::read(&paths.config_file).expect("leer"),
+        USER_CONFIG
+    );
+    // Ni `.bak` ni otros archivos nuevos.
+    assert_eq!(
+        files(&paths.config_dir),
+        std::slice::from_ref(&paths.config_file)
+    );
+}
+
+// MEDIO 4: la clave sale de `parse_key` ya como `ApiKey`, cuyo `Debug` no la enseña.
+#[test]
+fn parse_key_returns_an_api_key_whose_debug_hides_the_value() {
+    let got = parse_key(format!("{KEY}\n").as_bytes());
+    let key: &ApiKey = got.as_ref().expect("válida");
+    assert_eq!(key.expose(), KEY);
+    let shown = format!("{got:?}");
+    assert!(!shown.contains(KEY), "{shown}");
+    assert!(shown.contains("***"), "{shown}");
+}
+
+// BOM de Windows PowerShell 5.1 (comentario del PC): también en los parseadores, no solo de punta a punta.
+#[test]
+fn parse_key_and_parse_init_ignore_a_leading_utf8_bom() {
+    let bom = b"\xEF\xBB\xBF";
+    let key = parse_key(&[&bom[..], b"fake-key-0123456789\r\n"].concat()).expect("clave con BOM");
+    assert_eq!(key.expose(), KEY);
+    assert_eq!(parse_key(&bom[..]), Err(InputError::Empty));
+    assert_eq!(
+        parse_init(&[&bom[..], GOOD.as_bytes()].concat()).expect("init con BOM"),
+        parse_init(GOOD.as_bytes()).expect("init")
+    );
+}
+
+// MEDIO 5 (resto): el fallo de escritura de verdad, con la carpeta sin permiso de escritura.
+#[cfg(unix)]
+#[test]
+fn set_key_with_an_unwritable_folder_exits_2_and_does_not_leak_the_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let chmod = |mode| {
+        std::fs::set_permissions(&paths.config_dir, std::fs::Permissions::from_mode(mode))
+            .expect("chmod");
+    };
+    chmod(0o500);
+    // Como root (o con otra regla) la carpeta seguiría siendo escribible: no hay fallo que probar.
+    let probe = paths.config_dir.join("sonda");
+    if std::fs::write(&probe, b"").is_ok() {
+        std::fs::remove_file(&probe).expect("quitar sonda");
+        chmod(0o700);
+        return;
+    }
+    let result = set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin("fake-key-0123456789\n"),
+        false,
+    );
+    chmod(0o700);
+    let e = result.expect_err("no se puede escribir");
+    assert_eq!(code(&e), 2, "{e}");
+    assert!(
+        matches!(e, SetupError::Io(_)),
+        "debe ser E/S, no entrada: {e}"
+    );
+    let shown = setup_error_shown(&e);
+    assert!(!shown.contains(KEY), "{shown}");
+    assert!(!paths.secrets_file.exists());
+    assert!(files(dir.path()).is_empty(), "{:?}", files(dir.path()));
+}
+
+// BAJO 10: un error al preguntar si el token va elevado es de E/S, con su causa; no «elevado».
+#[test]
+fn elevation_or_io_passes_the_answer_and_turns_an_error_into_io_with_its_cause() {
+    assert!(matches!(elevation_or_io(Ok::<bool, &str>(true)), Ok(true)));
+    assert!(matches!(
+        elevation_or_io(Ok::<bool, &str>(false)),
+        Ok(false)
+    ));
+    let e = elevation_or_io(Err::<bool, _>("OpenProcessToken: acceso denegado (5)"))
+        .expect_err("error del token");
+    assert!(matches!(e, SetupError::Io(_)), "{e}");
+    assert!(e.to_string().contains("acceso denegado (5)"), "{e}");
+    assert_eq!(code(&e), 2);
+}
+
+// BAJO 11: el uso de estas dos órdenes se dice con sus nombres.
+#[test]
+fn the_usage_error_of_the_setup_commands_names_both_commands() {
+    let shown = SetupError::Usage(UsageError).to_string();
+    assert!(
+        shown.contains("--set-key") && shown.contains("--init-config"),
+        "{shown}"
+    );
+}
+
+// BAJO 14: cada variante de `SttChoice` tiene su nombre en `--init-config` (el `match` obliga a
+// revisar esta lista cuando se añada una).
+#[test]
+fn stt_from_name_knows_every_stt_choice() {
+    for stt in [
+        SttChoice::Groq,
+        SttChoice::Local,
+        SttChoice::Nvidia,
+        SttChoice::OpenRouter,
+    ] {
+        match stt {
+            SttChoice::Groq | SttChoice::Local | SttChoice::Nvidia | SttChoice::OpenRouter => {}
+        }
+        assert_eq!(stt_from_name(stt.name()), Some(stt), "{}", stt.name());
+    }
+    assert_eq!(stt_from_name("whisper"), None);
+}
+
+// BAJO 16: los signos de Vertex viven en dos constantes de `dayana-common` y las usan los dos lados.
+#[test]
+fn project_and_location_signs_are_the_shared_constants_on_both_sides() {
+    let config_with = |project: &str, location: &str| {
+        format!(
+            "[[providers]]\nkind = \"vertex\"\nmodel = \"m\"\nproject = \"{project}\"\nlocation = \"{location}\"\n"
+        )
+    };
+    let init_with = |project: &str, location: &str| {
+        GOOD.replace("mi-proyecto", project)
+            .replace("=global", &format!("={location}"))
+    };
+    for sign in VERTEX_PROJECT_SIGNS.chars() {
+        let project = format!("a{sign}b");
+        assert!(
+            Config::parse(&config_with(&project, "global")).is_ok(),
+            "{project}"
+        );
+        assert!(
+            parse_init(init_with(&project, "global").as_bytes()).is_ok(),
+            "{project}"
+        );
+    }
+    for sign in VERTEX_LOCATION_SIGNS.chars() {
+        let location = format!("a{sign}b");
+        assert!(
+            Config::parse(&config_with("mi-proyecto", &location)).is_ok(),
+            "{location}"
+        );
+        assert!(
+            parse_init(init_with("mi-proyecto", &location).as_bytes()).is_ok(),
+            "{location}"
+        );
+    }
+    // Un signo fuera de las constantes lo rechazan los dos.
+    for (project, location) in [
+        ("a_b", "global"),
+        ("mi-proyecto", "a.b"),
+        ("mi-proyecto", "a:b"),
+    ] {
+        assert!(
+            Config::parse(&config_with(project, location)).is_err(),
+            "{project} {location}"
+        );
+        assert!(
+            parse_init(init_with(project, location).as_bytes()).is_err(),
+            "{project} {location}"
+        );
+    }
+}
+
+/// El código de producción de un archivo: hasta su primer `#[cfg(test)]`.
+fn production_part(source: &'static str) -> &'static str {
+    source.split("#[cfg(test)]").next().expect("split da algo")
+}
+
+// BAJO 16: sin literales duplicados. La prueba mira solo producción (hasta `#[cfg(test)]`).
+#[test]
+fn vertex_sign_literals_live_only_in_the_constants() {
+    let setup = production_part(include_str!("setup.rs"));
+    let config = production_part(include_str!("../../dayana-common/src/config.rs"));
+    let project_literal = concat!("\"", ".:-", "\"");
+    assert_eq!(setup.matches(project_literal).count(), 0, "setup.rs");
+    assert!(
+        !setup.contains(concat!("\"vertex_location\", ", "\"-\"")),
+        "setup.rs"
+    );
+    // Una sola vez: la definición de la constante.
+    assert_eq!(config.matches(project_literal).count(), 1, "config.rs");
+    assert!(
+        !config.contains(concat!("location, ", "\"-\"")),
+        "config.rs"
+    );
+}
+
+// BAJO 29: `set_key` con una clave que ya existe, en el borde de la entrada y con `\r` suelto.
+#[test]
+fn set_key_replaces_the_key_of_a_provider_that_already_has_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    set_key(
+        &paths,
+        ProviderKind::Groq,
+        key_stdin("fake-groq-0123456789\n"),
+        false,
+    )
+    .expect("groq");
+    set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin("fake-previa-9876543210\n"),
+        false,
+    )
+    .expect("vertex 1");
+    set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin("fake-key-0123456789\n"),
+        false,
+    )
+    .expect("vertex 2");
+    let secrets = Secrets::load(&paths.secrets_file).expect("cargar");
+    assert_eq!(
+        secrets.get(ProviderKind::Vertex).map(|k| k.expose()),
+        Some(KEY)
+    );
+    assert_eq!(
+        secrets.get(ProviderKind::Groq).map(|k| k.expose()),
+        Some("fake-groq-0123456789")
+    );
+    // La clave vieja no queda en ningún archivo (ni en una copia).
+    for file in files(dir.path()) {
+        let bytes = std::fs::read(&file).expect("leer");
+        let old = OLD_KEY.as_bytes();
+        assert!(
+            !bytes.windows(old.len()).any(|w| w == old),
+            "{}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn set_key_accepts_the_longest_input_and_every_allowed_sign() {
+    // Con el `\n`, justo MAX_INPUT_BYTES.
+    let longest = "a".repeat(MAX_INPUT_BYTES - 1);
+    let signs = "Az09._~+/=-";
+    for key in [longest.as_str(), signs] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(dir.path());
+        set_key(
+            &paths,
+            ProviderKind::Nvidia,
+            key_stdin(&format!("{key}\n")),
+            false,
+        )
+        .expect("en el borde");
+        let secrets = Secrets::load(&paths.secrets_file).expect("cargar");
+        assert_eq!(
+            secrets.get(ProviderKind::Nvidia).map(|k| k.expose()),
+            Some(key)
+        );
+    }
+}
+
+#[test]
+fn set_key_rejects_a_stray_trailing_cr_and_writes_nothing() {
+    for input in [
+        "fake-key-0123456789\r",
+        "fake-key-0123456789\r\r\n",
+        "fake-key-0123456789\n\r",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(dir.path());
+        let e =
+            set_key(&paths, ProviderKind::Vertex, key_stdin(input), false).expect_err("\\r suelto");
+        assert_eq!(code(&e), 4, "{input:?}: {e}");
+        assert!(!paths.secrets_file.exists(), "{input:?}");
+    }
 }

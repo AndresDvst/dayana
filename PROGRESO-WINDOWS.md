@@ -1,6 +1,6 @@
 # Progreso: Windows
 
-Actualizado: 2026-12-04
+Actualizado: 2026-12-09
 
 Orden de los sistemas: **Windows → Linux → macOS**. Enlaces: [General](PROGRESO-GENERAL.md) · [Windows](PROGRESO-WINDOWS.md) · [Linux](PROGRESO-LINUX.md) · [macOS](PROGRESO-MACOS.md) · [README](README.md)
 
@@ -28,29 +28,31 @@ Estados: ✅ hecho · 🔄 en curso · ⬜ pendiente. El detalle de lo abierto e
 | W-06a, W-06b | Textos comunes y ventana mínima con aprobación protegida | #33, #34 | ✅ |
 | M-RAM | Medir la RAM de la ventana en un equipo con Windows | #35 | ✅ |
 | W-07a | Lista negra y rutas protegidas | #36 | ✅ |
-| W-07b | `run_command` con barrera | #37 | 🔄 |
-| W-08a | `sudo` con UAC y papelera | #38 | 🔄 |
+| W-07b | `run_command` con barrera | #37 | ✅ |
+| W-08a | `sudo` con UAC y papelera | #38 | ✅ |
 | W-08b, W-08c | Bandeja, *toast* e `install.ps1` básico | #39, #40 | ✅ |
-| W-11a, W-11b | Ventana: historial, notas, acciones y ajustes | #46, #47 | ⬜ |
+| W-11a | Ventana: historial y notas | #46 | 🔄 |
+| W-11b | Ventana: acciones y ajustes | #47 | ✅ |
 
 ## Entrega 2: voz e isla
 
 | Unidad | Qué | Issue | Estado |
 |---|---|---|---|
 | W-09a | Audio WASAPI y bloqueo | #41 | ✅ |
-| W-09b | Whisper y Piper con barrera | #42 | 🔄 |
+| W-09b | Whisper y Piper con barrera | #42 | ✅ |
+| W-09c | Voz en el demonio de Windows | #108 | ✅ |
 | W-10a | Isla siempre visible | #43 | 🔄 |
-| W-10d | Posición de la isla en Ajustes | #97 | ⬜ |
+| W-10d | Posición de la isla en Ajustes | #97 | ✅ |
 | W-10b | Música, volumen, energía y apagado | #44 | ✅ |
-| W-10c | Fondo, captura, cerrar procesos y terminal | #45 | ⬜ |
+| W-10c | Fondo, captura, cerrar procesos y terminal | #45 | 🔄 |
 
 ## Entrega 3: Meet, Wi-Fi, Bluetooth y PDF
 
 | Unidad | Qué | Issue | Estado |
 |---|---|---|---|
-| W-12a | Meet con *loopback* por proceso | #48 | 🔄 |
+| W-12a | Meet con *loopback* por proceso | #48 | ✅ |
 | W-12b | Wi-Fi y Bluetooth | #49 | ✅ |
-| W-12c | `pdftotext` con barrera | #50 | 🔄 |
+| W-12c | `pdftotext` con barrera | #50 | ✅ |
 
 ## Final: instalador y detección común
 
@@ -58,7 +60,7 @@ Estados: ✅ hecho · 🔄 en curso · ⬜ pendiente. El detalle de lo abierto e
 |---|---|---|---|
 | W-13a | Detección del SO, el escritorio y la RAM, y `[ram]` en el demonio | #51 | ✅ |
 | W-13b-1 | `install.ps1`: preguntas, claves y desinstalación | #52 | ✅ |
-| W-13b-2 | `install.ps1`: descargas de terceros y modelos verificados | #88 | ⬜ |
+| W-13b-2 | `install.ps1`: descargas de terceros y modelos verificados | #88 | ✅ |
 
 ## Peticiones nuevas (también en Linux)
 

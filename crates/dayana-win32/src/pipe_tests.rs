@@ -15,7 +15,7 @@
 //!   pub fn nonce_pipe() -> io::Result<(OwnedHandle, File)>
 //!       // tubería anónima: (lectura, heredable solo si va en la lista de `spawn_child`; escritura, no
 //!       // heredable). El nonce se escribe DESPUÉS de lanzar el hijo, cuando ya se sabe su PID
-//!   pub struct Child { pub handle: OwnedHandle, pub pid: u32, pub creation_time: u64 }
+//!   pub struct Child { handle: OwnedHandle, pid: u32, creation_time: u64 }  // con `handle()`, `pid()` y `creation_time()`
 //!   impl Child { pub fn wait(&self, timeout: Duration) -> io::Result<u32> }   // como `RestrictedChild::wait`
 //!   pub fn spawn_child(exe: &Path, args: &[OsString], inherit: &[BorrowedHandle<'_>]) -> io::Result<Child>
 //!       // `CreateProcessW` con `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (M11): el hijo hereda SOLO esos
@@ -377,21 +377,22 @@ fn the_child_reports_its_pid_and_creation_time() {
     // `--list` imprime los tests y sale: un hijo corto y sin efectos.
     let args = [OsString::from("--list")];
     let child = spawn_child(&exe, &args, &[]).expect("spawn_child");
-    assert_ne!(child.pid, 0);
-    assert_ne!(child.pid, std::process::id());
+    assert_ne!(child.pid(), 0);
+    assert_ne!(child.pid(), std::process::id());
     // SAFETY: `handle` es el handle del proceso hijo, abierto por `spawn_child` y vivo mientras `child` exista.
-    let pid = unsafe { GetProcessId(child.handle.as_raw_handle()) };
-    assert_eq!(child.pid, pid, "el PID es el del handle");
-    let first = process_creation_time(&child.handle).expect("hora de creación");
+    let pid = unsafe { GetProcessId(child.handle().as_raw_handle()) };
+    assert_eq!(child.pid(), pid, "el PID es el del handle");
+    let first = process_creation_time(child.handle()).expect("hora de creación");
     assert_ne!(first, 0);
     assert_eq!(
-        child.creation_time, first,
+        child.creation_time(),
+        first,
         "lo que da spawn_child es lo del handle"
     );
     assert_eq!(child.wait(Duration::from_secs(60)).expect("termina"), 0);
     // Estable también con el proceso ya terminado.
     assert_eq!(
-        process_creation_time(&child.handle).expect("de nuevo"),
+        process_creation_time(child.handle()).expect("de nuevo"),
         first
     );
 }
@@ -412,7 +413,10 @@ fn process_id_is_the_one_of_the_handle_and_matches_what_spawn_child_reports() {
     let exe = std::env::current_exe().expect("current_exe");
     let args = [OsString::from("--list")];
     let child = spawn_child(&exe, &args, &[]).expect("spawn_child");
-    assert_eq!(process_id(&child.handle).expect("GetProcessId"), child.pid);
+    assert_eq!(
+        process_id(child.handle()).expect("GetProcessId"),
+        child.pid()
+    );
     assert_eq!(child.wait(Duration::from_secs(60)).expect("termina"), 0);
 }
 

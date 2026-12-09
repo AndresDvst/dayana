@@ -4,10 +4,10 @@
 
 use dayana_common::dbus_api::{MeetWire, WireState};
 use dayana_common::ui_text::{
-    ALERT_MAX, AlertLevel, AlertsView, CardKind, FIELD_MAX, LOOP_CLASS, SCROLL_HINT, STATE_COLORS,
-    VOICE_HINT, alerts_view, character_classes, character_layers, character_parts, heard_state,
-    model_label, one_line, provider_label, provider_line, sidebar_state_label, state_color,
-    state_view, strip_controls, strip_unsafe, voice_hint_visible,
+    ALERT_MAX, AlertLevel, AlertsView, CardKind, FIELD_MAX, LOOP_CLASS, NO_MEMORY, SCROLL_HINT,
+    STATE_COLORS, VOICE_HINT, alerts_view, character_classes, character_layers, character_parts,
+    heard_state, model_label, one_line, provider_label, provider_line, sidebar_state_label,
+    state_color, state_view, strip_controls, strip_unsafe, voice_hint_visible,
 };
 
 const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
@@ -208,6 +208,7 @@ fn provider_line_matches_the_island_cases_without_model() {
 fn hints_match_the_island_texts() {
     assert_eq!(VOICE_HINT, js_const("VOICE_HINT"));
     assert_eq!(SCROLL_HINT, js_const("SCROLL_HINT"));
+    assert_eq!(NO_MEMORY, js_const("NO_MEMORY"));
 }
 
 #[test]

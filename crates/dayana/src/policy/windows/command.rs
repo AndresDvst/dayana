@@ -347,7 +347,18 @@ fn by_name(name: &str, args: &[&str]) -> Risk {
         "psexec" | "psexec64" if has(&["-s"]) => Risk::Confirm(Reason::Sudo),
         "git" => git(args),
         "gh" | "glab" => Risk::Confirm(Reason::GitForge),
-        "shutdown" | "logoff" | "slidetoshutdown" => Risk::Confirm(Reason::Power),
+        "shutdown" | "logoff" | "slidetoshutdown" | "tsdiscon" => Risk::Confirm(Reason::Power),
+        // `gpupdate` a secas solo refresca la directiva; con `/boot` reinicia y con `/logoff` cierra sesión.
+        "gpupdate"
+            if args.iter().any(|a| {
+                // Se corta en `:` o `=` por si `/boot:x` o `/boot=x` también valen (no se puede probar).
+                let low = a.to_ascii_lowercase();
+                let name = low.split([':', '=']).next().unwrap_or_default();
+                matches!(name.strip_prefix(['/', '-']), Some("boot" | "logoff"))
+            }) =>
+        {
+            Risk::Confirm(Reason::Power)
+        }
         "wusa" => Risk::Confirm(Reason::Install),
         // `winget` instala con UAC, por la ventana de `--sudo` y no por la de `Install` (ADR-66, W-08a).
         "winget" if reads => Risk::Allow,
@@ -1545,6 +1556,47 @@ mod tests {
         all(
             &["shutdown /s /t 0", "shutdown", "SHUTDOWN.EXE /r", "logoff"],
             power,
+        );
+    }
+
+    #[test]
+    fn gpupdate_que_reinicia_o_cierra_sesion_y_tsdiscon_son_energia() {
+        let power = Risk::Confirm(Reason::Power);
+        all(
+            &[
+                "gpupdate /boot",
+                "gpupdate /logoff",
+                "GPUPDATE /BOOT",
+                "gpupdate -boot",
+                "gpupdate /force /boot",
+                "gpupdate /boot /force /wait:0",
+                "gpupdate /logoff /target:user",
+                "gpupdate /boot:x",
+                "gpupdate /logoff=1",
+                "gpupdate.exe /Boot",
+                r"C:\Windows\System32\gpupdate.exe /logoff",
+                "tsdiscon",
+                "TSDISCON.EXE",
+                "tsdiscon 2",
+                r"C:\Windows\System32\tsdiscon.exe",
+            ],
+            power,
+        );
+    }
+
+    #[test]
+    fn gpupdate_sin_reinicio_ni_gpresult_no_son_criticos() {
+        all(
+            &[
+                "gpupdate",
+                "gpupdate /force",
+                "gpupdate /target:computer",
+                "gpupdate /target:user",
+                "gpupdate /sync",
+                "gpupdate /wait:0",
+                "gpresult /r",
+            ],
+            Risk::Allow,
         );
     }
 
