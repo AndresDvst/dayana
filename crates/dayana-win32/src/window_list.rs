@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible,
+    IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 
 use crate::{last_error, owned_handle, process_image, with_api};
@@ -82,8 +82,22 @@ pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
 /// Pide a la ventana `hwnd` que se cierre (`PostMessageW(WM_CLOSE)`, como la X): no espera ni termina nada
 /// (P2-T3, #123). El HWND viene de una lista vieja y pudo pasar a otro proceso: solo se avisa si su dueño
 /// sigue siendo `pid`; si no, o si no se pudo encolar, es un error.
-pub fn post_close(_pid: u32, _hwnd: NonZeroIsize) -> io::Result<()> {
-    todo!("P2-T3: comprobar el dueño con GetWindowThreadProcessId y encolar WM_CLOSE")
+pub fn post_close(pid: u32, hwnd: NonZeroIsize) -> io::Result<()> {
+    let hwnd = hwnd.get() as HWND;
+    let mut owner = 0u32;
+    // SAFETY: `owner` es un `u32` válido para escribir; con un HWND ya destruido deja 0.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+    if owner != pid {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "la ventana ya no es del proceso",
+        ));
+    }
+    // SAFETY: `PostMessageW` solo encola; con un HWND ya destruido falla sin más.
+    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+        return Err(last_error("PostMessageW"));
+    }
+    Ok(())
 }
 
 /// Si `pid` es el proceso del escritorio (`GetShellWindow`) o un `explorer.exe`: las carpetas abiertas
