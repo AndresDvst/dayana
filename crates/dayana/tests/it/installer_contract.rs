@@ -18,98 +18,146 @@ const AUMID: &str = concat!("io.github.andresdvst", ".Dayana");
 /// Nombre del icono del paquete, armado aparte para no repetir el literal en cada aserción.
 const ICO: &str = concat!("dayana", ".ico");
 
-/// Cuerpo de `function <name>` hasta la siguiente función de primer nivel (o el final del archivo).
-fn function_body<'a>(src: &'a str, name: &str) -> &'a str {
+/// Las líneas de código: sin las que son solo un comentario (`#`), para que un nombre en un comentario
+/// o en un mensaje no haga pasar una aserción.
+fn code_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !l.trim_start().starts_with('#'))
+}
+
+/// Cuerpo de `function <name>` hasta la siguiente función de primer nivel (o el final del archivo),
+/// sin sus líneas de comentario.
+fn function_body(src: &str, name: &str) -> String {
     let head = format!("\nfunction {name} ");
     let start = src
         .find(&head)
         .unwrap_or_else(|| panic!("install.ps1 no define `function {name}`"));
     let rest = &src[start + 1..];
     let end = rest.find("\nfunction ").unwrap_or(rest.len());
-    &rest[..end]
+    code_lines(&rest[..end]).collect::<Vec<_>>().join("\n")
+}
+
+/// Exige UNA línea de código de `function <name>` con todos los `tokens` a la vez: así una palabra suelta
+/// en otra línea (o en un mensaje) no da por buena una aserción.
+fn assert_line(name: &str, tokens: &[&str]) {
+    let body = function_body(INSTALL_PS1, name);
+    assert!(
+        body.lines().any(|l| tokens.iter().all(|t| l.contains(t))),
+        "`{name}` de install.ps1 debe tener UNA línea de código con todo esto: {tokens:?}"
+    );
 }
 
 #[test]
 fn the_aumid_is_defined_exactly_once() {
     let def = format!("$Aumid = '{AUMID}'");
-    let n = INSTALL_PS1.matches(&def).count();
+    let n = code_lines(INSTALL_PS1)
+        .filter(|l| l.trim_start().starts_with(&def))
+        .count();
     assert_eq!(
         n, 1,
         "install.ps1 debe definir exactamente una vez `{def}` (una sola fuente del AUMID); hoy aparece {n} veces"
     );
 }
 
-#[cfg(windows)]
+/// Producción de `tray.rs`, sin su módulo de pruebas (que repetiría el literal buscado).
+fn tray_production() -> &'static str {
+    let tray = include_str!("../../src/tray.rs");
+    &tray[..tray.find(concat!("#[cfg", "(test)]")).unwrap_or(tray.len())]
+}
+
+/// `dayana::tray` solo existe en Windows, así que la constante se lee como texto y también se prueba en Linux.
 #[test]
 fn aumid_matches_the_tray_constant() {
-    assert_eq!(AUMID, dayana::tray::AUMID);
+    let tray = rust_str(tray_production(), concat!("pub const AUMID", ": &str = "));
+    assert_eq!(AUMID, tray);
 }
 
 #[test]
 fn registry_path_uses_the_aumid_variable() {
-    let path = concat!("Software\\Classes\\", "AppUserModelId\\");
+    let path = concat!("Software\\Classes\\", "AppUserModelId\\", "$Aumid\"");
     assert!(
-        INSTALL_PS1
-            .lines()
-            .any(|l| l.contains(path) && l.contains("$Aumid")),
-        "install.ps1 debe tener una línea con `{path}` y `$Aumid` (la ruta de la clave del AUMID en HKCU)"
+        code_lines(INSTALL_PS1).any(|l| l.contains(path)),
+        "install.ps1 debe tener una línea con `{path}` (la ruta de la clave del AUMID en HKCU)"
     );
 }
 
 #[test]
 fn install_writes_display_name_and_icon_uri() {
-    let install = function_body(INSTALL_PS1, "Install-Dayana");
-    for value in [concat!("Display", "Name"), concat!("Icon", "Uri")] {
-        assert!(
-            install.contains(value),
-            "Install-Dayana debe escribir el valor `{value}` de la clave del AUMID"
-        );
-    }
-    assert!(
-        install.contains("$Aumid"),
-        "Install-Dayana debe registrar la clave del AUMID usando `$Aumid`"
+    assert_line("Install-Dayana", &["Set-HkcuValue $AumidKey 'DisplayName'"]);
+    // El icono del aviso es el de la copia instalada, no el del paquete.
+    assert_line(
+        "Install-Dayana",
+        &["Set-HkcuValue $AumidKey 'IconUri'", "Get-InstallDir", ICO],
     );
 }
 
 #[test]
-fn uninstall_names_the_aumid_key() {
-    let uninstall = function_body(INSTALL_PS1, "Uninstall-Dayana");
-    assert!(
-        uninstall.contains("$Aumid"),
-        "Uninstall-Dayana debe borrar la clave del AUMID (`$Aumid`), igual que la clave Run"
-    );
+fn uninstall_deletes_the_aumid_key_with_dotnet() {
+    assert_line("Uninstall-Dayana", &["DeleteSubKeyTree", "$AumidKey"]);
 }
 
-#[test]
-fn uninstall_deletes_the_key_with_dotnet() {
-    let uninstall = function_body(INSTALL_PS1, "Uninstall-Dayana");
-    assert!(
-        uninstall.contains("DeleteSubKeyTree"),
-        "Uninstall-Dayana debe borrar la clave del AUMID con `DeleteSubKeyTree` (.NET, no cmdlets de HKCU:)"
-    );
-}
-
-fn requires_icon(function_name: &str) {
-    let body = function_body(INSTALL_PS1, function_name);
-    assert!(
-        body.contains(ICO),
-        "`{function_name}` de install.ps1 debe nombrar `{ICO}` (exigirlo, verificarlo o copiarlo)"
-    );
-}
-
+/// El icono viaja verificado de punta a punta: manifiesto, comprobación del paquete, fase elevada y copia.
+/// Al desinstalar no se exige (T3 de D4): `-IcoOptional` / `-ForUninstall` solo lo saltan.
 #[test]
 fn the_manifest_requires_the_icon() {
-    requires_icon("Read-Manifest");
+    assert_line("Read-Manifest", &["foreach", ICO]);
+    assert_line("Read-Manifest", &["$IcoOptional", ICO, "continue"]);
+    assert_line(
+        "Read-Manifest",
+        &["-not $hashes.ContainsKey($name)", "throw"],
+    );
 }
 
 #[test]
 fn the_package_requires_and_verifies_the_icon() {
-    requires_icon("Get-VerifiedPackage");
+    assert_line("Get-VerifiedPackage", &["foreach", ICO, "SHA256SUMS"]);
+    assert_line(
+        "Get-VerifiedPackage",
+        &["Read-Manifest", "-IcoOptional:$ForUninstall"],
+    );
+    assert_line(
+        "Get-VerifiedPackage",
+        &["-not $ForUninstall", "Assert-FileHash", &format!("'{ICO}'")],
+    );
+}
+
+#[test]
+fn the_icon_hash_travels_to_the_elevated_phase() {
+    assert_line(
+        "Install-Dayana",
+        &[
+            "Invoke-Phase2OrReport 'install'",
+            &format!("$hashes['{ICO}']"),
+        ],
+    );
+    assert_line(
+        "Invoke-Phase2OrReport",
+        &["Invoke-ElevatedPhase", "-IcoSha $IcoSha"],
+    );
+    assert_line(
+        "Invoke-ElevatedPhase",
+        &["-IcoShaB64", "ConvertTo-Base64 $IcoSha"],
+    );
+    // Al desinstalar no hay icono que verificar: los tres hashes van a ceros.
+    let zeros = concat!("('0' * ", "64)");
+    let uninstall = function_body(INSTALL_PS1, "Uninstall-Dayana");
+    assert!(
+        uninstall
+            .lines()
+            .any(|l| l.contains("Invoke-Phase2OrReport 'uninstall'")
+                && l.matches(zeros).count() == 3),
+        "Uninstall-Dayana debe pasar tres hashes a ceros a la fase elevada"
+    );
 }
 
 #[test]
 fn phase_2_copies_and_verifies_the_icon() {
-    requires_icon("Invoke-Phase2");
+    assert_line(
+        "Invoke-Phase2",
+        &[&format!("Name = '{ICO}'"), "Sha = (& $decode $IcoShaB64)"],
+    );
+    assert_line("Invoke-Phase2", &["$files[2].Sha", "-cmatch"]);
+    // La suma se calcula sobre la copia ya protegida de cada archivo de `$files` (el icono incluido).
+    assert_line("Invoke-Phase2", &["-ine $f.Sha", "return 14"]);
 }
 
 #[test]
@@ -125,8 +173,7 @@ fn build_copies_the_icon() {
 
 #[test]
 fn build_adds_the_icon_to_sha256sums() {
-    let sums_line = BUILD_SH
-        .lines()
+    let sums_line = code_lines(BUILD_SH)
         .find(|l| l.contains(">SHA256SUMS"))
         .expect("build-windows.sh debe generar SHA256SUMS con `>SHA256SUMS`");
     assert!(
@@ -135,24 +182,48 @@ fn build_adds_the_icon_to_sha256sums() {
     );
 }
 
+/// Cada línea que borra con `rm -f` (el paquete previo y el `trap` de limpieza) nombra el icono, y la que
+/// borra el paquete previo, los cinco archivos: ni uno más (nunca la carpeta) ni uno menos.
 #[test]
 fn build_removes_the_icon_with_rm_f() {
-    let rm = BUILD_SH
-        .lines()
-        .find(|l| l.trim_start().starts_with("rm -f"))
-        .expect("build-windows.sh debe limpiar con `rm -f`");
+    let rm: Vec<_> = code_lines(BUILD_SH)
+        .filter(|l| l.contains("rm -f"))
+        .collect();
     assert!(
-        rm.contains(ICO),
-        "la línea `rm -f` debe incluir `{ICO}` (solo los archivos del paquete): `{rm}`"
+        rm.len() >= 2,
+        "build-windows.sh debe limpiar el paquete previo y en el `trap`: {rm:?}"
+    );
+    for l in &rm {
+        assert!(
+            l.contains(ICO),
+            "la línea `rm -f` debe incluir `{ICO}`: `{l}`"
+        );
+    }
+    let files = [
+        "dayana.exe",
+        "dayana-win-ui.exe",
+        ICO,
+        "install.ps1",
+        "SHA256SUMS",
+    ];
+    assert!(
+        rm.iter()
+            .any(|l| l.trim_start().starts_with("rm -f") && files.iter().all(|f| l.contains(f))),
+        "la línea que borra el paquete previo debe nombrar {files:?}: {rm:?}"
     );
 }
 
 #[test]
 fn build_checks_the_icon_against_its_sha256() {
-    let sha_ico = format!("{ICO}.sha256");
+    let source = format!("data/icons/{ICO}");
     assert!(
-        BUILD_SH.contains(&sha_ico),
-        "build-windows.sh debe comprobar el icono contra su línea `ico` de `data/icons/{sha_ico}`"
+        code_lines(BUILD_SH).any(|l| l.contains("sha256sum") && l.contains(&source)),
+        "build-windows.sh debe calcular con `sha256sum` la suma de `{source}` (en una línea de código)"
+    );
+    let sha_file = format!("{ICO}.sha256");
+    assert!(
+        code_lines(BUILD_SH).any(|l| l.contains("awk") && l.contains(&sha_file)),
+        "build-windows.sh debe leer la línea `ico` de `data/icons/{sha_file}`"
     );
 }
 
@@ -478,10 +549,8 @@ fn the_models_dir_is_the_one_the_daemon_resolves() {
 /// comparan desde su inicio, así que una comentada no cuenta.
 #[test]
 fn phase_2_verifies_each_zip_before_expanding_it() {
-    let lines: Vec<_> = function_body(INSTALL_PS1, "Invoke-Phase2")
-        .lines()
-        .map(str::trim)
-        .collect();
+    let body = function_body(INSTALL_PS1, "Invoke-Phase2");
+    let lines: Vec<_> = body.lines().map(str::trim).collect();
     let check = "if ((Get-Sha256Hex $zip) -ine $p.Sha) { return 18 }";
     let verified = lines.iter().position(|l| *l == check);
     let expanded = lines.iter().position(|l| l.starts_with("Expand-Zip $zip "));
@@ -492,4 +561,205 @@ fn phase_2_verifies_each_zip_before_expanding_it() {
         verified < expanded,
         "el sha256 se comprueba antes de extraer"
     );
+}
+
+// --- #93 MEDIO 6: lo que `install.ps1` y el código de Rust tienen que acordar ---
+
+/// Los textos entre comillas simples de una línea de código de install.ps1 que empieza por `decl`.
+fn ps_quoted_list(decl: &str) -> Vec<&'static str> {
+    let line = code_lines(INSTALL_PS1)
+        .find(|l| l.starts_with(decl))
+        .unwrap_or_else(|| panic!("falta la línea `{decl}…` en install.ps1"));
+    line.split('\'').skip(1).step_by(2).collect()
+}
+
+/// `$ok` de `ConvertTo-KeyBytes` son códigos de carácter (rangos `-ge/-le` y listas `-in`): los mismos que
+/// admite `secrets::is_valid_key`. Se compara carácter a carácter, no el texto de los dos.
+#[test]
+fn the_key_characters_are_the_ones_the_daemon_accepts() {
+    let body = function_body(INSTALL_PS1, "ConvertTo-KeyBytes");
+    let line = body
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("$ok = "))
+        .expect("ConvertTo-KeyBytes debe calcular `$ok = …`");
+    let mut allowed: Vec<u32> = Vec::new();
+    for term in line.split(" -or ") {
+        let nums: Vec<u32> = term
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse().expect("número"))
+            .collect();
+        if term.contains("-in") {
+            allowed.extend(nums);
+        } else {
+            assert_eq!(nums.len(), 2, "rango `-ge … -le …` esperado: `{term}`");
+            allowed.extend(nums[0]..=nums[1]);
+        }
+    }
+    assert!(
+        allowed.len() > 60,
+        "no se leyeron los caracteres de la clave: {allowed:?}"
+    );
+    for code in 0..=0x24F_u32 {
+        let c = char::from_u32(code).expect("carácter");
+        assert_eq!(
+            allowed.contains(&code),
+            dayana_common::secrets::is_valid_key(&c.to_string()),
+            "install.ps1 y secrets::is_valid_key no coinciden con U+{code:04X}"
+        );
+    }
+}
+
+#[test]
+fn the_provider_names_are_the_daemons() {
+    let rust: Vec<_> = dayana_common::config::ProviderKind::ALL
+        .into_iter()
+        .map(|k| k.name())
+        .collect();
+    assert_eq!(ps_quoted_list("$ProviderKinds = "), rust);
+    // Los recomendados tienen que ser proveedores que existen.
+    for kind in ps_quoted_list("$DefaultProviders = ") {
+        assert!(rust.contains(&kind), "`{kind}` no es un proveedor");
+    }
+}
+
+/// `$Roots.<root>` más los componentes de `rel`, como los junta el instalador con `Join-Path`.
+fn ps_join(root: &str, rel: &std::path::Path) -> String {
+    rel.components().fold(format!("$Roots.{root}"), |acc, c| {
+        format!(
+            "(Join-Path {acc} '{}')",
+            c.as_os_str().to_str().expect("UTF-8")
+        )
+    })
+}
+
+#[test]
+fn the_installer_looks_for_the_files_where_the_daemon_writes_them() {
+    let (home, roaming, local) = (
+        std::path::Path::new("/H"),
+        std::path::Path::new("/R"),
+        std::path::Path::new("/L"),
+    );
+    let paths = dayana_common::paths::Paths::resolve_windows(home, roaming, local);
+    let rel = |p: &std::path::Path, root: &std::path::Path| {
+        p.strip_prefix(root).expect("cuelga de su raíz").to_owned()
+    };
+    let config = ps_join("Roaming", &rel(&paths.config_file, roaming));
+    let secrets = ps_join("Local", &rel(&paths.secrets_file, local));
+    assert_line(
+        "Get-InstallAnswers",
+        &["$configured = Test-PathPresent", &config],
+    );
+    assert_line(
+        "Get-InstallAnswers",
+        &["$hasKeys = Test-PathPresent", &secrets],
+    );
+}
+
+/// El texto que arma `Get-InstallAnswers` (las plantillas están en install.ps1, aquí se rellenan) lo
+/// acepta `--init-config` y deja lo que se eligió. Si una clave cambia de nombre en un lado, falla.
+#[test]
+fn the_init_config_text_is_what_the_daemon_parses() {
+    use dayana_common::config::{Config, ProviderKind, SttChoice};
+    let templates = [
+        ("provider=$kind $model", "provider="),
+        ("vertex_project=$project", "vertex_project="),
+        ("vertex_location=$location", "vertex_location="),
+        ("stt=$stt", "stt="),
+        ("ram_total_mb=$($Detected.RamTotalMb)", "ram_total_mb="),
+    ];
+    let body = function_body(INSTALL_PS1, "Get-InstallAnswers");
+    for (template, _) in templates {
+        assert!(
+            body.contains(&format!("\"{template}\"")),
+            "Get-InstallAnswers debe armar la línea \"{template}\""
+        );
+    }
+    let model = "deepseek-ai/deepseek-v4.1-flash-maas";
+    let fill = |t: &str, kind: &str| {
+        t.replace("$kind", kind)
+            .replace("$model", model)
+            .replace("$project", "mi-proyecto.x:1")
+            .replace("$location", "us-central1")
+            .replace("$stt", "local")
+            .replace("$($Detected.RamTotalMb)", "16000")
+    };
+    let text: String = [
+        fill(templates[0].0, "vertex"),
+        fill(templates[0].0, "nvidia"),
+        fill(templates[0].0, "ai_studio"),
+        fill(templates[1].0, ""),
+        fill(templates[2].0, ""),
+        fill(templates[3].0, ""),
+        fill(templates[4].0, ""),
+    ]
+    .join("\n");
+    assert!(
+        !text.contains('$'),
+        "quedó una variable sin rellenar: {text}"
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = dayana_common::paths::Paths::resolve(dir.path(), None, None);
+    std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+    dayana::setup::init_config(&paths, text.as_bytes(), false)
+        .expect("--init-config acepta el texto");
+    let written = std::fs::read_to_string(&paths.config_file).expect("config.toml");
+    let parsed = Config::parse(&written).expect("config válida");
+    let kinds: Vec<_> = parsed.providers().iter().map(|p| p.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ProviderKind::Vertex,
+            ProviderKind::Nvidia,
+            ProviderKind::AiStudio
+        ]
+    );
+    assert_eq!(parsed.providers()[0].model, model);
+    assert_eq!(
+        parsed.providers()[0].project.as_deref(),
+        Some("mi-proyecto.x:1")
+    );
+    assert_eq!(
+        parsed.providers()[0].location.as_deref(),
+        Some("us-central1")
+    );
+    assert_eq!(parsed.voice().stt, SttChoice::Local);
+    assert_eq!(parsed.ram().total_mb, Some(16000));
+}
+
+/// Las reglas que el instalador comprueba antes de preguntar de nuevo son las del demonio: el modelo
+/// (`is_model`, con parse_init) y el proyecto y la región de Vertex (`check_vertex_chars`).
+#[test]
+fn the_answer_rules_are_the_daemons() {
+    use dayana_common::config::{VERTEX_LOCATION_SIGNS, VERTEX_PROJECT_SIGNS};
+    let model_class = "[A-Za-z0-9._:/@-]{1,200}";
+    assert_line(
+        "Get-InstallAnswers",
+        &["$model = Read-Answer", &format!("'^{model_class}\\z'")],
+    );
+    assert_line(
+        "Get-InstallAnswers",
+        &[
+            "$project = Read-Answer",
+            &format!("'^[a-z0-9][a-z0-9{VERTEX_PROJECT_SIGNS}]{{0,99}}\\z'"),
+        ],
+    );
+    assert_line(
+        "Get-InstallAnswers",
+        &[
+            "$location = Read-Answer",
+            &format!("'^[a-z0-9][a-z0-9{VERTEX_LOCATION_SIGNS}]{{0,99}}\\z'"),
+        ],
+    );
+    // El mismo modelo que acepta el instalador lo acepta `--init-config`, hasta 200 caracteres.
+    let init = |model: &str| {
+        let text =
+            format!("provider=nvidia {model}\nprovider=groq x\nprovider=openai y\nstt=local\n");
+        dayana::setup::parse_init(text.as_bytes()).is_ok()
+    };
+    for c in "._:/@-0aZ".chars() {
+        assert!(init(&format!("a{c}b")), "el modelo con `{c}` debe valer");
+    }
+    assert!(init(&"a".repeat(200)) && !init(&"a".repeat(201)));
+    assert!(!init("a b") && !init("a'b") && !init(""));
 }

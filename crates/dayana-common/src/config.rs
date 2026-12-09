@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::accent::Accent;
-use crate::fsutil::{FileAccess, Written, copy_atomic, write_atomic};
+use crate::fsutil::{FileAccess, Written, copy_atomic, write_atomic, write_new};
 use crate::island::IslandPosition;
 use crate::ram::DEFAULT_TOPE_MB;
 
@@ -102,6 +102,10 @@ impl SttChoice {
         }
     }
 }
+
+/// Signos que admiten, además de `[a-z0-9]`, el proyecto y la ubicación de Vertex (van en la URL).
+pub const VERTEX_PROJECT_SIGNS: &str = ".:-";
+pub const VERTEX_LOCATION_SIGNS: &str = "-";
 
 /// Archivo del modelo de Whisper por defecto, dentro de `Paths.models_dir`.
 pub const DEFAULT_WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
@@ -743,8 +747,8 @@ impl Config {
             match (p.project.as_deref(), p.location.as_deref()) {
                 (Some(project), Some(location)) if filled(project) && filled(location) => {
                     // Van en la URL de Vertex (`/projects/{project}/locations/{location}`).
-                    check_vertex_chars(index, "project", project, ".:-")?;
-                    check_vertex_chars(index, "location", location, "-")?;
+                    check_vertex_chars(index, "project", project, VERTEX_PROJECT_SIGNS)?;
+                    check_vertex_chars(index, "location", location, VERTEX_LOCATION_SIGNS)?;
                 }
                 _ => return Err(ConfigError::VertexIncomplete { index }),
             }
@@ -961,9 +965,25 @@ impl ConfigDraft<'_> {
     /// `config.toml.ilegible` (600) y `Written::unreadable` lo dice; de él se rescatan `[alerts]`,
     /// `[ui]` y `[apps]` (R-65: si `[apps]` no se lee, todas apagadas).
     pub fn save(&self, path: &Path) -> Result<Written, SaveConfigError> {
+        self.save_with(path, false)
+    }
+
+    /// Como [`save`](Self::save), pero solo si `path` no existe: nunca lo reemplaza ni deja `.bak`.
+    /// Si existe, o aparece mientras se guarda, da `Write` con `ErrorKind::AlreadyExists`.
+    pub fn save_new(&self, path: &Path) -> Result<Written, SaveConfigError> {
+        self.save_with(path, true)
+    }
+
+    fn save_with(&self, path: &Path, only_new: bool) -> Result<Written, SaveConfigError> {
         let providers = self.providers;
         let voice = self.voice;
         let previous = previous_config(path)?;
+        if only_new && !matches!(previous, Previous::Missing) {
+            return Err(SaveConfigError::Write {
+                path: path.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            });
+        }
         let bytes = match &previous {
             Previous::Bytes(bytes) => Some(bytes.as_slice()),
             _ => None,
@@ -1133,8 +1153,12 @@ impl ConfigDraft<'_> {
                 unreadable: false,
             },
         };
-        let written = write_atomic(path, text.as_bytes(), FileAccess::Private, |_| Ok(()))
-            .map_err(fail(path))?;
+        let written = if only_new {
+            write_new(path, text.as_bytes(), FileAccess::Private)
+        } else {
+            write_atomic(path, text.as_bytes(), FileAccess::Private, |_| Ok(()))
+        }
+        .map_err(fail(path))?;
         Ok(copied.and(written))
     }
 }
