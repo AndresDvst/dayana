@@ -36,7 +36,7 @@ pub(crate) enum Mode {
     Raw(Vec<u8>),
     /// Escribe estos bytes tal cual y no cierra hasta que lo haga el cliente.
     RawThenHang(Vec<u8>),
-    /// No contesta nunca; termina cuando el cliente cierra.
+    /// No lee ni contesta nunca (no captura nada); termina cuando el cliente cierra.
     Hang,
     /// Escribe estos bytes nada más aceptar, sin leer la petición, y cierra (p. ej. texto en
     /// claro a un cliente que espera TLS). No captura nada.
@@ -76,7 +76,9 @@ pub(crate) async fn serve(mode: Mode) -> (String, JoinHandle<Captured>) {
     let task = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.expect("accept");
         let captured = match mode {
-            Mode::Greeting(_) => Captured {
+            // `Hang` tampoco lee: con la máquina cargada, un cliente con plazo corto corta antes de
+            // acabar la cabecera y leerla haría entrar en pánico a la tarea del servidor.
+            Mode::Greeting(_) | Mode::Hang => Captured {
                 request_line: String::new(),
                 headers: Vec::new(),
                 body: Vec::new(),

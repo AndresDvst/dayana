@@ -230,9 +230,9 @@ impl<O: Opener> Connector for PipeConnector<O> {
     /// no se entiende cierran el enlace (D7).
     fn connect(&self, launch: &Launch) -> Result<Box<dyn Link>, LinkError> {
         let mut transport = self.open()?;
-        // Antes de dar el *nonce*: sin PID legible, o con otro, no se le habla (ADR-65). Un 0 nunca vale.
+        // Antes de dar el *nonce*: sin PID legible, o con otro, no se le habla (ADR-65). Un 0 nunca vale: `server_pid` es `NonZeroU32`.
         match transport.server_pid() {
-            Ok(pid) if pid != 0 && pid == launch.server_pid => {}
+            Ok(pid) if pid == launch.server_pid.get() => {}
             Ok(_) => return Err(LinkError::ServerMismatch),
             Err(_) => return Err(LinkError::Closed),
         }
@@ -429,6 +429,14 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError> {
         self.call(true, || CallKind::SendText {
             text: text.to_owned(),
+            resume: None,
+        })
+    }
+
+    fn resume_session(&mut self, id: i64, text: &str) -> Result<u64, LinkError> {
+        self.call(true, || CallKind::SendText {
+            text: text.to_owned(),
+            resume: Some(id),
         })
     }
 

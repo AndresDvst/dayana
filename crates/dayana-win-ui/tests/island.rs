@@ -196,6 +196,9 @@ impl Link for ScriptedLink {
     fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }
+    fn resume_session(&mut self, _id: i64, _text: &str) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }
@@ -208,6 +211,12 @@ impl Link for ScriptedLink {
     fn next_event(&mut self) -> Result<Event, LinkError> {
         self.reads += 1;
         self.events.pop_front().unwrap_or(Err(LinkError::Closed))
+    }
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+        None
+    }
+    fn reader(&self) -> Option<Box<dyn Link + Send>> {
+        None
     }
 }
 

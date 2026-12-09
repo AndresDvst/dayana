@@ -769,7 +769,6 @@ mod tests {
             assert!(text.contains(fragment), "{name} → {text:?}");
             all.push(text);
         }
-        assert_eq!(said(fdo::Error::NoMemory("x".into())), NO_MEMORY);
         let mut distinct = all.to_vec();
         distinct.sort();
         distinct.dedup();

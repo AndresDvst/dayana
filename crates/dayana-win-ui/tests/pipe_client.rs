@@ -11,6 +11,7 @@
 //! `PipeConnector<NamedPipeOpener>` con `with_busy_budget` y el `Connector` de siempre.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ fn pipe_name(tag: &str) -> String {
 fn launch(server_pid: u32) -> Launch {
     Launch {
         nonce: Nonce::new(NONCE),
-        server_pid,
+        server_pid: NonZeroU32::new(server_pid).expect("pid de prueba distinto de cero"),
     }
 }
 
@@ -157,7 +158,8 @@ fn a_full_conversation_with_the_real_client() {
         Call {
             id,
             call: CallKind::SendText {
-                text: "hola".to_owned()
+                text: "hola".to_owned(),
+                resume: None
             }
         }
     );
