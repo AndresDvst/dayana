@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dayana_common::audio_ctx_for;
 use dayana_common::ram::RamInfo;
@@ -31,6 +32,9 @@ pub const WHISPER_EXE: &str = "whisper-cli.exe";
 pub const MEMORY_LIMIT: usize = 1 << 30;
 /// Tope de stdout: un hijo que escriba más está desbocado; se mata y es un error.
 pub const STDOUT_CAP: usize = 64 * 1024;
+/// Plazo propio de verificar y lanzar (como el de Piper): no gasta el de la transcripción.
+// Duplicada a propósito de `tts/speaker_win.rs` (que solo compila en Windows).
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Lo que se verifica antes de cada lanzamiento.
 #[derive(Debug, Clone)]
@@ -152,7 +156,6 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
             let launcher = Arc::clone(&self.launcher);
             // Verificar y lanzar en un hilo bloqueante: el permiso entra y vuelve con el hijo, así
             // nunca hay dos Whisper (la verificación y el `CreateProcess` bloquean).
-            let deadline = request_timeout(audio.len());
             let launching = run_detached(move || {
                 let held = verify_files(&files)?;
                 let child = launcher.launch(&request).map_err(helper_from_io)?;
@@ -164,9 +167,11 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
             let launched = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(SttError::Cancelled),
-                () = tokio::time::sleep(deadline) => return Err(SttError::Timeout),
+                () = tokio::time::sleep(LAUNCH_TIMEOUT) => return Err(SttError::Timeout),
                 r = launching => r,
             };
+            // El plazo de la transcripción empieza al lanzar: verificar no lo gasta (#151).
+            let deadline = request_timeout(audio.len());
             let (mut child, _held, permit) = launched
                 .map_err(|e| SttError::Helper(format!("el lanzador no terminó: {e}")))??;
             let (stdin, stdout, stderr) =
@@ -1340,13 +1345,89 @@ mod tests {
         );
     }
 
-    /// #112: un lanzamiento que no vuelve vence con el plazo de la petición (`Timeout`).
+    /// #112: un lanzamiento que no vuelve vence con el plazo de lanzamiento (`Timeout`).
     /// Falla hoy porque no hay plazo: tarda `STUCK` reales y acaba en `Helper`.
     #[tokio::test(start_paused = true)]
     async fn un_lanzamiento_colgado_vence_con_el_plazo() {
         let rig = Rig::new();
         let start = std::time::Instant::now();
         assert_eq!(rig.run(Script::HangLaunch).await, Err(SttError::Timeout));
+        assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
+    }
+
+    /// El futuro sigue pendiente tras ceder muchas veces (sin dejar que el reloj parado avance solo).
+    async fn assert_still_pending<F>(work: &mut F, why: &str)
+    where
+        F: Future<Output = Result<Heard, SttError>> + Unpin,
+    {
+        tokio::select! {
+            biased;
+            r = work => panic!("{why}: {r:?}"),
+            () = async { for _ in 0..200 { tokio::task::yield_now().await } } => {}
+        }
+    }
+
+    /// #151: verificar y lanzar (13 binarios y el modelo, ~13 s en depuración) no gasta el plazo de
+    /// la transcripción: este empieza al lanzar. Un lanzamiento más largo que `request_timeout`
+    /// pero dentro de `LAUNCH_TIMEOUT` sigue vivo, y el hijo tiene entonces su plazo completo.
+    /// Falla hoy porque `request_timeout` corre desde antes de verificar y da `Timeout` al lanzar.
+    #[tokio::test(start_paused = true)]
+    async fn el_plazo_de_la_transcripcion_empieza_al_lanzar() {
+        let rig = Rig::new();
+        let mut stt = rig.stt(Script::SlowLaunch(Duration::from_millis(300)), 2, plenty);
+        let cancel = CancellationToken::new();
+        let deadline = request_timeout(AUDIO.len());
+        assert!(
+            deadline * 2 < LAUNCH_TIMEOUT,
+            "la prueba supone 2 plazos < 60 s"
+        );
+        let mut work = stt.transcribe(&AUDIO, &cancel);
+        tokio::select! {
+            biased;
+            r = &mut work => panic!("acabó antes de lanzar: {r:?}"),
+            () = async { while rig.log.attempts() == 0 { tokio::task::yield_now().await } } => {}
+        }
+        // El reloj pasa del plazo de la petición mientras el lanzamiento sigue en marcha.
+        tokio::time::advance(deadline + Duration::from_secs(1)).await;
+        assert_still_pending(
+            &mut work,
+            "el lanzamiento gastó el plazo de la transcripción",
+        )
+        .await;
+        tokio::select! {
+            biased;
+            r = &mut work => panic!("acabó sin usar el hijo: {r:?}"),
+            () = rig.log.running() => {}
+        }
+        // Ya lanzado, el hijo tiene su plazo entero desde ese momento.
+        tokio::time::advance(deadline - Duration::from_secs(1)).await;
+        assert_still_pending(&mut work, "el hijo no tuvo su plazo completo").await;
+        assert!(!rig.log.child(0).killed(), "muerto antes de su plazo");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(work.await, Err(SttError::Timeout));
+        assert!(rig.log.child(0).killed());
+        rig.slot_is_free().await;
+    }
+
+    /// #151: un lanzamiento que no vuelve vence al cumplirse `LAUNCH_TIMEOUT`, no `request_timeout`.
+    /// Falla hoy porque vence con `request_timeout` (15 s), mucho antes de los 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn un_lanzamiento_colgado_vence_con_el_plazo_de_lanzamiento() {
+        let rig = Rig::new();
+        let mut stt = rig.stt(Script::HangLaunch, 2, plenty);
+        let cancel = CancellationToken::new();
+        let deadline = request_timeout(AUDIO.len());
+        let mut work = stt.transcribe(&AUDIO, &cancel);
+        tokio::select! {
+            biased;
+            r = &mut work => panic!("acabó antes de lanzar: {r:?}"),
+            () = async { while rig.log.attempts() == 0 { tokio::task::yield_now().await } } => {}
+        }
+        tokio::time::advance(deadline + Duration::from_secs(1)).await;
+        assert_still_pending(&mut work, "venció con el plazo de la transcripción").await;
+        tokio::time::advance(LAUNCH_TIMEOUT).await;
+        let start = std::time::Instant::now();
+        assert_eq!(work.await, Err(SttError::Timeout));
         assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
     }
 
