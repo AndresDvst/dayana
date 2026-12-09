@@ -421,6 +421,12 @@ fn final_of(file: &impl AsRawHandle) -> io::Result<PathBuf> {
     Ok(stable_form(&buf))
 }
 
+/// `path` empieza por dos barras (UNC o prefijo `\\?\`): `\/srv\x` y `/\srv\x` también, porque Win32
+/// trata las dos barras igual. Abrirla conecta por SMB y filtra NTLM.
+fn is_unc(path: &Path) -> bool {
+    path.to_string_lossy().replace('/', r"\").starts_with(r"\\")
+}
+
 /// Abre `path` UNA vez y devuelve el *handle* abierto para leer, la ruta final y el número de enlaces
 /// (ADR-68 M2, W-07a): `check_input_path`, `CreateFileW` con `GENERIC_READ`, `FILE_FLAG_BACKUP_SEMANTICS` y
 /// todo compartido, `GetFinalPathNameByHandleW` SOBRE ESE *handle* (con `stable_form`) y
@@ -433,9 +439,7 @@ fn final_of(file: &impl AsRawHandle) -> io::Result<PathBuf> {
 /// El *handle* es de SOLO LECTURA (`GENERIC_READ`). Escribir con el mismo *handle* necesitará una
 /// variante con acceso de escritura, que llegará en W-07b.
 pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
-    // `\/srv\x` y `/\srv\x` también son UNC: Win32 trata las dos barras igual.
-    let text = path.to_string_lossy().replace('/', r"\");
-    if text.starts_with(r"\\") {
+    if is_unc(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ruta rechazada: una UNC no se abre (conecta por SMB y filtra NTLM)",
@@ -2023,7 +2027,7 @@ pub fn reopen_for_write(file: &File) -> io::Result<File> {
     }
     let path = final_of(file)?;
     // Como `open_final`: una UNC no se abre desde aquí (conecta por SMB y filtra NTLM).
-    if path.to_string_lossy().starts_with(r"\\") {
+    if is_unc(&path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ruta rechazada: una UNC no se abre",
@@ -4650,6 +4654,23 @@ mod tests {
         std::fs::create_dir(&first).expect("recrear");
         let reborn = open_final(&first).expect("open_final").0;
         assert!(!same_object(&held, &reborn).expect("same_object"));
+    }
+
+    /// El rechazo de UNC de `open_final` y `reopen_for_write`, sin disco.
+    #[test]
+    fn is_unc_catches_every_double_slash_form() {
+        for unc in [
+            r"\\srv\share\x",
+            "//srv/share/x",
+            r"\/srv\x",
+            r"/\srv\x",
+            r"\\?\C:\x",
+        ] {
+            assert!(is_unc(Path::new(unc)), "{unc}");
+        }
+        for local in [r"C:\x", r"C:\x\y", "x", r"\x", "/x"] {
+            assert!(!is_unc(Path::new(local)), "{local}");
+        }
     }
 
     #[test]

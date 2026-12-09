@@ -1864,28 +1864,39 @@ mod tests {
         junction(&union, &hole);
         std::fs::remove_dir(&hole).expect("quitar el destino");
         let src = f.put(&["docs", "a.txt"], b"x");
-        // Un `write` sin preparar no llega a abrir nada: `NotExecuted`, que es más estricto que `Error`.
+        // Cada escritura se para porque el nombre ya existe (la unión, colgante o no, no se sigue ni se
+        // pisa); con el `IsADirectory` sin convertir, `copy` daba otro `Error` («no se pudo crear el destino»).
+        // `mkdir` no pasa por `AlreadyExists`: `make_dir` abre la unión y la rechaza como enlace.
         let writes = [
-            (mkdir(&union), Outcome::Error),
-            (move_to(&src, &union), Outcome::Error),
-            (copy_to(&src, &union), Outcome::Error),
-            (FsAction::write(union.clone(), "x"), Outcome::NotExecuted),
+            (mkdir(&union), "no se pudo crear la carpeta"),
+            (move_to(&src, &union), "ya existe"),
+            (copy_to(&src, &union), "ya existe"),
         ];
-        for (action, expected) in writes {
+        for (action, why) in writes {
             for _ in 0..3 {
                 let out = f.go(action.clone(), true);
-                assert_eq!(out.outcome, expected, "{}", out.content);
+                assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+                assert!(out.content.contains(why), "{}", out.content);
                 assert!(!hole.exists(), "se creó en el destino de la unión");
             }
         }
-        let plan = plan_write(&union, "x", Some(&f.wp));
-        if let Ok(plan) = plan {
-            let action = FsAction::Write {
-                path: union.clone(),
-                content: "x".to_owned(),
-                plan: Some(plan),
-            };
-            assert_eq!(f.go(action, true).outcome, Outcome::Error);
+        // Un `write` sin preparar sale antes de abrir nada: `NotExecuted`.
+        let out = f.go(FsAction::write(union.clone(), "x"), true);
+        is(&out, Outcome::NotExecuted, "no preparado");
+        // Preparar sobre la unión se rechaza: abrirla como archivo da «es una carpeta».
+        let refused = plan_write(&union, "x", Some(&f.wp));
+        assert!(
+            matches!(&refused, Err(PrepareError::Refused(why)) if why.contains("carpeta")),
+            "{refused:?}"
+        );
+        // Ejecutar el `write` CON plan (el de un archivo nuevo, sin sello) sobre la unión: no se sigue.
+        let fresh = plan_write(&docs.join("nuevo.txt"), "x", Some(&f.wp)).expect("plan");
+        for _ in 0..3 {
+            let out = write::write_file(&union, "x", &fresh, Some(&f.wp), true)
+                .expect_err("la unión no se escribe");
+            assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+            assert!(out.content.contains("es una carpeta"), "{}", out.content);
+            assert!(!hole.exists(), "se creó en el destino de la unión");
         }
         assert!(!hole.exists() && src.exists());
     }
@@ -1949,8 +1960,15 @@ mod tests {
             home.join(Path::new(&text).file_name().expect("nombre corto"))
         };
         let (ssh_alias, git_alias) = (short(&home.join(".ssh")), short(&home.join(".gitconfig")));
+        // Sin alias no se prueba el rodeo: eso es un fallo, no un verde en vacío. Solo se salta si se pide
+        // expresamente con `DAYANA_SKIP_8DOT3=1` (volumen sin nombres 8.3).
         if ssh_alias.file_name() == Some(std::ffi::OsStr::new(".ssh")) {
-            eprintln!("prueba saltada: 8.3 desactivado en este volumen ({ssh_alias:?})");
+            assert!(
+                std::env::var_os("DAYANA_SKIP_8DOT3").is_some_and(|v| v == "1"),
+                "8.3 desactivado en este volumen: la protección del rodeo no se pudo probar \
+                 ({ssh_alias:?}); DAYANA_SKIP_8DOT3=1 la salta"
+            );
+            eprintln!("prueba saltada por DAYANA_SKIP_8DOT3=1: sin nombres 8.3 ({ssh_alias:?})");
             return;
         }
         for approved in [false, true] {
