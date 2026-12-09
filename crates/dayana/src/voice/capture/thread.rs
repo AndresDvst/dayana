@@ -173,6 +173,9 @@ pub fn spawn(
         mode: Mode::DetectorOnly,
         idle: IdleRelease::new(config.vad_release),
         cause: silent(),
+        dropped: 0,
+        dropped_at_listen: 0,
+        first_frame_pending: false,
     };
     let handle = std::thread::Builder::new()
         .name("dayana-audio".into())
@@ -191,6 +194,27 @@ fn silent() -> String {
     format!("{RECORDER} no manda tramas")
 }
 const CLOSED: &str = "voz: el demonio soltó el canal de eventos; el hilo de audio termina";
+
+/// Canales que se piden a la fuente (`pw-record` y WASAPI: mono).
+const CHANNELS: usize = 1;
+
+/// Primera trama de una escucha: lo que el hilo cree que entrega la fuente y lo que llegó de
+/// verdad (muestras, pico y RMS; nunca audio). Si no coinciden, el fallo está en la captura.
+fn first_frame_line(frame: &[f32]) -> String {
+    let peak = frame.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+    let rms = (frame
+        .iter()
+        .map(|s| f64::from(*s) * f64::from(*s))
+        .sum::<f64>()
+        / frame.len().max(1) as f64)
+        .sqrt();
+    format!(
+        "voz: primera trama de la escucha: {} muestras (se esperan {FRAME_SAMPLES}, {} bytes), \
+         {CHANNELS} canal, {SAMPLE_RATE} Hz pedidos a la fuente, pico {peak:.4}, RMS {rms:.4}",
+        frame.len(),
+        super::FRAME_BYTES
+    )
+}
 
 /// Estado del hilo de audio.
 struct Worker {
@@ -218,6 +242,12 @@ struct Worker {
     idle: IdleRelease,
     /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
     cause: String,
+    /// Muestras descartadas por la cola de la fuente actual, leídas con la última trama (#151).
+    dropped: u64,
+    /// Lo que valía `dropped` al entrar en `Listen`.
+    dropped_at_listen: u64,
+    /// Falta el `debug!` de la primera trama de la escucha en curso.
+    first_frame_pending: bool,
 }
 
 /// Llama una vez a `release` del VAD cuando lleva `after` seguido en `DetectorOnly`; volver a
@@ -342,6 +372,9 @@ impl Worker {
                     }
                 }
                 self.opened = true;
+                // Fuente nueva, cola nueva: su cuenta de descartes empieza en 0.
+                self.dropped = 0;
+                self.dropped_at_listen = 0;
                 self.cause = silent();
                 Some(FrameReader::new(source))
             }
@@ -374,6 +407,7 @@ impl Worker {
                         return Step::Closed;
                     }
                 }
+                self.dropped = reader.inner.dropped_samples();
                 self.feed(&frame)
             }
             Ok(Next::Pending) => Step::Going,
@@ -411,9 +445,19 @@ impl Worker {
         if mode == self.mode {
             return;
         }
+        // Al salir de `Listen` el VAD cierra su informe (#151); `release` o el `Drop` llegarían tarde.
+        if self.mode == Mode::Listen {
+            self.pieces.vad.end_listen();
+            tracing::debug!(
+                "voz: la cola de captura descartó {} muestras durante la escucha",
+                self.listen_drops()
+            );
+        }
         self.mode = mode;
         self.end_vad_streak();
         if mode == Mode::Listen {
+            self.dropped_at_listen = self.dropped;
+            self.first_frame_pending = true;
             // El estado de Silero de la escucha anterior no vale para este audio.
             self.pieces.vad.reset();
             // El anillo no se vacía: `open()` lo usa para reconocer las piezas de otro hilo.
@@ -443,6 +487,9 @@ impl Worker {
         }
         if self.mode != Mode::Listen {
             return Step::Going;
+        }
+        if std::mem::take(&mut self.first_frame_pending) {
+            tracing::debug!("{}", first_frame_line(frame));
         }
         let voice = match self.pieces.vad.is_speech(frame) {
             Ok(voice) => {
@@ -477,6 +524,11 @@ impl Worker {
             Some(SegEvent::Discarded) => self.discarded("demasiado corta", SILENCE_FRAMES),
         };
         self.emit(event)
+    }
+
+    /// Muestras que la cola de la fuente descartó desde que empezó la escucha.
+    fn listen_drops(&self) -> u64 {
+        self.dropped.saturating_sub(self.dropped_at_listen)
     }
 
     /// `info!` con el motivo y lo que duró la voz desde el `SpeechStart`, sin las `silence` tramas
@@ -597,6 +649,229 @@ mod tests {
         fn release(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// Doble del detector de «Dayana»: nunca detecta.
+    struct NoWake;
+
+    impl WakeDetector for NoWake {
+        fn feed(&mut self, _: &[f32]) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+    }
+
+    /// VAD que anota las tramas que recibe (el índice va en la muestra 0), marca voz en `voiced` y
+    /// cuenta las llamadas a `end_listen`.
+    struct Spy {
+        seen: Arc<std::sync::Mutex<Vec<Vec<f32>>>>,
+        voiced: std::ops::Range<usize>,
+        ends: Arc<AtomicUsize>,
+    }
+
+    impl SpeechDetector for Spy {
+        fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+            self.seen.lock().expect("mutex").push(frame.to_vec());
+            Ok(self.voiced.contains(&(frame[0] as usize)))
+        }
+        fn reset(&mut self) {}
+        fn end_listen(&mut self) {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn frame_n(n: usize) -> Vec<f32> {
+        let mut f = vec![0.0; FRAME_SAMPLES];
+        f[0] = n as f32;
+        f
+    }
+
+    #[allow(clippy::type_complexity)] // en pruebas, una tupla de ayudas
+    fn worker_with_spy(
+        voiced: std::ops::Range<usize>,
+    ) -> (
+        Worker,
+        Arc<std::sync::Mutex<Vec<Vec<f32>>>>,
+        Arc<AtomicUsize>,
+        mpsc::Receiver<AudioEvent>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ends = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel(64);
+        let pieces = Pieces {
+            detector: Box::new(NoWake),
+            refractory: Refractory::new(dayana_voice::wake::REFRACTORY_SAMPLES),
+            ring: Ring::new(),
+            vad: Box::new(Spy {
+                seen: seen.clone(),
+                voiced,
+                ends: ends.clone(),
+            }),
+            segmenter: Segmenter::new(),
+        };
+        let worker = Worker {
+            launcher: Box::new(|| Err(io::Error::other("sin fuente"))),
+            pieces,
+            events: tx,
+            samples: 0,
+            opened: false,
+            warned_full: false,
+            edge: None,
+            vad_streak: 0,
+            vad_error: String::new(),
+            vad_report: VadReport::default(),
+            speech_at: 0,
+            mode: Mode::DetectorOnly,
+            idle: IdleRelease::new(Duration::from_secs(30)),
+            cause: silent(),
+            dropped: 0,
+            dropped_at_listen: 0,
+            first_frame_pending: false,
+        };
+        (worker, seen, ends, rx)
+    }
+
+    /// #151: el VAD cierra su informe al SALIR de `Listen`, no al entrar ni al repetir el modo.
+    #[test]
+    fn end_listen_se_llama_al_salir_de_listen() {
+        let (mut w, _, ends, _rx) = worker_with_spy(0..0);
+        let count = || ends.load(Ordering::SeqCst);
+        w.switch(Mode::DetectorOnly);
+        w.switch(Mode::Listen);
+        w.switch(Mode::Listen);
+        assert_eq!(count(), 0, "avisó sin haber salido de Listen");
+        w.switch(Mode::DetectorOnly);
+        assert_eq!(count(), 1);
+        w.switch(Mode::DetectorOnly);
+        assert_eq!(count(), 1, "avisó dos veces por la misma escucha");
+        w.switch(Mode::Dictate);
+        w.switch(Mode::DetectorOnly);
+        assert_eq!(count(), 2);
+    }
+
+    /// #151: las tramas que llegan tras pasar a `Listen` llegan intactas y en orden al VAD, y la
+    /// frase que sale lleva el previo del anillo y esas mismas tramas, sin huecos.
+    #[test]
+    fn tras_listen_el_vad_y_el_segmentador_ven_las_tramas_intactas_y_en_orden() {
+        // Voz en las tramas 30..=45 (16 seguidas, más que `MIN_PHRASE_FRAMES`).
+        let (mut w, seen, _, mut rx) = worker_with_spy(30..46);
+        for n in 0..20 {
+            assert!(matches!(w.feed(&frame_n(n)), Step::Going));
+        }
+        assert!(
+            seen.lock().expect("mutex").is_empty(),
+            "el VAD corrió en reposo"
+        );
+        w.switch(Mode::Listen);
+        let last = 46 + SILENCE_FRAMES;
+        for n in 20..last {
+            assert!(matches!(w.feed(&frame_n(n)), Step::Going));
+        }
+        let seen = seen.lock().expect("mutex");
+        let ids: Vec<usize> = seen.iter().map(|f| f[0] as usize).collect();
+        assert_eq!(
+            ids,
+            (20..last).collect::<Vec<_>>(),
+            "faltan o sobran tramas"
+        );
+        assert!(
+            seen.iter()
+                .all(|f| f.len() == FRAME_SAMPLES && f[1..].iter().all(|v| *v == 0.0))
+        );
+        assert_eq!(rx.try_recv(), Ok(AudioEvent::SpeechStart));
+        let Ok(AudioEvent::Phrase(audio)) = rx.try_recv() else {
+            panic!("debía salir la frase");
+        };
+        // Previo (10 tramas: 20..30) + tramas 30..last, en orden.
+        let got: Vec<usize> = audio.chunks(FRAME_SAMPLES).map(|c| c[0] as usize).collect();
+        assert_eq!(got, (20..last).collect::<Vec<_>>());
+    }
+
+    /// Fuente que da una trama y dice cuántas muestras descartó su cola.
+    struct Dropping {
+        data: io::Cursor<Vec<u8>>,
+        dropped: u64,
+    }
+
+    impl io::Read for Dropping {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.data.read(buf)
+        }
+    }
+
+    impl Source for Dropping {
+        fn dropped_samples(&self) -> u64 {
+            self.dropped
+        }
+        fn wait_readable(&mut self, _: Duration) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    /// #151: los descartes de la cola se cuentan desde que empieza la escucha; la fuente que no
+    /// dice nada descarta 0.
+    #[test]
+    fn los_descartes_de_la_cola_se_cuentan_por_escucha() {
+        let (mut w, _, _, _rx) = worker_with_spy(0..0);
+        let bytes: Vec<u8> = frame_n(0).iter().flat_map(|s| s.to_le_bytes()).collect();
+        let source: Box<dyn Source> = Box::new(Dropping {
+            data: io::Cursor::new(bytes.repeat(2)),
+            dropped: 100,
+        });
+        assert_eq!(source.dropped_samples(), 100);
+        let mut reader = FrameReader::new(source);
+        let mut dog = Watchdog::new(WatchdogTiming::default(), Instant::now());
+        // Antes de la escucha: la cola ya había descartado 100.
+        assert!(matches!(
+            w.step(&mut reader, Duration::ZERO, &mut dog),
+            Step::Going
+        ));
+        assert_eq!(w.dropped, 100);
+        w.switch(Mode::Listen);
+        assert_eq!(w.listen_drops(), 0, "contó lo de antes de la escucha");
+        w.dropped = 130;
+        assert_eq!(w.listen_drops(), 30);
+        // Una fuente nueva vuelve a empezar la cuenta (nunca sale un número negativo).
+        w.dropped = 5;
+        assert_eq!(w.listen_drops(), 0);
+        struct Plain;
+        impl io::Read for Plain {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Source for Plain {
+            fn wait_readable(&mut self, _: Duration) -> io::Result<bool> {
+                Ok(true)
+            }
+        }
+        assert_eq!(Plain.dropped_samples(), 0);
+    }
+
+    /// #151: la primera trama de la escucha se anota una vez por escucha, con el formato que se
+    /// espera y lo que llegó.
+    #[test]
+    fn la_primera_trama_de_cada_escucha_se_anota_una_vez() {
+        let (mut w, _, _, _rx) = worker_with_spy(0..0);
+        w.switch(Mode::Listen);
+        assert!(w.first_frame_pending);
+        assert!(matches!(w.feed(&frame_n(3)), Step::Going));
+        assert!(!w.first_frame_pending, "no anotó la primera trama");
+        w.switch(Mode::DetectorOnly);
+        w.switch(Mode::Listen);
+        assert!(
+            w.first_frame_pending,
+            "la escucha siguiente no rearmó el aviso"
+        );
+        let line = first_frame_line(&frame_n(3));
+        assert!(
+            line.contains("512 muestras (se esperan 512, 2048 bytes)"),
+            "{line}"
+        );
+        assert!(line.contains("1 canal, 16000 Hz"), "{line}");
+        assert!(line.contains("pico 3.0000"), "{line}");
+        let short = first_frame_line(&[0.5; 100]);
+        assert!(short.contains("100 muestras (se esperan 512"), "{short}");
     }
 
     /// W-09c T2: en Windows no hay `pw-record`; ningún texto de producción lo nombra fuera de la
