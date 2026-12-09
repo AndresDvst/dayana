@@ -1412,6 +1412,11 @@ fn eventos_de_audio_se_mapean() {
     );
     assert_eq!(Event::from(AudioEvent::VadFailed), Event::VadFailed);
     assert_eq!(Event::from(AudioEvent::Deaf { restarts: 3 }), Event::Deaf);
+    // #147: «micrófono apagado o sin permiso» llega a la isla por el mismo estado que `Deaf`.
+    assert_eq!(
+        Event::from(AudioEvent::MicDenied { restarts: 1 }),
+        Event::Deaf
+    );
     assert_eq!(Event::from(AudioEvent::Recovered), Event::Recovered);
 }
 
