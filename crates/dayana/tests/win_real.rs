@@ -18,15 +18,17 @@ use common::approve::approved;
 use common::policy_env::env_at;
 use common::real_policy;
 use dayana::daemon::protect_process;
-use dayana::exec::{Executor, RealRunner, ToolOutput};
+use dayana::exec::{CmdMode, CommandRunner, Executor, RealRunner, ToolOutput};
 use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::authorize;
+use dayana::policy::windows::wiring;
 use dayana::tools::Action;
 use dayana_common::db::Outcome;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -270,4 +272,123 @@ fn unapproved_runs_at_low_integrity_and_approved_at_medium_85() {
         "la aprobada acabó antes: no se probó a la vez"
     );
     assert_eq!(long.exit_code, Some(0), "{long:?}");
+}
+
+/// Lanza `line` por la barrera real con la preparación del producto (`plan_for`, `command_spec`, el mismo
+/// plazo que lo libre) y devuelve una fila de la tabla. El modo se fuerza: `Capture` (Media) y
+/// `Unapproved` (Baja) comparten topes, así que solo cambia la integridad.
+fn barrier_row(line: &str, mode: CmdMode) -> String {
+    let real = real_policy::install();
+    let wp = wiring::get().expect("política instalada");
+    let exists = |p: &str| Path::new(p).is_file();
+    let (plan, args) = wiring::plan_for(line, wp, &exists);
+    let program = line.split(' ').next().unwrap_or_default();
+    let level = if mode.low_integrity() {
+        "Baja"
+    } else {
+        "Media"
+    };
+    let shown = line.replace(&*real.profile.to_string_lossy(), "<perfil>");
+    let spec = match wiring::command_spec(program, &plan, &args, wp, mode, Duration::from_secs(30))
+    {
+        Ok(spec) => spec,
+        Err(why) => return format!("{shown} | {level} | no preparado: {why}"),
+    };
+    let out = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime")
+        .block_on(RealRunner.run(spec, &CancellationToken::new()));
+    let first_lines: Vec<String> = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .map(str::to_owned)
+        .collect();
+    format!(
+        "{shown} | {level} | código {:?} | stdout {} B (descartados {} B) | plazo agotado {} | \
+         lanzamiento {:?} | stderr {first_lines:?}",
+        out.exit_code,
+        out.stdout.len(),
+        out.discarded_bytes,
+        out.timed_out,
+        out.launch_error,
+    )
+}
+
+/// #85, informe: las mismas órdenes dentro de la barrera a Media y a Baja. No falla por las diferencias:
+/// las imprime (`--nocapture`). Todo lo que crea va en una carpeta temporal del perfil y se borra.
+#[test]
+#[ignore = "PC real: #85, compara órdenes sin aprobación a Baja y Media"]
+fn compares_unapproved_commands_at_low_and_medium_85() {
+    let _serial = serial();
+    let _tmp = TmpGuard::new();
+    let real = real_policy::install();
+    protect_process(
+        dayana_win32::protect_own_process,
+        dayana_win32::protect_interactive_desktop,
+    )
+    .expect("el proceso y el escritorio se protegen");
+    let work = tempfile::Builder::new()
+        .prefix("dayana-85-")
+        .tempdir_in(&real.profile)
+        .expect("carpeta temporal en el perfil");
+    let dir = work.path().to_string_lossy().into_owned();
+    assert!(
+        !dir.contains(' '),
+        "las órdenes se parten por espacios: {dir}"
+    );
+
+    let big = work.path().join("grande.txt");
+    let text: String = (0..200_000u32)
+        .map(|i| {
+            format!(
+                "{:08} linea de relleno para ordenar el archivo\r\n",
+                i * 7919 % 200_000
+            )
+        })
+        .collect();
+    std::fs::write(&big, text).expect("archivo grande");
+
+    let git = real.program_files.join(r"Git\cmd\git.exe");
+    assert!(
+        git.is_file(),
+        "falta Git for Windows en ProgramFiles\\Git\\cmd"
+    );
+    let repo = work.path().join("repo");
+    let git_setup = |args: &[&str]| {
+        let out = Command::new(&git)
+            .args(args)
+            .current_dir(work.path())
+            .output()
+            .expect("git de preparación");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git_setup(&["init", "repo"]);
+    std::fs::write(repo.join("nota.txt"), "antes\n").expect("archivo del repositorio");
+    git_setup(&["-C", "repo", "add", "nota.txt"]);
+    std::fs::write(repo.join("nota.txt"), "despues\n").expect("cambio sin preparar");
+
+    println!("orden | modo | resultado");
+    let lines = [
+        "tasklist".to_owned(),
+        "systeminfo".to_owned(),
+        format!("sort {}", big.display()),
+        format!("git -C {} diff", repo.display()),
+    ];
+    for line in &lines {
+        for mode in [CmdMode::Capture, CmdMode::Unapproved] {
+            println!("{}", barrier_row(line, mode));
+        }
+    }
+    for (mode, name) in [
+        (CmdMode::Capture, "creada-media"),
+        (CmdMode::Unapproved, "creada-baja"),
+    ] {
+        let made = work.path().join(name);
+        let row = barrier_row(&format!("mkdir {}", made.display()), mode);
+        println!("{row} | carpeta creada {}", made.exists());
+    }
+
+    work.close().expect("borrar la carpeta temporal del perfil");
 }

@@ -7791,8 +7791,9 @@ mod tests {
     #[test]
     #[ignore = "PC real (#85): Wine acepta `TokenIntegrityLevel` sobre cualquier handle; no lanza nada"]
     fn real_a_failure_lowering_the_integrity_is_an_error_85() {
-        // `restricted_token` lo propaga y, como en
-        // `barrier_with_failure_at_each_step_runs_nothing_and_leaks_nothing`, no se lanza nada.
+        // Solo prueba que `set_token_low_integrity` da error. Que `restricted_token` lo propague lo
+        // vigila como texto `dayana/tests/win_text_85.rs`; que un fallo del paso del token no lanza
+        // nada, `barrier_with_failure_at_each_step_runs_nothing_and_leaks_nothing` (con un doble).
         let not_a_token = RealSys::PRODUCTION.create_job().expect("job");
         let err = set_token_low_integrity(&not_a_token).expect_err("no es un token");
         assert!(err.to_string().contains("TokenIntegrityLevel"), "{err}");
