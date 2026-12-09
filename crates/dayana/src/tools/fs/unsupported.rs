@@ -60,21 +60,33 @@ pub(crate) enum Attached {
 /// Por qué no se puede adjuntar. Los mensajes son fijos y nunca llevan la ruta real.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    /// No es un PDF (o no hay política): los demás adjuntos aún no existen en Windows.
+    /// Lo que no es un PDF: los demás adjuntos aún no existen en Windows.
     Unsupported,
+    /// La política de rutas de Windows no está cargada: falla cerrado.
+    NoPolicy,
+    /// Abrir o leer el archivo tardó más del plazo (p. ej. un marcador de nube sin descargar).
+    TimedOut,
     /// Prohibida, no absoluta, UNC, no existe o no se pudo abrir.
     Unreadable,
-    /// Un PDF en una ruta `Confirm`.
+    /// Un PDF en una ruta `Confirm`: por su carpeta, su nombre o por ser un enlace duro.
     PdfProtected,
 }
 
 impl Refusal {
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Refusal::Unsupported => "Los adjuntos aún no están disponibles en Windows",
+            Refusal::Unsupported => "En Windows solo se pueden adjuntar PDF",
+            Refusal::NoPolicy => {
+                "No se pudo comprobar la ruta: falta la política de seguridad de Windows; reinicia Dayana"
+            }
+            Refusal::TimedOut => {
+                "Windows tardó demasiado en abrir el archivo (¿está en la nube sin descargar?); \
+                 descárgalo e inténtalo de nuevo"
+            }
             Refusal::Unreadable => "Ese archivo no se puede leer",
             Refusal::PdfProtected => {
-                "Ese PDF está en una carpeta protegida; cópialo a otra para adjuntarlo"
+                "Ese PDF está protegido (por su carpeta, su nombre o por ser un enlace duro); \
+                 cópialo a otra carpeta para adjuntarlo"
             }
         }
     }
