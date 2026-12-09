@@ -247,6 +247,7 @@ mod tests {
             tainted: true,
             apps_off: Default::default(),
             recent: Default::default(),
+            claude_sig: crate::policy::risk::ClaudeSig::Trusted,
         }
     }
 

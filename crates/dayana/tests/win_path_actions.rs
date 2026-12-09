@@ -101,6 +101,7 @@ fn env() -> PolicyEnv {
         tainted: false,
         apps_off: AppsOff::default(),
         recent: Recent::default(),
+        claude_sig: dayana::policy::risk::ClaudeSig::Trusted,
     }
 }
 

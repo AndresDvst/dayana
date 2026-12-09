@@ -3,10 +3,10 @@
 //! variables de entorno.
 //!
 //! Sin `wt.exe`: parte su línea de órdenes por `;`, y una carpeta puede llevarlo.
-// shortcut: solo se mira la ruta, no la firma Authenticode del exe, y `~\.local\bin` lo puede
-// escribir el usuario; comprobar la firma en el issue #124. Provisional hasta que el mantenedor lo ratifique.
+// #124: la firma Authenticode del exe se comprueba con el exe ya retenido (`launch_in`, `verify`).
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOW,
 };
 
+use crate::authenticode::{self, ClaudeSig};
 use crate::elevate::{has_reparse_in_path, open_deny_write};
 use crate::{
     KnownFolder, adopt_handle, build_command_line, check_input_path, env_block, known_folder,
@@ -66,29 +67,45 @@ struct Launch {
 ///
 /// `NotFound`: no está. `PermissionDenied`: su ruta pasa por un punto de reanálisis (o Windows lo
 /// negó). `InvalidInput`: el exe o `cwd` no son lo que deben (UNC, dispositivo, no es una carpeta).
-pub fn spawn_claude(args: &[OsString], cwd: &Path) -> io::Result<()> {
+/// `InvalidData`: la firma del exe ya no es la que se autorizó (`approved`).
+pub fn spawn_claude(args: &[OsString], cwd: &Path, approved: ClaudeSig) -> io::Result<()> {
     let profile = known_folder(KnownFolder::Profile)?;
     let lookup = |name: &str| std::env::var_os(name);
-    launch_in(&profile, args, cwd, &lookup, create_console).map(drop)
+    launch_in(
+        &profile,
+        args,
+        cwd,
+        &lookup,
+        authenticode::verify,
+        approved,
+        create_console,
+    )
+    .map(drop)
 }
 
-/// [`spawn_claude`] con el perfil, el entorno y la creación del proceso como parámetros: es privada,
-/// así que solo las pruebas de este módulo pueden lanzar otro ejecutable.
+/// [`spawn_claude`] con el perfil, el entorno, la firma y la creación del proceso como parámetros: es
+/// privada, así que solo las pruebas de este módulo pueden lanzar otro ejecutable.
 fn launch_in<T>(
     profile: &Path,
     args: &[OsString],
     cwd: &Path,
     lookup: &dyn Fn(&str) -> Option<OsString>,
+    verify: impl Fn(&File) -> ClaudeSig,
+    approved: ClaudeSig,
     create: impl FnOnce(Launch) -> io::Result<T>,
 ) -> io::Result<T> {
-    let exe = profile.join(r".local\bin\claude.exe");
-    // Antes de abrirlo: a través de un enlace hacia una UNC, abrir ya conectaría.
-    reject_remote(&exe)?;
-    reject_reparse(&exe)?;
-    // Retenido hasta que el proceso existe: nadie lo escribe, lo borra ni mueve una carpeta suya.
-    let _held = open_deny_write(&exe)?;
-    // Otra vez con el archivo ya retenido: lo que cambiara entre la comprobación y la apertura.
-    reject_reparse(&exe)?;
+    // `held` se retiene hasta el final: durante `create`, nadie escribe, borra ni mueve el exe.
+    let (exe, held) = open_claude(profile)?;
+    // La firma del archivo ya retenido: no puede cambiar hasta que el proceso existe. Si no es la que
+    // vio quien autorizó, no se lanza nada.
+    // shortcut: aprueba la categoría de firma, no la identidad del exe (uno distinto de la misma
+    // categoría pasa); comparar FileId o fecha si llega a importar (#124, M1).
+    if verify(&held) != approved {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "la firma de claude.exe no es la que se autorizó",
+        ));
+    }
     reject_remote(cwd)?;
     if !std::fs::metadata(cwd).map_err(not_a_folder)?.is_dir() {
         return Err(not_a_folder(io::Error::other("es un archivo")));
@@ -105,6 +122,32 @@ fn launch_in<T>(
         exe,
         cwd: cwd.to_owned(),
     })
+}
+
+/// Abre `<perfil>\.local\bin\claude.exe` con las comprobaciones de siempre y lo RETIENE (nadie lo
+/// escribe, lo borra ni mueve una carpeta suya mientras el `File` viva).
+fn open_claude(profile: &Path) -> io::Result<(PathBuf, File)> {
+    let exe = profile.join(r".local\bin\claude.exe");
+    // Antes de abrirlo: a través de un enlace hacia una UNC, abrir ya conectaría.
+    reject_remote(&exe)?;
+    reject_reparse(&exe)?;
+    let held = open_deny_write(&exe)?;
+    // Otra vez con el archivo ya retenido: lo que cambiara entre la comprobación y la apertura.
+    reject_reparse(&exe)?;
+    Ok((exe, held))
+}
+
+/// La firma de `claude.exe` del perfil ahora (#124). Cualquier fallo al abrirlo o al leer su firma es
+/// `Unknown`: falla cerrado, nunca `Trusted` por defecto. El archivo se suelta al volver; al lanzar se
+/// vuelve a comprobar sobre el que se retiene (`spawn_claude`).
+pub fn claude_signature() -> ClaudeSig {
+    let Ok(profile) = known_folder(KnownFolder::Profile) else {
+        return ClaudeSig::Unknown;
+    };
+    match open_claude(&profile) {
+        Ok((_, held)) => authenticode::verify(&held),
+        Err(_) => ClaudeSig::Unknown,
+    }
 }
 
 /// Una ruta absoluta de disco local: ni UNC (abrirla filtra NTLM) ni de dispositivo.
@@ -200,11 +243,22 @@ mod tests {
         None
     }
 
+    /// El `verify` de las pruebas que no miran la firma.
+    fn trusted(_: &File) -> ClaudeSig {
+        ClaudeSig::Trusted
+    }
+
     /// El error de `launch_in` cuando no debe llegar a crear nada.
     fn refused(profile: &Path, cwd: &Path) -> io::Error {
-        launch_in(profile, &[], cwd, &no_env, |l| -> io::Result<()> {
-            panic!("se iba a lanzar {}", l.exe.display())
-        })
+        launch_in(
+            profile,
+            &[],
+            cwd,
+            &no_env,
+            trusted,
+            ClaudeSig::Trusted,
+            |l| -> io::Result<()> { panic!("se iba a lanzar {}", l.exe.display()) },
+        )
         .expect_err("se rechaza")
     }
 
@@ -257,19 +311,27 @@ mod tests {
         std::fs::write(cwd.join("claude.exe"), b"plantado").expect("plantado");
         let cwd = PathBuf::from(format!(r"{}\", cwd.display()));
         let args = ["--resume", ID].map(OsString::from);
-        let got = launch_in(dir.path(), &args, &cwd, &no_env, |l| {
-            assert_eq!(l.exe, exe);
-            assert_eq!(l.cwd.as_os_str(), cwd.as_os_str());
-            let line = String::from_utf16(&l.command_line).expect("UTF-16");
-            assert_eq!(line, format!("\"{}\" --resume {ID}\0", exe.display()));
-            let write = OpenOptions::new()
-                .write(true)
-                .open(&exe)
-                .expect_err("retenido: no se escribe");
-            assert_eq!(write.raw_os_error(), Some(SHARING_VIOLATION), "{write}");
-            std::fs::remove_file(&exe).expect_err("retenido: no se borra");
-            Ok(7)
-        });
+        let got = launch_in(
+            dir.path(),
+            &args,
+            &cwd,
+            &no_env,
+            trusted,
+            ClaudeSig::Trusted,
+            |l| {
+                assert_eq!(l.exe, exe);
+                assert_eq!(l.cwd.as_os_str(), cwd.as_os_str());
+                let line = String::from_utf16(&l.command_line).expect("UTF-16");
+                assert_eq!(line, format!("\"{}\" --resume {ID}\0", exe.display()));
+                let write = OpenOptions::new()
+                    .write(true)
+                    .open(&exe)
+                    .expect_err("retenido: no se escribe");
+                assert_eq!(write.raw_os_error(), Some(SHARING_VIOLATION), "{write}");
+                std::fs::remove_file(&exe).expect_err("retenido: no se borra");
+                Ok(7)
+            },
+        );
         assert_eq!(got.expect("se lanza"), 7);
         std::fs::remove_file(&exe).expect("ya suelto");
     }
@@ -277,9 +339,15 @@ mod tests {
     #[test]
     fn a_failed_creation_is_an_error() {
         let (dir, _) = profile(Some("claude.exe"));
-        let got = launch_in(dir.path(), &[], dir.path(), &no_env, |_| {
-            Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
-        });
+        let got = launch_in(
+            dir.path(),
+            &[],
+            dir.path(),
+            &no_env,
+            trusted,
+            ClaudeSig::Trusted,
+            |_| Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
         assert_eq!(
             got.expect_err("falla").kind(),
             io::ErrorKind::PermissionDenied
@@ -290,8 +358,16 @@ mod tests {
     fn the_terminal_gets_a_closed_list_of_variables() {
         let (dir, _) = profile(Some("claude.exe"));
         let lookup = |name: &str| Some(OsString::from(format!("de-{name}")));
-        let block =
-            launch_in(dir.path(), &[], dir.path(), &lookup, |l| Ok(l.env)).expect("se lanza");
+        let block = launch_in(
+            dir.path(),
+            &[],
+            dir.path(),
+            &lookup,
+            trusted,
+            ClaudeSig::Trusted,
+            |l| Ok(l.env),
+        )
+        .expect("se lanza");
         let text = String::from_utf16(&block).expect("UTF-16");
         let vars: Vec<&str> = text.split('\0').filter(|v| !v.is_empty()).collect();
         let mut names: Vec<&str> = vars
@@ -311,6 +387,96 @@ mod tests {
         assert!(vars.contains(&profile_var.as_str()), "{vars:?}");
         assert!(vars.contains(&"NoDefaultCurrentDirectoryInExePath=1"));
         assert!(vars.contains(&"PATH=de-PATH"));
+    }
+
+    #[test]
+    fn launch_refuses_when_signature_differs_from_approved() {
+        // Lo que se aprobó era `Trusted` y el exe retenido ya no lo es (o al revés): no se lanza nada.
+        for (found, approved) in [
+            (ClaudeSig::Unsigned, ClaudeSig::Trusted),
+            (ClaudeSig::OtherSigner, ClaudeSig::Trusted),
+            (ClaudeSig::Invalid, ClaudeSig::Unsigned),
+            (ClaudeSig::Unknown, ClaudeSig::Trusted),
+            (ClaudeSig::Trusted, ClaudeSig::Unsigned),
+        ] {
+            let (dir, _) = profile(Some("claude.exe"));
+            let created = std::cell::Cell::new(false);
+            let got = launch_in(
+                dir.path(),
+                &[],
+                dir.path(),
+                &no_env,
+                |_| found,
+                approved,
+                |_| {
+                    created.set(true);
+                    Ok(())
+                },
+            );
+            let err = got.expect_err(&format!("hallada {found:?}, aprobada {approved:?}"));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "{found:?}/{approved:?}"
+            );
+            assert!(
+                !created.get(),
+                "se creó el proceso con {found:?}/{approved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_goes_when_signature_matches() {
+        // También una firma dudosa: lo aprobado por el usuario era justo eso.
+        for sig in [
+            ClaudeSig::Trusted,
+            ClaudeSig::Unsigned,
+            ClaudeSig::Invalid,
+            ClaudeSig::OtherSigner,
+            ClaudeSig::Unknown,
+        ] {
+            let (dir, _) = profile(Some("claude.exe"));
+            let got = launch_in(
+                dir.path(),
+                &[],
+                dir.path(),
+                &no_env,
+                |_| sig,
+                sig,
+                |_| Ok(5),
+            );
+            assert_eq!(got.expect("se lanza"), 5, "{sig:?}");
+        }
+    }
+
+    #[test]
+    fn verify_runs_on_held_handle_after_open() {
+        let (dir, exe) = profile(Some("claude.exe"));
+        let calls = std::cell::Cell::new(0);
+        let got = launch_in(
+            dir.path(),
+            &[],
+            dir.path(),
+            &no_env,
+            |held: &File| {
+                calls.set(calls.get() + 1);
+                // El mismo archivo, ya retenido: nadie lo escribe entre la firma y el lanzamiento.
+                let write = OpenOptions::new()
+                    .write(true)
+                    .open(&exe)
+                    .expect_err("retenido: no se escribe");
+                assert_eq!(write.raw_os_error(), Some(SHARING_VIOLATION), "{write}");
+                // Y es de verdad el handle del exe, no otro.
+                let len = held.metadata().expect("metadatos").len();
+                assert_eq!(len, b"no soy un exe".len() as u64);
+                ClaudeSig::Trusted
+            },
+            ClaudeSig::Trusted,
+            |_| Ok(()),
+        );
+        got.expect("se lanza");
+        assert_eq!(calls.get(), 1, "verify se llama una sola vez");
     }
 
     #[test]
@@ -365,7 +531,17 @@ mod tests {
         ]
         .map(OsString::from);
         let lookup = |n: &str| std::env::var_os(n);
-        let process = launch_in(dir.path(), &args, &given, &lookup, create_console).expect("lanza");
+        // El sustituto no está firmado: se autoriza tal cual es.
+        let process = launch_in(
+            dir.path(),
+            &args,
+            &given,
+            &lookup,
+            crate::authenticode::verify,
+            ClaudeSig::Unsigned,
+            create_console,
+        )
+        .expect("lanza");
         assert_eq!(
             wait_process(&process, Duration::from_secs(30)).expect("termina"),
             0

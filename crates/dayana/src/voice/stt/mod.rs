@@ -92,6 +92,12 @@ pub trait Transcriber: Send {
         "remoto"
     }
 
+    /// ¿Su `Heard::no_speech` viene siempre con dato? Sin él, la voz no puede dar por fiable un «sí»
+    /// (RF-05). Falla cerrado: por defecto no.
+    fn gives_no_speech(&self) -> bool {
+        false
+    }
+
     /// Libera lo cargado (CC-01.3); por defecto no hay nada que liberar.
     fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})

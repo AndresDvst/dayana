@@ -66,6 +66,12 @@ impl Fallback {
         self.remote.is_some()
     }
 
+    /// ¿El Whisper local, que oye el «sí / no» de las aprobaciones, da `no_speech`?
+    #[must_use]
+    pub fn local_gives_no_speech(&self) -> bool {
+        self.local.gives_no_speech()
+    }
+
     /// Nombre del remoto, para comprobar qué monta `from_config`.
     #[cfg(all(test, target_os = "linux"))]
     fn remote_name(&self) -> Option<&'static str> {

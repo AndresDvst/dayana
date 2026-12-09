@@ -24,6 +24,7 @@ pub fn env_at(home: impl AsRef<Path>, daemon_pid: u32) -> PolicyEnv {
         tainted: false,
         apps_off: dayana_common::config::AppsOff::default(),
         recent: dayana::policy::risk::Recent::default(),
+        claude_sig: dayana::policy::risk::ClaudeSig::Trusted,
     }
 }
 

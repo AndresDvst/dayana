@@ -101,6 +101,7 @@ async fn rig(caller: CallerClass) -> Rig {
         tainted: false,
         apps_off: dayana_common::config::AppsOff::default(),
         recent: crate::policy::risk::Recent::default(),
+        claude_sig: crate::policy::risk::ClaudeSig::Trusted,
     };
     let runs = Arc::new(AtomicUsize::new(0));
     Rig {
