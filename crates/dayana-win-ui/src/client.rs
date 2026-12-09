@@ -433,9 +433,11 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
         })
     }
 
-    // RED (T8, #117): falta mandar `resume: Some(id)`.
-    fn resume_session(&mut self, _id: i64, text: &str) -> Result<u64, LinkError> {
-        self.send_text(text)
+    fn resume_session(&mut self, id: i64, text: &str) -> Result<u64, LinkError> {
+        self.call(true, || CallKind::SendText {
+            text: text.to_owned(),
+            resume: Some(id),
+        })
     }
 
     fn reload_ui(&mut self) -> Result<u64, LinkError> {

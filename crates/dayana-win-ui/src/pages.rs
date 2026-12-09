@@ -17,7 +17,7 @@ use dayana_common::ui_views::{
     NoteForm, Unread, action_subtitle, action_title, actions_empty_text, bubble_attachments,
     bubble_visible, channel_label, cleaned_notice, continues_from_text, editable_text,
     form_changed, more_text, note_error_text, note_subtitle, note_too_long, open_db, open_with,
-    reminder_input, reminder_line, sendable, skipped_text, tool_line, turn_time,
+    reminder_input, reminder_line, resume_offered, sendable, skipped_text, tool_line, turn_time,
 };
 
 use dayana_common::{AttachKind, attach_a11y, attach_line};
@@ -59,6 +59,8 @@ pub struct SessionItem {
     pub preview: String,
     /// «continúa de…», si resume otra sesión.
     pub continues: Option<String>,
+    /// Si es de un canal que se puede retomar (`resume_offered`).
+    pub resumable: bool,
 }
 
 /// Un turno como se pinta: su burbuja (si la tiene) y una línea `(icono, texto)` por llamada.
@@ -177,7 +179,7 @@ pub enum Reading {
     },
 }
 
-/// La página Historial. Solo lee la BD. «Retomar» queda fuera de W-11a.
+/// La página Historial. Solo lee la BD; «Retomar» (T8, #117) solo dice qué sesión se puede retomar.
 pub struct History {
     db_path: Option<PathBuf>,
     rows: Vec<SessionItem>,
@@ -281,26 +283,37 @@ impl History {
     }
 
     /// La sesión elegida si se puede retomar (canal `text` o `voice`, `resume_offered`); `None` si no
-    /// hay ninguna elegida o es de otro canal (T8, #117). RED: siempre `None`.
+    /// hay ninguna elegida o es de otro canal (T8, #117).
     pub fn resumable(&self) -> Option<i64> {
-        None
+        let id = self.selected?;
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| r.resumable)
+            .then_some(id)
     }
 }
 
 /// Envía lo escrito: con una sesión pendiente (`pending`, la que dejó «Retomar»), por
 /// `resume_session`; si no, por `send_text`. Si el envío sale bien, la pendiente se consume; si
-/// falla, se conserva para el siguiente intento (T8, #117). RED: ignora `pending`.
+/// falla, se conserva para el siguiente intento (T8, #117).
 pub fn send_or_resume(
     link: &mut dyn crate::Link,
-    _pending: &mut Option<i64>,
+    pending: &mut Option<i64>,
     text: &str,
 ) -> Result<u64, crate::LinkError> {
-    link.send_text(text)
+    let Some(id) = *pending else {
+        return link.send_text(text);
+    };
+    let sent = link.resume_session(id, text)?;
+    *pending = None;
+    Ok(sent)
 }
 
 fn session_item(row: &SessionRow, all: &[SessionRow]) -> SessionItem {
     let preview = clean(&row.preview);
     SessionItem {
+        resumable: resume_offered(&row.channel),
         id: row.id,
         title: format!(
             "{} · {}",

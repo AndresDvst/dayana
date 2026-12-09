@@ -4,7 +4,7 @@
 //! Registro, en `ui_pages` (W-11a #46, W-11b #47), y Ajustes, en `ui_settings` (W-11b); aquí queda
 //! el marco de la ventana (conversación, Mica y enlace con el demonio).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
 use std::num::NonZeroIsize;
@@ -93,7 +93,10 @@ mod view {
             in property <string> reading-notice;
             in property <string> reading-more;
             in property <[TurnRow]> reading-turns;
+            in property <bool> can-resume;
             callback history-picked(int);
+            // «Retomar» (T8, #117): Rust mira qué sesión está elegida y salta a la conversación.
+            callback resume-requested();
 
             in property <[ListRow]> note-rows;
             in property <string> notes-notice;
@@ -203,7 +206,9 @@ mod view {
                             reading-notice: root.reading-notice;
                             reading-more: root.reading-more;
                             turns: root.reading-turns;
+                            can-resume: root.can-resume;
                             picked(index) => { root.history-picked(index); }
+                            resume => { root.resume-requested(); }
                         }
                     }
 
@@ -322,6 +327,8 @@ pub struct DayanaWindow {
     window: MainWindow,
     messages: Rc<VecModel<Message>>,
     card: Rc<CardHost<MainWindow>>,
+    /// La sesión que dejó «Retomar» y a la que irá lo próximo que se escriba (T8, #117).
+    resume: Rc<Cell<Option<i64>>>,
 }
 
 impl DayanaWindow {
@@ -336,6 +343,7 @@ impl DayanaWindow {
             window,
             messages,
             card,
+            resume: Rc::default(),
         })
     }
 
@@ -394,7 +402,7 @@ impl DayanaWindow {
     /// archivos de `paths`, y la pregunta al cerrar con algo sin guardar (W-11a, W-11b). Da la de
     /// Ajustes.
     fn attach_pages(&self, db_path: Option<PathBuf>, paths: Option<Paths>) -> Rc<SettingsView> {
-        crate::ui_pages::attach(&self.window, db_path, paths)
+        crate::ui_pages::attach(&self.window, db_path, paths, self.resume.clone())
     }
 
     /// Pinta el acento de `[ui]` con lo que dice Windows (W-11b, RF-06.9). La tarjeta de aprobación
@@ -602,7 +610,11 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let s = session.clone();
     session.window.on_send_text(move |text| {
         s.window.push_message(Sender::User, &text);
-        if let Err(e) = s.link.borrow_mut().send_text(&text) {
+        let mut pending = s.window.resume.take();
+        let sent = crate::pages::send_or_resume(&mut **s.link.borrow_mut(), &mut pending, &text);
+        // Si falló, la sesión sigue pendiente para el siguiente intento.
+        s.window.resume.set(pending);
+        if let Err(e) = sent {
             s.error(&e.to_string());
         }
     });
