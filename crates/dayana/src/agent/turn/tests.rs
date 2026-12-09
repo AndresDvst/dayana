@@ -1709,7 +1709,7 @@ async fn the_row_of_a_windows_elevation_records_exe_hash_params_result_and_appro
         elevation: Some(crate::tools::sudo_windows::Elevation {
             exe: r"C:\Windows\System32\reg.exe".to_owned(),
             sha256: "ab".repeat(32),
-            params: "add x password=hunter2".to_owned(),
+            params: "add x password=hunter2 /v pwd /d s3".to_owned(),
         }),
     };
     let out = tools::done(Outcome::Error, "x");
@@ -1724,7 +1724,7 @@ async fn the_row_of_a_windows_elevation_records_exe_hash_params_result_and_appro
         json!({
             "exe": r"C:\Windows\System32\reg.exe",
             "sha256": "ab".repeat(32),
-            "params": "add x password=***",
+            "params": "add x password=*** /v pwd /d ***",
             "result": Outcome::Error.as_sql(),
             "approval": Approval::Approved(ApprovedBy::SudoWindow).as_sql(),
             "motivo": "sigue_en_segundo_plano",

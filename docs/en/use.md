@@ -56,12 +56,14 @@ At the bottom of the sidebar: **Mute / Activate listening** and **current provid
 
 **Maximum 3 active at a time** in order: **primary → secondary → tertiary**. Configurable in Settings → Providers (and in installer).
 
-**Initial configuration ("free first"):**
+**Initial suggestion of the Windows installer (`install.ps1`):**
 | Priority | Provider |
 |-----------|-----------|
-| Primary | AI Studio |
-| Secondary | Groq |
-| Tertiary | OpenRouter |
+| Primary | Vertex |
+| Secondary | NVIDIA |
+| Tertiary | AI Studio |
+
+You can change it during install or in Settings → Providers.
 
 **Automatic fallback:** if the active provider runs out of quota or fails, Dayana passes to the next **without user intervention**.
 

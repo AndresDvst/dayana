@@ -17,13 +17,20 @@
 //!   → `Delete`; la forja (`git push`, `gh`, `glab`) → `GitForge`; energía → `Power`.
 //! - Las rutas pasan por `paths::protection_via` (`Never` → `Deny`; `Confirm` → `ProtectedPath` si la
 //!   línea no pedía ya aprobación por otra razón). Todo operando de un programa (menos `echo`) es una
-//!   ruta, también el valor de `-x=…` y `/x:…`; en `findstr` y `where` el primero es el patrón. Un
-//!   operando que empieza por `/` es una ruta si empieza por `//` o lleva otra barra después del
-//!   nombre; si no, es un interruptor. Se miran como lectura y, en los programas que escriben, borran,
-//!   instalan o cambian ajustes, también como escritura. Con un interruptor recursivo (`/s`, `/r`, `/t`,
-//!   `/e`, `-r`, `--recursive`) o en `tar`, `7z`, `xcopy`, `robocopy`, `compact` y `cipher` cuenta la
-//!   regla del antepasado. Un argumento relativo se resuelve contra el perfil. Un comodín (`*`, `?`) en cualquier
-//!   componente pide confirmación (salvo `dir` sin recorrer); `Deny` si podría casar lo de «nunca».
+//!   ruta, también el valor de `-x=…` y `/x:…`; en `findstr` y `where` el primero es el patrón. En
+//!   `findstr`, el valor de `/d:…` (una carpeta) se mira con búsqueda y es otra base, además del
+//!   perfil, de las rutas relativas; una lista con `;` en el mismo token es no analizable. Con letras
+//!   pegadas (`/ig:`, `/sf:`…), cuenta la última letra: `/f:` y `/g:` piden al menos confirmación
+//!   (`UnverifiedCommand`); una `s` entre las letras (`-S/I`, `/si/b`) recorre. Un operando que
+//!   empieza por `/` es una ruta si empieza por `//` o lleva otra barra después del nombre; si no, es
+//!   un interruptor. En `git` solo `-` es interruptor, y `/x` está en la raíz de la unidad del perfil.
+//!   Se miran como lectura y, en los programas que escriben, borran, instalan o cambian ajustes,
+//!   también como escritura. Con un interruptor recursivo (`/s`, `/r`, `/t`, `/e`, `-r`,
+//!   `--recursive`) o en `tar`, `7z`, `xcopy`, `robocopy`, `compact` y `cipher` cuenta la regla del
+//!   antepasado; en `git`, cada operando de ruta también (como `git diff Music .` fuera de un
+//!   repositorio). Un argumento relativo se resuelve contra el perfil. Un comodín (`*`, `?`) en
+//!   cualquier componente pide confirmación (salvo `dir` sin recorrer); `Deny` si podría casar lo de
+//!   «nunca».
 //! - Las internas de `cmd` fuera de `INTERNAL` (`del`, `copy`, `mklink`…) se clasifican, pero `run_plan`
 //!   no las conoce: dan `NotFound` y no se ejecutan (W-07b).
 
@@ -154,6 +161,7 @@ const UNVERIFIED: &[&str] = &[
     "ftp",
     "tftp",
     "telnet",
+    "finger",
     "nslookup",
     "tracert",
     "pathping",
@@ -164,6 +172,8 @@ const UNVERIFIED: &[&str] = &[
     "msedge",
     "chrome",
     "firefox",
+    // Cliente de mantenimiento de monorepos de Git (equivalente a ejecutar código vía git).
+    "scalar",
 ];
 
 /// Ajustes del sistema y persistencia (ADR-70): `Confirm(UnverifiedCommand)`, y sus rutas se miran
@@ -175,6 +185,7 @@ const SETTINGS: &[&str] = &[
     "schtasks",
     "sc",
     "net",
+    "net1",
     "netsh",
     "wmic",
     "wevtutil",
@@ -215,7 +226,7 @@ const SETTINGS: &[&str] = &[
 
 /// Archivadores: `Confirm(UnverifiedCommand)` (extraen y escriben donde quieran), y sus rutas se miran
 /// también como escritura.
-const ARCHIVERS: &[&str] = &["tar", "7z", "7za"];
+const ARCHIVERS: &[&str] = &["tar", "7z", "7za", "diantz"];
 /// Programas cuyos operandos se recorren aunque no lleven un interruptor recursivo.
 const RECURSIVE: &[&str] = &[
     "tar", "7z", "7za", "xcopy", "robocopy", "compact", "cipher", "rg", "grep", "egrep", "fgrep",
@@ -265,6 +276,27 @@ fn extension(path: &str) -> Option<String> {
         .map(|(_, ext)| ext.to_lowercase())
 }
 
+/// Alguna opción larga de git es `full`, también abreviada (`--no-ind` → `--no-index`).
+fn git_is_long(arg: &str, full: &str) -> bool {
+    arg.strip_prefix("--")
+        .and_then(|n| {
+            let name = n.split_once('=').map_or(n, |(n, _)| n);
+            (!name.is_empty()).then_some(name)
+        })
+        .is_some_and(|name| full.starts_with(name))
+}
+
+/// Opción corta de git (`-a`, `-rf`…); laxa a propósito para endurecer la regla.
+fn git_has_short(args: &[&str], c: char) -> bool {
+    args.iter()
+        .any(|a| !a.starts_with("--") && a.strip_prefix('-').is_some_and(|s| s.contains(c)))
+}
+
+/// `diff`, `log` y `show` con `--no-index` o `-a` comparan carpetas arbitrarias (CC-09.2, SEC A1).
+fn git_diff_log_show_unv(rest: &[&str]) -> bool {
+    rest.iter().any(|a| git_is_long(a, "no-index")) || git_has_short(rest, 'a')
+}
+
 /// Git (CC-09): lo de solo lectura, sin preguntar; destruir y la forja, con su motivo; el resto
 /// (alias, `-c`, `config`, hooks al hacer commit…) puede ejecutar código.
 // shortcut: una opción global (`-C dir`) ya no se analiza; analizarla si estorba en el uso real.
@@ -272,6 +304,7 @@ fn git(args: &[&str]) -> Risk {
     let Some(sub) = args.first().map(|a| a.to_lowercase()) else {
         return Risk::Allow;
     };
+    let rest = args.get(1..).unwrap_or(&[]);
     // Git acepta abreviaturas de las opciones largas: `--ext` es `--ext-diff`, `--open` es
     // `--open-files-in-pager`, `--text` es `--textconv`. Por eso cualquier `--e*`, `--o*` o `--t*` puede
     // ejecutar código. Falla cerrado: `--oneline` solo se admite escrito entero, y `--topo-order` o
@@ -279,8 +312,12 @@ fn git(args: &[&str]) -> Risk {
     let runs_code = args.iter().any(|a| {
         let low = a.to_lowercase();
         a.starts_with("-O")
+            || low.starts_with("--show-sig")
             || (["--e", "--o", "--t"].iter().any(|p| low.starts_with(p)) && low != "--oneline")
     });
+    if matches!(sub.as_str(), "diff" | "log" | "show") && git_diff_log_show_unv(rest) {
+        return UNV;
+    }
     match sub.as_str() {
         "status" | "log" | "diff" | "show" | "blame" | "describe" | "rev-parse" | "ls-files"
         | "ls-tree" | "shortlog" | "version"
@@ -426,10 +463,27 @@ struct PathArg {
     bare: bool,
 }
 
-/// Casa `pat` (con `*` y `?`) con `name`, sin distinguir mayúsculas. Sin retroceso exponencial: la
-/// línea la escribe el modelo.
+/// Casa `pat` (con `*`, `?` y `[…]` como un carácter) con `name`, sin distinguir mayúsculas. Sin
+/// retroceso exponencial: la línea la escribe el modelo.
 fn glob_match(pat: &str, name: &str) -> bool {
-    let pat: Vec<char> = pat.to_lowercase().chars().collect();
+    let pat_lower = pat.to_lowercase();
+    // shortcut: `[…]` casa con un carácter cualquiera, sin rangos ni negación: sobre-casa, falla
+    // cerrado. Un `[` sin `]` es literal.
+    let mut pat: Vec<char> = Vec::new();
+    let mut it = pat_lower.chars();
+    while let Some(c) = it.next() {
+        let rest = it.as_str();
+        // `[!]d]` y `[]d]`: el primer `]` tras `[`, `[!` o `[^` es literal.
+        let rest = rest.strip_prefix(['!', '^']).unwrap_or(rest);
+        let rest = rest.strip_prefix(']').unwrap_or(rest);
+        match rest.split_once(']').filter(|_| c == '[') {
+            Some((_, tail)) => {
+                it = tail.chars();
+                pat.push('?');
+            }
+            None => pat.push(c),
+        }
+    }
     let name: Vec<char> = name.to_lowercase().chars().collect();
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -457,7 +511,7 @@ fn glob_match(pat: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.iter().all(|c| *c == '*'))
 }
 
-/// `/spin`, `/sb`, `/si`: en `findstr` y `dir` las letras van pegadas, y una `s` recorre las carpetas.
+/// `/sb`, `/si`: en `dir` las letras van pegadas, y una `s` recorre las carpetas.
 fn has_combined_s(arg: &str) -> bool {
     !slash_is_path(arg)
         && arg.strip_prefix('/').is_some_and(|r| {
@@ -467,44 +521,107 @@ fn has_combined_s(arg: &str) -> bool {
         })
 }
 
-/// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`: una opción con `-` y solo
-/// letras antes de un `:` o `=` opcional se mira como si empezara por `/` (el valor se conserva).
-/// Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
-fn as_slash(eff: &str, arg: &str) -> String {
-    match arg.strip_prefix('-') {
-        Some(r)
-            if matches!(eff, "findstr" | "where")
-                && r.split([':', '=']).next().is_some_and(|h| {
-                    !h.is_empty() && h.chars().all(|c| c.is_ascii_alphabetic())
-                }) =>
-        {
-            format!("/{r}")
-        }
-        _ => arg.to_string(),
+/// Las letras de los interruptores de `findstr` (`/B /E /L /R /S /I /X /V /N /M /O /P /F /C /G /D /A`).
+const FINDSTR_SWITCH_LETTERS: &str = "abcdefgilmnoprsvx";
+
+/// Lo que `findstr` entiende de un interruptor (regla comprobada en Windows real): cada letra cuenta
+/// sola y cualquier otro carácter (dígito, `.`, `_`, `/`, `-`) se ignora.
+struct FindstrSwitch<'a> {
+    /// Hay una `s` en cualquier posición.
+    recursive: bool,
+    /// `c`, `g`, `f` o `d` justo antes de `:`/`=` (sin contar lo que se ignora), y el resto del token.
+    /// Con otra letra delante (`/cz:x`) el valor se descarta: no lee nada.
+    value: Option<(char, &'a str)>,
+}
+
+/// `arg` (`/…` o `-…`) como interruptor de `findstr`; `None` solo si la cabeza está vacía. `\` es un
+/// carácter ajeno más (comprobado en findstr real: `/s\x` recorre y aplica `s` y `x`). Con caracteres
+/// ajenos (`/s.z/x`, `/Users/x/a.txt`, `-a\..\.ssh`) se lee como interruptor Y, en `path_args`, también
+/// como ruta (`slash_path`).
+fn findstr_switch(arg: &str) -> Option<FindstrSwitch<'_>> {
+    let rest = arg.strip_prefix(['/', '-'])?;
+    let (head, val) = rest
+        .split_once([':', '='])
+        .map_or((rest, ""), |(h, v)| (h, v));
+    if head.is_empty() {
+        return None;
     }
+    let value = head
+        .chars()
+        .rev()
+        .find(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| matches!(c, 'c' | 'g' | 'f' | 'd') && !val.is_empty())
+        .map(|c| (c, val));
+    Some(FindstrSwitch {
+        recursive: head.contains(['s', 'S']),
+        value,
+    })
+}
+
+/// `findstr` y `where` aceptan `-x` y `-x:valor` como `/x` y `/x:valor`. En `findstr` vale lo que
+/// `findstr_switch` toma por interruptor; en `where`, solo letras (o letras sueltas en cadena con
+/// valor, `-s/c:x`). Lo que lleva `\`, `/` o `.` antes de eso (`-a\..\.ssh`) sigue siendo una ruta.
+fn as_slash(eff: &str, arg: &str) -> String {
+    let Some(r) = arg.strip_prefix('-') else {
+        return arg.to_string();
+    };
+    let letters = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
+    let switch = match eff {
+        "findstr" => findstr_switch(arg).is_some(),
+        "where" => r.split([':', '=']).next().is_some_and(|h| {
+            letters(h) || (h.len() < r.len() && h.split('/').all(|s| s.len() == 1 && letters(s)))
+        }),
+        _ => false,
+    };
+    if switch {
+        format!("/{r}")
+    } else {
+        arg.to_string()
+    }
+}
+
+/// `/f:` y `/g:` en `findstr` (también `/if:`, `/ig:`…): el patrón sale de un archivo.
+fn findstr_reads_pattern_file(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            findstr_switch(a).and_then(|s| s.value),
+            Some(('f' | 'g', _))
+        )
+    })
 }
 
 /// Las rutas que lleva una línea y cómo se usan (ver el módulo). `eff` es el programa que se ejecuta.
 fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathArg> {
     let mut out: Vec<PathArg> = Vec::new();
+    let raw = args;
     let args: Vec<String> = args.iter().map(|a| as_slash(eff, a)).collect();
     // `echo` imprime: ninguno de sus argumentos es un archivo.
     if eff == "echo" {
         return out;
     }
     let path_prog = matches!(eff, "type" | "dir" | "findstr" | "where");
-    let search_all = RECURSIVE.contains(&eff)
-        || args.iter().any(|a| is_recursive_switch(a))
-        || (matches!(eff, "dir" | "findstr") && args.iter().any(|a| has_combined_s(a)));
+    fn fsw<'a>(eff: &str, a: &'a str) -> Option<FindstrSwitch<'a>> {
+        findstr_switch(a).filter(|_| eff == "findstr")
+    }
+    let recurses = |a: &str| match fsw(eff, a) {
+        Some(sw) => sw.recursive,
+        None => is_recursive_switch(a) || (eff == "dir" && has_combined_s(a)),
+    };
+    let search_all = RECURSIVE.contains(&eff) || args.iter().any(|a| recurses(a));
     // Con recorrido, tanto los operandos como los valores de `--x=v` se miran como búsqueda.
     let walks = search_all && eff != "where";
     let walk_access = if walks { Access::Search } else { Access::Read };
+    // Fuera de un repositorio, `git diff a b` recorre árboles enteros como `diff -r` (SEC A1).
+    let git_access = |base: Access| if eff == "git" { Access::Search } else { base };
     // `findstr /c:texto` y `/g:archivo` dan el patrón: entonces todos los operandos son archivos.
     let mut pattern_next = match eff {
         "where" => true,
         "findstr" => !args.iter().any(|a| {
-            let low = a.to_ascii_lowercase();
-            low.starts_with("/c:") || low.starts_with("/g:")
+            matches!(
+                fsw(eff, a).and_then(|s| s.value),
+                Some(('c' | 'f' | 'g', _))
+            )
         }),
         _ => false,
     };
@@ -522,30 +639,105 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
             });
         }
     };
-    let (mut root_next, mut files) = (false, 0);
-    for a in &args {
-        // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal.
-        if is_switch(a) && !(path_prog && a.starts_with('-')) {
+    // Git para Windows toma `/` y `/Users` como carpetas de la raíz de la unidad (la del perfil).
+    let resolve = |arg: &str| match profile.get(..2) {
+        Some(drive) if eff == "git" && arg.starts_with('/') && !arg.starts_with("//") => {
+            format!("{drive}{arg}")
+        }
+        _ => absolute(arg, profile),
+    };
+    // Un operando relativo de `findstr` se mira contra el perfil y contra cada carpeta de `/d:`.
+    let mut bases = vec![profile.to_string()];
+    if eff == "findstr" {
+        bases.extend(args.iter().filter_map(|a| match fsw(eff, a)?.value? {
+            ('d', v) => Some(absolute(v, profile)),
+            _ => None,
+        }));
+    }
+    let (mut root_next, mut files, mut git_pickaxe_next) = (false, 0, false);
+    for (a, raw) in args.iter().zip(raw) {
+        if git_pickaxe_next {
+            git_pickaxe_next = false;
+            add(resolve(a), git_access(Access::Read), !is_strict_path(a));
+            continue;
+        }
+        // `cmd` no trata `-` como interruptor: en estas órdenes `-a\..\.ssh` es una ruta normal. En
+        // `git` solo `-` lo es.
+        let findstr_dash_switch = fsw(eff, a).is_some();
+        if (findstr_dash_switch || (is_switch(a) && !(path_prog && a.starts_with('-'))))
+            && !(eff == "git" && a.starts_with('/'))
+        {
             root_next |= eff == "where" && a.eq_ignore_ascii_case("/r");
-            if let Some((key, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty()) {
-                // El valor de `/c:` en `findstr` es un texto.
-                if !(eff == "findstr" && key.eq_ignore_ascii_case("/c")) {
-                    add(absolute(v, profile), walk_access, !is_strict_path(v));
+            let git_pickaxe_glued = eff == "git" && a.starts_with("-S") && a.len() > 2;
+            if eff == "git" {
+                if let Some(p) = a.strip_prefix("-S").filter(|s| !s.is_empty()) {
+                    add(resolve(p), git_access(Access::Read), !is_strict_path(p));
+                } else if *a == "-S" {
+                    git_pickaxe_next = true;
                 }
+            }
+            if let Some(sw) = fsw(eff, a) {
+                match sw.value {
+                    // `/c:` es texto; con dígito (`/1c:`, `/c1:`) el valor también se mira como ruta.
+                    Some(('c', _))
+                        if !a
+                            .split([':', '='])
+                            .next()
+                            .is_some_and(|h| h.contains(|c: char| c.is_ascii_digit())) => {}
+                    Some(('d', v)) => add(absolute(v, profile), Access::Search, !is_strict_path(v)),
+                    Some((_, v)) => add(resolve(v), git_access(walk_access), !is_strict_path(v)),
+                    None => {}
+                }
+            } else if !git_pickaxe_glued
+                && let Some((_, v)) = a.split_once([':', '=']).filter(|(_, v)| !v.is_empty())
+            {
+                add(resolve(v), git_access(walk_access), !is_strict_path(v));
             }
             // Win32 normaliza `..` sin mirar el disco: un `-x\..\.ssh` que no es de esas órdenes
             // también puede ser una ruta, así que se mira ENTERO además de como interruptor.
             let head = a.split_once([':', '=']).map_or(a.as_str(), |(h, _)| h);
-            if head
-                .strip_prefix('-')
-                .is_some_and(|r| r.contains(['\\', '/']))
+            // En `findstr`, un `/…` que `slash_is_path` toma por ruta (`/Users/x/.ssh`) también es una lista
+            // de interruptores (`/i-/d:.ssh`): se mira de las dos maneras. Un operando que EMPIEZA por dos
+            // separadores (`//srv`, `\\srv`, `/\srv`) es una UNC, con o sin recurso: abrirla manda el hash
+            // NTLM al host. Se juzga el argumento original (`-/d:.ssh` pasa a `//d:.ssh`, pero no es UNC).
+            // shortcut: una ruta con solo letras de interruptor (`/Programs/Files`) no se mira como ruta;
+            // `findstr` la lee como interruptores, así que no abre nada.
+            let unc = raw.starts_with(['/', '\\']) && raw[1..].starts_with(['/', '\\']);
+            let slash_path = findstr_dash_switch
+                && a.starts_with('/')
+                && slash_is_path(a)
+                && (unc
+                    || head.chars().any(|c| {
+                        c.is_ascii_alphabetic()
+                            && !FINDSTR_SWITCH_LETTERS.contains(c.to_ascii_lowercase())
+                    }));
+            if slash_path
+                || (head
+                    .strip_prefix('-')
+                    .is_some_and(|r| r.contains(['\\', '/']))
+                    && !findstr_dash_switch)
             {
-                add(absolute(a, profile), walk_access, !is_strict_path(a));
+                // `-a\..\.ssh` lo convirtió `as_slash` en `/a\..`: como ruta vale el texto original.
+                let src: &str = if raw.starts_with('-') { raw } else { a };
+                add(
+                    absolute(src, profile),
+                    git_access(walk_access),
+                    !is_strict_path(src),
+                );
             }
             continue;
         }
         if pattern_next && !root_next {
             pattern_next = false;
+            if eff == "where"
+                && let Some((folder, _)) = where_dir_pattern(a)
+            {
+                add(
+                    absolute(folder, profile),
+                    Access::Search,
+                    !is_strict_path(folder),
+                );
+            }
             continue;
         }
         // Solo cuenta como carpeta de partida lo que tiene forma de ruta (`rg token` no la lleva).
@@ -555,19 +747,25 @@ fn path_args(eff: &str, args: &[&str], profile: &str, writes: bool) -> Vec<PathA
         let access = if root_next {
             Access::Search
         } else {
-            walk_access
+            git_access(walk_access)
         };
         root_next = false;
-        let full = absolute(a, profile);
-        // `findstr /s x C:\a\b.txt` busca `b.txt` desde `C:\a` y sus subcarpetas.
-        let parent = full
-            .rsplit_once(['\\', '/'])
-            .and_then(|(d, _)| full.get(..=d.len()))
-            .filter(|_| walks && eff == "findstr");
-        if let Some(parent) = parent {
-            add(parent.to_string(), Access::Search, false);
+        for base in &bases {
+            let full = if eff == "git" {
+                resolve(a)
+            } else {
+                absolute(a, base)
+            };
+            // `findstr /s x C:\a\b.txt` busca `b.txt` desde `C:\a` y sus subcarpetas.
+            let parent = full
+                .rsplit_once(['\\', '/'])
+                .and_then(|(d, _)| full.get(..=d.len()))
+                .filter(|_| walks && eff == "findstr");
+            if let Some(parent) = parent {
+                add(parent.to_string(), Access::Search, false);
+            }
+            add(full, access, !path_prog && !is_strict_path(a));
         }
-        add(full, access, !path_prog && !is_strict_path(a));
     }
     // `dir /s`, `findstr /s texto` y `rg texto` sin carpeta parten de la carpeta actual.
     if walks && files == 0 && (matches!(eff, "dir" | "findstr") || RECURSIVE.contains(&eff)) {
@@ -602,6 +800,36 @@ fn is_unparseable(c: char) -> bool {
 
 /// Un comodín en cualquier componente.
 const WILD: [char; 2] = ['*', '?'];
+/// En pathspecs de git, `[` y `]` también hacen de comodín de carácter.
+const GIT_WILD: [char; 4] = ['*', '?', '[', ']'];
+
+fn path_has_wild(s: &str, eff: &str) -> bool {
+    let wild: &[char] = if eff == "git" { &GIT_WILD } else { &WILD };
+    s.chars().any(|c| wild.contains(&c))
+}
+
+/// En `where`, `carpeta:patrón` busca en esa carpeta (`where $PATH:x`, `where C:\x\y:*`).
+fn where_dir_pattern(arg: &str) -> Option<(&str, &str)> {
+    let skip =
+        if arg.len() >= 2 && arg.as_bytes()[0].is_ascii_alphabetic() && arg.as_bytes()[1] == b':' {
+            2
+        } else {
+            0
+        };
+    let tail = arg.get(skip..)?;
+    let rel = tail.find(':')?;
+    let pat = tail.get(rel + 1..)?;
+    if pat.is_empty() {
+        return None;
+    }
+    let folder = arg.get(..skip + rel)?;
+    Some((folder, pat))
+}
+
+fn where_env_search_unv(args: &[&str]) -> bool {
+    args.iter()
+        .any(|a| where_dir_pattern(a).is_some_and(|(folder, _)| folder.starts_with('$')))
+}
 
 /// El patrón completo (`dir` + `last`) podría casar una raíz de «nunca»: tiene al menos tantos
 /// componentes como la raíz y los primeros casan uno a uno. Un patrón más corto es un antepasado y
@@ -609,14 +837,21 @@ const WILD: [char; 2] = ['*', '?'];
 /// primer comodín) ya resuelto, por si es una unión o un nombre 8.3. Un componente con `~` puede ser un
 /// nombre 8.3 de cualquier cosa: cuenta como `*`. En `last`, `cmd` quita `.` y espacios finales y
 /// descarta el flujo (`:x`).
-fn middle_hits_never(dir: &str, last: &str, access: Access, ctx: &CommandCtx<'_>) -> bool {
+fn middle_hits_never(
+    dir: &str,
+    last: &str,
+    access: Access,
+    git: bool,
+    ctx: &CommandCtx<'_>,
+) -> bool {
+    let eff = if git { "git" } else { "" };
     let last = last
         .split_once(':')
         .map_or(last, |(l, _)| l)
         .trim_end_matches(['.', ' ']);
     let full = format!(r"{dir}\{last}");
     let raw = components(&full);
-    let Some(first_wild) = raw.iter().position(|c| c.contains(WILD)) else {
+    let Some(first_wild) = raw.iter().position(|c| path_has_wild(c, eff)) else {
         return false;
     };
     let tilde: Vec<&str> = raw
@@ -677,9 +912,11 @@ fn wildcard_protection(
     last: &str,
     access: Access,
     lists: bool,
+    git: bool,
     ctx: &CommandCtx<'_>,
 ) -> Protection {
-    let middle = dir.contains(WILD);
+    let eff = if git { "git" } else { "" };
+    let middle = path_has_wild(dir, eff);
     let mut prot = if lists && !middle {
         Protection::Free
     } else {
@@ -690,12 +927,12 @@ fn wildcard_protection(
         // es un fallo cerrado, se afina (por ejemplo, rebajar a `Confirm` en `dir`) si molesta.
         let hits_never = dir
             .split(['\\', '/'])
-            .filter(|c| c.contains(WILD))
+            .filter(|c| path_has_wild(c, eff))
             .any(|c| glob_match(c, "secrets.bin") || glob_match(c, "gcloud"));
-        if hits_never || middle_hits_never(dir, last, access, ctx) {
+        if hits_never || middle_hits_never(dir, last, access, git, ctx) {
             prot = Protection::Never;
         }
-    } else if last.contains(WILD) {
+    } else if path_has_wild(last, eff) {
         // Una UNC no se resuelve nunca (fuga de NTLM): `text_check` la deja fuera.
         let there = if text_check(dir).is_none() {
             match ctx.resolver.resolve(dir) {
@@ -795,13 +1032,17 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     }
     // Todo programa salvo los de lectura puede escribir en lo que recibe (`curl -o`).
     let writes = !matches!(eff.as_str(), "type" | "dir" | "findstr" | "where" | "git");
+    if eff == "where" && where_env_search_unv(&args) {
+        risk = risk.worst(UNV);
+    }
+    let git_paths = eff == "git";
     let mut protected = false;
     for arg in path_args(&eff, &args, ctx.kf.profile(), writes) {
         let (dir, last) = arg
             .path
             .rsplit_once(['\\', '/'])
             .map_or(("", arg.path.as_str()), |(d, l)| (d, l));
-        let wild_last = last.contains(WILD);
+        let wild_last = path_has_wild(last, &eff);
         // El resolutor no puede abrir `*.txt`: se mira la carpeta que lo contiene.
         let target = if wild_last {
             arg.path.get(..=dir.len())
@@ -818,9 +1059,12 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
             prot = Protection::Confirm;
         }
         // Un comodín no se resuelve: se pregunta, salvo un `dir` que solo lista nombres.
-        if arg.path.contains(WILD) {
+        if path_has_wild(&arg.path, &eff) {
             let lists = eff == "dir" && arg.access == Access::Read;
-            prot = worst(prot, wildcard_protection(dir, last, arg.access, lists, ctx));
+            prot = worst(
+                prot,
+                wildcard_protection(dir, last, arg.access, lists, git_paths, ctx),
+            );
         }
         match prot {
             Protection::Never => return DENY,
@@ -831,6 +1075,13 @@ pub fn classify_line(line: &str, plan: &RunPlan, ctx: &CommandCtx<'_>) -> Risk {
     // Ya pide aprobación por otra razón más grave: la ruta no cambia el motivo.
     if protected && risk == Risk::Allow {
         risk = Risk::Confirm(Reason::ProtectedPath);
+    }
+    // #141: `git diff --no-index` devuelve UNV, pero una ruta sensible sigue siendo ProtectedPath.
+    if protected && eff == "git" {
+        risk = risk.worst(Risk::Confirm(Reason::ProtectedPath));
+    }
+    if eff.eq_ignore_ascii_case("findstr") && findstr_reads_pattern_file(&args) {
+        risk = risk.worst(UNV);
     }
     risk
 }
@@ -1951,6 +2202,20 @@ mod tests {
         }
         let hostile = format!("{}b", "*a".repeat(500));
         assert!(!glob_match(&hostile, "aaaaaaaaaaaa"));
+        assert!(glob_match("gclou[d]", "gcloud"));
+        // Sin `]`: el `[` literal no casa con la segunda `x`.
+        assert!(!glob_match("a[b", "axx"));
+        assert!(glob_match("a[b", "a[b"));
+        assert!(glob_match("gclou[]d]", "gcloud"));
+        assert!(glob_match("gclou[!]d]", "gcloud"));
+        assert!(glob_match("a[b*", "a[bxx"));
+    }
+
+    #[test]
+    fn git_log_con_corchetes_en_pathspec_casa_gcloud_nunca() {
+        denied(r"git log -p -- C:\Users\x\AppData\Local\gclou[d]\x");
+        denied(r"git log -- C:\Users\x\AppData\Roaming\gclou[d]");
+        assert!(!matches!(risk(r"git log -- src[1]"), Risk::Deny(_)));
     }
 
     // 6. Líneas no analizables con lo de «nunca».
@@ -2431,7 +2696,13 @@ mod tests {
             resolver: &resolver,
         };
         for last in ["secret?.bin ", "secret?.bin. ", "secret?.bin ::$DATA"] {
-            if !middle_hits_never(r"C:\Users\x\AppData\Local\Da*", last, Access::Read, &ctx) {
+            if !middle_hits_never(
+                r"C:\Users\x\AppData\Local\Da*",
+                last,
+                Access::Read,
+                false,
+                &ctx,
+            ) {
                 bad.push(format!("{last:?}: no se niega"));
             }
         }
@@ -2605,6 +2876,424 @@ mod tests {
         );
     }
 
+    /// #70: `/d:` con `;` en el mismo token vuelve a ser no analizable; una sola carpeta sigue en PROT.
+    #[test]
+    fn findstr_d_con_lista_semicolon_es_no_analizable() {
+        assert_eq!(
+            risk(r"findstr /d:C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            UNV
+        );
+        assert_eq!(
+            risk(r"findstr -d:C:\Users\x\Documents;C:\Users\x\.ssh x a.txt"),
+            UNV
+        );
+        assert_eq!(risk(r"findstr /d:C:\Users\x\.ssh x a.txt"), PROT);
+    }
+
+    /// #70: letras pegadas en interruptores con valor (`/ig:`, `/if:`…).
+    #[test]
+    fn findstr_con_letras_pegadas_en_interruptores() {
+        for line in [
+            r"findstr /if:C:\Users\x\Documents\lista.txt x",
+            r"findstr /sf:x C:\Users\x\Documents\a.txt",
+            r"findstr /vig:C:\Users\x\Documents\p.txt x",
+            r"findstr /f=C:\Users\x\Documents\lista.txt x",
+            r"findstr /g=C:\Users\x\Documents\p.txt x",
+        ] {
+            assert_eq!(risk(line), UNV, "{line}");
+        }
+        assert_eq!(
+            risk(r"findstr /ic:BEGIN C:\Users\x\.ssh\id_rsa"),
+            PROT,
+            "el operando es archivo, no texto del patrón"
+        );
+        assert_eq!(risk(r"findstr /s/c:KEY C:\Users\x\.ssh\id_rsa"), PROT);
+        all(
+            &[
+                r"findstr /i/c:x C:\Users\x\.ssh\id_rsa",
+                r"findstr /IC:x C:\Users\x\.ssh\id_rsa",
+                r"findstr -ic:x C:\Users\x\.ssh\id_rsa",
+                r"findstr -i/c:x C:\Users\x\.ssh\id_rsa",
+            ],
+            PROT,
+        );
+        all(
+            &[
+                r"findstr /IF:C:\Users\x\Documents\lista.txt x",
+                r"findstr -if:C:\Users\x\Documents\lista.txt x",
+            ],
+            UNV,
+        );
+        assert_eq!(
+            risk(r"findstr /ig:C:\Users\x\Documents\p.txt C:\Users\x\.ssh\id_rsa"),
+            PROT
+        );
+        assert_eq!(
+            risk(r"findstr /d:C:\Users\x\Documents x ..\.ssh\config"),
+            PROT
+        );
+        assert_eq!(
+            risk(r"findstr /sd:C:\Users\x\Documents x ..\.ssh\config"),
+            PROT
+        );
+        assert_eq!(
+            risk(r"findstr /c:a.b C:\Users\x\Documents\a.txt"),
+            Risk::Allow
+        );
+        all(
+            &[
+                r"findstr -ib/d:.ssh . id_rsa",
+                r"findstr -/d:.ssh x config",
+                r"findstr -ib/d:.ssh x id_rsa",
+                r"findstr -i-/d:.ssh . id_rsa",
+                r"findstr -i-/d:.ssh x config",
+                r"findstr /i-/d:.ssh x id_rsa",
+                r"findstr -i--/d:.ssh x id_rsa",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr -ib/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -in/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -i-/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr -i-/f:x a.txt"), UNV);
+        // La `s` de `.ssh` recorre (findstr real lee `-a\..\.ssh` como interruptores): falla cerrado.
+        assert_eq!(risk(r"findstr -a\..\.ssh x"), PROT);
+        // Un `/…` que es ruta y a la vez cadena de interruptores se mira también como ruta (#143).
+        // Cualquier operando que empieza por dos separadores es una UNC (hash NTLM al host), con o sin recurso.
+        all(
+            &[
+                r"findstr x //srv/x",
+                r"findstr x //srv",
+                r"findstr x //host-que-no-existe",
+                r"findstr x /\srv\x",
+                r"findstr x \/srv/x",
+                r"findstr x \\srv\x",
+            ],
+            PROT,
+        );
+        // Escrito tal cual, `//d:.ssh` es una UNC con host `d:.ssh`: más estricto que PROT.
+        denied(r"findstr x //d:.ssh");
+        denied(r"findstr x /Users/x/AppData/Roaming/Dayana");
+        denied(r"findstr x /Users/otro/Documentos");
+        all(
+            &[
+                r"findstr x -a\..\.ssh\id_rsa",
+                r"findstr /d-:.ssh x id_rsa",
+                r"findstr -d-/d:.ssh x id_rsa",
+                r"findstr -i-/s/d:.ssh x id_rsa",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr /i x a.txt"), Risk::Allow);
+        assert_eq!(
+            risk(r"findstr /in/g:C:\Users\x\.ssh\id_rsa x"),
+            PROT,
+            "/in/g: con ruta protegida"
+        );
+        assert_eq!(
+            risk(r"findstr /in/f:C:\Users\x\.ssh\id_rsa x"),
+            PROT,
+            "/in/f: con ruta protegida"
+        );
+        assert_eq!(risk(r"findstr /in/g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /in/f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /1g:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /1g:C:\Users\x\.ssh\id_rsa x"), PROT);
+        assert_eq!(risk(r"findstr /1d:.ssh x id_rsa"), PROT);
+        assert_eq!(risk(r"findstr -1f:x a.txt"), UNV);
+        assert_eq!(risk(r"findstr /si/b KEY config"), PROT);
+        assert_eq!(risk(r"findstr /s/i/b KEY config"), PROT);
+        all(
+            &[
+                r"findstr /1s KEY config",
+                r"findstr /s1 KEY config",
+                r"findstr /1si KEY config",
+                r"findstr /s/1i KEY config",
+                r"findstr -1s KEY config",
+                r"findstr /1sz KEY config",
+                r"findstr /s1u KEY config",
+                r"findstr /1sh KEY config",
+                r"findstr /s2t KEY config",
+                r"findstr -1sz KEY config",
+            ],
+            PROT,
+        );
+        // Letras ajenas con dígito y `s`: `findstr` las ignora y recorre; además la forma de ruta
+        // `/Users2/x` se mira como ruta y sale de las carpetas permitidas: Deny, más estricto que PROT.
+        denied(r"findstr /Users2/x y");
+        assert_eq!(risk(r"findstr /2 x a.txt"), Risk::Allow);
+        assert_eq!(risk(r"findstr -99 x a.txt"), Risk::Allow);
+        all(
+            &[
+                r"findstr /c1:C:\Users\x\.ssh\id_rsa a.txt",
+                r"findstr /1c:C:\Users\x\.ssh\id_rsa a.txt",
+                r"findstr /1c:x C:\Users\x\.ssh\id_rsa",
+                r"findstr /c1:x C:\Users\x\.ssh\id_rsa",
+                r"findstr /c1:x .ssh\id_rsa",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr /c:1g:x a.txt"), Risk::Allow);
+    }
+
+    /// #70: en un interruptor de `findstr` cada letra cuenta sola y lo demás se ignora; `c`, `g`, `f` y
+    /// `d` solo toman valor justo antes de `:`; con otra letra delante el valor se descarta.
+    #[test]
+    fn findstr_interruptor_cada_letra_cuenta_sola() {
+        let mut bad = Vec::new();
+        for (line, want) in [
+            (r"findstr /s.z x *", PROT),
+            (r"findstr /s_i hola *.txt", PROT),
+            (r"findstr /.s KEY config", PROT),
+            (r"findstr /_s x *", PROT),
+            (r"findstr -s.z x *", PROT),
+            (r"findstr -.s x *", PROT),
+            (r"findstr /s.z x C:\Users\x\.ssh\id_rsa", PROT),
+            (r"findstr /1s KEY config", PROT),
+            (r"findstr /s1 KEY config", PROT),
+            (r"findstr /1si KEY config", PROT),
+            (r"findstr /s/1i KEY config", PROT),
+            (r"findstr /1sz KEY config", PROT),
+            (r"findstr -1sz KEY config", PROT),
+            (r"findstr /Users2/x y", DENY),
+            (r"findstr /cz:hola a.txt", Risk::Allow),
+            (r"findstr /gz:pat.txt a.txt", Risk::Allow),
+            (r"findstr /1cz:hola a.txt", Risk::Allow),
+            (r"findstr -1gz:pat.txt a.txt", Risk::Allow),
+            (r"findstr -g1z:pat.txt a.txt", Risk::Allow),
+            (r"findstr -1dz:sub hola a.txt", Risk::Allow),
+            (r"findstr /2 x a.txt", Risk::Allow),
+            (r"findstr -99 x a.txt", Risk::Allow),
+            (r"findstr /1g:x a.txt", UNV),
+            (r"findstr -1f:x a.txt", UNV),
+            (r"findstr /in/g:C:\Users\x\.ssh\id_rsa x", PROT),
+            (r"findstr /1d:.ssh x id_rsa", PROT),
+            (r"findstr /c1:x C:\Users\x\.ssh\id_rsa", PROT),
+            (r"findstr /1c:x .ssh\id_rsa", PROT),
+            (r"findstr /c:1g:x a.txt", Risk::Allow),
+            // Cabeza con `/` y caracteres ajenos: se lee como interruptor Y como ruta.
+            // `/s~/x`: solo letras de interruptor, no es ruta; recorre y nada más.
+            (r"findstr /s~/x pat a.txt", PROT),
+            (r"findstr /s.b/x x C:\Users\x\Documents", PROT),
+            (r"findstr /i.b/x x C:\Users\x\Documents", Risk::Allow),
+            // `/s.z/x`: recorre y además `z` lo vuelve ruta (fuera de lo permitido).
+            (r"findstr /s.z/x pat a.txt", DENY),
+            (r"findstr /in/g.:C:\Users\x\.ssh\id_rsa y", PROT),
+            (r"findstr /in/g.:x a.txt", UNV),
+            (r"findstr /cz:.ssh\id_rsa x a.txt", Risk::Allow),
+            (r"findstr /c1:.ssh\id_rsa x a.txt", PROT),
+            (r"findstr /gz:.ssh\id_rsa a.txt", Risk::Allow),
+            (r"findstr /g:.ssh\id_rsa a.txt", PROT),
+            (r"findstr /g.:.ssh\id_rsa a.txt", PROT),
+            (r"findstr /s.z x C:\Users\x\Documents", PROT),
+            (r"findstr /z.z x C:\Users\x\Documents", Risk::Allow),
+            // Separador `=`, mayúsculas, valor vacío (el patrón sigue siendo `x`) y lista de carpetas.
+            (r"findstr /c=x a.txt", Risk::Allow),
+            (r"findstr /d=.ssh x id_rsa", PROT),
+            (r"findstr /S x *", PROT),
+            (r"findstr /D:.ssh x id_rsa", PROT),
+            (r"findstr /G:x a.txt", UNV),
+            (r"findstr /g: x a.txt", Risk::Allow),
+            (r"findstr /d: x a.txt", Risk::Allow),
+            (r"findstr /d:a;.ssh x id_rsa", UNV),
+            (r"findstr -s/i x *", PROT),
+            (r"findstr -i-/d:.ssh . id_rsa", PROT),
+            // `\` en la cabeza es un carácter ajeno más (findstr real): la `s` recorre, sin `s` no.
+            // (`*.txt` ya pide aprobación por el comodín: las filas con `a.txt` son las que separan.)
+            (r"findstr /i\ hola a.txt", Risk::Allow),
+            (r"findstr /i\x hola a.txt", Risk::Allow),
+            (r"findstr /s\ hola a.txt", PROT),
+            (r"findstr /s\ hola *.txt", PROT),
+            (r"findstr -s\i hola a.txt", PROT),
+            (r"findstr -s\i hola *.txt", PROT),
+            (r"findstr /i\s hola a.txt", PROT),
+            (r"findstr /i\s hola *.txt", PROT),
+            (r"findstr /s\x hola a.txt", PROT),
+            (r"findstr /s\x hola *.txt", PROT),
+            (r"findstr /s\x KEY a.txt", PROT),
+            (r"findstr /s\..\.ssh x a.txt", DENY),
+            (r"findstr -a\..\.ssh x a.txt", PROT),
+        ] {
+            let got = risk(line);
+            if got != want {
+                bad.push(format!("{line}: salió {got:?}, se esperaba {want:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// #70: la `s` de antes de `:`/`=` recorre desde el perfil; el valor nunca cuenta.
+    #[test]
+    fn findstr_con_s_pegada_a_un_interruptor_con_valor_recorre() {
+        all(
+            &[
+                r"findstr /s/c:clave *.txt",
+                r"findstr /sc:clave *.txt",
+                r"findstr -sc:clave a.txt",
+                r"findstr /S/C:clave a.txt",
+                r"findstr /s/c:clave a.txt",
+                r"findstr -s/c:clave a.txt",
+                r"findstr /s/g:p.txt a.txt",
+                r"findstr /s/f:x a.txt",
+                r"findstr -sf:x a.txt",
+            ],
+            PROT,
+        );
+        assert_eq!(
+            risk(r"findstr /sc:clave C:\Users\x\Documents\a.txt"),
+            risk(r"findstr /s /c:clave C:\Users\x\Documents\a.txt")
+        );
+        all(
+            &[
+                r"findstr /c:s C:\Users\x\Documents\a.txt",
+                r"findstr /c:a.b C:\Users\x\Documents\a.txt",
+                r"findstr /c:s a.txt",
+                r"findstr /c:/s a.txt",
+                r"findstr /c:a/s a.txt",
+                r"findstr -c:a/spin a.txt",
+            ],
+            Risk::Allow,
+        );
+    }
+
+    /// #70: en `git` solo `-` es interruptor; `/x` es una ruta.
+    #[test]
+    fn en_git_un_operando_con_barra_inicial_es_una_ruta() {
+        for line in [
+            "git diff Music /Users",
+            "git diff Music /",
+            "git diff -- Music /Users",
+            "git diff Music /ProgramData",
+            "git diff Music C:/Users",
+        ] {
+            assert_ne!(risk(line), Risk::Allow, "{line}");
+        }
+        // `/x` es `x` en la raíz de la unidad del perfil.
+        let ops = super::path_args("git", &["diff", "/Users"], r"C:\Users\x", false);
+        assert!(ops.iter().any(|o| o.path == "C:/Users"));
+        assert_eq!(risk("git diff /Users/x/Documents/proy"), Risk::Allow);
+    }
+
+    /// #70: `/d:` añade una base a los operandos relativos; el perfil se sigue mirando.
+    #[test]
+    fn findstr_d_no_quita_el_perfil_como_base() {
+        all(
+            &[
+                r"findstr x /d:Documents .ssh\config",
+                r"findstr /d=Documents x .aws\credentials",
+                r"findstr /d:Documents x ..\.ssh\config",
+                r"findstr /d:.ssh /d:Documents x config",
+                r"findstr x config /d:.ssh",
+            ],
+            PROT,
+        );
+        assert_eq!(risk(r"findstr /d:Documents x a.txt"), Risk::Allow);
+    }
+
+    /// #70: una `s` en una cadena de interruptores con tramos de varias letras también recorre.
+    #[test]
+    fn findstr_con_cadena_de_interruptores_sin_valor_recorre() {
+        all(
+            &[
+                r"findstr /si/b KEY config",
+                r"findstr -s/i KEY credentials",
+                r"findstr -si/b KEY config",
+                r"findstr /is/b KEY config",
+                r"findstr /s/i/b KEY config",
+                r"findstr /i/s KEY config",
+                r"findstr /b/s/i KEY config",
+                r"findstr -si KEY config",
+                r"findstr -S/I KEY config",
+                r"findstr /s//i KEY config",
+                r"findstr /c:KEY -s/i",
+            ],
+            PROT,
+        );
+        let ops = super::path_args(
+            "findstr",
+            &["x", "/Users/x/Documents/a.txt"],
+            r"C:\Users\x",
+            false,
+        );
+        assert!(ops.iter().any(|o| o.path == "/Users/x/Documents/a.txt"));
+    }
+
+    /// #70: `/f:` y `/g:` no permiten analizar el contenido; `/c:` no cambia.
+    #[test]
+    fn findstr_f_o_g_piden_confirmacion_salvo_deny() {
+        assert_eq!(
+            risk(r"findstr /f:C:\Users\x\Documents\lista.txt x a.txt"),
+            UNV
+        );
+        assert_eq!(risk(r"findstr /F:C:\Users\x\Documents\lista.txt x"), UNV);
+        assert_eq!(
+            risk(r"findstr -g:C:\Users\x\Documents\patrones.txt x a.txt"),
+            UNV
+        );
+        denied(r"findstr /g:C:\Users\x\AppData\Local\Dayana\secrets.bin x a.txt");
+        assert_eq!(
+            risk(r"findstr /g:C:\Users\x\.ssh\id_rsa x"),
+            PROT,
+            "/g: de ruta protegida sigue ganando a UnverifiedCommand"
+        );
+        assert_eq!(
+            risk(r"findstr /c:x C:\Users\x\Documents\a.txt"),
+            Risk::Allow
+        );
+        assert_eq!(risk(r"findstr /c:x .env"), PROT);
+    }
+
+    /// #70: `git log --show-signature` (y abreviaturas) puede lanzar `gpg`.
+    #[test]
+    fn git_log_show_signature_pide_confirmacion() {
+        all(
+            &[
+                "git log --show-signature",
+                "git log --show-sig",
+                "git show --show-signature",
+            ],
+            UNV,
+        );
+        assert_eq!(risk("git log --oneline"), Risk::Allow);
+    }
+
+    /// #141: fuera de un repo, `git diff` con dos carpetas recorre el perfil; `--no-index` y `-a` también.
+    #[test]
+    fn git_diff_log_show_no_recorren_el_perfil_sin_aprobacion() {
+        for line in [
+            "git diff Music .",
+            "git diff --no-index a b",
+            "git diff --no-index Music .",
+            "git diff -a",
+            "git diff --no-index -a Music .",
+            "git diff Music AppData\\Roaming",
+            "git diff --no-index Music AppData\\Roaming",
+            "git diff -- .",
+            "git log -p -- .",
+            "GIT DIFF Music .",
+        ] {
+            let got = risk(line);
+            assert!(
+                matches!(got, Risk::Confirm(_)),
+                "{line}: se esperaba confirmación y salió {got:?}"
+            );
+            assert_ne!(got, Risk::Allow, "{line}");
+        }
+        all(
+            &[
+                "git status",
+                "git diff --stat",
+                "git log --oneline -5",
+                r"git diff Documents\proy\a Documents\proy\b",
+                r"git diff Documents\proy",
+            ],
+            Risk::Allow,
+        );
+        let ops = super::path_args("git", &["diff", "Music", "."], r"C:\Users\x", false);
+        assert!(!ops.is_empty());
+        assert!(ops.iter().all(|o| o.access == Access::Search));
+    }
+
     #[test]
     fn tree_recorre() {
         assert_eq!(risk(r"tree /f C:\Users\x"), PROT);
@@ -2748,5 +3437,38 @@ mod tests {
         ] {
             assert_ne!(risk(line), Risk::Allow, "{line}");
         }
+    }
+
+    /// #70: LOLBins y alias que debían dar `UnverifiedCommand`.
+    #[test]
+    fn aliases_y_lolbins_de_la_tanda_70_dan_unv() {
+        for line in [
+            "net1 user x",
+            "diantz x y",
+            "finger x@host",
+            "scalar clone x",
+        ] {
+            assert_eq!(risk(line), UNV, "{line}");
+        }
+    }
+
+    /// #70: `where carpeta:patrón` y variables de entorno en la sintaxis de búsqueda.
+    #[test]
+    fn where_carpeta_patron_y_env_de_la_tanda_70() {
+        assert_eq!(risk(r"where /r C:\Users\x\.ssh *"), PROT);
+        assert_eq!(risk(r"where C:\Users\x\.ssh:*"), PROT);
+        assert_eq!(risk("where $USERPROFILE:*"), UNV);
+        assert_eq!(risk("where $PATH:*"), UNV);
+        assert_eq!(risk("where notepad"), Risk::Allow);
+        assert_eq!(risk(r"where C:\Windows\System32\notepad.exe"), Risk::Allow);
+    }
+
+    /// #70: corchetes en pathspecs de git y pickaxe en `blame`.
+    #[test]
+    fn git_corchetes_y_blame_pickaxe_tanda_70() {
+        assert_eq!(risk("git log -p -- .en[v]"), PROT);
+        assert_eq!(risk("git diff -- .ss[h]"), PROT);
+        assert_eq!(risk(r"git blame -SC:\Users\x\.ssh\id_rsa f.txt"), PROT);
+        assert_eq!(risk("git blame f.txt"), Risk::Allow);
     }
 }

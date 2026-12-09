@@ -301,9 +301,12 @@ pub fn set_key(
         })
 }
 
-/// `--init-config`: si `paths.config_file` existe (lo que sea), `ConfigExists` sin leer stdin. No toca
-/// el archivo de secretos.
-pub fn init_config(paths: &Paths, stdin: impl Read) -> Result<(), SetupError> {
+/// `--init-config`: con `elevated` no lee ni escribe nada. Si `paths.config_file` existe (lo que
+/// sea), `ConfigExists` sin leer stdin. No toca el archivo de secretos.
+pub fn init_config(paths: &Paths, stdin: impl Read, elevated: bool) -> Result<(), SetupError> {
+    if elevated {
+        return Err(SetupError::Elevated);
+    }
     // `symlink_metadata`: un enlace roto también cuenta, y no se sigue.
     match std::fs::symlink_metadata(&paths.config_file) {
         Ok(_) => return Err(SetupError::ConfigExists),

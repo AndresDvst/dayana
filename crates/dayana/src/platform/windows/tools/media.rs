@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::{Os, call, failed, raw};
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
-use crate::tools::validate::clean_field;
+use crate::tools::validate::{clean_field, player_tool_text};
 use crate::tools::{Action, DesktopAction, done};
 use crate::voice::MediaPauser;
 use crate::voice::paused::{Order, PausedSet, PlaybackStatus, Players, Snapshot};
@@ -221,7 +221,7 @@ pub(crate) async fn run(
     };
     let label = clean_field(&player.app_id);
     let Some((order, said)) = order else {
-        return done(Outcome::Ok, status_text(&label, player));
+        return done(Outcome::Ok, player_tool_text(status_text(&label, player)));
     };
     // El id va tal cual: es lo que SMTC necesita para encontrar la sesión.
     let app_id = player.app_id.clone();

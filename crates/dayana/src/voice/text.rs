@@ -22,7 +22,7 @@ pub const MEET_WHISPER_BUSY: &str = "Estoy transcribiendo la reunión; repítelo
 /// La transcripción falló o venció su plazo (AR-06): la orden no se pierde en silencio.
 pub const STT_FAILED: &str = "No te pude entender; repítelo, por favor";
 /// El Whisper local no se cargó por falta de RAM (W-13a): no es «repítelo», repetir no lo arregla.
-pub const NO_MEMORY: &str = "No hay memoria para entenderte ahora";
+pub use dayana_common::ui_text::NO_MEMORY;
 /// Ningún proveedor contestó (AR-14): la voz no lee el texto técnico del router.
 pub const NO_PROVIDERS: &str = "Ningún proveedor de IA me contesta; inténtalo en un rato";
 

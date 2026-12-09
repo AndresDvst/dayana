@@ -149,17 +149,17 @@ pub fn quote_args(args: &[String]) -> Result<String, &'static str> {
     Ok(quoted.join(" "))
 }
 
-/// UAC tiene que estar activo (M7, D-93): `EnableLUA = 0` o `ConsentPromptBehaviorAdmin = 0` rechazan, y
-/// un valor ausente o ilegible (`None`) también (falla cerrado).
+/// UAC tiene que estar activo (M7, D-93): solo `EnableLUA = 1` vale; `ConsentPromptBehaviorAdmin = 0`
+/// rechaza, y un valor ausente o ilegible (`None`) también (falla cerrado).
 pub fn uac_allows(
     enable_lua: Option<u32>,
     consent_prompt_admin: Option<u32>,
 ) -> Result<(), &'static str> {
     match (enable_lua, consent_prompt_admin) {
         (None, _) | (_, None) => Err(UAC_UNREADABLE),
-        (Some(0), _) => Err(UAC_DISABLED),
-        (_, Some(0)) => Err(UAC_CONSENT_OFF),
-        _ => Ok(()),
+        (Some(1), Some(0)) => Err(UAC_CONSENT_OFF),
+        (Some(1), _) => Ok(()),
+        (Some(_), _) => Err(UAC_DISABLED),
     }
 }
 
@@ -193,6 +193,8 @@ pub fn winget_exe(
             dir.get(..prefix.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
                 && dir.len() > prefix.len()
+                // Hijo directo: nada más entre `WindowsApps\` y el nombre del paquete.
+                && !dir.as_bytes()[prefix.len()..].contains(&b'\\')
         });
     if !ok {
         return Err(WINGET_BAD_DIR);
@@ -245,6 +247,21 @@ fn has_data_ext(p: &str) -> bool {
     }
 }
 
+/// Tras `http(s)://`, la autoridad va hasta `/`, `?` o `#`. El nombre de servidor (sin puerto) tiene
+/// que ser no vacío y no se admite ningún `@`: el usuario engaña sobre el host real y `normalize_url`
+/// lo rechaza, así que pedir aprobación no serviría.
+fn http_url_has_server(rest: &str) -> bool {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.contains('@') {
+        false
+    } else if authority.starts_with('[') {
+        authority.find(']').is_some_and(|i| i > 1)
+    } else {
+        !authority.split(':').next().unwrap_or(authority).is_empty()
+    }
+}
+
 /// Riesgo de abrir `target` como URL con `ShellExecuteExW("open")` (A6). Solo se abre sin preguntar
 /// una URL `http(s)` válida de 256 caracteres o menos; cualquier otro esquema, una ruta de red o una
 /// orden suelta que el shell pudiera interpretar se rechaza.
@@ -264,13 +281,16 @@ pub fn open_url_risk(target: &str) -> Risk {
     } else {
         return Risk::Deny(OPEN_SCHEME);
     };
-    // Los caracteres que `cmd` o `ShellExecuteExW` ven como especiales, los de control, el espacio, y
-    // una URL sin servidor no se abren sin preguntar.
+    // Los caracteres que `cmd` o `ShellExecuteExW` ven como especiales, los de control, el espacio,
+    // una URL sin servidor y una con usuario se niegan.
     let rest = &target[prefix_len..];
     if target.contains(['"', '<', '>', '^', '|', '`', '\\'])
-        || target.chars().any(|c| c.is_control() || c == ' ')
+        || target
+            .chars()
+            .any(|c| c == ' ' || dayana_common::is_unsafe_char(c))
         || rest.is_empty()
         || rest.starts_with('/')
+        || !http_url_has_server(rest)
     {
         return Risk::Deny(OPEN_BAD_URL);
     }
@@ -296,6 +316,11 @@ pub fn open_path_risk(path: &str, is_dir: &dyn Fn() -> bool) -> Risk {
         // Una carpeta con `.{` es un CLSID del shell (ejecuta algo al abrirla) y una con `:` tras la
         // unidad lleva un flujo NTFS; ninguna de las dos se abre sin preguntar.
         if path.contains(".{") || has_stream(path) {
+            return Risk::Confirm(Reason::Execute);
+        }
+        // Windows recorta punto o espacio final: la carpeta abierta sería otra.
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        if trimmed.ends_with(['.', ' ']) {
             return Risk::Confirm(Reason::Execute);
         }
         return Risk::Allow;
@@ -347,12 +372,19 @@ pub fn elevation_detail(
         detail["motivo"] = motive.into();
     }
     let json = detail.to_string();
-    // serde_json ya escapa lo menor que U+0020; `DEL` y los controles C1 los escapamos aquí. Solo
-    // pueden estar dentro de una cadena, así que `\u00XX` sigue siendo JSON válido y sin pérdida.
+    // serde_json deja pasar DEL, C1, bidi e invisibles en UTF-8; los sustituimos por `\uXXXX` (par
+    // sustituto UTF-16 fuera del BMP) para que el registro sea legible y seguro al parsearlo.
     json.chars()
         .fold(String::with_capacity(json.len()), |mut out, c| {
-            if c.is_control() {
-                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            if c.is_control() || dayana_common::is_unsafe_char(c) {
+                let u = u32::from(c);
+                if u > 0xFFFF {
+                    let w = u - 0x1_0000;
+                    out.push_str(&format!("\\u{:04x}", 0xD800 + (w >> 10)));
+                    out.push_str(&format!("\\u{:04x}", 0xDC00 + (w & 0x3FF)));
+                } else {
+                    out.push_str(&format!("\\u{:04x}", u));
+                }
             } else {
                 out.push(c);
             }
@@ -744,6 +776,17 @@ mod tests {
     }
 
     #[test]
+    fn uac_solo_enable_lua_1_cuenta_como_activo() {
+        for lua in [2u32, u32::MAX] {
+            assert_eq!(
+                uac_allows(Some(lua), Some(5)),
+                Err(UAC_DISABLED),
+                "EnableLUA={lua}"
+            );
+        }
+    }
+
+    #[test]
     fn uac_sin_consentimiento_se_rechaza() {
         assert_eq!(uac_allows(Some(1), Some(0)), Err(UAC_CONSENT_OFF));
     }
@@ -824,6 +867,10 @@ mod tests {
             ),
             // Un paquete que no está dentro de `WindowsApps`.
             Some(r"C:\Program Files\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe"),
+            // `WindowsApps` anidado: el paquete tiene que ser hijo directo del del sistema.
+            Some(
+                r"C:\Program Files\WindowsApps\x\WindowsApps\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe",
+            ),
         ];
         for dir in bad {
             assert_eq!(
@@ -902,6 +949,9 @@ mod tests {
             "https://example.com:8443/ruta",
             "HTTPS://EXAMPLE.COM/A",
             "Http://example.com",
+            "https://example.com?q",
+            "http://localhost:80/a",
+            "https://[::1]:8080/",
         ] {
             assert_eq!(open_url_risk(url), Risk::Allow, "{url}");
         }
@@ -976,6 +1026,11 @@ mod tests {
             "https://",
             "http://",
             "https:///x",
+            "https://?q",
+            "https://#x",
+            "http://:80",
+            "http://@x",
+            "http://user@:80",
         ] {
             assert_eq!(open_url_risk(url), Risk::Deny(OPEN_BAD_URL), "{url:?}");
         }
@@ -985,6 +1040,39 @@ mod tests {
     #[test]
     fn open_url_no_abre_sin_preguntar_una_url_con_espacio_delante() {
         assert_ne!(open_url_risk(" https://example.com"), Risk::Allow);
+    }
+
+    /// Un `@` en la autoridad (antes de `/`, `?` o `#`) engaña sobre el host real, y `normalize_url`
+    /// rechaza el usuario: se niega, sin pedir una aprobación que no se podría cumplir.
+    #[test]
+    fn open_url_niega_una_arroba_en_la_autoridad() {
+        for url in [
+            "https://google.com@evil.com/",
+            "http://a:b@host",
+            "https://user@example.com/path",
+            "https://@google.com@evil.com/",
+            "https://@a:b@evil.com",
+            "https://@@evil.com",
+        ] {
+            assert_eq!(open_url_risk(url), Risk::Deny(OPEN_BAD_URL), "{url}");
+        }
+        for url in [
+            "https://example.com/",
+            "https://example.com/a@b",
+            "https://example.com/?m=a@b.com",
+            "https://example.com#a@b",
+            "https://es.wikipedia.org/wiki/Ñandú",
+        ] {
+            assert_eq!(open_url_risk(url), Risk::Allow, "{url}");
+        }
+    }
+
+    /// Bidi, invisibles y lo que marca `is_unsafe_char` se niegan.
+    #[test]
+    fn open_url_niega_los_caracteres_inseguros_de_la_url() {
+        for url in ["http://\u{200B}/", "https://exa\u{202E}mple.com"] {
+            assert_eq!(open_url_risk(url), Risk::Deny(OPEN_BAD_URL), "{url:?}");
+        }
     }
 
     /// Los caracteres que `cmd` o `ShellExecuteExW` tratan como especiales dentro de una URL: si pasan
@@ -1050,11 +1138,16 @@ mod tests {
         }
     }
 
-    /// Una ruta con esquema (2+ caracteres antes de `:`) no se abre sin preguntar.
+    /// Una ruta con esquema (2+ caracteres antes de `:`) se niega con `OPEN_SCHEME` (no solo «no Allow»).
     #[test]
     fn open_path_niega_un_esquema_dentro_de_una_ruta() {
-        for path in ["ms-settings:x", "http://example.com", "file:///C:/x"] {
-            assert_ne!(open_path_risk(path, &no), Risk::Allow, "{path}");
+        for path in [
+            "ms-settings:x",
+            "ms-settings:a.txt",
+            "http://example.com",
+            "file:///C:/x",
+        ] {
+            assert_eq!(open_path_risk(path, &no), Risk::Deny(OPEN_SCHEME), "{path}");
         }
     }
 
@@ -1065,6 +1158,30 @@ mod tests {
             assert_eq!(open_path_risk(dir, &yes), Risk::Allow, "{dir}");
         }
         assert_ne!(open_path_risk(r"C:\x:flujo", &yes), Risk::Allow);
+    }
+
+    /// Windows quita punto o espacio final en rutas de carpeta: abriría otra cosa distinta.
+    #[test]
+    fn open_path_de_carpeta_con_punto_o_espacio_final_pide_confirmacion() {
+        for dir in [
+            r"C:\Users\x\carpeta.",
+            r"C:\Users\x\carpeta.\",
+            r"C:\Users\x\carpeta.\\",
+            r"C:\Users\x\carpeta ",
+            r"C:\Users\x\carpeta \",
+            r"C:\Users\x\carpeta  ",
+            r"C:/Users/x/carpeta. /",
+        ] {
+            assert_eq!(open_path_risk(dir, &yes), EXEC, "{dir:?}");
+        }
+        for dir in [
+            r"C:\Users\x\Documents\",
+            r"C:\Users\x\Documents\\",
+            "C:/Users/x/c/",
+            "C:/Users/x/carpeta/",
+        ] {
+            assert_eq!(open_path_risk(dir, &yes), Risk::Allow, "{dir:?}");
+        }
     }
 
     /// Una carpeta con un CLSID del shell (`nombre.{GUID}`) pide confirmación: abrirla ejecuta algo.
@@ -1218,12 +1335,38 @@ mod tests {
             "denied\0",
             None,
         );
-        assert!(!d.chars().any(char::is_control), "{d:?}");
+        assert!(
+            !d.chars()
+                .any(|c| c.is_control() || dayana_common::is_unsafe_char(c)),
+            "{d:?}"
+        );
         let v: serde_json::Value = serde_json::from_str(&d).expect("sigue siendo JSON válido");
         for key in ["exe", "sha256", "params", "result", "approval"] {
             assert!(v[key].is_string(), "falta {key}: {d}");
         }
         assert_eq!(v["sha256"], SHA);
+    }
+
+    #[test]
+    fn el_detalle_escapa_lo_inseguro_y_serde_json_devuelve_el_texto_original() {
+        let original = format!(
+            "a{del}b{nel}c{ls}d{ps}e{rtl}f{lri}g{vs}",
+            del = '\u{7f}',
+            nel = '\u{85}',
+            ls = '\u{2028}',
+            ps = '\u{2029}',
+            rtl = '\u{202e}',
+            lri = '\u{2066}',
+            vs = '\u{e0100}',
+        );
+        let d = elevation_detail("x.exe", SHA, &original, "ok", "approved", None);
+        assert!(
+            !d.chars()
+                .any(|c| c.is_control() || dayana_common::is_unsafe_char(c)),
+            "{d:?}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&d).expect("JSON válido");
+        assert_eq!(v["params"].as_str(), Some(original.as_str()));
     }
 
     #[test]
