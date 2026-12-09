@@ -107,6 +107,7 @@ impl Settings {
         let mut written = Written {
             dir_synced: true,
             unreadable: false,
+            tmp_left: false,
         };
         let mut pending = Vec::new();
         let mut reload = false;

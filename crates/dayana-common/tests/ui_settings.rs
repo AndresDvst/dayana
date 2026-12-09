@@ -382,14 +382,16 @@ fn save_outcome_warns_only_when_the_directory_was_not_synced() {
     assert_eq!(
         save_outcome(Written {
             dir_synced: true,
-            unreadable: false
+            unreadable: false,
+            tmp_left: false
         }),
         None
     );
     assert_eq!(
         save_outcome(Written {
             dir_synced: false,
-            unreadable: false
+            unreadable: false,
+            tmp_left: false
         })
         .as_deref(),
         Some("Guardado; no se pudo confirmar en disco")
@@ -910,6 +912,7 @@ mod mb05_part2 {
         let text = save_outcome(Written {
             dir_synced: true,
             unreadable: true,
+            tmp_left: false,
         })
         .expect("avisa");
         assert!(text.contains("config.toml.ilegible"), "{text}");
@@ -917,6 +920,7 @@ mod mb05_part2 {
         let both = save_outcome(Written {
             dir_synced: false,
             unreadable: true,
+            tmp_left: false,
         })
         .expect("avisa");
         assert!(both.contains("config.toml.ilegible"), "{both}");
