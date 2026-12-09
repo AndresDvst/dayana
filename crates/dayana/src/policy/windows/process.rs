@@ -18,7 +18,7 @@ pub const CHAIN_UNKNOWN: &str = "no se pudo comprobar de qué procesos depende D
 /// Procesos que `close_app` nunca cierra aunque vivan en `System32`, `SysWOW64` o `SystemApps` (ADR-70 M6:
 /// lista cerrada de nombres, comparada por la ruta de la imagen). En minúsculas y sin `.exe`. El resto de
 /// esos árboles (`notepad`, `mspaint`, `calc`…) sí se cierra con `WM_CLOSE`.
-pub const CLOSE_NEVER: [&str; 30] = [
+pub const CLOSE_NEVER: &[&str] = &[
     "lsass",
     "csrss",
     "wininit",
@@ -47,9 +47,15 @@ pub const CLOSE_NEVER: [&str; 30] = [
     "msmpeng",
     "securityhealthservice",
     "securityhealthsystray",
-    // Añadido: el host de Seguridad de Windows (hoy lo cubre la prueba de `System32\SecurityHealth`).
     "securityhealthhost",
     "explorer",
+    // Un WM_CLOSE a la ventana de `conhost` cierra la consola y todo lo adjunto (una Dayana lanzada desde
+    // ella o una terminal con `claude`); antes lo protegía el bloqueo de todo `System32`.
+    "conhost",
+    "logonui",
+    "lockapp",
+    "shellhost",
+    "smartscreen",
 ];
 
 /// Las carpetas cuyos procesos no se cierran, ya normalizadas.
@@ -144,8 +150,11 @@ impl Protected {
             return Some(UNKNOWN.to_owned());
         };
         if self.close_trees.iter().any(|t| comps.starts_with(t)) {
-            let stem = name.strip_suffix(".exe").unwrap_or(name);
-            return CLOSE_NEVER.contains(&stem).then(|| {
+            // Solo los `.exe` fuera de la lista se cierran; `.com`, `.scr` o sin extensión fallan cerrado.
+            let closable = name
+                .strip_suffix(".exe")
+                .is_some_and(|stem| !CLOSE_NEVER.contains(&stem));
+            return (!closable).then(|| {
                 format!(
                     "es un proceso del sistema ({}); no se cierra",
                     clean_field(name)
@@ -411,6 +420,42 @@ mod tests {
         ] {
             close_system(image);
         }
+    }
+
+    #[test]
+    fn para_cerrar_solo_los_exe_fuera_de_la_lista_se_permiten_en_los_arboles_del_sistema() {
+        for image in [
+            r"C:\Windows\System32\x.scr",
+            r"C:\Windows\System32\x.com",
+            r"C:\Windows\System32\sinextension",
+            r"C:\Windows\SysWOW64\x.scr",
+        ] {
+            close_system(image);
+        }
+        for image in [
+            r"C:\Windows\System32\conhost.exe",
+            r"C:\Windows\System32\logonui.exe",
+            r"C:\Windows\System32\smartscreen.exe",
+            r"C:\Windows\System32\shellhost.exe",
+            r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe",
+        ] {
+            close_system(image);
+        }
+        for image in [
+            r"C:\Windows\System32\wbem\otra.exe",
+            r"C:\Windows\SystemApps\Algo_cw5\Algo.exe",
+        ] {
+            assert_eq!(protected().refusal_for_close(image), None, "{image}");
+        }
+    }
+
+    #[test]
+    fn el_rechazo_para_cerrar_dice_el_nombre_y_no_la_ruta() {
+        let why = protected()
+            .refusal_for_close(r"C:\Windows\System32\x.scr")
+            .unwrap_or_default();
+        assert_eq!(why, "es un proceso del sistema (x.scr); no se cierra");
+        assert!(!why.contains("Windows") && !why.contains('\\'), "{why}");
     }
 
     #[test]

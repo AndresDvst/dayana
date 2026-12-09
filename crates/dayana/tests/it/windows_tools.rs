@@ -5378,6 +5378,7 @@ async fn close_app_still_refuses_the_critical_system_processes_even_with_a_windo
         ("svchost", r"C:\Windows\System32\svchost.exe"),
         ("sihost", r"C:\Windows\System32\sihost.exe"),
         ("ctfmon", r"C:\Windows\System32\ctfmon.exe"),
+        ("conhost", r"C:\Windows\System32\conhost.exe"),
         (
             "textinputhost",
             r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
@@ -5405,6 +5406,8 @@ async fn close_app_still_refuses_the_critical_system_processes_even_with_a_windo
             out.content
         );
         assert!(posted(&os).is_empty(), "{query}: {:?}", os.calls());
+        assert_never_forced(&os);
+        assert!(terminated(&os).is_empty(), "{query}: {:?}", os.calls());
         assert_eq!(
             ex.recent().kills_last_minute,
             0,
@@ -5424,9 +5427,12 @@ async fn close_app_with_a_critical_and_a_closable_process_of_the_same_name_only_
         ],
         vec![win(540, 51, "sistema"), win(544, 52, "libre")],
     );
-    let out = run_free(&executor(&os), close_app("dwm")).await;
+    let ex = executor(&os);
+    let out = run_free(&ex, close_app("dwm")).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(posted(&os), ["post_close(544, 52)"]);
+    assert_never_forced(&os);
+    assert_eq!(ex.recent().kills_last_minute, 1);
 }
 
 #[tokio::test]
@@ -5786,7 +5792,8 @@ fn probe_what_close_app_would_see() {
         .map(|p| (p.pid, p.parent))
         .collect();
     let daemon_pid = std::process::id();
-    let chain = ancestors(daemon_pid, &table).unwrap_or_default();
+    // `None` = cadena desconocida: producción se negaría (`CHAIN_UNKNOWN`).
+    let chain = ancestors(daemon_pid, &table);
     let stem = |image: &str| {
         let file = image
             .rsplit(['\\', '/'])
@@ -5812,7 +5819,10 @@ fn probe_what_close_app_would_see() {
                     let verdict = pid_refusal(pid, daemon_pid)
                         .map(str::to_owned)
                         .or_else(|| protected.refusal_for_close(&image))
-                        .or_else(|| chain.contains(&pid).then(|| ANCESTOR.to_owned()))
+                        .or_else(|| match &chain {
+                            None => Some(CHAIN_UNKNOWN.to_owned()),
+                            Some(c) => c.contains(&pid).then(|| ANCESTOR.to_owned()),
+                        })
                         .unwrap_or_else(|| "se cerraría".to_owned());
                     if stem(&image) == "notepad" {
                         matches += usize::from(verdict == "se cerraría");
