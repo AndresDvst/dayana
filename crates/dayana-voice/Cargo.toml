@@ -22,6 +22,8 @@ dayana-common = { path = "../dayana-common" }
 hound = "3.5.1"
 # `Display` de `stt_wire::WireError`.
 thiserror = "2"
+# `debug!` del VAD (#151); ya está en el árbol por `dayana-common`, con la misma versión.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # Silero VAD (F3-U03). Condición 1 de SEC: versión fijada, sin `download-binaries` y con carga dinámica
 # de la biblioteca del sistema (ONNX Runtime 1.21 de Debian, R-27). Solo en este crate.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-21"] }
