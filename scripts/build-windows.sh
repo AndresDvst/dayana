@@ -2,6 +2,7 @@
 # Compila Dayana para Windows desde Linux y deja el paquete de instalación (W-08c, CC-05, ADR-68).
 # Uso: scripts/build-windows.sh            (sin argumentos)
 # Paquete: target/dist/windows/ con install.ps1, dayana.exe, dayana-win-ui.exe, dayana.ico y SHA256SUMS.
+# Para la release (I-T4): target/dist/dayana-windows-x86_64.zip y su línea de sha256 en ...zip.sha256 (se fija en get.ps1).
 # Los exe van sin símbolos (la subida al PC es lenta) y sin DLL de MinGW que Windows no tiene.
 # Respeta las variables CARGO_* del entorno (CARGO_BUILD_JOBS, CARGO_INCREMENTAL, ...).
 set -Eeuo pipefail
@@ -13,6 +14,7 @@ target=x86_64-pc-windows-gnu
 release_dir="target/win/$target/release"
 dist="target/dist/windows"
 exes=(dayana.exe dayana-win-ui.exe)
+zip="target/dist/dayana-windows-x86_64.zip"
 package_assembled=0
 
 # Con rc != 0 tras armar el paquete no se deja nada sin SHA256SUMS (cubre errores, `exit 1` y señales).
@@ -20,6 +22,7 @@ cleanup() {
   local rc=$? f
   if ((rc != 0 && package_assembled)); then
     for f in dayana.exe dayana-win-ui.exe dayana.ico install.ps1 SHA256SUMS; do rm -f -- "$root/$dist/$f"; done
+    rm -f -- "$root/$zip" "$root/$zip.sha256"
   fi
 }
 trap cleanup EXIT
@@ -50,6 +53,7 @@ cargo build --release --target "$target" --target-dir target/win -p dayana -p da
 mkdir -p -- "$dist"
 # Solo se borran los 5 archivos del paquete, nunca la carpeta entera.
 rm -f -- "$dist/dayana.exe" "$dist/dayana-win-ui.exe" "$dist/dayana.ico" "$dist/install.ps1" "$dist/SHA256SUMS"
+rm -f -- "$zip" "$zip.sha256"
 package_assembled=1
 
 for exe in "${exes[@]}"; do
@@ -79,4 +83,10 @@ done
   sha256sum -c SHA256SUMS
 )
 
+# El zip de la release: archivos sueltos en la raíz (sin carpeta), que es lo que espera get.ps1.
+# No hay `zip` en la VPS; el módulo zipfile de Python viene con él.
+(cd -- "$dist" && python3 -I -m zipfile -c "$root/$zip" "${exes[@]}" dayana.ico install.ps1 SHA256SUMS)
+(cd -- "$(dirname -- "$zip")" && sha256sum -- "$(basename -- "$zip")" >"$(basename -- "$zip").sha256")
+
 echo "Paquete listo en: $root/$dist"
+echo "Zip de la release: $root/$zip (sha256 en $zip.sha256)"

@@ -209,10 +209,12 @@ curl -fsSL <url>/install.sh | bash
 **Windows (PowerShell)**
 
 ```powershell
-irm <url>/install.ps1 | iex
+irm <url>/get.ps1 | iex
 ```
 
 The installer will detect your system, your desktop and whether there is enough RAM.
+
+On Windows, `get.ps1` will download the zip of a GitHub release (HTTPS and `github.com` only), check its sha256 pinned in the script itself before opening it, and run its `install.ps1`. There is no release yet: until then the script refuses to run.
 
 </details>
 
