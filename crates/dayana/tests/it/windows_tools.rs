@@ -4411,6 +4411,22 @@ async fn close_app_without_a_visible_window_of_that_image_says_so_and_sends_noth
 }
 
 #[tokio::test]
+async fn close_app_ok_counts_as_a_close_but_a_failed_one_does_not() {
+    // 504 es `lsass.exe` de System32: protegido.
+    let os = os_closing(vec![], vec![win(516, 11, "x"), win(504, 12, "y")]);
+    let ex = executor(&os);
+    assert_eq!(ex.recent().kills_last_minute, 0);
+    let out = run_free(&ex, close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(ex.recent().kills_last_minute, 1);
+    let out = run_free(&ex, close_app("nada")).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    let out = run_free(&ex, close_app("lsass")).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(ex.recent().kills_last_minute, 1, "lo que falla no suma");
+}
+
+#[tokio::test]
 async fn close_app_never_closes_what_is_protected_dayana_or_what_dayana_depends_on() {
     // 504: `lsass.exe` de System32; 508: `explorer.exe` de Windows; 512: la interfaz de Dayana; el
     // demonio mismo; 900: el terminal del que cuelga el demonio (no es de una carpeta protegida).
@@ -4657,5 +4673,10 @@ async fn the_real_os_closes_its_own_notepad_with_wm_close() {
         child.kill().expect("matar el hijo");
     }
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        ex.recent().kills_last_minute,
+        1,
+        "el cierre cuenta en la ráfaga"
+    );
     assert!(exited, "notepad no se cerró con WM_CLOSE en 10 s");
 }

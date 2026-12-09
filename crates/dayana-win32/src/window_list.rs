@@ -200,6 +200,11 @@ mod tests {
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, SetLastError,
     };
 
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, IsWindow, MSG, PM_REMOVE,
+        PeekMessageW,
+    };
+
     use super::*;
 
     /// Un PID que no puede existir (los PID de Windows son múltiplos de 4 y pequeños).
@@ -302,11 +307,48 @@ mod tests {
         }
     }
 
-    /// Con un `pid` que no es el dueño no se manda nada y se dice (aquí, un HWND que no existe: dueño 0).
+    /// Con un `pid` que no es el dueño no se manda nada y se dice. Se usa una ventana propia y viva: si
+    /// faltara la comprobación del dueño, `PostMessageW` tendría éxito y la ventana recibiría `WM_CLOSE`.
     #[test]
     fn post_close_refuses_a_window_that_is_not_the_process_s() {
-        let hwnd = NonZeroIsize::new(0x7FFF_FFF0).unwrap();
-        assert!(post_close(std::process::id(), hwnd).is_err());
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // Ventana solo de mensajes (padre `HWND_MESSAGE`): no necesita escritorio interactivo.
+        // SAFETY: clase del sistema ya registrada, sin parámetros; el HWND se destruye abajo.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                10,
+                10,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let handle = NonZeroIsize::new(hwnd as isize).expect("crear la ventana de prueba");
+        let own = std::process::id();
+        assert_eq!(
+            post_close(own + 1, handle).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // La ventana no recibió `WM_CLOSE`: STATIC lo trata destruyéndose, así que seguiría viva solo si
+        // no se mandó. Se deja la cola atender cualquier mensaje pendiente antes de comprobarlo.
+        let mut msg = MSG::default();
+        // SAFETY: `msg` es un `MSG` válido para escribir; solo se leen los mensajes de este hilo.
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            // SAFETY: `msg` lo acaba de rellenar `PeekMessageW`.
+            unsafe { DispatchMessageW(&msg) };
+        }
+        // SAFETY: `hwnd` es nuestra, creada en este hilo; solo lee.
+        let alive = unsafe { IsWindow(hwnd) } != 0;
+        // SAFETY: como arriba; si ya se destruyó, falla sin más.
+        unsafe { DestroyWindow(hwnd) };
+        assert!(alive, "la ventana ajena recibió WM_CLOSE");
     }
 
     #[test]
