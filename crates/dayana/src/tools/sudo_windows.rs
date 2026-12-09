@@ -30,9 +30,13 @@ use tokio_util::sync::CancellationToken;
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// `ERROR_CANCELLED`: el usuario dijo que no en UAC.
 const UAC_CANCELLED: i32 = 1223;
+/// Códigos de salida de `msiexec` y `winget` que quieren decir «hecho, falta reiniciar»
+/// (`ERROR_SUCCESS_REBOOT_REQUIRED` y `ERROR_SUCCESS_REBOOT_INITIATED`).
+const REBOOT_CODES: [u32; 2] = [3010, 1641];
 /// Los que elevan: no se aceptan como programa de otro `sudo`.
 const ELEVATORS: [&str; 5] = ["sudo", "runas", "gsudo", "psexec", "psexec64"];
 /// Los intérpretes: con ellos lo que muestra la ventana no es lo que se haría (ADR-66).
+// shortcut: es una lista de nombres; otro intérprete (python, perl, node, ruby, java…) que esté en el PATH del sistema pasa, con su ventana de administrador mostrando el comando; ampliar si aparece en actions
 const SHELLS: [&str; 9] = [
     "cmd",
     "powershell",
@@ -50,8 +54,8 @@ const SUDO_SHELL: &str = "un sudo no puede lanzar cmd, PowerShell ni otro intér
 const NO_ELEVATOR: &str = "no hay quien eleve en este equipo; sudo no se ejecutó";
 const BAD_FORM: &str = "en Windows manda «sudo programa argumentos» (o runas o gsudo), sin opciones \
      suyas, o «winget install|upgrade|uninstall …»";
-const BAD_WORD: &str =
-    "un sudo no puede llevar comillas, %, caracteres de control ni espacios que no se vean";
+const BAD_WORD: &str = "un sudo no puede llevar comillas, %, caracteres de control, espacios que no \
+     se vean ni letras de derecha a izquierda o de uso privado";
 const HIDDEN_PATH: &str = "la ruta del programa lleva caracteres que la ventana de administrador no puede mostrar tal cual";
 const NO_SYSTEM_PATH: &str = "no se pudo leer el PATH del sistema";
 const NO_WINGET: &str = "no se pudo buscar el paquete de winget";
@@ -196,6 +200,7 @@ fn prepare(line: &str, why: &str, el: &dyn Elevator) -> Result<Prepared, &'stati
             winget_exe(dir.as_deref(), el.program_files().as_deref(), &later)?
         }
     };
+    // shortcut: la imagen de la ventana de administrador (`dayana-win-ui.exe`) no pasa por `admin_only`: la fija el demonio al lanzarla (`SudoUiSpawner`) y la tubería la exige (ADR-65.3); comprobar su carpeta con `admin_only_exe` al lanzarla, cuando se pueda tocar `pipe_server/os.rs` (#107, D1-T8 d)
     match el.admin_only(exe.path()) {
         Ok(true) => {}
         Ok(false) => return Err(SUDO_NOT_ADMIN_DIR),
@@ -338,15 +343,21 @@ pub async fn run(
 fn report(ended: io::Result<u32>) -> ToolOutput {
     match ended {
         Ok(code) => {
-            let outcome = if code == 0 {
+            let reboot = REBOOT_CODES.contains(&code);
+            let outcome = if code == 0 || reboot {
                 Outcome::Ok
             } else {
                 Outcome::Error
             };
             let code = code.cast_signed();
+            let tail = if reboot {
+                "; hecho, falta reiniciar el equipo"
+            } else {
+                ""
+            };
             ToolOutput {
                 content: format!(
-                    "[el programa de administrador acabó con código {code}; su salida no se captura]"
+                    "[el programa de administrador acabó con código {code}{tail}; su salida no se captura]"
                 ),
                 outcome,
                 exit_code: Some(code),
@@ -665,6 +676,84 @@ mod tests {
         assert!(el.runs().is_empty());
     }
 
+    /// #107: `sudo winget.exe … -m` tampoco se salta el rechazo, con o sin ruta y `.exe`.
+    #[test]
+    fn sudo_winget_exe_con_manifest_tambien_se_rechaza() {
+        let el = Fake::new();
+        for line in [
+            "sudo winget.exe install -m x.yaml",
+            "sudo WINGET.EXE install --manifest=x.yaml",
+            r"sudo C:\Windows\System32\winget.exe install /m=x.yaml",
+            "sudo winget install /m=x.yaml",
+            "winget install /m=C:\\x.yaml",
+            "winget install -m=C:\\x.yaml",
+        ] {
+            assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: `-m` y `/m=` solo se rechazan con winget; en otros programas son argumentos normales.
+    #[test]
+    fn m_vale_en_otros_programas() {
+        let el = Fake::new();
+        for line in [
+            "sudo reg query HKLM -m",
+            "sudo reg query HKLM /m=x",
+            "sudo reg query HKLM -m=x --manifest",
+            "sudo sc query -m",
+        ] {
+            request(&el, line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: el texto de `BAD_WORD` dice todo lo que rechaza, también RTL y uso privado.
+    #[test]
+    fn el_texto_de_bad_word_es_el_exacto() {
+        let text = "un sudo no puede llevar comillas, %, caracteres de control, espacios que no se \
+             vean ni letras de derecha a izquierda o de uso privado";
+        assert_eq!(BAD_WORD, text);
+        let el = Fake::new();
+        assert_eq!(
+            rejected(&el, "sudo reg query \u{05d0}"),
+            format!("{text}; no se ejecutó")
+        );
+    }
+
+    /// #107: los ocho rangos RTL y de uso privado, en sus dos extremos y justo fuera.
+    #[test]
+    fn los_ocho_rangos_rtl_y_de_uso_privado() {
+        let ranges = [
+            (0x0590, 0x08FF),
+            (0xFB1D, 0xFDFF),
+            (0xFE70, 0xFEFE),
+            (0x10800, 0x10FFF),
+            (0x1E800, 0x1EFFF),
+            (0xE000, 0xF8FF),
+            (0xF0000, 0xFFFFD),
+            (0x100000, 0x10FFFD),
+        ];
+        let el = Fake::new();
+        for (from, to) in ranges {
+            for cp in [from, to] {
+                let c = char::from_u32(cp).expect("escalar válido");
+                assert!(is_rtl_or_private_use(c), "{cp:X}");
+                let line = format!("sudo reg query {c}");
+                assert!(rejected(&el, &line).contains(BAD_WORD), "{cp:X}");
+            }
+        }
+        // Un ejemplo real de cada familia: hebreo, árabe, sirio, árabe de presentación.
+        for c in ['\u{05d0}', '\u{0627}', '\u{0710}', '\u{fb50}', '\u{fe80}'] {
+            assert!(rejected(&el, &format!("sudo reg query {c}")).contains(BAD_WORD));
+        }
+        // Justo fuera de cada rango se acepta (armenio, devanágari, latinas de ancho completo…).
+        for cp in [0x058F, 0x0900, 0xFB1C, 0xFE00 + 0x6F, 0xFEFF + 1, 0x107FF] {
+            let c = char::from_u32(cp).expect("escalar válido");
+            assert!(!is_rtl_or_private_use(c), "{cp:X}");
+        }
+    }
+
     /// #107: cirílico, tildes y caracteres CJK siguen válidos.
     #[test]
     fn sudo_acepta_letras_sin_rtl_ni_uso_privado() {
@@ -810,6 +899,28 @@ mod tests {
             );
             assert!(record.is_some(), "{ends:?}: se apunta igual");
         }
+    }
+
+    /// #107: 3010 y 1641 son «hecho, falta reiniciar» (MSI, winget), no un fallo.
+    #[tokio::test]
+    async fn los_codigos_3010_y_1641_dicen_hecho_y_falta_reiniciar() {
+        for code in [3010_u32, 1641] {
+            let el = Fake::new();
+            let shown = request(&el, LINE).expect("válida");
+            el.set(|s| s.ends = Ends::Code(code));
+            let (out, record) = launch(&el, &by_window(LINE), &shown).await;
+            assert_eq!(out.outcome, Outcome::Ok, "{code}: {out:?}");
+            assert_eq!(out.exit_code, Some(code.cast_signed()), "{code}");
+            assert!(out.content.contains("falta reiniciar"), "{code}: {out:?}");
+            assert!(record.is_some(), "{code}");
+        }
+        // Un código de error cualquiera sigue siendo un error.
+        let el = Fake::new();
+        let shown = request(&el, LINE).expect("válida");
+        el.set(|s| s.ends = Ends::Code(3011));
+        let (out, _) = launch(&el, &by_window(LINE), &shown).await;
+        assert_eq!(out.outcome, Outcome::Error, "{out:?}");
+        assert!(!out.content.contains("reiniciar"), "{out:?}");
     }
 
     #[tokio::test]

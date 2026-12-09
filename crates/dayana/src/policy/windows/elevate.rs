@@ -55,6 +55,55 @@ pub const OPEN_BAD_PATH: &str = "la ruta no es válida";
 /// Ruta vacía o relativa.
 pub const TRASH_BAD_PATH: &str = "la ruta tiene que ser absoluta";
 
+/// Por qué se rechaza una elevación o un borrado a la papelera (#107). Cada variante tiene su texto
+/// (las constantes de arriba); a `&'static str` se convierte con `From` para el mensaje al modelo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevateError {
+    SudoNameInvalid,
+    SudoNotExe,
+    SudoNotFound,
+    SudoNotAdminDir,
+    ArgForbidden,
+    UacDisabled,
+    UacConsentOff,
+    UacUnreadable,
+    WingetBadDir,
+    TrashReparse,
+    TrashNoBin,
+    TrashBadPath,
+}
+
+impl ElevateError {
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::SudoNameInvalid => SUDO_NAME_INVALID,
+            Self::SudoNotExe => SUDO_NOT_EXE,
+            Self::SudoNotFound => SUDO_NOT_FOUND,
+            Self::SudoNotAdminDir => SUDO_NOT_ADMIN_DIR,
+            Self::ArgForbidden => ARG_FORBIDDEN,
+            Self::UacDisabled => UAC_DISABLED,
+            Self::UacConsentOff => UAC_CONSENT_OFF,
+            Self::UacUnreadable => UAC_UNREADABLE,
+            Self::WingetBadDir => WINGET_BAD_DIR,
+            Self::TrashReparse => TRASH_REPARSE,
+            Self::TrashNoBin => TRASH_NO_BIN,
+            Self::TrashBadPath => TRASH_BAD_PATH,
+        }
+    }
+}
+
+impl std::fmt::Display for ElevateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+impl From<ElevateError> for &'static str {
+    fn from(e: ElevateError) -> Self {
+        e.text()
+    }
+}
+
 /// Ruta absoluta con letra de unidad (`C:\…`; con `slash` también `C:/…`).
 fn is_drive_abs(p: &str, slash: bool) -> bool {
     let b = p.as_bytes();
@@ -87,19 +136,19 @@ pub fn sudo_exe(
     path_dirs: &[String],
     exists: &dyn Fn(&str) -> bool,
     admin_only: &dyn Fn(&str) -> bool,
-) -> Result<ElevatedExe, &'static str> {
+) -> Result<ElevatedExe, ElevateError> {
     // Windows quita los puntos y espacios finales: `reg.bat.` ejecutaría `reg.bat`.
     if name.is_empty()
         || name.contains(['\\', '/', ':'])
         || name.chars().any(char::is_control)
         || name.ends_with(['.', ' '])
     {
-        return Err(SUDO_NAME_INVALID);
+        return Err(ElevateError::SudoNameInvalid);
     }
     let file = match name.rsplit_once('.') {
         None => format!("{name}.exe"),
         Some((_, ext)) if ext.eq_ignore_ascii_case("exe") => name.to_string(),
-        Some(_) => return Err(SUDO_NOT_EXE),
+        Some(_) => return Err(ElevateError::SudoNotExe),
     };
     for dir in path_dirs {
         if !is_drive_abs(dir, false) || dir.split('\\').any(|c| c == "..") {
@@ -117,22 +166,22 @@ pub fn sudo_exe(
             return if admin_only(&folder) {
                 Ok(ElevatedExe { path: full })
             } else {
-                Err(SUDO_NOT_ADMIN_DIR)
+                Err(ElevateError::SudoNotAdminDir)
             };
         }
     }
-    Err(SUDO_NOT_FOUND)
+    Err(ElevateError::SudoNotFound)
 }
 
 /// La cadena de `lpParameters`: argumentos citados con el algoritmo de `CommandLineToArgvW` (comillas si
 /// hay espacio, tabulador o el argumento está vacío; las barras antes de las comillas de cierre se
 /// duplican). Rechaza `"`, `%`, NUL, `\n` y `\r`.
-pub fn quote_args(args: &[String]) -> Result<String, &'static str> {
+pub fn quote_args(args: &[String]) -> Result<String, ElevateError> {
     if args
         .iter()
         .any(|a| a.contains(['"', '%', '\0', '\n', '\r']))
     {
-        return Err(ARG_FORBIDDEN);
+        return Err(ElevateError::ArgForbidden);
     }
     let quoted: Vec<String> = args
         .iter()
@@ -154,12 +203,12 @@ pub fn quote_args(args: &[String]) -> Result<String, &'static str> {
 pub fn uac_allows(
     enable_lua: Option<u32>,
     consent_prompt_admin: Option<u32>,
-) -> Result<(), &'static str> {
+) -> Result<(), ElevateError> {
     match (enable_lua, consent_prompt_admin) {
-        (None, _) | (_, None) => Err(UAC_UNREADABLE),
-        (Some(1), Some(0)) => Err(UAC_CONSENT_OFF),
+        (None, _) | (_, None) => Err(ElevateError::UacUnreadable),
+        (Some(1), Some(0)) => Err(ElevateError::UacConsentOff),
         (Some(1), _) => Ok(()),
-        (Some(_), _) => Err(UAC_DISABLED),
+        (Some(_), _) => Err(ElevateError::UacDisabled),
     }
 }
 
@@ -167,16 +216,17 @@ pub fn uac_allows(
 /// **colocado exactamente bajo el `program_files` del sistema**, y devuelve `<appx_dir>\winget.exe`. Rechaza
 /// `None`, el alias del usuario, las rutas relativas, UNC o con `..`, y una carpeta que no sea de
 /// administradores. La DACL se comprueba fuera (parte 3).
+// shortcut: la sonda de `WindowsApps` solo acepta el paquete `Microsoft.DesktopAppInstaller` bajo el `Program Files` del sistema, con ese editor (`8wekyb3d8bbwe`); si Windows lo mueve (otro volumen, otro editor) `winget` se rechaza (falla cerrado); ampliar si se ve en un PC real
 pub fn winget_exe(
     appx_dir: Option<&str>,
     program_files: Option<&str>,
     admin_only: &dyn Fn(&str) -> bool,
-) -> Result<ElevatedExe, &'static str> {
-    let dir = appx_dir.ok_or(WINGET_BAD_DIR)?;
+) -> Result<ElevatedExe, ElevateError> {
+    let dir = appx_dir.ok_or(ElevateError::WingetBadDir)?;
     let parts: Vec<&str> = dir.split('\\').collect();
     let (apps, package) = match parts.as_slice() {
         [.., apps, package] => (*apps, *package),
-        _ => return Err(WINGET_BAD_DIR),
+        _ => return Err(ElevateError::WingetBadDir),
     };
     // La carpeta del paquete tiene que estar justo bajo `<program_files>\WindowsApps`: el prefijo con la
     // barra impide que `C:\Users\x\WindowsApps` cuele aunque `program_files` sea `C:\Users\x`.
@@ -197,11 +247,11 @@ pub fn winget_exe(
                 && !dir.as_bytes()[prefix.len()..].contains(&b'\\')
         });
     if !ok {
-        return Err(WINGET_BAD_DIR);
+        return Err(ElevateError::WingetBadDir);
     }
     // La carpeta del paquete (donde vive `winget.exe`) tiene que ser de administradores.
     if !admin_only(dir) {
-        return Err(SUDO_NOT_ADMIN_DIR);
+        return Err(ElevateError::SudoNotAdminDir);
     }
     Ok(ElevatedExe {
         path: format!("{dir}\\winget.exe"),
@@ -338,13 +388,13 @@ pub fn trash_check(
     path: &str,
     reparse_in_path_or_ancestor: bool,
     volume_has_bin: bool,
-) -> Result<(), &'static str> {
+) -> Result<(), ElevateError> {
     if !is_drive_abs(path, true) {
-        Err(TRASH_BAD_PATH)
+        Err(ElevateError::TrashBadPath)
     } else if reparse_in_path_or_ancestor {
-        Err(TRASH_REPARSE)
+        Err(ElevateError::TrashReparse)
     } else if !volume_has_bin {
-        Err(TRASH_NO_BIN)
+        Err(ElevateError::TrashNoBin)
     } else {
         Ok(())
     }
@@ -418,17 +468,41 @@ mod tests {
     }
 
     /// La ruta de un `ElevatedExe` como `String`, para poder compararla como antes.
-    fn exe_path(r: Result<ElevatedExe, &'static str>) -> Result<String, &'static str> {
+    fn exe_path(r: Result<ElevatedExe, ElevateError>) -> Result<String, ElevateError> {
         r.map(|e| e.path().to_string())
     }
 
-    fn sys_only(name: &str) -> Result<String, &'static str> {
+    fn sys_only(name: &str) -> Result<String, ElevateError> {
         exe_path(sudo_exe(
             name,
             &s(&[SYS32]),
             &exists_in(&[r"C:\Windows\System32\reg.exe"]),
             &admin_in(&[SYS32]),
         ))
+    }
+
+    #[test]
+    fn cada_error_de_elevacion_tiene_su_texto() {
+        use ElevateError::*;
+        let all = [
+            SudoNameInvalid,
+            SudoNotExe,
+            SudoNotFound,
+            SudoNotAdminDir,
+            ArgForbidden,
+            UacDisabled,
+            UacConsentOff,
+            UacUnreadable,
+            WingetBadDir,
+            TrashReparse,
+            TrashNoBin,
+            TrashBadPath,
+        ];
+        let texts: std::collections::HashSet<String> =
+            all.iter().map(ToString::to_string).collect();
+        assert_eq!(texts.len(), all.len());
+        assert_eq!(<&str>::from(WingetBadDir), WINGET_BAD_DIR);
+        assert_eq!(SudoNotAdminDir.to_string(), SUDO_NOT_ADMIN_DIR);
     }
 
     // ---- sudo_exe ----
@@ -474,7 +548,7 @@ mod tests {
         ] {
             assert_eq!(
                 sudo_exe(name, &s(&[SYS32]), &always, &always),
-                Err(SUDO_NOT_EXE),
+                Err(ElevateError::SudoNotExe),
                 "{name}"
             );
         }
@@ -505,7 +579,7 @@ mod tests {
         ] {
             assert_eq!(
                 sudo_exe(name, &s(&[SYS32]), &boom, &boom),
-                Err(SUDO_NAME_INVALID),
+                Err(ElevateError::SudoNameInvalid),
                 "{name:?}"
             );
         }
@@ -520,7 +594,7 @@ mod tests {
             &exists_in(&[r"C:\Users\x\bin\reg.exe"]),
             &admin_in(&[SYS32]),
         );
-        assert_eq!(got, Err(SUDO_NOT_ADMIN_DIR));
+        assert_eq!(got, Err(ElevateError::SudoNotAdminDir));
         // El alias de `WindowsApps` del usuario tampoco.
         let alias = r"C:\Users\x\AppData\Local\Microsoft\WindowsApps";
         let got = sudo_exe(
@@ -529,7 +603,7 @@ mod tests {
             &exists_in(&[r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\winget.exe"]),
             &admin_in(&[SYS32]),
         );
-        assert_eq!(got, Err(SUDO_NOT_ADMIN_DIR));
+        assert_eq!(got, Err(ElevateError::SudoNotAdminDir));
     }
 
     #[test]
@@ -538,7 +612,7 @@ mod tests {
         let dirs = s(&[r"C:\Users\x\bin", SYS32]);
         let exists = exists_in(&[r"C:\Users\x\bin\reg.exe", r"C:\Windows\System32\reg.exe"]);
         let got = exe_path(sudo_exe("reg", &dirs, &exists, &admin_in(&[SYS32])));
-        assert_eq!(got, Err(SUDO_NOT_ADMIN_DIR));
+        assert_eq!(got, Err(ElevateError::SudoNotAdminDir));
         // La pareja: si el del usuario no existe, se llega al de System32.
         let exists = exists_in(&[r"C:\Windows\System32\reg.exe"]);
         let got = exe_path(sudo_exe("reg", &dirs, &exists, &admin_in(&[SYS32])));
@@ -577,14 +651,14 @@ mod tests {
             &exists_in(&[]),
             &admin_in(&[SYS32]),
         ));
-        assert_eq!(got, Err(SUDO_NOT_FOUND));
+        assert_eq!(got, Err(ElevateError::SudoNotFound));
         let got = exe_path(sudo_exe(
             "reg",
             &[],
             &exists_in(&[r"C:\Windows\System32\reg.exe"]),
             &admin_in(&[SYS32]),
         ));
-        assert_eq!(got, Err(SUDO_NOT_FOUND));
+        assert_eq!(got, Err(ElevateError::SudoNotFound));
     }
 
     // ---- quote_args ----
@@ -747,7 +821,11 @@ mod tests {
                 vec![bad, "ok"],
                 vec!["ok", bad, "ok"],
             ] {
-                assert_eq!(quote_args(&s(&args)), Err(ARG_FORBIDDEN), "{args:?}");
+                assert_eq!(
+                    quote_args(&s(&args)),
+                    Err(ElevateError::ArgForbidden),
+                    "{args:?}"
+                );
             }
         }
         // La pareja: sin esos caracteres pasa, con otros controles como el tabulador incluidos.
@@ -769,8 +847,8 @@ mod tests {
 
     #[test]
     fn uac_desactivado_se_rechaza() {
-        assert_eq!(uac_allows(Some(0), Some(5)), Err(UAC_DISABLED));
-        assert_eq!(uac_allows(Some(0), Some(2)), Err(UAC_DISABLED));
+        assert_eq!(uac_allows(Some(0), Some(5)), Err(ElevateError::UacDisabled));
+        assert_eq!(uac_allows(Some(0), Some(2)), Err(ElevateError::UacDisabled));
         // Con las dos cosas mal, también se rechaza.
         assert!(uac_allows(Some(0), Some(0)).is_err());
     }
@@ -780,7 +858,7 @@ mod tests {
         for lua in [2u32, u32::MAX] {
             assert_eq!(
                 uac_allows(Some(lua), Some(5)),
-                Err(UAC_DISABLED),
+                Err(ElevateError::UacDisabled),
                 "EnableLUA={lua}"
             );
         }
@@ -788,7 +866,10 @@ mod tests {
 
     #[test]
     fn uac_sin_consentimiento_se_rechaza() {
-        assert_eq!(uac_allows(Some(1), Some(0)), Err(UAC_CONSENT_OFF));
+        assert_eq!(
+            uac_allows(Some(1), Some(0)),
+            Err(ElevateError::UacConsentOff)
+        );
     }
 
     #[test]
@@ -796,7 +877,7 @@ mod tests {
         for (lua, consent) in [(None, Some(5)), (Some(1), None), (None, None)] {
             assert_eq!(
                 uac_allows(lua, consent),
-                Err(UAC_UNREADABLE),
+                Err(ElevateError::UacUnreadable),
                 "{lua:?} {consent:?}"
             );
         }
@@ -875,7 +956,7 @@ mod tests {
         for dir in bad {
             assert_eq!(
                 winget_exe(dir, Some(PF), &admin_pkg),
-                Err(WINGET_BAD_DIR),
+                Err(ElevateError::WingetBadDir),
                 "{dir:?}"
             );
         }
@@ -889,19 +970,19 @@ mod tests {
         let under_user = r"C:\Users\x\WindowsApps\Microsoft.DesktopAppInstaller_1__8wekyb3d8bbwe";
         assert_eq!(
             winget_exe(Some(under_user), Some(PF), &|_| true),
-            Err(WINGET_BAD_DIR)
+            Err(ElevateError::WingetBadDir)
         );
         assert_eq!(
             winget_exe(Some(APPX), None, &admin_pkg),
-            Err(WINGET_BAD_DIR)
+            Err(ElevateError::WingetBadDir)
         );
         assert_eq!(
             winget_exe(Some(APPX), Some(""), &admin_pkg),
-            Err(WINGET_BAD_DIR)
+            Err(ElevateError::WingetBadDir)
         );
         assert_eq!(
             winget_exe(Some(APPX), Some(r"D:\Program Files"), &admin_pkg),
-            Err(WINGET_BAD_DIR)
+            Err(ElevateError::WingetBadDir)
         );
     }
 
@@ -916,7 +997,7 @@ mod tests {
         );
         assert_eq!(
             winget_exe(Some(&dir), Some(PF), &|_| true),
-            Err(WINGET_BAD_DIR)
+            Err(ElevateError::WingetBadDir)
         );
     }
 
@@ -925,7 +1006,7 @@ mod tests {
     fn winget_exe_exige_que_la_carpeta_sea_de_administradores() {
         assert_eq!(
             winget_exe(Some(APPX), Some(PF), &|_| false),
-            Err(SUDO_NOT_ADMIN_DIR)
+            Err(ElevateError::SudoNotAdminDir)
         );
     }
 
@@ -1272,11 +1353,11 @@ mod tests {
     fn papelera_rechaza_un_punto_de_reanalisis_en_el_destino_o_un_antepasado() {
         assert_eq!(
             trash_check(r"C:\Users\x\enlace\a.txt", true, true),
-            Err(TRASH_REPARSE)
+            Err(ElevateError::TrashReparse)
         );
         assert_eq!(
             trash_check(r"C:\Users\x\a.txt", true, true),
-            Err(TRASH_REPARSE)
+            Err(ElevateError::TrashReparse)
         );
     }
 
@@ -1284,7 +1365,7 @@ mod tests {
     fn papelera_rechaza_un_volumen_sin_papelera() {
         assert_eq!(
             trash_check(r"E:\usb\a.txt", false, false),
-            Err(TRASH_NO_BIN)
+            Err(ElevateError::TrashNoBin)
         );
         assert!(trash_check(r"E:\usb\a.txt", true, false).is_err());
     }
@@ -1294,7 +1375,7 @@ mod tests {
         for path in ["", "a.txt", r"sub\a.txt", r"..\a.txt"] {
             assert_eq!(
                 trash_check(path, false, true),
-                Err(TRASH_BAD_PATH),
+                Err(ElevateError::TrashBadPath),
                 "{path:?}"
             );
         }
