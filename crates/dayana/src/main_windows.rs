@@ -30,7 +30,8 @@ use dayana::pipe_server::os::{
     serve_pipe as serve_connections,
 };
 use dayana::pipe_server::{
-    MAX_CONNECTIONS, MeetControl, NonceTable, ReloadControl, SudoNonceSpawner, UiPrefs, UiSource,
+    MAX_CONNECTIONS, MeetControl, NonceTable, ReloadControl, ReloadRequest, SudoNonceSpawner,
+    UiPrefs, UiSource,
 };
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
@@ -110,7 +111,7 @@ pub(crate) fn main() -> ExitCode {
     let mode = match parsed {
         // Sin configuración, registro ni hijos: solo graba y sale (#119).
         Ok(DaemonMode::RecordWake { takes }) => return run_record_wake(takes),
-        Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe)) => mode,
+        Ok(mode @ (DaemonMode::Text | DaemonMode::Pipe { .. })) => mode,
         _ => {
             eprintln!("{MODES_ONLY}");
             return ExitCode::from(daemon::START_FAILED);
@@ -259,7 +260,7 @@ async fn serve(
     // Antes del trabajador: si la tubería no se puede crear, no arranca nada más.
     let pipe = match mode {
         // shortcut: --text no limpia Dayana-tmp porque no tiene candado de instancia única; si algún día lo tiene, limpiar ahí también.
-        DaemonMode::Pipe => Some(daemon::open_then_clear(
+        DaemonMode::Pipe { .. } => Some(daemon::open_then_clear(
             || open_pipe(ui_exe.clone()),
             || clear_leftovers(paths.tmp_dir.as_deref()),
         )?),
@@ -274,7 +275,7 @@ async fn serve(
     };
     // Quien usa `--text` debe saber por qué no hay proveedores o apps (arranque degradado, ADR-36).
     // En `--pipe` no hay consola: el aviso se registra para que no se pierda.
-    if matches!(mode, DaemonMode::Pipe) {
+    if matches!(mode, DaemonMode::Pipe { .. }) {
         daemon::log_startup_warnings(loaded.warnings());
     } else {
         for warning in loaded.warnings() {
@@ -284,7 +285,7 @@ async fn serve(
     }
     // El modo texto no tiene a quién preguntar: lo crítico se deniega. La tubería sí.
     let approvals = match mode {
-        DaemonMode::Pipe => Approvals::from_clock(),
+        DaemonMode::Pipe { .. } => Approvals::from_clock(),
         _ => Approvals::rejecting(),
     };
     // La tabla de nonces es de la tubería; la ventana `--sudo` (en `--text` nunca se pide) la usa también.
@@ -295,7 +296,7 @@ async fn serve(
         SudoUiSpawner::new(ui_exe.clone()),
         Arc::clone(&nonces),
     )));
-    let pipe_mode = matches!(mode, DaemonMode::Pipe);
+    let pipe_mode = matches!(mode, DaemonMode::Pipe { .. });
     // La voz es solo del demonio (`--pipe`): sin ella los avisos se ven y no se dicen.
     let (alerts, announce) = announcing_store_if(pipe_mode && loaded.alerts().speak, |_| {});
     // El mismo enlace para la voz, la isla, la ventana y la bandeja.
@@ -513,6 +514,45 @@ fn clear_leftovers(tmp: Option<&Path>) {
     }
 }
 
+/// Cómo acaba un cierre pedido (#117, T9b): salir, o reiniciar el demonio con `--pipe [--muted]`.
+// stub (RED): la GREEN hace que `serve` lo devuelva y `main` lo use.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Quit,
+    Reload { muted: bool },
+}
+
+/// El desenlace de un `ReloadConfig`: lleva el silencio de `voice` en este momento, para no reabrir el
+/// micrófono (como `outcome` en Linux).
+// stub (RED)
+#[allow(dead_code)]
+fn reload_exit(_voice: &VoiceLink) -> Exit {
+    Exit::Quit
+}
+
+/// Los argumentos del demonio nuevo: `--pipe`, más `--muted` si estaba silenciada.
+// stub (RED)
+#[allow(dead_code)]
+fn restart_args(_muted: bool) -> Vec<OsString> {
+    Vec::new()
+}
+
+/// El código de salida del padre tras intentar lanzar el demonio nuevo: 0 si salió, `START_FAILED` si no.
+// stub (RED)
+#[allow(dead_code)]
+fn restart_code<E>(_spawned: Result<(), E>) -> u8 {
+    0
+}
+
+/// Espera la petición de reinicio de `ReloadConfig`. Con el emisor cerrado no resuelve nunca (como la
+/// rama de Linux, que se desactiva), para que un canal roto no reinicie el demonio.
+// stub (RED)
+#[allow(dead_code)]
+async fn reload_requested(_requests: &mut mpsc::Receiver<ReloadRequest>) {
+    pending().await
+}
+
 /// Lo que necesita el modo `--pipe`, ya comprobado: la primera instancia de la tubería y las rutas.
 struct PipeSetup {
     pool: Vec<NamedPipeServer>,
@@ -703,6 +743,131 @@ mod tests {
         assert!(
             production.contains(concat!("island_position: ", "loaded.island_position(),")),
             "main_windows.rs debe pasar la posición cargada a la tubería"
+        );
+    }
+
+    /// El texto de producción de este archivo, sin el módulo de pruebas.
+    fn production() -> &'static str {
+        let source = include_str!("main_windows.rs");
+        source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .unwrap_or(source)
+    }
+
+    /// #117 T9b: el desenlace del reinicio lleva el silencio real de la voz; si no, reiniciar
+    /// reabriría el micrófono.
+    #[test]
+    fn the_reload_exit_carries_the_real_mute_state() {
+        assert_eq!(
+            reload_exit(&VoiceLink::with_muted(true)),
+            Exit::Reload { muted: true }
+        );
+        assert_eq!(
+            reload_exit(&VoiceLink::new()),
+            Exit::Reload { muted: false }
+        );
+        let link = VoiceLink::new();
+        link.set_muted(true);
+        assert_eq!(reload_exit(&link), Exit::Reload { muted: true });
+    }
+
+    /// #117 T9b: el demonio nuevo recibe `--pipe` y, solo si estaba silenciada, `--muted`; y lo entiende
+    /// sin abrir una consola.
+    #[test]
+    fn the_restart_arguments_are_pipe_and_muted_only_when_silenced() {
+        assert_eq!(restart_args(false), [OsString::from("--pipe")]);
+        assert_eq!(
+            restart_args(true),
+            [OsString::from("--pipe"), OsString::from("--muted")]
+        );
+        for muted in [false, true] {
+            let args = restart_args(muted);
+            assert_eq!(
+                daemon::parse_daemon_args(&args).ok(),
+                Some(DaemonMode::Pipe { muted })
+            );
+            assert!(!daemon::wants_console(&args), "{args:?}");
+        }
+    }
+
+    /// #117 T9b: si el demonio nuevo no se lanza, el padre sale con fallo (el registro dice por qué).
+    #[test]
+    fn the_parent_exits_with_failure_only_when_the_new_daemon_did_not_start() {
+        assert_eq!(restart_code(Ok::<(), String>(())), 0);
+        assert_eq!(
+            restart_code(Err::<(), _>(std::io::Error::other("no se pudo"))),
+            daemon::START_FAILED
+        );
+    }
+
+    /// #117 T9b: solo la petición de `ReloadConfig` resuelve; sin ella, o con el emisor cerrado, no.
+    #[tokio::test]
+    async fn the_reload_wait_resolves_only_when_the_request_arrives() {
+        let (tx, mut rx) = mpsc::channel::<ReloadRequest>(1);
+        let early = tokio::time::timeout(Duration::from_millis(100), reload_requested(&mut rx));
+        assert!(early.await.is_err(), "no hay petición: no debe resolver");
+        tx.send(ReloadRequest)
+            .await
+            .expect("el canal sigue abierto");
+        let late = tokio::time::timeout(Duration::from_secs(5), reload_requested(&mut rx));
+        assert!(late.await.is_ok(), "con la petición debe resolver");
+        let (closed_tx, mut closed_rx) = mpsc::channel::<ReloadRequest>(1);
+        drop(closed_tx);
+        let closed =
+            tokio::time::timeout(Duration::from_millis(100), reload_requested(&mut closed_rx));
+        assert!(closed.await.is_err(), "un canal cerrado no reinicia");
+    }
+
+    /// #117 T9b: el bucle principal escucha la petición y la tubería ya no es un canal muerto.
+    // shortcut: prueba de texto; montar `serve` crea la tubería real. Si `serve` se parte, probarla de verdad.
+    #[test]
+    fn the_main_loop_listens_for_the_reload_request() {
+        let production = production();
+        assert!(
+            production.matches(concat!("reload_", "requested(")).count() >= 2,
+            "`serve` debe esperar `reload_requested` además de definirla"
+        );
+        assert!(
+            !production.contains(concat!("shortcut: T9", "b")),
+            "el receptor de `ReloadControl` ya no se descarta"
+        );
+        assert!(
+            !production.contains(concat!("mpsc::channel(1)", ".0")),
+            "el emisor de `ReloadControl` debe tener receptor"
+        );
+    }
+
+    /// #117 T9b: el demonio nuevo se lanza DESPUÉS de soltar la tubería: con `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+    /// mientras el padre la tiene el hijo recibe el error 5.
+    #[test]
+    fn the_new_daemon_is_launched_after_the_pipe_is_released() {
+        let production = production();
+        let released = production.find(concat!("runtime.shutdown_", "background()"));
+        let launched = production.find(concat!("dayana_win32::spawn_", "child("));
+        assert!(
+            matches!((released, launched), (Some(a), Some(b)) if a < b),
+            "soltar la tubería ({released:?}) antes de lanzar ({launched:?})"
+        );
+        assert!(
+            production.contains(concat!("restart_", "args("))
+                && production.contains(concat!("restart_", "code(")),
+            "el lanzamiento usa los argumentos y el código de salida del reinicio"
+        );
+    }
+
+    /// #117 T9b: el demonio arranca con el silencio que le pasan; con `VoiceLink::new()` el reinicio
+    /// reabriría el micrófono.
+    #[test]
+    fn the_pipe_daemon_starts_with_the_muted_state_it_was_given() {
+        let production = production();
+        assert!(
+            production.contains(concat!("VoiceLink::with_", "muted(")),
+            "debe usar VoiceLink::with_muted"
+        );
+        assert!(
+            !production.contains(concat!("VoiceLink::", "new()")),
+            "VoiceLink::new() reabriría el micrófono al reiniciar"
         );
     }
 }

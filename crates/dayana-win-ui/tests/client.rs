@@ -29,10 +29,12 @@ use dayana_common::pipe::{
     parse_opening,
 };
 use dayana_common::ui_text::shown_digest;
+use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 use dayana_win_ui::{
     ApprovalView, BUSY_BUDGET, Connector, ERROR_PIPE_BUSY, Event, FIRST_PROP_TIMEOUT, Launch, Link,
-    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, REPLY_TIMEOUT,
-    SHELL_OP_TIMEOUT, Transport, perform, read_nonce, read_op, retry_busy,
+    LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, RECONNECT_BUDGET,
+    RECONNECT_STEP, REPLY_TIMEOUT, Reconnect, SHELL_OP_TIMEOUT, Transport, perform, read_nonce,
+    read_op, reconnect, retry_busy,
 };
 
 const SERVER_PID: u32 = 4242;
@@ -1421,4 +1423,67 @@ fn the_binary_hands_the_real_apis_to_perform_in_order() {
         "recycle,dayana_win32::elevate::shell_open,dayana_win32::wallpaper::set_wallpaper"
     );
     assert!(production.contains(wired), "falta: {wired}");
+}
+
+// ---- #117 T9b: volver a conectar tras el reinicio ----
+
+/// Cada ~250 ms, hasta ~10 s (RF-06.7): el demonio nuevo tarda unos milisegundos en crear la tubería.
+#[test]
+fn reconnecting_polls_every_quarter_second_for_ten_seconds() {
+    assert_eq!(RECONNECT_STEP, Duration::from_millis(250));
+    assert_eq!(RECONNECT_BUDGET, Duration::from_secs(10));
+}
+
+#[test]
+fn reconnecting_succeeds_on_the_third_attempt() {
+    let mut attempts = 0;
+    let mut pauses = Vec::new();
+    let got = reconnect(
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(LinkError::Closed)
+            } else {
+                Ok(attempts)
+            }
+        },
+        |d| pauses.push(d),
+        RECONNECT_BUDGET,
+        RECONNECT_STEP,
+    );
+    assert_eq!(got, Reconnect::Connected(3));
+    assert_eq!(pauses, [RECONNECT_STEP, RECONNECT_STEP]);
+    assert_eq!(got.note(), None, "conectado: no hay nada que decir");
+}
+
+#[test]
+fn reconnecting_gives_up_when_the_budget_runs_out_and_says_so() {
+    let mut attempts = 0;
+    let mut waited = Duration::ZERO;
+    let got = reconnect::<()>(
+        || {
+            attempts += 1;
+            Err(LinkError::Closed)
+        },
+        |d| waited += d,
+        RECONNECT_BUDGET,
+        RECONNECT_STEP,
+    );
+    assert_eq!(got, Reconnect::GaveUp);
+    assert_eq!(
+        waited, RECONNECT_BUDGET,
+        "espera todo el plazo y ni un poco más"
+    );
+    assert_eq!(attempts, 41, "un intento al empezar y uno tras cada pausa");
+    assert_eq!(got.note(), Some(RESTARTED_NOTE));
+}
+
+/// Los textos que ve el usuario, exactos.
+#[test]
+fn the_restart_notes_are_the_agreed_texts() {
+    assert_eq!(
+        RESTARTED_NOTE,
+        "Dayana se reinició; abre la ventana otra vez"
+    );
+    assert_eq!(RESTARTING_NOTE, "Reiniciando Dayana…");
 }

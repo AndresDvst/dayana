@@ -131,6 +131,40 @@ pub fn retry_busy<T>(
     }
 }
 
+/// Cada cuánto se reintenta la conexión mientras Dayana se reinicia (#117, T9b).
+pub const RECONNECT_STEP: Duration = Duration::from_millis(250);
+/// Cuánto se espera a que vuelva antes de rendirse.
+pub const RECONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Cómo acaba la espera a que Dayana vuelva tras `ReloadConfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reconnect<T> {
+    Connected(T),
+    GaveUp,
+}
+
+impl<T> Reconnect<T> {
+    /// Lo que dice la ventana si no se pudo volver a conectar; con la conexión hecha no hay nada que decir.
+    // stub (RED): la GREEN lo implementa.
+    #[must_use]
+    pub fn note(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// Reintenta `open` cada `step` (con `pause`) hasta que valga o las pausas sumarían más de `budget`.
+/// A diferencia de [`retry_busy`], cualquier error se reintenta: el demonio nuevo aún no ha creado la
+/// tubería.
+// stub (RED): la GREEN lo implementa.
+pub fn reconnect<T>(
+    _open: impl FnMut() -> Result<T, LinkError>,
+    _pause: impl FnMut(Duration),
+    _budget: Duration,
+    _step: Duration,
+) -> Reconnect<T> {
+    Reconnect::GaveUp
+}
+
 /// Un extremo de la tubería ya abierto. Es síncrono; el real lo respalda un hilo de tokio.
 pub trait Transport {
     /// PID del proceso servidor (`GetNamedPipeServerProcessId`).

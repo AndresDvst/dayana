@@ -13,9 +13,10 @@ use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_common::ui_settings::{ACCENTS, ISLAND_POSITIONS};
 use dayana_common::ui_views::RESTARTING_NOTE;
+use dayana_win_ui::LinkError;
 use dayana_win_ui::settings::{
     APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, ReloadKind, SaveReport, Screen, SettingsModel,
-    Shown, WINDOWS_APPS, accent_labels, accent_to_index, row_config,
+    Shown, WINDOWS_APPS, accent_labels, accent_to_index, closed_note, row_config,
 };
 use tempfile::TempDir;
 
@@ -697,5 +698,41 @@ fn the_daemon_of_windows_still_ignores_what_the_notes_say() {
         production.matches("loaded.alerts()").count(),
         1,
         "main_windows.rs lee más de [alerts]: revisa las notas *_IDLE_* de dayana-win-ui/src/settings.rs"
+    );
+}
+
+/// #117 T9b: solo cuando Dayana aceptó reiniciarse la tubería va a cerrarse a propósito. Un Guardar de
+/// solo `[ui]`, o un reinicio rechazado, no.
+#[test]
+fn only_an_accepted_restart_expects_the_pipe_to_close() {
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    let restart = model
+        .save(&shown.screen, &[KEY, ""])
+        .reload
+        .expect("hay que pedir el reinicio");
+    assert_eq!(restart.kind(), ReloadKind::Config);
+    assert!(restart.restarts(Ok(())));
+    assert!(!restart.restarts(Err("config.toml o los secretos no son válidos")));
+    let (_, shown, _) = loaded(&h);
+    let mut next = shown.screen.clone();
+    next.island_position = IslandPosition::Right;
+    let live = model
+        .save(&next, &no_keys(&shown))
+        .reload
+        .expect("hay que recargar");
+    assert_eq!(live.kind(), ReloadKind::Ui);
+    assert!(!live.restarts(Ok(())));
+}
+
+/// #117 T9b: durante el reinicio, el cierre de la tubería se dice como reinicio y no como un error.
+#[test]
+fn a_closed_pipe_during_a_restart_is_not_shown_as_an_error() {
+    let during = closed_note(true, &LinkError::Closed);
+    assert_eq!(during, RESTARTING_NOTE);
+    assert!(!during.contains("tubería"), "{during}");
+    assert_eq!(
+        closed_note(false, &LinkError::Closed),
+        "la tubería con Dayana se cerró"
     );
 }

@@ -97,6 +97,8 @@ pub const RESUME_TOOLTIP: &str = "Lo que escribas continúa esta conversación";
 /// Lo que dice Ajustes cuando Dayana aceptó reiniciarse para aplicar lo guardado (#117, T9). Es el
 /// mismo texto que en Linux.
 pub const RESTARTING_NOTE: &str = "Reiniciando Dayana…";
+/// Lo que dice la ventana si, tras pedir el reinicio, Dayana no vuelve a contestar a tiempo (#117, T9b).
+pub const RESTARTED_NOTE: &str = "Dayana se reinició; abre la ventana otra vez";
 
 /// La fila de una sesión sin vista previa.
 pub const NO_PREVIEW: &str = "(sin texto)";

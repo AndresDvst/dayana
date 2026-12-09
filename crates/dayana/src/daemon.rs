@@ -193,8 +193,8 @@ pub enum DaemonMode {
     /// `--text` (W-04c): el demonio de Windows en modo texto, por la consola. En Linux no existe.
     Text,
     /// `--pipe` (W-05, D5): el demonio de Windows con la tubería con nombre y aprobaciones de verdad.
-    /// En Linux no existe.
-    Pipe,
+    /// En Linux no existe. `muted`: el reinicio tras `ReloadConfig` conserva el silencio (`--pipe --muted`).
+    Pipe { muted: bool },
     /// `--record-wake [N]` (#119): graba `takes` referencias de «Dayana» por la consola y sale. En
     /// los dos sistemas.
     RecordWake { takes: usize },
@@ -210,7 +210,7 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
         [] => Ok(DaemonMode::Run { muted: false }),
         [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
         [one] if one == "--text" => Ok(DaemonMode::Text),
-        [one] if one == "--pipe" => Ok(DaemonMode::Pipe),
+        [one] if one == "--pipe" => Ok(DaemonMode::Pipe { muted: false }),
         [flag] if flag == "--record-wake" => Ok(DaemonMode::RecordWake {
             takes: record_wake::DEFAULT_TAKES,
         }),
@@ -1877,6 +1877,16 @@ mod tests {
         assert!(wants_console(&a(&["--init-config"])));
         assert!(wants_console(&a(&["--pipe", "--text"])));
         assert!(wants_console(&a(&["--pipe", "x"])));
+    }
+
+    /// #117, T9b: el demonio que lanza el reinicio (`--pipe --muted`) tampoco debe abrir una consola.
+    #[test]
+    fn wants_console_also_says_no_to_the_restarted_muted_pipe() {
+        let a = |list: &[&str]| list.iter().map(|s| OsString::from(*s)).collect::<Vec<_>>();
+        assert!(!wants_console(&a(&["--pipe", "--muted"])));
+        assert!(wants_console(&a(&["--muted", "--pipe"])));
+        assert!(wants_console(&a(&["--pipe", "--muted", "--muted"])));
+        assert!(wants_console(&a(&["--pipe", "--muted", "x"])));
     }
 
     /// ADR-77: el archivo reservado se usa solo si hay reserva y stderr no sirve. Los cuatro casos:

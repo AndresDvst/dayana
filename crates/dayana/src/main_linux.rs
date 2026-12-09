@@ -70,7 +70,7 @@ pub(crate) fn main() -> ExitCode {
         }
         Ok(DaemonMode::RecordWake { takes }) => return run_record_wake(takes),
         // El modo texto y la tubería son de Windows: aquí se rechazan igual que un argumento desconocido.
-        Ok(DaemonMode::Text | DaemonMode::Pipe) => {
+        Ok(DaemonMode::Text | DaemonMode::Pipe { .. }) => {
             eprintln!("dayana: {}", daemon::UsageError);
             return ExitCode::from(daemon::START_FAILED);
         }

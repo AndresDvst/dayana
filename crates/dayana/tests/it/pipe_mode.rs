@@ -20,7 +20,7 @@ fn args(list: &[&str]) -> Vec<OsString> {
 fn pipe_alone_is_the_pipe_mode() {
     assert_eq!(
         parse_daemon_args(&args(&["--pipe"])).ok(),
-        Some(DaemonMode::Pipe)
+        Some(DaemonMode::Pipe { muted: false })
     );
 }
 
@@ -28,8 +28,9 @@ fn pipe_alone_is_the_pipe_mode() {
 fn pipe_combined_with_anything_else_is_a_usage_error() {
     for bad in [
         &["--pipe", "--pipe"][..],
-        &["--pipe", "--muted"],
         &["--muted", "--pipe"],
+        &["--pipe", "--muted", "--muted"],
+        &["--pipe", "--muted", "x"],
         &["--pipe", "--text"],
         &["--text", "--pipe"],
         &["--pipe", "x"],
@@ -45,6 +46,15 @@ fn pipe_combined_with_anything_else_is_a_usage_error() {
     ] {
         assert!(parse_daemon_args(&args(bad)).is_err(), "{bad:?}");
     }
+}
+
+/// #117, T9b: el reinicio tras `ReloadConfig` lanza `--pipe --muted` para no reabrir el micrófono.
+#[test]
+fn pipe_followed_by_muted_is_the_silenced_pipe_mode() {
+    assert_eq!(
+        parse_daemon_args(&args(&["--pipe", "--muted"])).ok(),
+        Some(DaemonMode::Pipe { muted: true })
+    );
 }
 
 #[test]

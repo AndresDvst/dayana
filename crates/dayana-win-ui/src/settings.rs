@@ -108,6 +108,13 @@ impl PendingUi {
         with_notes(head, &self.notes)
     }
 
+    /// Si Dayana aceptó reiniciarse: desde ahí, la tubería se va a cerrar a propósito.
+    // stub (RED): la GREEN lo implementa.
+    #[must_use]
+    pub fn restarts(&self, _result: Result<(), &str>) -> bool {
+        false
+    }
+
     /// El mensaje según lo que contestó Dayana (o por qué no se le pudo pedir).
     #[must_use]
     pub fn finished(&self, result: Result<(), &str>) -> String {
@@ -125,6 +132,13 @@ impl PendingUi {
         };
         with_notes(&head, &self.notes)
     }
+}
+
+/// Lo que dice la ventana cuando la tubería se cierra: durante un reinicio pedido no es un error.
+// stub (RED): la GREEN lo implementa.
+#[must_use]
+pub fn closed_note(_restarting: bool, error: &crate::LinkError) -> String {
+    error.to_string()
 }
 
 /// Las apps que existen en Windows, en el orden de `DISPLAY_ORDER`. Las demás no se muestran y se
