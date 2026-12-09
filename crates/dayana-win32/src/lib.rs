@@ -4487,12 +4487,27 @@ mod tests {
 
     // --- memoria (W-13a) ---
 
+    /// Wine inyecta `WINELOADER` en el proceso Windows (p. ej. `/usr/lib/wine/wine64`); Windows real no lo define.
+    fn running_under_wine() -> bool {
+        cfg!(windows) && std::env::var_os("WINELOADER").is_some()
+    }
+
     #[test]
     fn memory_status_gives_a_total_and_an_available_that_fits_in_it() {
         let (total, avail) = memory_status().expect("memoria");
         assert!(total > 0, "total {total}");
-        // Wine a veces reporta disponible > total; Windows real no.
-        if std::env::var_os("WINELOADER").is_none() {
+        // Wine a veces reporta disponible > total (causa probable); Windows real no.
+        if running_under_wine() {
+            if avail > total {
+                eprintln!(
+                    "Wine: se acota por el doble del total (avail > total); total={total}, avail={avail}"
+                );
+            }
+            assert!(
+                avail <= total * 2,
+                "disponible {avail} > el doble del total {total}"
+            );
+        } else {
             assert!(avail <= total, "disponible {avail} > total {total}");
         }
     }
