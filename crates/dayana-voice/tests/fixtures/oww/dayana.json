@@ -1,0 +1,112 @@
+{
+ "nombre": "dayana",
+ "version": 1,
+ "fecha": "2026-12-09",
+ "modelo_origen": "final_s0",
+ "entrada": {
+  "nombre": "embeddings",
+  "forma": [
+   1,
+   16,
+   96
+  ],
+  "tipo": "float32",
+  "descripcion": "los últimos 16 embeddings (uno cada 80 ms), el más viejo primero"
+ },
+ "salida": {
+  "nombre": "score",
+  "forma": [
+   1,
+   1
+  ],
+  "tipo": "float32",
+  "rango": [
+   0.0,
+   1.0
+  ]
+ },
+ "umbral_recomendado": 0.855,
+ "aciertos_seguidos": 2,
+ "refractario_s": 2.0,
+ "opset": 17,
+ "operadores": [
+  "Constant",
+  "Flatten",
+  "Gemm",
+  "LayerNormalization",
+  "Mul",
+  "Relu",
+  "Sigmoid"
+ ],
+ "sha256": {
+  "dayana.onnx": "26c6b45032014a1c192754e0871b50310f8000d7bae95ac8d39c1801ee43e4fa",
+  "embedding.onnx": "efd24edf57f73a26e86d1b439c059fd9f3b511a91046b38b8d8e4f4d47fd6adb"
+ },
+ "tamano_bytes": {
+  "dayana.onnx": 203232,
+  "embedding.onnx": 1322264
+ },
+ "mel": {
+  "sr": 16000,
+  "n_fft": 512,
+  "win_length": 400,
+  "hop": 160,
+  "n_mels": 32,
+  "fmin": 60,
+  "fmax": 3800,
+  "center": false,
+  "ventana": "hann periodica de 400 centrada en 512",
+  "potencia": 2,
+  "banco": "librosa slaney (norma slaney)",
+  "log": "10*log10(max(x,1e-10))",
+  "top_db": 80,
+  "top_db_ambito": "por llamada de 1760 muestras (8 tramas)",
+  "entrada": "int16 sin normalizar",
+  "salida": "db/10+2",
+  "bloque_muestras": 1280,
+  "ventana_muestras": 1760,
+  "ventana_embedding_tramas": 76,
+  "paso_embedding_tramas": 8
+ },
+ "prefijo_entrenamiento": {
+  "muestras": 6400,
+  "std_int16": 5.0,
+  "semilla": 20261209
+ },
+ "semillas": {
+  "particion": 146,
+  "entrenamiento": 0,
+  "clips": "ver clips/generacion.log"
+ },
+ "entrenamiento": {
+  "h": 32,
+  "bloques": 1,
+  "epocas": 12,
+  "wpos": 6.0,
+  "rondas_dificiles": 0,
+  "ventanas": 529189,
+  "ventanas_positivas": 27801,
+  "parametros": 50401,
+  "semilla": 0,
+  "drop": 0.5,
+  "indrop": 0.5,
+  "ruido_entrada": 2.0,
+  "wd": 0.05,
+  "wadv": 1.0
+ },
+ "audio_reservado": {
+  "locutores_mls": [
+   "2305",
+   "3946",
+   "4064"
+  ],
+  "horas": {
+   "held_mls": 1.01,
+   "held_mls_rev": 0.76,
+   "held_mls_proc": 0.58,
+   "held_musica": 1.59,
+   "held_ruido": 0.44
+  }
+ },
+ "licencia_datos": "CC0 / CC-BY / dominio público; ver datos/LICENCIAS.md. Voces de Piper: carlfm (dominio público), davefx (CC0), sharvard (CC BY 3.0), ald (Unlicense). MLS (CC BY 4.0), MUSAN (CC BY 4.0 por archivo)."
+}

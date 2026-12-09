@@ -100,6 +100,14 @@ pub fn ort_lib_path() -> Result<PathBuf, VadError> {
     Ok(dir.join("onnxruntime.dll"))
 }
 
+/// Entorno compartido de ONNX Runtime para otros detectores (`oww`, ADR-78): la misma biblioteca fija,
+/// con la misma comprobación (`check_library`, dueño root) y el mismo `Environment` que el VAD.
+pub(crate) fn shared_environment() -> Result<ort::environment::Environment, VadError> {
+    let lib = ort_lib_path()?;
+    check_library(&lib, LIBRARY_OWNER)?;
+    environment(&lib)
+}
+
 /// Silero VAD: una sesión de ONNX Runtime de 1 hilo y el estado entre tramas.
 ///
 /// Varios `Vad` a la vez comparten un único entorno de ONNX Runtime, y la biblioteca, una vez
