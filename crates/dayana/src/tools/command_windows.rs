@@ -6,7 +6,8 @@
 //!   (el mismo error que en Linux).
 //! - Fallo cerrado: sin política instalada, con `Deny` o con `sudo` (va por `sudo_windows`), nada se
 //!   lanza.
-//! - Lo libre va en modo `Capture` con `DIRECT_TIMEOUT`; lo aprobado, en `Approved` con `APPROVED_TIMEOUT`.
+//! - Lo libre va en modo `Unapproved` (integridad Baja, #85) con `DIRECT_TIMEOUT`; lo aprobado, en
+//!   `Approved` (Media) con `APPROVED_TIMEOUT`.
 
 use super::command::{APPROVED_TIMEOUT, DIRECT_TIMEOUT, render};
 use crate::exec::{CmdMode, CmdSpec, CommandRunner, ToolOutput};
@@ -80,7 +81,7 @@ pub(crate) async fn run_with<R: CommandRunner>(
 
 /// Todo lo previo a lanzar, puro y síncrono: sin política → error; `Deny` y `sudo` no se ejecutan; vuelve
 /// a clasificar y compara con `authorized` (`wiring::recheck`); el resto, `plan_for` y `command_spec` con
-/// `Capture` y `DIRECT_TIMEOUT` si `authorized` es `Allow`, o con `Approved` y `APPROVED_TIMEOUT` si es
+/// `Unapproved` y `DIRECT_TIMEOUT` si `authorized` es `Allow`, o con `Approved` y `APPROVED_TIMEOUT` si es
 /// una aprobación. El `Err` es el resultado ya hecho para el modelo: `NotExecuted` para `sudo`, `Error`
 /// para lo demás (sin política, el texto es `wiring::NO_POLICY`; si el riesgo cambió,
 /// `wiring::RISK_CHANGED`).
@@ -124,10 +125,11 @@ pub(crate) fn prepare(
         .split([' ', '\t'])
         .find(|w| !w.is_empty())
         .unwrap_or_default();
-    let (mode, timeout) = if authorized == Risk::Allow {
-        (CmdMode::Capture, DIRECT_TIMEOUT)
-    } else {
-        (CmdMode::Approved, APPROVED_TIMEOUT)
+    // El modo decide la integridad del hijo (#85): solo una aprobación sigue en Media; ante la duda,
+    // sin aprobación.
+    let (mode, timeout) = match authorized {
+        Risk::Confirm(_) => (CmdMode::Approved, APPROVED_TIMEOUT),
+        Risk::Allow | Risk::Deny(_) => (CmdMode::Unapproved, DIRECT_TIMEOUT),
     };
     wiring::command_spec(program, &plan, &args, wp, mode, timeout)
         .map_err(|why| done(Outcome::Error, why))
@@ -217,13 +219,27 @@ mod tests {
     // ---- prepare ----
 
     #[test]
+    fn solo_el_run_command_sin_aprobacion_va_en_integridad_baja() {
+        assert!(CmdMode::Unapproved.low_integrity());
+        // Los demás lanzamientos (lo aprobado, `gh`, `pdftotext`…) no cambian (#85).
+        for mode in [
+            CmdMode::Capture,
+            CmdMode::Approved,
+            CmdMode::CaptureUpTo(1),
+            CmdMode::Detached,
+        ] {
+            assert!(!mode.low_integrity(), "{mode:?}");
+        }
+    }
+
+    #[test]
     fn lo_libre_se_prepara_por_cmd_con_captura_y_plazo_corto() {
         let spec = prepare("dir x", Risk::Allow, AppsOff::default(), Some(&wp()), &none)
             .unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(spec.argv, strings(&[CMD, "/d", "/c", "dir", "x"]));
         assert_eq!(
             (spec.mode, spec.timeout),
-            (CmdMode::Capture, DIRECT_TIMEOUT)
+            (CmdMode::Unapproved, DIRECT_TIMEOUT)
         );
         assert_eq!(spec.env, CmdEnv::Clean(Vec::new()));
         assert_eq!(spec.workdir, std::path::PathBuf::from(r"C:\Users\x"));

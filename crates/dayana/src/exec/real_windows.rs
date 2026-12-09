@@ -4,7 +4,7 @@
 
 use super::supervise_win::{CAP, MAX_DISCARD, WinChild, barrier_failed, supervise_with};
 use super::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
-use dayana_win32::{BarrierChild, BarrierSpec, barrier_spawn};
+use dayana_win32::{BarrierChild, BarrierSpec, barrier_spawn, barrier_spawn_low};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -79,7 +79,7 @@ impl CommandRunner for RealRunner {
             CmdMode::CaptureUpTo(cap) => (cap.min(CAP_UP_TO_MAX), MAX_DISCARD),
             // Lo aprobado puede estar modificando algo: no se corta por volumen.
             CmdMode::Approved => (CAP, usize::MAX),
-            CmdMode::Capture | CmdMode::Detached => (CAP, MAX_DISCARD),
+            CmdMode::Capture | CmdMode::Unapproved | CmdMode::Detached => (CAP, MAX_DISCARD),
         };
         let CmdEnv::Clean(vars) = &spec.env;
         let barrier = BarrierSpec {
@@ -91,7 +91,13 @@ impl CommandRunner for RealRunner {
                 .collect(),
             cwd: spec.workdir.clone(),
         };
-        let child = match tokio::task::spawn_blocking(move || barrier_spawn(&barrier)).await {
+        // Sin aprobación, en integridad Baja (#85); si no se puede bajar, falla y no se ejecuta nada.
+        let spawn = if spec.mode.low_integrity() {
+            barrier_spawn_low
+        } else {
+            barrier_spawn
+        };
+        let child = match tokio::task::spawn_blocking(move || spawn(&barrier)).await {
             Ok(Ok(child)) => child,
             Ok(Err(e)) => {
                 out.launch_error = Some(barrier_failed(&e));
