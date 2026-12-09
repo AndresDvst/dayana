@@ -559,4 +559,174 @@ mod tests {
         step(&mut lp, now, Event::SpeechDone);
         assert_eq!((lp.asking, lp.asked), (None, None));
     }
+
+    // ---- #111 T3: un STT sin `no_speech` (whisper-cli y remotos en Windows) nunca aprueba (RF-05) ----
+
+    /// El texto fijo que sustituye a la pregunta y al «Di sí o no» (el nombre de la constante lo
+    /// decide la GREEN; aquí va el literal del plan).
+    const IN_ISLAND: &str = "Apruébalo en la isla";
+
+    /// Conversación de voz con la pantalla desbloqueada. `gives_no_speech`: el dato de T3.
+    struct Talk {
+        lp: VoiceLoop,
+        base: Instant,
+        ms: u64,
+        turn: u64,
+        own: u64,
+    }
+
+    impl Talk {
+        fn step(&mut self, ev: Event) -> Vec<Command> {
+            let cmds = step(&mut self.lp, self.base + Duration::from_millis(self.ms), ev);
+            for c in &cmds {
+                if let Command::Transcribe { turn, .. } = c {
+                    self.turn = *turn;
+                }
+            }
+            cmds
+        }
+
+        /// Hasta `Thinking` con una orden de voz («abre el navegador», fiable).
+        fn thinking(gives_no_speech: bool) -> Talk {
+            let mut lp = VoiceLoop::new(false);
+            lp.set_stt_gives_no_speech(gives_no_speech);
+            let mut t = Talk {
+                lp,
+                base: Instant::now(),
+                ms: 0,
+                turn: 0,
+                own: 0,
+            };
+            t.step(Event::Lock(LockState::Unlocked));
+            t.step(Event::Wake);
+            t.step(Event::SpeechStart);
+            t.step(Event::Phrase(Audio(vec![0.1; 8000])));
+            t.heard("abre el navegador", Some(0.1));
+            t.own = t.turn;
+            let turn = t.turn;
+            t.step(Event::Enqueued {
+                turn,
+                result: Ok(()),
+            });
+            assert_eq!(t.lp.phase(), Phase::Thinking);
+            t
+        }
+
+        fn heard(&mut self, text: &str, no_speech: Option<f32>) -> Vec<Command> {
+            let turn = self.turn;
+            let result = Ok(Heard {
+                text: text.into(),
+                no_speech,
+            });
+            self.step(Event::Heard { turn, result })
+        }
+
+        /// Aparece una aprobación normal y legible; devuelve lo que ordena la voz.
+        fn approval(&mut self) -> Vec<Command> {
+            let a = VoiceApproval {
+                id: ApprovalId::new(1).expect("id no nulo"),
+                kind: ApprovalKind::Normal,
+                title: "Mover un archivo".into(),
+                action_line: "De /tmp/a a /tmp/b".into(),
+                voice_ok: true,
+            };
+            self.step(Event::Approval(Some(a)))
+        }
+
+        /// Acaba lo que suena y pasa la guarda de eco; la voz queda escuchando.
+        fn finish_speaking(&mut self) {
+            self.ms += 1000;
+            self.step(Event::SpeechDone);
+            assert_eq!(
+                self.lp.phase(),
+                Phase::FollowUp,
+                "debe seguir escuchando (para)"
+            );
+            self.ms += ECHO_GUARD.as_millis() as u64;
+        }
+
+        /// Una frase entera hasta su `Heard`.
+        fn say(&mut self, text: &str, no_speech: Option<f32>) -> Vec<Command> {
+            self.step(Event::SpeechStart);
+            self.step(Event::Phrase(Audio(vec![0.1; 8000])));
+            self.heard(text, no_speech)
+        }
+    }
+
+    fn spoken(cmds: &[Command]) -> Vec<&str> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Command::Speak(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn answered(cmds: &[Command]) -> bool {
+        cmds.iter().any(|c| matches!(c, Command::Answer { .. }))
+    }
+
+    #[test]
+    fn without_no_speech_the_approval_is_announced_once_in_the_island() {
+        let mut t = Talk::thinking(false);
+        let cmds = t.approval();
+        // Ni la pregunta ni «Di sí o no»: nadie puede contestar por voz.
+        assert_eq!(spoken(&cmds), vec![IN_ISLAND], "{cmds:?}");
+        t.finish_speaking();
+        // Una frase que no es «para» no repite el aviso ni pide «sí o no».
+        let cmds = t.say("quizá", None);
+        assert!(!spoken(&cmds).contains(&SAY_YES_NO), "{cmds:?}");
+        assert!(
+            !spoken(&cmds).contains(&IN_ISLAND),
+            "no se repite: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn without_no_speech_a_yes_never_approves() {
+        for text in ["sí", "Dayana, sí", "no"] {
+            let mut t = Talk::thinking(false);
+            t.approval();
+            t.finish_speaking();
+            let cmds = t.say(text, None);
+            assert!(!answered(&cmds), "{text:?}: {cmds:?}");
+            assert!(!spoken(&cmds).contains(&SAY_YES_NO), "{text:?}: {cmds:?}");
+        }
+    }
+
+    #[test]
+    fn without_no_speech_stop_still_cancels() {
+        let mut t = Talk::thinking(false);
+        t.approval();
+        t.finish_speaking();
+        let cmds = t.say("para", None);
+        assert!(
+            cmds.contains(&Command::CancelOwn { turn: t.own }),
+            "{cmds:?}"
+        );
+        assert!(!answered(&cmds), "{cmds:?}");
+    }
+
+    #[test]
+    fn with_no_speech_everything_stays_as_before() {
+        // El dato por defecto es «este STT da no_speech»: se pregunta y un «sí» fiable aprueba.
+        let mut t = Talk::thinking(true);
+        let cmds = t.approval();
+        assert_eq!(
+            spoken(&cmds),
+            vec![
+                text::approval_prompt("Mover un archivo", "De /tmp/a a /tmp/b")
+                    .expect("cabe entera")
+                    .as_str()
+            ],
+            "{cmds:?}"
+        );
+        t.finish_speaking();
+        // Con `None` sigue fallando cerrado, con «Di sí o no».
+        assert_eq!(spoken(&t.say("sí", None)), vec![SAY_YES_NO]);
+        t.ms += 1000;
+        t.step(Event::SpeechDone);
+        t.ms += ECHO_GUARD.as_millis() as u64;
+        assert!(answered(&t.say("sí", Some(0.0))));
+    }
 }
