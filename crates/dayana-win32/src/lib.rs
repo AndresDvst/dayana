@@ -2996,6 +2996,24 @@ fn strip_marker_aces(aces: &[AceInfo]) -> Option<Vec<AceInfo>> {
     })
 }
 
+/// Qué escribir en la DACL de la estación compartida: `Ok(None)` si no hay nada que quitar (DACL nula o
+/// sin ACE del marcador), `Ok(Some(resto))` con las ACE que deben quedar, `Err` si no se debe tocar.
+/// Fallo cerrado en dos casos: `WinSta0` (la estación del usuario, que lleva la `D` a propósito) y una
+/// DACL que solo tuviera ACE del marcador (sin ellas quedaría VACÍA, y una DACL vacía deniega todo).
+fn station_dacl_fix(name: &str, aces: Option<&[AceInfo]>) -> io::Result<Option<Vec<AceInfo>>> {
+    if name.eq_ignore_ascii_case("WinSta0") {
+        return Err(io::Error::other(
+            "no se sanea WinSta0: es la estación del usuario y la `D` del marcador es suya",
+        ));
+    }
+    match aces.and_then(strip_marker_aces) {
+        Some(rest) if rest.is_empty() => Err(io::Error::other(
+            "la DACL de la estación solo tenía ACE del marcador: quitarlas la dejaría vacía",
+        )),
+        rest => Ok(rest),
+    }
+}
+
 /// `(descriptor, DACL)` de una ventana (estación o escritorio) abierta con `READ_CONTROL`. La DACL
 /// apunta dentro del descriptor, que la libera al soltarse.
 fn read_window_dacl(handle: HANDLE) -> io::Result<(LocalMem, *mut ACL)> {
@@ -3564,13 +3582,12 @@ impl FullSys for RealSys {
         // Se lee con el *handle* del creador (tiene `READ_CONTROL`); si no hay ACE nuestra no se escribe
         // nada, y así no hace falta `WRITE_DAC`, que la DACL de una estación ya creada por la barrera
         // no da al usuario.
+        // shortcut: carrera leer-modificar-escribir de la DACL (SetSecurityInfo reemplaza todo), ventana de
+        // microsegundos, releer justo antes de escribir si apareciera un problema.
         let (_sd, dacl) = read_window_dacl(station.raw as HANDLE)?;
-        let Some(aces) = read_aces(dacl)? else {
+        let Some(rest) = station_dacl_fix(&station.name, read_aces(dacl)?.as_deref())? else {
             return Ok(());
         };
-        if strip_marker_aces(&aces).is_none() {
-            return Ok(());
-        }
         let mut new_acl = without_marker_aces(dacl)?;
         // `WRITE_DAC` no va en `STATION_CREATOR_ACCESS` (pedirlo en `CreateWindowStationW` fallaría contra una
         // estación ajena o nuestra con DACL mínima): se reabre por nombre solo para este paso.
@@ -3604,12 +3621,21 @@ impl FullSys for RealSys {
                 io::Error::from_raw_os_error(rc.cast_signed()),
             ));
         }
-        // Se vuelve a leer: si el marcador sigue, el hijo fallaría con 0xC0000142, así que no se lanza.
+        // Se vuelve a leer: si el marcador sigue, el hijo fallaría con 0xC0000142, así que no se lanza; y si
+        // el resto de la DACL no quedó tal cual, tampoco (se habría perdido o cambiado algo ajeno).
         let (_sd, dacl) = read_window_dacl(writable.raw as HANDLE)?;
-        let still = read_aces(dacl)?.is_some_and(|a| strip_marker_aces(&a).is_some());
-        if still {
+        let after = read_aces(dacl)?;
+        if after
+            .as_ref()
+            .is_some_and(|a| strip_marker_aces(a).is_some())
+        {
             return Err(io::Error::other(
                 "la DACL de la estación sigue nombrando al marcador tras quitarlo",
+            ));
+        }
+        if after.as_ref() != Some(&rest) {
+            return Err(io::Error::other(
+                "la DACL de la estación no quedó igual que antes salvo las ACE del marcador",
             ));
         }
         Ok(())
@@ -3940,8 +3966,9 @@ mod tests {
     use std::ptr;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{
-        IsTokenRestricted, LUID_AND_ATTRIBUTES, TOKEN_ACCESS_INFORMATION, TOKEN_PRIVILEGES,
-        TokenAccessInformation, TokenGroups, TokenPrivileges, TokenRestrictedSids,
+        IsTokenRestricted, IsValidAcl, LUID_AND_ATTRIBUTES, TOKEN_ACCESS_INFORMATION,
+        TOKEN_PRIVILEGES, TokenAccessInformation, TokenGroups, TokenPrivileges,
+        TokenRestrictedSids,
     };
     use windows_sys::Win32::System::JobObjects::{
         IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
@@ -7745,40 +7772,12 @@ mod tests {
         restored: bool,
     }
 
-    /// `(descriptor, DACL)` de un objeto de ventana, para guardarlo.
-    fn save_window_dacl(handle: HANDLE) -> io::Result<(LocalMem, *mut ACL)> {
-        let mut dacl: *mut ACL = ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: `handle` es de ventana y con `READ_CONTROL`; los punteros de salida son válidos y los no
-        // pedidos son nulos.
-        let rc = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_WINDOW_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut dacl,
-                ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        let sd = LocalMem(sd);
-        if rc != 0 {
-            return Err(with_api(
-                "GetSecurityInfo(ventana)",
-                io::Error::from_raw_os_error(rc.cast_signed()),
-            ));
-        }
-        Ok((sd, dacl))
-    }
-
     impl WindowDaclGuard {
         fn open() -> io::Result<Self> {
             let (station, desktop) = open_interactive(READ_CONTROL | WRITE_DAC)?;
             let saved = [
-                save_window_dacl(station.raw as HANDLE)?,
-                save_window_dacl(desktop.raw as HANDLE)?,
+                read_window_dacl(station.raw as HANDLE)?,
+                read_window_dacl(desktop.raw as HANDLE)?,
             ];
             Ok(Self {
                 station,
@@ -9493,6 +9492,272 @@ mod tests {
         );
     }
 
+    /// Bytes de cada ACE de `acl`, tal cual (tipo, banderas, máscara y SID), en orden.
+    fn raw_ace_bytes(acl: *const ACL) -> Vec<Vec<u8>> {
+        // SAFETY: `acl` es una ACL válida y viva (la de un descriptor o una `NewAcl`).
+        let count = u32::from(unsafe { (*acl).AceCount });
+        (0..count)
+            .map(|i| {
+                let mut raw: *mut c_void = ptr::null_mut();
+                // SAFETY: `i` es menor que el `AceCount` de `acl`; `raw` es de salida.
+                let ok = unsafe { GetAce(acl, i, &mut raw) };
+                assert!(ok != 0 && !raw.is_null(), "GetAce({i})");
+                // SAFETY: `GetAce` dio una ACE dentro de la ACL, que empieza por su cabecera.
+                let size = unsafe { ptr::read_unaligned(raw.cast::<ACE_HEADER>()) }.AceSize;
+                // SAFETY: la ACE mide `AceSize` bytes dentro de la ACL, viva durante la copia.
+                unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), usize::from(size)) }.to_vec()
+            })
+            .collect()
+    }
+
+    /// `(AclRevision, AclSize, AceCount)` de una ACL.
+    fn acl_header(acl: *const ACL) -> (u8, u16, u16) {
+        // SAFETY: `acl` es una ACL válida y viva.
+        let revision = unsafe { (*acl).AclRevision };
+        // SAFETY: igual que arriba.
+        let size = unsafe { (*acl).AclSize };
+        // SAFETY: igual que arriba.
+        let count = unsafe { (*acl).AceCount };
+        (revision, size, count)
+    }
+
+    /// Una DACL de SDDL: el descriptor, que es el dueño de la memoria, y su DACL.
+    fn sddl_dacl(sddl: &str) -> (LocalMem, *mut ACL) {
+        let sd = sddl_to_descriptor(sddl).expect("SDDL");
+        let dacl = dacl_of(&sd);
+        (sd, dacl)
+    }
+
+    /// Una mezcla con la `D` del marcador al principio, en medio y al final, y banderas y máscaras variadas.
+    fn mixed_marker_sddl() -> String {
+        format!(
+            "D:(D;;FA;;;{MARKER_SID})(A;OICI;0x1200a9;;;{OTHER_SID})(D;CIIO;0x00010000;;;{USER_SID})(D;;GW;;;{MARKER_SID})(A;OI;GR;;;SY)(A;;FR;;;{MARKER_SID})"
+        )
+    }
+
+    #[test]
+    fn without_marker_aces_drops_only_marker_aces_keeping_order() {
+        // La `D` del marcador al principio, en medio y al final.
+        let sddl = format!(
+            "D:(D;;FA;;;{MARKER_SID})(A;;FA;;;SY)(A;;GR;;;{OTHER_SID})(D;;GW;;;{MARKER_SID})(A;;FR;;;{USER_SID})(D;;GA;;;{MARKER_SID})"
+        );
+        let (_sd, dacl) = sddl_dacl(&sddl);
+        let mut acl = without_marker_aces(dacl).expect("armar");
+        let sids: Vec<String> = aces_of(&mut acl).into_iter().map(|a| a.sid).collect();
+        assert_eq!(sids, ["S-1-5-18", OTHER_SID, USER_SID]);
+    }
+
+    #[test]
+    fn without_marker_aces_keeps_flags_and_masks() {
+        let (_sd, dacl) = sddl_dacl(&mixed_marker_sddl());
+        let all = raw_ace_bytes(dacl);
+        let infos = read_aces(dacl).expect("leer").expect("no nula");
+        assert_eq!(all.len(), 6);
+        let expected: Vec<Vec<u8>> = all
+            .iter()
+            .zip(&infos)
+            .filter(|(_, info)| info.sid != MARKER_SID)
+            .map(|(bytes, _)| bytes.clone())
+            .collect();
+        // Las banderas de herencia de las que quedan son distintas y no nulas: copiarlas importa.
+        let flags: Vec<u8> = expected.iter().map(|b| b[1]).collect();
+        assert!(flags.iter().all(|f| *f != 0), "{flags:?}");
+        assert_eq!(flags.len(), 3);
+        let mut acl = without_marker_aces(dacl).expect("armar");
+        let ptr = acl.as_mut_ptr();
+        // Byte a byte igual (tipo, banderas, máscara y SID) y en el mismo orden.
+        assert_eq!(raw_ace_bytes(ptr), expected);
+        let (_, size, count) = acl_header(ptr);
+        assert_eq!(count, 3);
+        assert_eq!(size % 4, 0);
+        let bytes: usize = expected.iter().map(Vec::len).sum();
+        assert_eq!(usize::from(size), std::mem::size_of::<ACL>() + bytes);
+        // SAFETY: `ptr` es la ACL que acaba de armarse y vive durante la llamada.
+        assert_ne!(unsafe { IsValidAcl(ptr) }, 0);
+    }
+
+    #[test]
+    fn without_marker_aces_removes_allow_and_inherit_only_marker() {
+        let sddl = format!(
+            "D:(A;;FR;;;{MARKER_SID})(A;CIIO;FA;;;{MARKER_SID})(A;;FA;;;SY)(D;OIIO;GW;;;{MARKER_SID})"
+        );
+        let (_sd, dacl) = sddl_dacl(&sddl);
+        let mut acl = without_marker_aces(dacl).expect("armar");
+        let aces = aces_of(&mut acl);
+        assert_eq!(aces.len(), 1, "{aces:?}");
+        assert!(aces[0].allow && aces[0].sid == "S-1-5-18", "{aces:?}");
+    }
+
+    #[test]
+    fn without_marker_aces_with_only_marker_aces_gives_an_empty_valid_acl() {
+        let sddl = format!("D:(D;;FA;;;{MARKER_SID})(A;;FR;;;{MARKER_SID})");
+        let (_sd, dacl) = sddl_dacl(&sddl);
+        let mut acl = without_marker_aces(dacl).expect("armar");
+        let ptr = acl.as_mut_ptr();
+        assert_eq!(acl_header(ptr).2, 0);
+        // SAFETY: `ptr` es la ACL que acaba de armarse y vive durante la llamada.
+        assert_ne!(unsafe { IsValidAcl(ptr) }, 0);
+        // Una DACL vacía deniega todo: por eso `station_dacl_fix` NO deja que se escriba (falla cerrado).
+        let aces = read_aces(dacl).expect("leer");
+        let err = station_dacl_fix("Service-0x0-3e7$", aces.as_deref()).expect_err("vacía");
+        assert!(err.to_string().contains("vacía"), "{err}");
+    }
+
+    #[test]
+    fn without_marker_aces_keeps_the_acl_revision_at_least_min() {
+        let sddl = format!("D:(D;;FA;;;{MARKER_SID})(A;;FA;;;SY)");
+        for (set, want) in [(1u8, 2u8), (2, 2), (4, 4)] {
+            let (_sd, dacl) = sddl_dacl(&sddl);
+            // SAFETY: la DACL es memoria propia del descriptor, escribible y viva.
+            unsafe { (*dacl).AclRevision = set };
+            let mut acl = without_marker_aces(dacl).expect("armar");
+            let ptr = acl.as_mut_ptr();
+            assert_eq!(acl_header(ptr).0, want, "revisión de partida {set}");
+            // SAFETY: `ptr` es la ACL que acaba de armarse y vive durante la llamada.
+            assert_ne!(unsafe { IsValidAcl(ptr) }, 0);
+        }
+    }
+
+    #[test]
+    fn without_marker_aces_with_no_marker_ace_copies_the_acl_unchanged() {
+        let sddl = format!("D:(A;OICI;FA;;;SY)(D;CIIO;GW;;;{OTHER_SID})(A;;FR;;;{USER_SID})");
+        let (_sd, dacl) = sddl_dacl(&sddl);
+        let before = raw_ace_bytes(dacl);
+        let mut acl = without_marker_aces(dacl).expect("armar");
+        assert_eq!(raw_ace_bytes(acl.as_mut_ptr()), before);
+        assert_eq!(acl_header(acl.as_mut_ptr()).2, 3);
+    }
+
+    #[test]
+    fn without_marker_aces_agrees_with_strip_marker_aces() {
+        let (_sd, dacl) = sddl_dacl(&mixed_marker_sddl());
+        let expected = strip_marker_aces(&read_aces(dacl).expect("leer").expect("no nula"));
+        let mut acl = without_marker_aces(dacl).expect("armar");
+        let got = read_aces(acl.as_mut_ptr()).expect("leer");
+        assert_eq!(got, expected);
+        assert!(expected.is_some());
+    }
+
+    // La decisión de qué escribir en la estación: pura, sin tocar nada.
+    const SHARED: &str = "Service-0x0-3e7$";
+
+    #[test]
+    fn station_dacl_fix_writes_the_rest_only_when_the_marker_is_there() {
+        let a = ace(true, "S-1-5-18", 0x1f);
+        let b = ace(true, OTHER_SID, 0x20);
+        let with = [
+            ace(false, MARKER_SID, 0x000f_037f),
+            a.clone(),
+            ace(true, MARKER_SID, 1),
+            b.clone(),
+        ];
+        assert_eq!(
+            station_dacl_fix(SHARED, Some(&with)).expect("decidir"),
+            Some(vec![a.clone(), b.clone()])
+        );
+        // Sin ACE nuestra, o con DACL nula: nada que escribir.
+        assert_eq!(
+            station_dacl_fix(SHARED, Some(&[a, b])).expect("decidir"),
+            None
+        );
+        assert_eq!(station_dacl_fix(SHARED, None).expect("decidir"), None);
+    }
+
+    #[test]
+    fn station_dacl_fix_refuses_an_acl_that_would_end_up_empty() {
+        let only = [ace(false, MARKER_SID, 1), ace(true, MARKER_SID, 2)];
+        assert!(station_dacl_fix(SHARED, Some(&only)).is_err());
+    }
+
+    #[test]
+    fn station_dacl_fix_never_touches_winsta0_with_or_without_the_marker() {
+        let with = [ace(false, MARKER_SID, 1), ace(true, "S-1-5-18", 2)];
+        let without = [ace(true, "S-1-5-18", 2)];
+        for name in ["WinSta0", "winsta0", "WINSTA0"] {
+            assert!(station_dacl_fix(name, Some(&with)).is_err(), "{name}");
+            assert!(station_dacl_fix(name, Some(&without)).is_err(), "{name}");
+            assert!(station_dacl_fix(name, None).is_err(), "{name}");
+        }
+    }
+
+    /// (solo pruebas reales) Una ACL con la `D` del marcador la primera y después TODAS las ACE de `dacl`,
+    /// copiadas tal cual: para sembrar el caso en la estación real.
+    fn with_marker_deny_first(dacl: *const ACL) -> io::Result<NewAcl> {
+        let marker = string_to_sid(MARKER_SID)?;
+        // SAFETY: `dacl` es una ACL válida y viva.
+        let count = u32::from(unsafe { (*dacl).AceCount });
+        // SAFETY: igual que arriba.
+        let revision = u32::from(unsafe { (*dacl).AclRevision });
+        let revision = revision.max(MIN_ACL_REVISION);
+        let mut size = to_u32(std::mem::size_of::<ACL>())? + simple_ace_size(&marker);
+        let mut aces: Vec<(*const c_void, u32)> = Vec::new();
+        for index in 0..count {
+            let mut raw: *mut c_void = ptr::null_mut();
+            // SAFETY: `index` es menor que el `AceCount` de `dacl`; `raw` es de salida.
+            if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+                return Err(last_error("GetAce"));
+            }
+            // SAFETY: `GetAce` dio una ACE dentro de la ACL, que empieza por su cabecera.
+            let ace_size =
+                u32::from(unsafe { ptr::read_unaligned(raw.cast::<ACE_HEADER>()) }.AceSize);
+            size += ace_size;
+            aces.push((raw.cast_const(), ace_size));
+        }
+        let size = size.next_multiple_of(4);
+        let mut acl = NewAcl(vec![
+            0u32;
+            usize::try_from(size / 4)
+                .map_err(|e| io::Error::other(e.to_string()))?
+        ]);
+        // SAFETY: `acl` tiene `size` bytes alineados a 4.
+        if unsafe { InitializeAcl(acl.as_mut_ptr(), size, revision) } == 0 {
+            return Err(last_error("InitializeAcl"));
+        }
+        // SAFETY: `acl` tiene sitio para la ACE; `marker` es un SID válido que vive durante la llamada.
+        if unsafe { AddAccessDeniedAce(acl.as_mut_ptr(), revision, WINSTA_FULL, marker.0) } == 0 {
+            return Err(last_error("AddAccessDeniedAce"));
+        }
+        for (ace, ace_size) in aces {
+            // SAFETY: `ace` está dentro de `dacl` (viva) y mide `ace_size`; `acl` tiene sitio (contado arriba).
+            if unsafe { AddAce(acl.as_mut_ptr(), revision, u32::MAX, ace, ace_size) } == 0 {
+                return Err(last_error("AddAce"));
+            }
+        }
+        Ok(acl)
+    }
+
+    /// (solo pruebas reales) Pone la `D` del marcador la primera en la DACL de `station`.
+    fn seed_marker_deny(station: &RealStation) -> io::Result<()> {
+        let wide = to_wide(OsStr::new(&station.name))?;
+        // SAFETY: `wide` termina en NUL y vive durante la llamada.
+        let raw = unsafe { OpenWindowStationW(wide.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
+        if raw.is_null() {
+            return Err(last_error("OpenWindowStationW(READ_CONTROL | WRITE_DAC)"));
+        }
+        let writable = RealStation {
+            raw: raw as usize,
+            name: String::new(),
+        };
+        let (_sd, dacl) = read_window_dacl(writable.raw as HANDLE)?;
+        let mut acl = with_marker_deny_first(dacl)?;
+        // SAFETY: `writable.raw` es una estación abierta con `WRITE_DAC`; `acl` es válida y vive durante la llamada.
+        let rc = unsafe {
+            SetSecurityInfo(
+                writable.raw as HANDLE,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc.cast_signed()));
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "PC real (#85): toca la estación de ventanas COMPARTIDA de la sesión de inicio (`Service-0x0-<luid>$`, que puede haber creado Chromium/Edge/Cursor): le quita solo las ACE del marcador. Lánzala quien sepa lo que hace; en Wine no hay estación previa y pasa sin probar nada"]
     fn real_shared_window_station_has_no_marker_ace_after_sanitizing() {
@@ -9501,10 +9766,21 @@ mod tests {
         // la DACL de quien la creó, con la `D` del marcador heredada de `WinSta0`.
         let station = sys.create_window_station().expect("estación");
         let aces_of = |station: &RealStation| {
-            let (_sd, dacl) = save_window_dacl(station.raw as HANDLE).expect("GetSecurityInfo");
+            let (_sd, dacl) = read_window_dacl(station.raw as HANDLE).expect("GetSecurityInfo");
             read_aces(dacl).expect("leer ACE").expect("DACL no nula")
         };
-        let before = aces_of(&station);
+        let mut before = aces_of(&station);
+        assert!(!before.is_empty(), "la DACL de la estación está vacía");
+        // Sin nuestra ACE la prueba no probaría nada: se siembra.
+        if before.iter().all(|a| a.sid != MARKER_SID) {
+            seed_marker_deny(&station)
+                .expect("no se pudo sembrar la `D` del marcador en la estación");
+            before = aces_of(&station);
+        }
+        assert!(
+            before.iter().any(|a| a.sid == MARKER_SID),
+            "la estación no nombra al marcador antes del paso: {before:?}"
+        );
         eprintln!(
             "ACE del marcador antes del paso: {}",
             before.iter().filter(|a| a.sid == MARKER_SID).count()
@@ -9516,12 +9792,11 @@ mod tests {
             "la estación sigue nombrando al marcador: {after:?}"
         );
         // Solo se quita lo nuestro, sin tocar el resto ni su orden.
-        let expected: Vec<AceInfo> = before.into_iter().filter(|a| a.sid != MARKER_SID).collect();
-        assert_eq!(after, expected);
+        assert_eq!(Some(after.clone()), strip_marker_aces(&before));
         // Idempotente: otra pasada no escribe ni falla.
         sys.sanitize_window_station(&station)
             .expect("sanear otra vez");
-        assert_eq!(aces_of(&station), expected);
+        assert_eq!(aces_of(&station), after);
     }
 
     // W-09a (2a): dueño por handle, D-95 por handle y versión del recurso.
