@@ -12,7 +12,7 @@ use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_common::ui_settings::{ACCENTS, ISLAND_POSITIONS};
-use dayana_common::ui_views::RESTARTING_NOTE;
+use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 use dayana_win_ui::LinkError;
 use dayana_win_ui::settings::{
     APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, ReloadKind, SaveReport, Screen, SettingsModel,
@@ -729,7 +729,7 @@ fn only_an_accepted_restart_expects_the_pipe_to_close() {
 #[test]
 fn a_closed_pipe_during_a_restart_is_not_shown_as_an_error() {
     let during = closed_note(true, &LinkError::Closed);
-    assert_eq!(during, RESTARTING_NOTE);
+    assert_eq!(during, RESTARTED_NOTE);
     assert!(!during.contains("tubería"), "{during}");
     assert_eq!(
         closed_note(false, &LinkError::Closed),

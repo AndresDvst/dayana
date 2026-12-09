@@ -23,7 +23,7 @@ use dayana_common::ui_settings::{
     speech_to_save, stt_provider, stt_warning, threshold_to_save, with_notes,
 };
 use dayana_common::ui_text::{one_line, provider_label, strip_unsafe};
-use dayana_common::ui_views::RESTARTING_NOTE;
+use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 
 use crate::Focus;
 use crate::pages::Confirm;
@@ -109,10 +109,9 @@ impl PendingUi {
     }
 
     /// Si Dayana aceptó reiniciarse: desde ahí, la tubería se va a cerrar a propósito.
-    // stub (RED): la GREEN lo implementa.
     #[must_use]
-    pub fn restarts(&self, _result: Result<(), &str>) -> bool {
-        false
+    pub fn restarts(&self, result: Result<(), &str>) -> bool {
+        self.kind() == ReloadKind::Config && result.is_ok()
     }
 
     /// El mensaje según lo que contestó Dayana (o por qué no se le pudo pedir).
@@ -134,11 +133,15 @@ impl PendingUi {
     }
 }
 
-/// Lo que dice la ventana cuando la tubería se cierra: durante un reinicio pedido no es un error.
-// stub (RED): la GREEN lo implementa.
+/// Lo que dice la ventana cuando la tubería se cierra: durante un reinicio pedido no es un error, y como
+/// esta ventana no puede reconectar con el demonio nuevo (ADR-65), se avisa al momento y sin reintentos.
 #[must_use]
-pub fn closed_note(_restarting: bool, error: &crate::LinkError) -> String {
-    error.to_string()
+pub fn closed_note(restarting: bool, error: &crate::LinkError) -> String {
+    if restarting {
+        RESTARTED_NOTE.to_owned()
+    } else {
+        error.to_string()
+    }
 }
 
 /// Las apps que existen en Windows, en el orden de `DISPLAY_ORDER`. Las demás no se muestran y se

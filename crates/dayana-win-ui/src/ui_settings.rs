@@ -5,7 +5,7 @@
 //! aquí hace efecto. La clave tecleada solo pasa de su campo a `save`: no se copia a ningún modelo
 //! ni se registra.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -26,8 +26,8 @@ use crate::record_wake::{WAKE_BUTTON_LABEL, WAKE_BUTTON_NAME, WakeRecordUi};
 use crate::record_wake_proc::DayanaLauncher;
 use crate::settings::{
     ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, ReloadKind, STT_OPTIONS, Screen, SettingsModel,
-    Shown, WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index,
-    kind_index, row_config,
+    Shown, WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, closed_note,
+    kind_from_index, kind_index, row_config,
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
@@ -48,6 +48,8 @@ pub(crate) struct SettingsView {
     reload: RefCell<Option<Reload>>,
     /// El `ReloadUi` o `ReloadConfig` sin contestar: su `id` y lo que se dirá.
     pending: RefCell<Option<(u64, PendingUi)>>,
+    /// Dayana aceptó reiniciarse: lo que se cierre a partir de ahí no es un fallo (#117, T9b).
+    restarting: Cell<bool>,
     apps: Rc<VecModel<AppRow>>,
     repos: Rc<VecModel<SharedString>>,
     /// «Grabar "Dayana"» (#110). Al soltar la vista se suelta el hijo y se corta.
@@ -81,6 +83,7 @@ pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsVi
         model: RefCell::new(SettingsModel::new(paths)),
         reload: RefCell::default(),
         pending: RefCell::default(),
+        restarting: Cell::new(false),
         apps: Rc::default(),
         repos: Rc::default(),
         wake: Rc::new(RefCell::new(WakeRecordUi::new(Box::new(DayanaLauncher)))),
@@ -359,15 +362,23 @@ impl SettingsView {
         } else {
             Err(error.unwrap_or("Dayana no lo aceptó"))
         };
+        if pending.restarts(result) {
+            self.restarting.set(true);
+        }
         say(window, &pending.finished(result));
         true
     }
 
-    /// La tubería se cerró: lo que se esperaba no va a llegar.
-    pub(crate) fn link_closed(&self, window: &MainWindow, why: &str) {
-        if let Some((_, pending)) = self.pending.borrow_mut().take() {
-            say(window, &pending.finished(Err(why)));
+    /// La tubería se cerró: lo que se esperaba no va a llegar. Devuelve lo que se dice (tras un
+    /// reinicio aceptado, que se reinició y no un error).
+    pub(crate) fn link_closed(&self, window: &MainWindow, error: &LinkError) -> String {
+        let note = closed_note(self.restarting.get(), error);
+        if self.restarting.get() {
+            say(window, &note);
+        } else if let Some((_, pending)) = self.pending.borrow_mut().take() {
+            say(window, &pending.finished(Err(&note)));
         }
+        note
     }
 }
 
@@ -477,6 +488,8 @@ fn write_rows(form: &SettingsForm<'_>, rows: Vec<Row>) {
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+
+    use crate::LinkError;
 
     use dayana_common::config::{App, Config, ProviderKind};
     use dayana_common::island::IslandPosition;
@@ -786,7 +799,7 @@ accent = "#112233"
         assert!(form.get_message().contains("no permitido"));
         assert!(form.get_message().starts_with(SAVED_NOTE));
         save_position(3);
-        view.link_closed(&window, "la tubería con Dayana se cerró");
+        view.link_closed(&window, &LinkError::Closed);
         assert!(form.get_message().contains("se cerró"));
         // Sin cambios no se pide nada.
         form.invoke_save();

@@ -211,6 +211,7 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
         [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
         [one] if one == "--text" => Ok(DaemonMode::Text),
         [one] if one == "--pipe" => Ok(DaemonMode::Pipe { muted: false }),
+        [one, two] if one == "--pipe" && two == "--muted" => Ok(DaemonMode::Pipe { muted: true }),
         [flag] if flag == "--record-wake" => Ok(DaemonMode::RecordWake {
             takes: record_wake::DEFAULT_TAKES,
         }),
@@ -246,13 +247,13 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
     }
 }
 
-/// Si el proceso debe tener una consola visible (ADR-77): solo el demonio `--pipe` va sin ella.
-/// Mira los argumentos crudos, no el parseo: `--pipe` con cualquier otra cosa NO es el modo pipe.
-/// `args` llega sin el nombre del programa.
+/// Si el proceso debe tener una consola visible (ADR-77): solo el demonio `--pipe` (o el que lanza el
+/// reinicio, `--pipe --muted`) va sin ella. Mira los argumentos crudos, no el parseo: `--pipe` con
+/// cualquier otra cosa NO es el modo pipe. `args` llega sin el nombre del programa.
 pub fn wants_console(args: &[std::ffi::OsString]) -> bool {
-    // Solo el demonio `--pipe` a secas va sin consola: un `--pipe` con más argumentos no es ese modo
-    // (ADR-77), así que sí la abre.
-    !(args.len() == 1 && args[0] == *"--pipe")
+    // Un `--pipe` con más argumentos no es ese modo (ADR-77), así que sí abre consola.
+    !matches!(args, [a] if a == "--pipe")
+        && !matches!(args, [a, b] if a == "--pipe" && b == "--muted")
 }
 
 /// Lo que comparten el demonio y el controlador de voz (F3-U07a): el estado de la voz, el silencio,

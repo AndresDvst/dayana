@@ -160,7 +160,10 @@ pub(crate) fn main() -> ExitCode {
     // plazo a que se escriba una.
     runtime.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Exit::Quit) => ExitCode::SUCCESS,
+        // Después de soltar el runtime: con él vivo, las tareas de conexión aún retienen la tubería y
+        // el demonio nuevo recibiría el error 5.
+        Ok(Exit::Reload { muted }) => relaunch(muted),
         Err(e) => {
             tracing::error!(error = %e, "Dayana termina con error");
             ExitCode::from(e.exit_code())
@@ -254,7 +257,7 @@ async fn serve(
     exe: &Path,
     keys: Vec<String>,
     mode: &DaemonMode,
-) -> Result<(), StartError> {
+) -> Result<Exit, StartError> {
     let db = Db::open(&paths.db_file)?;
     let ui_exe = ui_exe_path(exe)?;
     // Antes del trabajador: si la tubería no se puede crear, no arranca nada más.
@@ -300,7 +303,8 @@ async fn serve(
     // La voz es solo del demonio (`--pipe`): sin ella los avisos se ven y no se dicen.
     let (alerts, announce) = announcing_store_if(pipe_mode && loaded.alerts().speak, |_| {});
     // El mismo enlace para la voz, la isla, la ventana y la bandeja.
-    let voice_link = VoiceLink::new();
+    // Un reinicio tras `ReloadConfig` conserva el silencio: reiniciar no puede reabrir el micrófono.
+    let voice_link = VoiceLink::with_muted(matches!(mode, DaemonMode::Pipe { muted: true }));
     let executor = Executor::new(RealRunner)
         .with_os(Arc::new(RealOs))
         .with_alerts(Arc::clone(&alerts))
@@ -397,6 +401,7 @@ async fn serve(
         &shutdown,
         mood,
     ));
+    let (reload_tx, mut reload_rx) = mpsc::channel::<ReloadRequest>(1);
     let serving = async {
         if let Some(setup) = pipe {
             let parts = PipeParts {
@@ -408,10 +413,9 @@ async fn serve(
                 meet: meet_control,
                 nonces: &nonces,
                 turn: state.subscribe(),
-                // shortcut: T9b conecta el receptor al bucle principal; sin él, `ReloadConfig` da «Dayana se está cerrando».
                 reload: ReloadControl {
                     paths: paths.clone(),
-                    tx: mpsc::channel(1).0,
+                    tx: reload_tx,
                     reloading: AtomicBool::new(false),
                 },
                 ui: UiSource::new(
@@ -422,14 +426,22 @@ async fn serve(
                     },
                 ),
             };
-            return serve_pipe(setup, tx, parts).await;
+            // Al llegar la petición se suelta la tubería (se cancela el cierre ordenado de abajo) y `main`
+            // lanza el demonio nuevo cuando ya no queda ninguna instancia.
+            return tokio::select! {
+                served = serve_pipe(setup, tx, parts) => served.map(|()| Exit::Quit),
+                () = reload_requested(&mut reload_rx) => {
+                    shutdown.cancel();
+                    Ok(reload_exit(&voice_link))
+                }
+            };
         }
         // `StdinLock` no es `Send`: el hilo de lectura necesita un lector que sí lo sea.
         let input = std::io::BufReader::new(std::io::stdin());
         let served = daemon::serve_text(input, &mut out, &mut err, &tx, &shutdown).await;
         // Sin emisores el trabajador termina: es lo que cierra al llegar al EOF.
         drop(tx);
-        served.map_err(console)
+        served.map(|()| Exit::Quit).map_err(console)
     };
     let (served, worker_done) = {
         let work = async { tokio::join!(worker.as_mut(), serving).1 };
@@ -438,7 +450,9 @@ async fn serve(
             // Si la voz no arranca o se cae, esta rama queda inerte y el resto sigue (F3.6).
             never = voice_branch.as_mut() => match never {},
             never = meet_branch.as_mut() => match never {},
-            signal = tokio::signal::ctrl_c() => (signal.map_err(StartError::Signals), false),
+            signal = tokio::signal::ctrl_c() => {
+                (signal.map(|()| Exit::Quit).map_err(StartError::Signals), false)
+            },
         }
     };
     // Con cualquier salida, como en Linux: el turno acaba con su marcador y la voz suelta el
@@ -515,8 +529,6 @@ fn clear_leftovers(tmp: Option<&Path>) {
 }
 
 /// Cómo acaba un cierre pedido (#117, T9b): salir, o reiniciar el demonio con `--pipe [--muted]`.
-// stub (RED): la GREEN hace que `serve` lo devuelva y `main` lo use.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exit {
     Quit,
@@ -525,32 +537,48 @@ enum Exit {
 
 /// El desenlace de un `ReloadConfig`: lleva el silencio de `voice` en este momento, para no reabrir el
 /// micrófono (como `outcome` en Linux).
-// stub (RED)
-#[allow(dead_code)]
-fn reload_exit(_voice: &VoiceLink) -> Exit {
-    Exit::Quit
+fn reload_exit(voice: &VoiceLink) -> Exit {
+    Exit::Reload {
+        muted: *voice.muted().borrow(),
+    }
 }
 
 /// Los argumentos del demonio nuevo: `--pipe`, más `--muted` si estaba silenciada.
-// stub (RED)
-#[allow(dead_code)]
-fn restart_args(_muted: bool) -> Vec<OsString> {
-    Vec::new()
+fn restart_args(muted: bool) -> Vec<OsString> {
+    let mut args = vec![OsString::from("--pipe")];
+    if muted {
+        args.push(OsString::from("--muted"));
+    }
+    args
 }
 
 /// El código de salida del padre tras intentar lanzar el demonio nuevo: 0 si salió, `START_FAILED` si no.
-// stub (RED)
-#[allow(dead_code)]
-fn restart_code<E>(_spawned: Result<(), E>) -> u8 {
-    0
+fn restart_code<E>(spawned: Result<(), E>) -> u8 {
+    match spawned {
+        Ok(()) => 0,
+        Err(_) => daemon::START_FAILED,
+    }
+}
+
+/// Lanza el demonio nuevo. En Windows no hay `exec`: el padre sale y el hijo, sin heredar *handles*, crea
+/// la tubería en cuanto esta queda libre.
+// shortcut: si el hijo no arranca no hay demonio hasta el próximo inicio de sesión (clave Run); mejorar con un reintento.
+fn relaunch(muted: bool) -> ExitCode {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        dayana_win32::spawn_child(&exe, &restart_args(muted), &[]).map(|_child| ())
+    });
+    if let Err(e) = &spawned {
+        tracing::error!(error = %e, "no se pudo lanzar el demonio nuevo: Dayana sale sin reiniciarse");
+    }
+    ExitCode::from(restart_code(spawned))
 }
 
 /// Espera la petición de reinicio de `ReloadConfig`. Con el emisor cerrado no resuelve nunca (como la
 /// rama de Linux, que se desactiva), para que un canal roto no reinicie el demonio.
-// stub (RED)
-#[allow(dead_code)]
-async fn reload_requested(_requests: &mut mpsc::Receiver<ReloadRequest>) {
-    pending().await
+async fn reload_requested(requests: &mut mpsc::Receiver<ReloadRequest>) {
+    if requests.recv().await.is_none() {
+        pending::<()>().await;
+    }
 }
 
 /// Lo que necesita el modo `--pipe`, ya comprobado: la primera instancia de la tubería y las rutas.

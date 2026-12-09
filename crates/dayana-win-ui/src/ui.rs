@@ -579,11 +579,10 @@ impl Session {
     }
 
     fn on_closed(&self, error: &LinkError) {
-        self.settings
-            .link_closed(&self.window.window, &error.to_string());
+        let note = self.settings.link_closed(&self.window.window, error);
         self.window.hide_card();
         self.approvals.borrow_mut().clear();
-        self.error(&error.to_string());
+        self.error(&note);
     }
 }
 

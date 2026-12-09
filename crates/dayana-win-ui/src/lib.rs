@@ -621,8 +621,7 @@ pub mod record_wake_proc;
 pub mod settings;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
-    PipeConnector, RECONNECT_BUDGET, RECONNECT_STEP, REPLY_TIMEOUT, Reconnect, SHELL_OP_TIMEOUT,
-    Transport, read_nonce, read_op, reconnect, retry_busy,
+    PipeConnector, REPLY_TIMEOUT, SHELL_OP_TIMEOUT, Transport, read_nonce, read_op, retry_busy,
 };
 
 /// La tubería real con tokio (W-06b C): solo existe en Windows.
