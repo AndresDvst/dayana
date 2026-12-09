@@ -1,4 +1,4 @@
-use super::specs::spec_app;
+use super::specs::{run_command_description, spec_app};
 use super::*;
 use crate::agent::compact::estimate_tokens;
 use crate::agent::turn::{SYSTEM_TEXT, SYSTEM_VOICE};
@@ -145,7 +145,13 @@ fn run_command_tiene_command_y_why_obligatorios_y_sin_action() {
 
 fn corta_y_en_una_linea(texto: &str, donde: &str) {
     let n = texto.chars().count();
-    assert!((1..=120).contains(&n), "{donde}: {n} caracteres");
+    // `run_command` en Windows suma el `sudo` y sus límites (#133), por eso tiene un tope propio.
+    let tope = if cfg!(windows) && donde == "run_command" {
+        190
+    } else {
+        120
+    };
+    assert!((1..=tope).contains(&n), "{donde}: {n} caracteres");
     assert!(!texto.contains('\n'), "{donde}: tiene salto de línea");
 }
 
@@ -175,7 +181,10 @@ fn run_command_describe_la_aprobacion_y_lo_que_se_deniega() {
     let d = find_spec("run_command").description.to_lowercase();
     assert!(d.contains("aprobación"), "{d}");
     assert!(d.contains("deniega"), "{d}");
-    assert!(d.chars().count() <= 120, "{d}");
+    assert!(
+        d.chars().count() <= if cfg!(windows) { 190 } else { 120 },
+        "{d}"
+    );
 }
 
 // AR-05: la descripción hablaba de «no crea ni borra en ~» y el modelo lo aplicaba a todo
@@ -183,7 +192,8 @@ fn run_command_describe_la_aprobacion_y_lo_que_se_deniega() {
 // de lo que bloquea la barrera Landlock (la configuración de Dayana) y remitir borrar a `fs trash`.
 #[test]
 fn run_command_no_dice_que_no_crea_ni_borra_en_el_home_y_remite_a_fs_trash() {
-    let d = find_spec("run_command").description.to_lowercase();
+    // En Windows la descripción es otra (sin `~` ni `fs write`); la prueba de abajo la cubre.
+    let d = run_command_description(false).to_lowercase();
     // La barrera impide crear o borrar directo en ~, pero el modelo debe saber que `fs` sí puede.
     assert!(
         d.contains("fs trash") && d.contains("fs write"),
@@ -2234,4 +2244,30 @@ fn ambiguous_props_are_named_in_the_tool_description() {
         let d = find_spec(tool).description;
         assert!(d.contains(prop), "{tool}.{prop} no sale en «{d}»");
     }
+}
+
+#[test]
+fn run_command_en_windows_ofrece_sudo_y_no_habla_de_fs_write_ni_de_tilde() {
+    let w = run_command_description(true);
+    assert!(
+        w.contains("`sudo programa args`") && w.contains("ventana y UAC"),
+        "{w}"
+    );
+    assert!(w.contains("Sin comillas"), "{w}");
+    assert!(!w.contains('~') && !w.contains("fs write"), "{w}");
+    let bajas = w.to_lowercase();
+    assert!(
+        !bajas.contains("contraseña") && !bajas.contains("password"),
+        "{w}"
+    );
+    // La de Linux queda como estaba.
+    assert_eq!(
+        run_command_description(false),
+        "Lectura directa; lo demás pide aprobación; lo prohibido se deniega. En ~ crea o borra con fs write o fs trash."
+    );
+    // `specs()` usa la de la plataforma en la que corre.
+    assert_eq!(
+        find_spec("run_command").description,
+        run_command_description(cfg!(windows))
+    );
 }

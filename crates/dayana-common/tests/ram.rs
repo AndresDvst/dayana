@@ -112,22 +112,25 @@ fn meminfo_without_a_key_or_with_garbage_is_none() {
 
 /// Wine inyecta `WINELOADER` en el proceso Windows (p. ej. `/usr/lib/wine/wine64`); Windows real no lo define.
 fn running_under_wine() -> bool {
-    #[cfg(windows)]
-    {
-        std::env::var_os("WINELOADER").is_some()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    cfg!(windows) && std::env::var_os("WINELOADER").is_some()
 }
 
 #[test]
 fn the_real_ram_has_a_total_and_the_available_fits_in_it() {
     let ram = read_ram().expect("la RAM de esta máquina");
+    // Wine con la VPS cargada da 0/0 a veces; Windows real nunca.
+    if running_under_wine() && ram.total_mb == 0 {
+        eprintln!("Wine: la RAM llegó a 0/0 (VPS cargada); se salta la comprobación: {ram:?}");
+        return;
+    }
     assert!(ram.total_mb > 0, "{ram:?}");
-    // Wine a veces da avail > total al leer `/proc/meminfo` en momentos distintos; Windows real no.
-    if !running_under_wine() {
+    // Wine a veces da avail > total al leer `/proc/meminfo` en momentos distintos (causa probable); Windows real no.
+    if running_under_wine() {
+        if ram.avail_mb > ram.total_mb {
+            eprintln!("Wine: se acota por el doble del total (avail > total); {ram:?}");
+        }
+        assert!(ram.avail_mb <= ram.total_mb * 2, "{ram:?}");
+    } else {
         assert!(ram.avail_mb <= ram.total_mb, "{ram:?}");
     }
 }

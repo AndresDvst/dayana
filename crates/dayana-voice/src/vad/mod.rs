@@ -104,6 +104,16 @@ pub fn ort_lib_path() -> Result<PathBuf, VadError> {
 pub struct Vad {
     session: Session,
     stream: Stream,
+    /// Diagnóstico (#151): lo que dio el modelo desde el último `reset`.
+    listen: ListenStats,
+}
+
+/// Probabilidad máxima y tramas medidas de una escucha, para el `debug!` del #151.
+#[derive(Debug, Default)]
+struct ListenStats {
+    peak: f32,
+    frames: u32,
+    voiced: u32,
 }
 
 impl fmt::Debug for Vad {
@@ -155,13 +165,17 @@ impl Vad {
         Ok(Vad {
             session,
             stream: Stream::new(),
+            listen: ListenStats::default(),
         })
     }
-}
 
-impl SpeechDetector for Vad {
-    /// Guarda contexto y estado para la trama siguiente; si falla, no los cambia.
-    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+    /// Probabilidad de voz de `frame` (mismo avance de estado que `is_speech`). Solo diagnóstico.
+    pub fn probability(&mut self, frame: &[f32]) -> Result<f32, VadError> {
+        self.infer(frame).map(|(p, _)| p)
+    }
+
+    /// Una trama por el modelo: `(probabilidad, ¿voz?)`. Si falla, no cambia el estado.
+    fn infer(&mut self, frame: &[f32]) -> Result<(f32, bool), VadError> {
         let err = |e: ort::Error| VadError::Inference(e.to_string());
         let input = Tensor::from_array(([1usize, INPUT_SAMPLES], self.stream.input(frame)?))
             .map_err(err)?;
@@ -178,8 +192,8 @@ impl SpeechDetector for Vad {
                 "el modelo no dio «output» y «stateN»".into(),
             ));
         };
-        let voice = match prob.try_extract_tensor::<f32>().map_err(err)?.1 {
-            [p] => decide(*p)?,
+        let (p, voice) = match prob.try_extract_tensor::<f32>().map_err(err)?.1 {
+            [p] => (*p, decide(*p)?),
             other => {
                 return Err(VadError::Inference(format!(
                     "la probabilidad tiene {} valores",
@@ -189,10 +203,40 @@ impl SpeechDetector for Vad {
         };
         self.stream
             .advance(frame, new_state.try_extract_tensor::<f32>().map_err(err)?.1)?;
-        Ok(voice)
+        self.listen.peak = self.listen.peak.max(p);
+        self.listen.frames = self.listen.frames.saturating_add(1);
+        self.listen.voiced = self.listen.voiced.saturating_add(u32::from(voice));
+        Ok((p, voice))
+    }
+
+    /// `debug!` de la escucha que acaba (si midió algo) y vuelta a cero. Solo cifras, nunca audio.
+    fn log_listen(&mut self) {
+        let s = std::mem::take(&mut self.listen);
+        if s.frames > 0 {
+            tracing::debug!(
+                "vad: escucha con probabilidad máxima {:.3}, {} de {} tramas con voz",
+                s.peak,
+                s.voiced,
+                s.frames
+            );
+        }
+    }
+}
+
+impl Drop for Vad {
+    fn drop(&mut self) {
+        self.log_listen();
+    }
+}
+
+impl SpeechDetector for Vad {
+    /// Guarda contexto y estado para la trama siguiente; si falla, no los cambia.
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+        self.infer(frame).map(|(_, voice)| voice)
     }
 
     fn reset(&mut self) {
+        self.log_listen();
         self.stream.reset();
     }
 }
@@ -206,6 +250,8 @@ mod tests {
     use dayana_common::sha256::sha256_hex;
     use std::fs;
     use std::path::PathBuf;
+
+    use super::diag_tests::read_wav_pcm16;
 
     #[test]
     fn el_sha_fijado_es_hex_minuscula_de_64_caracteres() {
@@ -228,30 +274,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("falta {key} en /proc/self/status"))
         };
         (get("RssAnon:"), get("RssFile:"))
-    }
-
-    /// WAV PCM16 mono a 16 kHz mínimo: busca el bloque `data`. Sin crate (hound es del banco).
-    fn read_wav_pcm16(path: &Path) -> Vec<f32> {
-        let b = fs::read(path).unwrap();
-        assert!(
-            b.len() > 44 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
-            "no es un WAV"
-        );
-        let mut i = 12;
-        while i + 8 <= b.len() {
-            let size = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
-            if &b[i..i + 4] == b"data" {
-                let end = (i + 8 + size).min(b.len());
-                return b[i + 8..end]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
-                    .collect();
-            }
-            i += 8 + size + (size & 1);
-        }
-        panic!("el WAV no tiene bloque data");
     }
 
     #[test]
@@ -323,6 +345,100 @@ mod tests {
         assert!(
             grown_mb <= 50,
             "ONNX Runtime + Silero ocupan {grown_mb} MB (> 50): escalar"
+        );
+    }
+}
+
+// Diagnóstico del #151: sin `unix`, para pasarlo también en el PC con Windows.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod diag_tests {
+    use super::*;
+    use crate::wake::FRAME_SAMPLES;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// WAV PCM16 mono a 16 kHz mínimo: busca el bloque `data`. Sin crate (hound es del banco).
+    pub(super) fn read_wav_pcm16(path: &Path) -> Vec<f32> {
+        let b = fs::read(path).unwrap();
+        assert!(
+            b.len() > 44 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
+            "no es un WAV"
+        );
+        let mut i = 12;
+        while i + 8 <= b.len() {
+            let size = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
+            if &b[i..i + 4] == b"data" {
+                let end = (i + 8 + size).min(b.len());
+                return b[i + 8..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                    .collect();
+            }
+            i += 8 + size + (size & 1);
+        }
+        panic!("el WAV no tiene bloque data");
+    }
+
+    /// Diagnóstico del #151: pasa Silero por un WAV y cuenta qué probabilidades da.
+    /// `DAYANA_VAD_WAV=<ruta> [DAYANA_VAD_MODEL=<silero_vad.onnx>] cargo test -p dayana-voice
+    /// real_probabilidades -- --ignored --nocapture`. Sin `DAYANA_VAD_MODEL`, en Unix usa
+    /// `~/.local/share/dayana/models/silero_vad.onnx`. La biblioteca la da `ort_lib_path()`: en Linux la de
+    /// Debian y en Windows `onnxruntime.dll` junto al exe de la prueba (`target\debug\deps\`).
+    /// Sin WAV usa un tono y silencio sintéticos (solo prueba que no revienta).
+    #[test]
+    #[ignore = "necesita ONNX Runtime 1.21 y el modelo de Silero (DAYANA_VAD_MODEL)"]
+    fn real_probabilidades_de_un_wav() {
+        let model = match std::env::var_os("DAYANA_VAD_MODEL") {
+            Some(m) => PathBuf::from(m),
+            #[cfg(unix)]
+            None => PathBuf::from(std::env::var("HOME").expect("HOME"))
+                .join(".local/share/dayana/models/silero_vad.onnx"),
+            #[cfg(not(unix))]
+            None => panic!("falta DAYANA_VAD_MODEL (ruta de silero_vad.onnx)"),
+        };
+        let mut vad = Vad::load(&model).expect("cargar Silero");
+
+        let samples = match std::env::var("DAYANA_VAD_WAV") {
+            Ok(wav) => {
+                let head = fs::read(&wav).expect("leer el WAV");
+                let (channels, rate) = (
+                    u16::from_le_bytes([head[22], head[23]]),
+                    u32::from_le_bytes([head[24], head[25], head[26], head[27]]),
+                );
+                assert_eq!(
+                    (channels, rate),
+                    (1, 16_000),
+                    "el WAV debe ser mono a 16 kHz"
+                );
+                read_wav_pcm16(Path::new(&wav))
+            }
+            Err(_) => {
+                println!("AVISO: sin DAYANA_VAD_WAV, señal sintética (tono de 440 Hz y silencio)");
+                let tone = (0..16_000)
+                    .map(|i| 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin());
+                tone.chain(std::iter::repeat_n(0.0, 16_000)).collect()
+            }
+        };
+        let probs: Vec<f32> = samples
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .map(|f| vad.probability(&f[..]).unwrap())
+            .collect();
+        assert!(
+            !probs.is_empty(),
+            "el audio no llega a una trama de {FRAME_SAMPLES}"
+        );
+        let max = probs.iter().copied().fold(0.0f32, f32::max);
+        let mean = probs.iter().sum::<f32>() / probs.len() as f32;
+        let over = probs.iter().filter(|&&p| p >= SPEECH_THRESHOLD).count();
+        let peak = samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        println!(
+            "tramas: {}, prob. máxima: {max:.3}, media: {mean:.3}, tramas >= {SPEECH_THRESHOLD}: {over}, pico de la señal: {peak:.3}",
+            probs.len()
         );
     }
 }

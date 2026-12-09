@@ -47,16 +47,23 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// Redes Wi-Fi visibles; el SSID es texto ajeno.
     fn wifi_list(&self) -> io::Result<Vec<WifiNetwork>>;
     /// Pide conectar a la red guardada con ese nombre: `Ok` es que Windows aceptó, no que ya esté conectado.
+    /// `NotFound` = no hay perfil guardado con ese nombre; `NotConnected` = no hay adaptador Wi-Fi (o está
+    /// desactivado). En ambos casos no se conectó nada.
     fn wifi_connect(&self, ssid: &str) -> io::Result<()>;
-    /// Si alguna radio de esa clase está encendida.
+    /// Si alguna radio de esa clase está encendida. `false` mezcla «apagada» y `Disabled` (apagada por el
+    /// interruptor o el modo avión): no se distinguen. `NotFound` = no hay radio de esa clase;
+    /// `InvalidData` = estado desconocido, y entonces no se dice ni «encendida» ni «apagada».
     fn radio_state(&self, kind: RadioKind) -> io::Result<bool>;
-    /// Enciende o apaga las radios de esa clase; un `Err` puede haberse aplicado a una parte.
+    /// Enciende (`on == true`) o apaga (`on == false`) las radios de esa clase. `NotFound` = no hay radio y
+    /// no se cambió nada; cualquier otro `Err` puede haberse aplicado a una parte de ellas.
     fn radio_set(&self, kind: RadioKind, on: bool) -> io::Result<()>;
-    /// Dispositivos Bluetooth emparejados; el nombre es texto ajeno.
+    /// Dispositivos Bluetooth emparejados; el nombre es texto ajeno. `NotFound` = sin radio utilizable
+    /// (apagada o sin adaptador); quien llama lo distingue con [`Os::radio_state`].
     fn bt_devices(&self) -> io::Result<Vec<BtDevice>>;
     /// Hoy siempre `Unsupported` (o `InvalidInput` si el nombre no vale): Windows no conecta por nombre.
+    /// Si algún día da `Ok`, significa que la orden salió, no que el dispositivo ya esté conectado.
     fn bt_connect(&self, name: &str) -> io::Result<()>;
-    /// Igual que [`Os::bt_connect`].
+    /// Igual que [`Os::bt_connect`], para desconectar.
     fn bt_disconnect(&self, name: &str) -> io::Result<()>;
     /// La instantánea de los procesos; el nombre es texto ajeno.
     fn processes(&self) -> io::Result<Vec<ProcessEntry>>;

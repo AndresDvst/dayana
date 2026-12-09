@@ -556,7 +556,7 @@ pub mod pages;
 pub mod settings;
 pub use client::{
     BUSY_BUDGET, BUSY_STEP, ERROR_PIPE_BUSY, FIRST_PROP_TIMEOUT, NONCE_TIMEOUT, Opener,
-    PipeConnector, SHELL_OP_TIMEOUT, Transport, read_nonce, read_op, retry_busy,
+    PipeConnector, REPLY_TIMEOUT, SHELL_OP_TIMEOUT, Transport, read_nonce, read_op, retry_busy,
 };
 
 /// La tubería real con tokio (W-06b C): solo existe en Windows.
