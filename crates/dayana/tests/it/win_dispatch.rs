@@ -58,7 +58,7 @@ fn dir_on_a_system_folder_is_allowed() {
 }
 
 /// Lo que recibe el ejecutor: `cmd.exe /d /c dir …` de System32 (nunca `bash`), en el perfil, con el
-/// entorno vacío y en modo `Capture`.
+/// entorno vacío y en modo `Unapproved` (integridad Baja, #85).
 #[tokio::test]
 async fn a_free_command_reaches_the_runner_as_cmd_from_system32() {
     let real = real_policy::install();
@@ -94,7 +94,8 @@ async fn a_free_command_reaches_the_runner_as_cmd_from_system32() {
     );
     assert_eq!(spec.workdir, real.profile);
     assert_eq!(spec.env, CmdEnv::Clean(Vec::new()));
-    assert_eq!(spec.mode, CmdMode::Capture);
+    assert_eq!(spec.mode, CmdMode::Unapproved);
+    assert!(spec.mode.low_integrity());
     assert!(spec.pipe.is_empty() && spec.read_only.is_empty() && spec.arg0.is_none());
 }
 
@@ -119,4 +120,43 @@ async fn a_program_that_is_not_in_the_system_path_never_reaches_the_runner() {
         .await;
     assert_ne!(out.outcome, Outcome::Ok, "{out:?}");
     assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+}
+
+/// Lo aprobado llega al ejecutor en modo `Approved`: sigue en integridad Media (#85).
+#[tokio::test]
+async fn an_approved_command_reaches_the_runner_at_medium_integrity() {
+    let (action, env) = command("cmd /c echo hola");
+    let approved = authorize(
+        action,
+        &env,
+        common::approve::approved(dayana::policy::approval::ApprovedBy::Window),
+    )
+    .expect("aprobada por la ventana");
+    let runner = FakeRunner::new(vec![FakeRunner::ok("hola")]);
+    let out = Executor::new(runner.clone())
+        .run(approved, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].mode, CmdMode::Approved);
+    assert!(!calls[0].mode.low_integrity());
+}
+
+/// Las órdenes de la prueba del PC del #85 (`win_real`) se clasifican como allí se supone.
+#[test]
+fn the_pc_test_commands_of_85_classify_as_expected() {
+    let (action, env) = command("whoami /groups /fo csv /nh");
+    assert_eq!(classify(&action, &env), Risk::Allow);
+    for line in [
+        "cmd /c whoami /groups /fo csv /nh",
+        "cmd /c ping -n 8 127.0.0.1",
+    ] {
+        let (action, env) = command(line);
+        assert_eq!(
+            classify(&action, &env),
+            Risk::Confirm(Reason::UnverifiedCommand),
+            "{line}"
+        );
+    }
 }
