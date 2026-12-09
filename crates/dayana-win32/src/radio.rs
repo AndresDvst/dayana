@@ -58,6 +58,9 @@ pub(crate) fn any_on(states: &[i32]) -> io::Result<bool> {
     Ok(any)
 }
 
+/// Cómo describe `radio_set` una radio `Disabled`; quien llama reconoce el aviso con esta constante.
+pub const HARDWARE_OFF: &str = "desactivada por hardware (el interruptor o el modo avión)";
+
 /// El estado de WinRT en palabras, para los mensajes de error.
 fn state_label(state: i32) -> String {
     if state == WinRadioState::On.0 {
@@ -65,7 +68,7 @@ fn state_label(state: i32) -> String {
     } else if state == WinRadioState::Off.0 {
         "apagada".to_owned()
     } else if state == WinRadioState::Disabled.0 {
-        "desactivada por hardware (el interruptor o el modo avión)".to_owned()
+        HARDWARE_OFF.to_owned()
     } else {
         format!("en estado desconocido ({state})")
     }

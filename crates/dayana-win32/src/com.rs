@@ -35,6 +35,8 @@ pub(crate) struct ComGuard {
 }
 
 /// Resultado de mantener vivo el MTA: se calcula una sola vez por proceso.
+// shortcut: guarda el `Err` para siempre y pierde el HRESULT (solo queda su texto); falla cerrado,
+// mejorar si hace falta el código.
 static MTA_KEPT_ALIVE: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// Mantiene el MTA vivo todo el proceso. `windows-core` guarda en un `static` las fábricas ágiles de WinRT
