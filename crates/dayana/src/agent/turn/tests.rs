@@ -142,7 +142,10 @@ fn a_rejection_tells_the_model_not_to_invent_reasons() {
     let text = denied_text(Denied::Rejected);
     assert!(text.contains("no hubo ningún error"), "{text}");
     assert!(text.contains("sin inventar motivos"), "{text}");
-    assert!(!text.contains("no existe"), "{text}");
+    // Nada de citar las frases a evitar ni de atribuirlo al sistema.
+    for cited in ["no digas", "no existe", "permisos", "sistema"] {
+        assert!(!text.contains(cited), "{cited}: {text}");
+    }
 }
 
 // Quien aprobó desde donde no debía no rechazó nada: su texto no hereda el del rechazo del usuario.
@@ -164,15 +167,21 @@ fn the_no_approver_text_does_not_claim_a_rejection() {
     );
     assert!(!text.contains("rechaz"), "{text}");
     assert!(!text.contains("el usuario"), "{text}");
+    // Como en el rechazo: que no lo rodee por otro camino.
+    assert!(text.contains("no lo intentes por otro camino"), "{text}");
 }
 
-/// Sin aprobador, lo crítico se deniega al momento con el texto de «sin aprobador»; con la
-/// aprobación rechazada de verdad, con el del rechazo del usuario.
-#[tokio::test]
-async fn the_gate_without_an_approver_denies_without_saying_the_user_rejected() {
+/// Pasa `tool` con `args` por `gate` con las `approvals` dadas. `answer` es lo que contesta la
+/// ventana (`None`: nadie contesta; vale para `Approvals::rejecting`, que no pregunta).
+async fn gate_with_approvals(
+    approvals: std::sync::Arc<Approvals>,
+    tool: &str,
+    args: serde_json::Value,
+    answer: Option<bool>,
+) -> Gate {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
-    let (executor, approvals) = (Executor::new(NoRunner), Approvals::rejecting());
+    let executor = Executor::new(NoRunner);
     let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
     let state = watch::channel(TurnState::Thinking).0;
     let tools = ToolCtx {
@@ -201,15 +210,41 @@ async fn the_gate_without_an_approver_denies_without_saying_the_user_rejected() 
         logged: Default::default(),
     };
     let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
-    let action = tools::Action::parse("system", &json!({"action": "poweroff"}), &env)
-        .expect("acción válida");
-    let gated = gate(
+    let action = tools::Action::parse(tool, &args, &env).expect("acción válida");
+    let run = gate(
         &ctx,
         action,
         env,
         crate::policy::recipients::UnverifiedRecipients::none(),
-    )
-    .await;
+    );
+    let ask = async {
+        let Some(yes) = answer else { return };
+        let mut rx = approvals.watch();
+        let view = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(v) = rx.borrow_and_update().clone() {
+                    return v;
+                }
+                rx.changed().await.expect("canal");
+            }
+        })
+        .await
+        .expect("debía preguntar");
+        assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
+    };
+    let (gated, ()) = tokio::join!(
+        async { tokio::time::timeout(std::time::Duration::from_secs(10), run).await },
+        ask
+    );
+    gated.expect("`gate` no debía quedarse esperando")
+}
+
+/// Sin aprobador, lo crítico se deniega al momento con el texto de «sin aprobador»; con la
+/// aprobación rechazada de verdad, con el del rechazo del usuario.
+#[tokio::test]
+async fn the_gate_without_an_approver_denies_without_saying_the_user_rejected() {
+    let poweroff = json!({"action": "poweroff"});
+    let gated = gate_with_approvals(Approvals::rejecting(), "system", poweroff, None).await;
     let Gate::Stop(out, entry) = gated else {
         panic!("sin aprobador debía parar");
     };
@@ -220,8 +255,44 @@ async fn the_gate_without_an_approver_denies_without_saying_the_user_rejected() 
         out.content
     );
     assert!(!out.content.contains("rechaz"), "{}", out.content);
-    // La fila sigue diciendo que no se aprobó.
+    // La fila sigue diciendo que no se aprobó, y por qué: nadie podía hacerlo.
     assert_eq!(entry.approval, Approval::Rejected);
+    assert_eq!(entry.motive, Some("sin_aprobador"));
+}
+
+/// La gemela: con un aprobador de verdad que contesta «no», el texto es el del rechazo del usuario
+/// y no el de «sin aprobador» (si `has_approver` valiera siempre `false`, esto fallaría).
+#[tokio::test]
+async fn the_gate_with_an_approver_that_says_no_says_the_user_rejected() {
+    let poweroff = json!({"action": "poweroff"});
+    let gated = gate_with_approvals(Approvals::new(), "system", poweroff, Some(false)).await;
+    let Gate::Stop(out, entry) = gated else {
+        panic!("un «no» debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(out.content.contains("a propósito"), "{}", out.content);
+    assert!(
+        !out.content.contains("no hay forma de aprobar"),
+        "{}",
+        out.content
+    );
+    assert_eq!(entry.approval, Approval::Rejected);
+    assert_eq!(entry.motive, None);
+}
+
+/// El `sudo` también pasa por `approve`: sin aprobador no se abre ventana y el texto es el mismo.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sudo_without_an_approver_is_denied_as_no_approver() {
+    let args = json!({"command": "sudo ls", "why": "prueba"});
+    let gated = gate_with_approvals(Approvals::rejecting(), "run_command", args, None).await;
+    let Gate::Stop(out, entry) = gated else {
+        panic!("sin aprobador debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, denied_text(Denied::NoApprover));
+    assert_eq!(entry.approval, Approval::Rejected);
+    assert_eq!(entry.motive, Some("sin_aprobador"));
 }
 
 #[test]
@@ -246,6 +317,10 @@ fn denied_rows_follow_the_answer_and_a_wrong_approver_is_a_rejection() {
     );
     assert_eq!(
         denied_row(Denied::Rejected, answered(&Decision::Rejected)),
+        (Approval::Rejected, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::NoApprover, answered(&Decision::Rejected)),
         (Approval::Rejected, not_run)
     );
     assert_eq!(
@@ -300,6 +375,11 @@ fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
         ),
         (
             cancelled_after_answer(Some(Denied::Rejected), Approval::Rejected, shown),
+            Approval::Rejected,
+            Outcome::NotExecuted,
+        ),
+        (
+            cancelled_after_answer(Some(Denied::NoApprover), Approval::Rejected, shown),
             Approval::Rejected,
             Outcome::NotExecuted,
         ),

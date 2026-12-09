@@ -451,7 +451,7 @@ impl fmt::Debug for Nonce {
 #[derive(Debug)]
 pub struct Launch {
     pub nonce: Nonce,
-    pub server_pid: u32,
+    pub server_pid: NonZeroU32,
 }
 
 /// Por qué falla la tubería con el demonio (ADR-63). Ninguna variante lleva datos: ni el *nonce* ni lo
@@ -528,6 +528,8 @@ pub trait Link {
     fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<u64, LinkError>;
     fn reject(&mut self, id: u64) -> Result<u64, LinkError>;
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError>;
+    /// Como `send_text`, pero retoma la sesión `id` (> 0) del Historial (#117, T8). Solo la ventana.
+    fn resume_session(&mut self, id: i64, text: &str) -> Result<u64, LinkError>;
     /// Pide al demonio que relea `[ui]` y aplique el acento y la posición (W-11b). Solo la ventana.
     fn reload_ui(&mut self) -> Result<u64, LinkError>;
     /// Pide transcribir la reunión de la app del proceso `pid` (RF-06.5). Solo la isla.
@@ -538,16 +540,12 @@ pub trait Link {
 
     /// La aprobación que traía la primera `Prop` del saludo (la que había al abrir la ventana). Se da
     /// una sola vez; los `Link` que no la guardan dan `None`.
-    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
-        None
-    }
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire>;
 
     /// Un asa que puede ir a otro hilo para esperar eventos (`next_event`) mientras este enlace llama
     /// (`approve`, `send_text`): la E/S es dúplex y la interfaz nunca espera a la tubería (D1). Comparte
     /// el estado con este enlace. `None` si el enlace no admite dos hilos.
-    fn reader(&self) -> Option<Box<dyn Link + Send>> {
-        None
-    }
+    fn reader(&self) -> Option<Box<dyn Link + Send>>;
 }
 
 /// Abre la tubería con el demonio.

@@ -136,6 +136,8 @@ fn notice(lp: &VoiceLoop, a: &VoiceApproval) -> (String, Option<ApprovalId>) {
         None => (WINDOW_OPENED.to_string(), None),
         Some(_) if lp.meet => (MEET_APPROVALS.to_string(), None),
         Some(_) if lp.lock != LockState::Unlocked => (NO_VOICE_APPROVALS.to_string(), None),
+        // Se anuncia una vez: con `asked` puesto, `wake_say` no lo repite; `on_answer` nunca aprueba.
+        Some(_) if !lp.stt_gives_no_speech => (IN_ISLAND.to_string(), Some(a.id)),
         Some(p) => (p, Some(a.id)),
     }
 }
@@ -329,8 +331,11 @@ pub(super) fn on_answer(
     heard: Result<Heard, SttError>,
 ) -> Vec<Command> {
     // Falla cerrado: un error, `no_speech` ausente, NaN o por encima del umbral es «no oído».
+    // Sin `no_speech` en el STT solo se lee «para» (cancelar nunca aprueba); el «sí» se descarta más abajo.
     let parsed = match &heard {
-        Ok(h) if h.no_speech.is_some_and(|n| n <= NO_SPEECH_MAX) => text::parse_answer(&h.text),
+        Ok(h) if !lp.stt_gives_no_speech || h.no_speech.is_some_and(|n| n <= NO_SPEECH_MAX) => {
+            text::parse_answer(&h.text)
+        }
         Ok(_) => None,
         // `SttError` nunca lleva texto transcrito. `Empty` es lo normal con ruido: `info!`, no avisa.
         Err(SttError::Empty) => {
@@ -363,6 +368,11 @@ pub(super) fn on_answer(
     // `start.unlocked` es defensa en profundidad: bloquear ya borra `asked`.
     if !(start.unlocked && lp.lock == LockState::Unlocked) {
         return retry(lp, now, NO_VOICE_APPROVALS.to_string(), None);
+    }
+    // Sin `no_speech` un «sí» no es fiable: no se contesta ni se pide, solo vale «para» (arriba).
+    if !lp.stt_gives_no_speech {
+        tracing::debug!("la voz no aprueba: el STT no da no_speech");
+        return leave(lp, now);
     }
     if lp.asked != Some(a.id) {
         // Sin la pregunta entera no hay respuesta: se dice si la frase ya apuntaba a una.

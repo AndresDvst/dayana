@@ -591,7 +591,8 @@ async fn todos_desactivados_o_sin_clave_da_next_none_y_lista_los_motivos() {
     assert_eq!(
         err.to_string(),
         "ningún proveedor disponible; Google AI Studio: clave inválida o sin permiso (se reintenta en \
-         29 min; si cambiaste la clave, guárdala en Ajustes); Groq: sin clave; OpenRouter: fallo interno"
+         29 min; si cambiaste la clave, guárdala en Ajustes); Groq: sin clave; OpenRouter: fallo interno; \
+         revisa el registro"
     );
     // Sin posiciones no hay motivo que listar.
     let err = Router::new(vec![])

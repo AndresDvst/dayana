@@ -348,11 +348,15 @@ async fn approve<R: CommandRunner>(
     // que diría sin aprobación, por si se cancela antes de que conteste.
     let answer = answered(&decision);
     // Sin aprobador (`--text` en Windows) el «no» no es de nadie: se dice tal cual, sin «rechazó».
-    let no_approver = !ctx.tools.approvals.has_approver();
+    // Es el único sitio que lo decide: `authorize` solo conoce `Rejected`.
+    let rejected = if ctx.tools.approvals.has_approver() {
+        Denied::Rejected
+    } else {
+        Denied::NoApprover
+    };
     let refusal = match &decision {
         Decision::Approved(_) => None,
-        Decision::Rejected if no_approver => Some(Denied::NoApprover),
-        Decision::Rejected => Some(Denied::Rejected),
+        Decision::Rejected => Some(rejected),
         Decision::Expired => Some(Denied::Expired),
         Decision::Cancelled => Some(Denied::Cancelled),
     };
@@ -373,7 +377,7 @@ async fn approve<R: CommandRunner>(
             };
             Gate::Stop(tools::done(Outcome::NotExecuted, RISK_CHANGED), entry)
         }
-        Ok(Err(Denied::Rejected)) if no_approver => denied(Denied::NoApprover, answer, shown),
+        Ok(Err(Denied::Rejected)) => denied(rejected, answer, shown),
         Ok(Err(d)) => denied(d, answer, shown),
         Err(Halted::Cancelled) => cancelled_after_answer(refusal, answer, shown),
         Err(Halted::Failed(e)) => {
@@ -443,10 +447,13 @@ pub(super) fn denied(d: Denied, answer: Approval, risk: Risk) -> Gate {
         _ => risk,
     };
     // Aprobado y denegado al reclasificar: el porqué va en `detail_json`.
-    let motive = matches!(approval, Approval::Approved(_)).then_some(match d {
-        Denied::Forbidden(_) => "prohibida_al_reclasificar",
-        _ => "riesgo_cambiado",
-    });
+    let motive = match (approval, d) {
+        (Approval::Approved(_), Denied::Forbidden(_)) => Some("prohibida_al_reclasificar"),
+        (Approval::Approved(_), _) => Some("riesgo_cambiado"),
+        // Nadie rechazó nada: la fila lo distingue de un «no» del usuario.
+        (_, Denied::NoApprover) => Some("sin_aprobador"),
+        _ => None,
+    };
     let entry = Entry {
         risk: Some(risk),
         approval,
@@ -498,7 +505,10 @@ pub(super) fn denied_text(d: Denied) -> String {
              ni fallo. Díselo así, sin inventar motivos, y no lo intentes por otro camino"
                 .to_owned()
         }
-        Denied::NoApprover => "no hay forma de aprobar en este modo; no se ejecutó".to_owned(),
+        Denied::NoApprover => {
+            "no hay forma de aprobar en este modo; no se ejecutó y no lo intentes por otro camino"
+                .to_owned()
+        }
         Denied::WrongApprover => {
             "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()
         }

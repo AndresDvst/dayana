@@ -242,8 +242,14 @@ pub fn boot_ms(now: rustix::time::Timespec) -> u64 {
 pub struct Approvals {
     inner: Mutex<Inner>,
     view: watch::Sender<Option<ApprovalView>>,
-    /// W-04c: sin canal de aprobación, todo lo que la pide se rechaza al instante.
-    rejecting: bool,
+    mode: Mode,
+}
+
+/// W-04c: con `Rejecting` no hay canal de aprobación y todo lo que la pide se rechaza al instante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Asking,
+    Rejecting,
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +310,7 @@ impl Approvals {
                 pending: None,
             }),
             view: watch::Sender::new(None),
-            rejecting: false,
+            mode: Mode::Asking,
         })
     }
 
@@ -317,13 +323,13 @@ impl Approvals {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             view: watch::Sender::new(None),
-            rejecting: true,
+            mode: Mode::Rejecting,
         })
     }
 
     /// `false` si es [`Approvals::rejecting`]: nadie puede contestar y un «no» no lo dio el usuario.
-    pub fn has_approver(&self) -> bool {
-        !self.rejecting
+    pub(crate) fn has_approver(&self) -> bool {
+        self.mode == Mode::Asking
     }
 
     /// Vista de la pendiente; `None` si no hay ninguna.
@@ -353,7 +359,7 @@ impl Approvals {
         if cancel.is_cancelled() {
             return Decision::Cancelled;
         }
-        if self.rejecting {
+        if self.mode == Mode::Rejecting {
             return Decision::Rejected;
         }
         let ApprovalText {

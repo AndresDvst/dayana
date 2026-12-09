@@ -8,6 +8,8 @@ pub const HERE: &str = "Aquí estoy";
 pub const PREVIEW: &str = "Hola. Así sonará mi voz cuando te responda.";
 /// Cuando la respuesta a una aprobación no se entiende.
 pub const SAY_YES_NO: &str = "Di sí o no";
+/// Con un STT que no da `no_speech` (whisper-cli y remotos) nadie puede aprobar por voz (RF-05).
+pub const IN_ISLAND: &str = "Apruébalo en la isla";
 /// Con un `sudo` pendiente: la voz no lo contesta.
 pub const WINDOW_OPENED: &str = "Te abrí una ventana para revisarlo";
 /// Cuando el demonio rechaza una orden por estar ocupado.
@@ -553,6 +555,7 @@ mod tests {
     fn textos_fijos() {
         assert_eq!(HERE, "Aquí estoy");
         assert_eq!(SAY_YES_NO, "Di sí o no");
+        assert_eq!(IN_ISLAND, "Apruébalo en la isla");
         assert_eq!(WINDOW_OPENED, "Te abrí una ventana para revisarlo");
         assert_eq!(BUSY, "Estoy ocupada, prueba en un momento");
         assert_eq!(
