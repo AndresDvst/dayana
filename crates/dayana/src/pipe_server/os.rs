@@ -743,6 +743,9 @@ mod tests {
             let nonce = lock_recovering(&shared.nonces, "de la prueba")
                 .issue(NonceRole::Window, 4242, 1)
                 .expect("nonce");
+            // El cliente no lee hasta que el servidor ha soltado la tubería: es el caso difícil (el
+            // `CloseHandle` con la respuesta aún sin leer), y evita que su cierre gane a la señal.
+            let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
             let (mut transport, client) = connected(&format!("recarga{i}"), move |file| {
                 let mut lines = encode_line(&Opening::Hello { nonce }).expect("hello");
                 let ask = Call {
@@ -751,6 +754,9 @@ mod tests {
                 };
                 lines.extend(encode_line(&ask).expect("llamada"));
                 (&file).write_all(&lines).expect("escribir");
+                dropped_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|e| format!("el servidor no soltó la tubería: {e}"))?;
                 let mut reader = std::io::BufReader::new(file);
                 loop {
                     let mut line = Vec::new();
@@ -787,14 +793,17 @@ mod tests {
                 open_window: &open,
             };
             let signalled = shared.reload.replied.clone();
+            // `biased`: el permiso de `notify_one` se guarda, así que la señal manda sobre el cierre.
             tokio::select! {
+                biased;
+                () = signalled.notified() => {}
                 closed = handle_connection(&mut transport, info, &ctx) => {
                     panic!("{i}: la conexión se cerró antes de avisar: {closed:?}");
                 }
-                () = signalled.notified() => {}
             }
             // Lo que hace `serve` al recibir el aviso: soltar la tubería ya.
             drop(transport);
+            dropped_tx.send(()).expect("el cliente espera");
             let got = client.join().expect("el cliente termina");
             assert_eq!(
                 got,
