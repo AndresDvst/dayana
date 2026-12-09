@@ -355,3 +355,5 @@
 | D4-T10 | 2026-12-09 | Las `#[ignore]` de Windows de `setup_cli` toman el exe de `DAYANA_EXE` para poder correr en el PC (D4) [CC-03] ([D4-T10](D4-T10.md), #93) |
 | D3-T7 | 2026-12-09 | La isla de GNOME avisa «No hay memoria para entenderte ahora» cuando Whisper local no tiene RAM (D3) [RF-05, RNF-04] ([D3-T7](D3-T7.md), #139) |
 | W2-T5 | 2026-12-09 | Windows protege al escribir lo mismo que Linux y sus equivalentes (perfiles de PowerShell, editores, Claude Code, Inicio, `SendTo`), los antepasados de lo protegido y los enlaces colgantes por su destino (W2) [RF-05] ([I129](I129.md), #129) |
+| D1-T5 | 2026-12-09 | Tubería de la ventana en Windows: un cliente lento se corta sin bloquear al servidor y una ventana nueva recibe la aprobación pendiente; la anulación al cortar espera la decisión de Andrés; PC `pipe_server::` 98/98 (D1) [RF-05] ([I84](I84.md), #84) |
+| W1-T5 | 2026-12-09 | `tsdiscon` y `gpupdate /boot` o `/logoff` piden aprobación como acciones de energía; `gpupdate`, `/force` y `gpresult /r` siguen libres; PC `policy::windows::` 269/269 (W1) [RF-05] (bitácora pendiente, #128) |
