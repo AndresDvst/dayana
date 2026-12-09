@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
 use dayana_common::pipe::{
     Call, CallKind, MAX_LINE, Opening, Prop, ServerMsg, encode_line, parse_call, parse_opening,
 };
@@ -78,6 +79,16 @@ async fn line_from<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Vec<u8
     line
 }
 
+fn pending() -> ApprovalWire {
+    ApprovalWire {
+        id: 9,
+        kind: KIND_NORMAL.to_owned(),
+        title: "Borrar «niño»".to_owned(),
+        detail: "Mover a la papelera: ñandú.txt".to_owned(),
+        ..ApprovalWire::default()
+    }
+}
+
 fn line_of(msg: &ServerMsg) -> Vec<u8> {
     encode_line(msg).expect("codificar")
 }
@@ -90,7 +101,7 @@ fn a_full_conversation_with_the_real_client() {
         let mut read = BufReader::new(read);
         let hello = line_from(&mut read).await;
         write
-            .write_all(&line_of(&ServerMsg::Prop(Prop::Approval(None))))
+            .write_all(&line_of(&ServerMsg::Prop(Prop::Approval(Some(pending())))))
             .await
             .expect("Prop");
         let call = line_from(&mut read).await;
@@ -117,7 +128,8 @@ fn a_full_conversation_with_the_real_client() {
         Err(e) => panic!("la conexión debía salir: {e:?}"),
     };
     // La primera `Prop` la consume `connect`: la ventana la recoge con `take_initial_approval`.
-    assert_eq!(link.take_initial_approval(), None);
+    assert_eq!(link.take_initial_approval(), Some(pending()));
+    assert_eq!(link.take_initial_approval(), None, "una sola vez");
     let id = link.send_text("hola").expect("send_text");
     assert_eq!(
         link.next_event().expect("Reply"),
@@ -261,6 +273,85 @@ fn a_line_over_the_limit_is_a_protocol_error_and_nothing_hangs() {
     );
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(link.send_text("x").expect_err("cerrado"), LinkError::Closed);
+    drop(link);
+    server.join().expect("el servidor doble termina");
+}
+
+/// El borde del tope en la tubería real: una línea de `MAX_LINE` bytes más su `\n` se acepta; con un byte
+/// de más y sin `\n` es un error de protocolo. Sin el tope, o con uno mal contado, falla una de las dos.
+#[test]
+fn the_line_limit_is_exact_on_the_real_pipe() {
+    // Un `Message` cuya línea mide exactamente `MAX_LINE` bytes sin el `\n`.
+    let message = |text: String| {
+        line_of(&ServerMsg::Message {
+            role: "assistant".to_owned(),
+            text,
+        })
+    };
+    let overhead = message(String::new()).len();
+    let exact = message("a".repeat(MAX_LINE + 1 - overhead));
+    assert_eq!(exact.len(), MAX_LINE + 1, "MAX_LINE bytes y el `\\n`");
+    let expected_text = "a".repeat(MAX_LINE + 1 - overhead);
+
+    let name = pipe_name("borde-ok");
+    let server = spawn_server(&name, 1, true, |server| async move {
+        let (read, mut write) = tokio::io::split(server);
+        let mut read = BufReader::new(read);
+        let _hello = line_from(&mut read).await;
+        write
+            .write_all(&line_of(&ServerMsg::Prop(Prop::Approval(None))))
+            .await
+            .expect("Prop");
+        write.write_all(&exact).await.expect("la línea del tope");
+        // Sigue abierta hasta que el cliente cierra: no se confunde con un cierre.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), read.read_to_end(&mut rest))
+            .await
+            .ok();
+    });
+    let connector = PipeConnector::named(&name).with_busy_budget(Duration::from_secs(2));
+    let mut link = match connector.connect(&launch(std::process::id())) {
+        Ok(link) => link,
+        Err(e) => panic!("la conexión debía salir: {e:?}"),
+    };
+    assert_eq!(
+        link.next_event().expect("la línea de MAX_LINE bytes cabe"),
+        Event::Message {
+            role: MessageRole::Assistant,
+            text: expected_text
+        }
+    );
+    drop(link);
+    server.join().expect("el servidor doble termina");
+
+    let name = pipe_name("borde-largo");
+    let server = spawn_server(&name, 1, true, |server| async move {
+        let (read, mut write) = tokio::io::split(server);
+        let mut read = BufReader::new(read);
+        let _hello = line_from(&mut read).await;
+        write
+            .write_all(&line_of(&ServerMsg::Prop(Prop::Approval(None))))
+            .await
+            .expect("Prop");
+        // `MAX_LINE + 1` bytes y ningún `\n`.
+        write
+            .write_all(&vec![b'a'; MAX_LINE + 1])
+            .await
+            .expect("la línea que no cabe");
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), read.read_to_end(&mut rest))
+            .await
+            .ok();
+    });
+    let connector = PipeConnector::named(&name).with_busy_budget(Duration::from_secs(2));
+    let mut link = match connector.connect(&launch(std::process::id())) {
+        Ok(link) => link,
+        Err(e) => panic!("la conexión debía salir: {e:?}"),
+    };
+    assert_eq!(
+        link.next_event().expect_err("un byte de más"),
+        LinkError::Protocol
+    );
     drop(link);
     server.join().expect("el servidor doble termina");
 }
