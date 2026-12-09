@@ -552,6 +552,8 @@ pub use look::{IslandColors, Ring, SystemColors, SystemLook, island_colors, wind
 pub mod client;
 pub mod diag;
 pub mod pages;
+/// El botón «Grabar "Dayana"» de Ajustes sin Slint (#110): lanza `--record-wake` y cuenta cómo fue.
+pub mod record_wake;
 /// Los Ajustes de la ventana sin Slint (W-11b, RF-06.7): cargar, foto y guardar.
 pub mod settings;
 pub use client::{
