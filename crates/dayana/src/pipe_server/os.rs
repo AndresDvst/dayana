@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher, Transport, UiSource,
-    connect_failure_level, handle_connection, log_closed, next_backoff,
+    Accept, ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher, Transport,
+    UiSource, accept_client, handle_connection, log_closed, supervise_instances,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -143,6 +143,8 @@ fn window_args(mode: ChildMode, read_handle: usize, server_pid: u32) -> Vec<OsSt
 /// Lanza `dayana-win-ui` en `mode` con la lectura de una tubería anónima como único *handle* heredado y
 /// la suelta. Devuelve el hijo y la escritura, para dar el *nonce* cuando ya se sabe su PID y su hora de
 /// creación. Es el paso común de la ventana y de la isla (ADR-65, M11).
+// shortcut: ventana de herencia del nonce frente a otro CreateProcess; mutex compartido spawn_lock si se
+// vuelve un problema real (`spawn_child` no toma `dayana_win32::spawn_lock()`)
 fn spawn_ui(ui_exe: &Path, mode: ChildMode) -> io::Result<(Child, File)> {
     let (read, write) = nonce_pipe()?;
     let args = window_args(mode, read.as_raw_handle() as usize, std::process::id());
@@ -228,9 +230,13 @@ impl WindowLauncher {
             match child.wait(Duration::ZERO) {
                 // El hijo sigue vivo: si su ventana ya existe, se trae al frente (RF-06.2).
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    return bring_window_to_front(child.pid);
+                    return bring_window_to_front(child.pid());
                 }
-                Err(e) => return Err(e),
+                // No se sabe en qué estado queda el hijo: no se guarda un hijo que no se puede vigilar.
+                Err(e) => {
+                    *slot = None;
+                    return Err(e);
+                }
                 Ok(code) => {
                     // La ventana anterior terminó: si salió con error, queda constancia del código.
                     if code != 0 {
@@ -241,7 +247,7 @@ impl WindowLauncher {
             }
         }
         let (child, mut write) = spawn_ui(&self.ui_exe, ChildMode::Window)?;
-        let (pid, born) = (child.pid, child.creation_time);
+        let (pid, born) = (child.pid(), child.creation_time());
         *slot = Some(child);
         let nonce = lock_recovering(nonces, "de los nonce de la tubería").issue(
             NonceRole::Window,
@@ -296,11 +302,11 @@ impl IslandLauncher for IslandSpawner {
 
 impl IslandChild for IslandProcess {
     fn pid(&self) -> u32 {
-        self.child.pid
+        self.child.pid()
     }
 
     fn creation_time(&self) -> u64 {
-        self.child.creation_time
+        self.child.creation_time()
     }
 
     fn give_nonce(&mut self, nonce: &[u8; 32]) -> io::Result<()> {
@@ -363,7 +369,7 @@ impl SudoUiLauncher for SudoUiSpawner {
 
 impl WindowChild for SudoProcess {
     fn pid(&self) -> u32 {
-        self.child.pid
+        self.child.pid()
     }
 
     fn try_wait(&mut self) -> io::Result<Option<String>> {
@@ -386,7 +392,7 @@ impl WindowChild for SudoProcess {
 
 impl SudoUiChild for SudoProcess {
     fn creation_time(&self) -> u64 {
-        self.child.creation_time
+        self.child.creation_time()
     }
 
     fn give_nonce(&mut self, nonce: &[u8; 32]) -> io::Result<()> {
@@ -417,28 +423,6 @@ pub struct Shared {
     pub meet: MeetControl,
 }
 
-/// #84: espera a que las tareas de instancia salgan del bucle tras cancelar `shutdown`; si no, las aborta.
-async fn drain_instances(instances: &mut JoinSet<()>) {
-    const DRAIN: Duration = Duration::from_secs(2);
-    match tokio::time::timeout(DRAIN, async {
-        while let Some(joined) = instances.join_next().await {
-            if let Err(e) = joined {
-                tracing::error!(error = %e, "tubería: instancia al apagar");
-            }
-        }
-    })
-    .await
-    {
-        Ok(()) => {}
-        Err(_) => {
-            tracing::warn!(
-                "tubería: apagado: algunas instancias no terminaron a tiempo; se abortan"
-            );
-            instances.abort_all();
-        }
-    }
-}
-
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
 /// instancias se reutilizan y no se crea ninguna nueva (la DACL cerrada no lo permite): el sistema da
 /// `ERROR_PIPE_BUSY` al cliente que llega con todas ocupadas. Devuelve `Ok` al cancelarse `shutdown` y
@@ -448,64 +432,30 @@ pub async fn serve_pipe(pool: Vec<NamedPipeServer>, shared: Arc<Shared>) -> io::
     for pipe in pool {
         instances.spawn(serve_instance(pipe, Arc::clone(&shared)));
     }
-    loop {
-        tokio::select! {
-            biased;
-            () = shared.shutdown.cancelled() => {
-                drain_instances(&mut instances).await;
-                return Ok(());
-            }
-            done = instances.join_next() => match done {
-                Some(Err(e)) => {
-                    tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
-                }
-                Some(Ok(())) => {}
-                None => {
-                    return Err(io::Error::other(
-                        "ya no queda ninguna instancia de la tubería",
-                    ));
-                }
-            },
-        }
-    }
+    supervise_instances(instances, &shared.shutdown).await
 }
 
 /// Una instancia: espera un cliente, lo atiende, la desconecta y vuelve a esperar. Termina solo si no
 /// se puede desconectar (sin recrearla, esa instancia se pierde y las demás siguen) o al apagar. Si
-/// `connect` falla seguido, la pausa crece hasta `BACKOFF_MAX` y solo se registra de vez en cuando.
+/// `connect` falla seguido, la pausa crece hasta `BACKOFF_MAX` y solo se registra de vez en cuando
+/// (`accept_client`).
 async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
     let mut failures: u32 = 0;
     let mut pause = Duration::ZERO;
     loop {
-        let connected = tokio::select! {
-            () = shared.shutdown.cancelled() => return,
-            connected = pipe.connect() => connected,
-        };
-        if let Err(e) = connected {
-            failures = failures.saturating_add(1);
-            pause = next_backoff(pause);
-            match connect_failure_level(failures) {
-                None => {}
-                Some(tracing::Level::ERROR) => {
-                    tracing::error!(error = %e, failures, "tubería: connect falla seguido; se reintenta");
-                }
-                Some(tracing::Level::WARN) => {
-                    tracing::warn!(error = %e, failures, "tubería: falló connect; se reintenta");
-                }
-                Some(_) => {}
-            }
-            if let Err(e) = disconnect_pipe(&pipe) {
-                tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
-                return;
-            }
-            tokio::select! {
-                () = shared.shutdown.cancelled() => return,
-                () = tokio::time::sleep(pause) => {}
-            }
-            continue;
+        match accept_client(
+            pipe.connect(),
+            || disconnect_pipe(&pipe),
+            &shared.shutdown,
+            &mut failures,
+            &mut pause,
+        )
+        .await
+        {
+            Accept::Client => {}
+            Accept::Retry => continue,
+            Accept::Stop => return,
         }
-        failures = 0;
-        pause = Duration::ZERO;
         let info = client_info(&pipe, shared.launcher.ui_exe());
         let mut transport = PipeTransport::new(pipe);
         let open = || shared.launcher.open(&shared.nonces);
@@ -870,7 +820,7 @@ mod tests {
                 && child.wait(Duration::ZERO).is_err()
                 && let Err(e) = child.terminate()
             {
-                eprintln!("no se pudo matar el hijo (PID {}): {e}", child.pid);
+                eprintln!("no se pudo matar el hijo (PID {}): {e}", child.pid());
             }
         }
     }
@@ -895,7 +845,7 @@ mod tests {
             ),
         ];
         let child = spawn_child(&exe, &args, &[]).expect("lanzar PowerShell");
-        let pid = child.pid;
+        let pid = child.pid();
         // Un lanzador con un exe inexistente: el hijo vivo impide que se lance otro.
         let launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
         *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(child);
@@ -943,7 +893,7 @@ mod tests {
         // No se relanzó: el mismo PID sigue en el lanzador.
         let same = lock_recovering(&launcher.child, "de la ventana lanzada")
             .as_ref()
-            .map(|c| c.pid);
+            .map(|c| c.pid());
         assert_eq!(same, Some(pid), "open relanzó la ventana");
     }
 
@@ -959,7 +909,7 @@ mod tests {
             &[],
         )
         .expect("lanzar cmd");
-        let pid = child.pid;
+        let pid = child.pid();
         let launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
         *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(child);
         let _kill = KillChild(&launcher);
@@ -969,7 +919,7 @@ mod tests {
         assert!(launcher.open(&nonces).is_ok(), "2.ª llamada");
         let same = lock_recovering(&launcher.child, "de la ventana lanzada")
             .as_ref()
-            .map(|c| c.pid);
+            .map(|c| c.pid());
         assert_eq!(same, Some(pid), "open relanzó con el hijo vivo");
     }
 }

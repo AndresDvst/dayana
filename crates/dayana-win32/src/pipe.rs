@@ -264,13 +264,27 @@ pub fn nonce_pipe() -> io::Result<(OwnedHandle, File)> {
 /// Proceso hijo lanzado por `spawn_child`. Soltarlo cierra el *handle* pero no mata al hijo.
 #[derive(Debug)]
 pub struct Child {
-    pub handle: OwnedHandle,
-    pub pid: u32,
+    handle: OwnedHandle,
+    pid: u32,
     /// `process_creation_time` leída al lanzarlo: con el PID ata el *nonce* a este proceso.
-    pub creation_time: u64,
+    creation_time: u64,
 }
 
 impl Child {
+    /// El *handle* del proceso.
+    pub fn handle(&self) -> &OwnedHandle {
+        &self.handle
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// `process_creation_time` leída al lanzarlo: con el PID ata el *nonce* a este proceso.
+    pub fn creation_time(&self) -> u64 {
+        self.creation_time
+    }
+
     /// Espera como mucho `timeout` y da el código de salida; `Err(TimedOut)` si no termina.
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
         wait_process(&self.handle, timeout)

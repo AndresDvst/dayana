@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
 use dayana_common::pipe::{
-    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, ServerMsg, encode_line, parse_call,
+    Call, CallKind, MAX_LINE, MeetProp, Opening, Prop, Role, ServerMsg, encode_line, parse_call,
     parse_opening,
 };
 use dayana_common::ui_text::shown_digest;
@@ -566,7 +566,7 @@ fn the_first_message_has_to_be_a_prop() {
             error: None,
         },
         ServerMsg::Message {
-            role: "assistant".to_owned(),
+            role: Role::Assistant,
             text: "hola".to_owned(),
         },
     ];
@@ -711,11 +711,11 @@ fn what_the_server_says_becomes_events_and_waits_without_limit() {
         error: Some("no permitido".to_owned()),
     });
     rig.say(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "Hola, soy Dayana".to_owned(),
     });
     rig.say(&ServerMsg::Message {
-        role: "error".to_owned(),
+        role: Role::Error,
         text: "el proveedor falló".to_owned(),
     });
     let want = [
