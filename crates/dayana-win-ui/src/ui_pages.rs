@@ -13,12 +13,12 @@ use dayana_common::paths::Paths;
 use dayana_common::ui_views::{
     ABOUT_USER_LABEL, ABOUT_USER_NOTICE, ACTIONS_ONLY_CRITICAL_LABEL, NOTE_BODY_A11Y,
     NOTE_NEW_LABEL, NOTE_REMIND_A11Y, NOTE_REMIND_PLACEHOLDER, NOTE_TITLE_A11Y,
-    NOTE_TITLE_PLACEHOLDER, NoteForm,
+    NOTE_TITLE_PLACEHOLDER, NoteForm, RESUME_LABEL, RESUME_TOOLTIP,
 };
 use dayana_win32::{KnownFolder, known_folder};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
-use crate::pages::{self, Actions, Confirm, History, Notes, Reading, TurnBlock};
+use crate::pages::{self, Actions, Confirm, History, Notes, Reading, Resume, TurnBlock};
 use crate::settings::DISCARD_QUESTION;
 use crate::ui::{AttachRow, ListRow, MainWindow, PageText, TurnRow};
 use crate::ui_settings::{self, SettingsView};
@@ -60,6 +60,7 @@ pub(crate) fn attach(
     window: &MainWindow,
     db_path: Option<PathBuf>,
     paths: Option<Paths>,
+    resume: Rc<RefCell<Resume>>,
 ) -> Rc<SettingsView> {
     let text = window.global::<PageText>();
     text.set_new_note(NOTE_NEW_LABEL.into());
@@ -71,6 +72,8 @@ pub(crate) fn attach(
     text.set_about_label(ABOUT_USER_LABEL.into());
     text.set_about_notice(ABOUT_USER_NOTICE.into());
     text.set_only_critical_label(ACTIONS_ONLY_CRITICAL_LABEL.into());
+    text.set_resume_label(RESUME_LABEL.into());
+    text.set_resume_hint(RESUME_TOOLTIP.into());
 
     let pages = Rc::new(Pages {
         history: RefCell::new(History::new(db_path.clone())),
@@ -127,6 +130,18 @@ pub(crate) fn attach(
             let today = pages::today(p.db_path.as_deref());
             p.history.borrow_mut().select(id, &today);
             p.paint_history(&window);
+        }
+    });
+
+    // «Retomar»: lo que se escriba a continuación va a la sesión elegida, así que se salta a la conversación.
+    let (p, weak) = (pages.clone(), window.as_weak());
+    window.on_resume_requested(move || {
+        let Some(window) = without_card(&weak) else {
+            return;
+        };
+        if let Some(id) = p.history.borrow().resumable() {
+            resume.borrow_mut().choose(id);
+            window.set_page(0);
         }
     });
 
@@ -269,6 +284,7 @@ impl Pages {
         replace(&self.history_rows, rows.collect());
         window.set_history_notice(shared(history.list_notice()));
         window.set_history_more(shared(history.more()));
+        window.set_can_resume(history.resumable().is_some());
         let (notice, more, turns) = match history.reading() {
             Reading::Notice(notice) => (Some(notice.as_str()), None, &[][..]),
             Reading::Turns { more, turns } => (None, more.as_deref(), turns.as_slice()),
@@ -332,7 +348,7 @@ impl Pages {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use dayana_common::db::{
@@ -347,6 +363,7 @@ mod tests {
     };
 
     use super::{ACTIONS_PAGE, HISTORY_PAGE, MainWindow, NOTES_PAGE, attach};
+    use crate::pages::Resume;
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -430,7 +447,8 @@ mod tests {
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
         let window = MainWindow::new()?;
-        attach(&window, Some(path), None);
+        let resume = Rc::new(RefCell::new(Resume::default()));
+        attach(&window, Some(path), None, resume.clone());
         let rejected = Rc::new(Cell::new(0));
         let r = rejected.clone();
         window.on_reject_clicked(move || r.set(r.get() + 1));
@@ -471,6 +489,16 @@ mod tests {
         window.set_page(HISTORY_PAGE);
         frame();
         assert_eq!(window.get_history_rows().row_count(), 1);
+        assert!(!window.get_can_resume(), "sin elegir no hay qué retomar");
+        // «Retomar»: deja la sesión pendiente y salta a la conversación (T8, #117).
+        window.invoke_history_picked(0);
+        frame();
+        assert!(window.get_can_resume());
+        window.invoke_resume_requested();
+        assert_eq!(window.get_page(), 0);
+        assert_eq!(resume.borrow().pending(), Some(session));
+        resume.replace(Resume::default());
+        window.set_page(HISTORY_PAGE);
         window.set_page(NOTES_PAGE);
         frame();
         assert_eq!(window.get_note_rows().row_count(), 1);
@@ -648,6 +676,7 @@ mod tests {
             window.invoke_note_save();
             window.invoke_note_delete();
             window.invoke_history_picked(0);
+            window.invoke_resume_requested();
             window.invoke_ask_answered(true);
             window.invoke_page_changed(ACTIONS_PAGE);
             window.invoke_actions_filtered(true);
@@ -655,6 +684,11 @@ mod tests {
             assert_eq!(window.get_page(), page, "las pestañas no se alcanzan");
             assert_eq!(seen(&window), before, "pestaña {page}");
             assert_eq!(db.window_notes()?.rows, kept);
+            assert_eq!(
+                resume.borrow().pending(),
+                None,
+                "con tarjeta no se retoma nada"
+            );
         }
         // Tarjeta nueva: el foco, en «Cancelar».
         window.set_approve_enabled(false);

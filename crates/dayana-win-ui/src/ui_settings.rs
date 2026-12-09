@@ -570,7 +570,7 @@ accent = "#112233"
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(screen.clone())))?;
         let window = MainWindow::new()?;
-        let view = crate::ui_pages::attach(&window, None, Some(paths.clone()));
+        let view = crate::ui_pages::attach(&window, None, Some(paths.clone()), Rc::default());
         screen.set_size(PhysicalSize::new(440, 640));
         window.show()?;
         let mut buffer = vec![Rgb8Pixel::default(); 440 * 640];

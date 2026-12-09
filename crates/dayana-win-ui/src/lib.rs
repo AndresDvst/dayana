@@ -528,6 +528,8 @@ pub trait Link {
     fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<u64, LinkError>;
     fn reject(&mut self, id: u64) -> Result<u64, LinkError>;
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError>;
+    /// Como `send_text`, pero retoma la sesión `id` (> 0) del Historial (#117, T8). Solo la ventana.
+    fn resume_session(&mut self, id: i64, text: &str) -> Result<u64, LinkError>;
     /// Pide al demonio que relea `[ui]` y aplique el acento y la posición (W-11b). Solo la ventana.
     fn reload_ui(&mut self) -> Result<u64, LinkError>;
     /// Pide transcribir la reunión de la app del proceso `pid` (RF-06.5). Solo la isla.

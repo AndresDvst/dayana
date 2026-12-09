@@ -30,6 +30,8 @@ export global PageText {
     in property <string> about-label;
     in property <string> about-notice;
     in property <string> only-critical-label;
+    in property <string> resume-label;
+    in property <string> resume-hint;
 }
 
 component Wrapped inherits Text {
@@ -163,7 +165,10 @@ export component HistoryPage inherits HorizontalLayout {
     in property <string> reading-notice;
     in property <string> reading-more;
     in property <[TurnRow]> turns;
+    // Solo las sesiones de texto o de voz se retoman (T8, #117).
+    in property <bool> can-resume;
     callback picked(int);
+    callback resume();
 
     padding: 8px;
     spacing: 8px;
@@ -182,48 +187,61 @@ export component HistoryPage inherits HorizontalLayout {
         }
     }
 
-    reading := Reader {
+    VerticalLayout {
         preferred-width: 0px;
         horizontal-stretch: 3;
-        label: "Conversación elegida";
+        spacing: 8px;
 
-        if root.reading-notice != "" : Wrapped { text: root.reading-notice; }
-        if root.reading-more != "" : Wrapped { text: root.reading-more; }
-        for turn in root.turns : Rectangle {
-            background: turn.from-user ? Palette.control-background : Palette.alternate-background;
-            border-radius: 6px;
-            accessible-role: text;
-            accessible-label: turn.spoken;
+        if root.can-resume : Button {
+            text: PageText.resume-label;
+            accessible-role: button;
+            accessible-label: PageText.resume-label;
+            accessible-description: PageText.resume-hint;
+            clicked => { root.resume(); }
+        }
 
-            VerticalLayout {
-                padding: 8px;
-                spacing: 4px;
-                if turn.head != "" : Wrapped {
-                    text: turn.head;
-                    font-weight: 700;
-                    accessible-role: none;
-                }
-                for attachment in turn.attachments : HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: attachment.glyph;
-                        font-family: "Segoe Fluent Icons";
-                        vertical-alignment: center;
-                        color: Palette.foreground;
+        reading := Reader {
+            vertical-stretch: 1;
+            label: "Conversación elegida";
+
+            if root.reading-notice != "" : Wrapped { text: root.reading-notice; }
+            if root.reading-more != "" : Wrapped { text: root.reading-more; }
+            for turn in root.turns : Rectangle {
+                background: turn.from-user ? Palette.control-background : Palette.alternate-background;
+                border-radius: 6px;
+                accessible-role: text;
+                accessible-label: turn.spoken;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    if turn.head != "" : Wrapped {
+                        text: turn.head;
+                        font-weight: 700;
                         accessible-role: none;
                     }
-                    Wrapped {
-                        text: attachment.line;
-                        horizontal-stretch: 1;
+                    for attachment in turn.attachments : HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: attachment.glyph;
+                            font-family: "Segoe Fluent Icons";
+                            vertical-alignment: center;
+                            color: Palette.foreground;
+                            accessible-role: none;
+                        }
+                        Wrapped {
+                            text: attachment.line;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+                    }
+                    if turn.body != "" : Wrapped {
+                        text: turn.body;
                         accessible-role: none;
                     }
-                }
-                if turn.body != "" : Wrapped {
-                    text: turn.body;
-                    accessible-role: none;
                 }
             }
-        }
+    }
     }
 }
 

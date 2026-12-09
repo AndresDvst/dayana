@@ -1107,7 +1107,8 @@ fn the_calls_have_the_wire_format_and_growing_ids() {
         Call {
             id: a,
             call: CallKind::SendText {
-                text: text.to_owned()
+                text: text.to_owned(),
+                resume: None
             }
         }
     );
@@ -1132,6 +1133,48 @@ fn the_calls_have_the_wire_format_and_growing_ids() {
     );
     // Rechazar no manda *digest*.
     assert!(!String::from_utf8_lossy(reject).contains("digest"));
+}
+
+/// T8 (#117): `resume_session` manda `SendText` con el id de la sesión, con un `id` de llamada nuevo, y
+/// `send_text` sigue sin mandar `resume`.
+#[test]
+fn resume_session_sends_the_text_with_the_session_to_resume() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    let plain = link.send_text("hola").expect("send_text");
+    let resumed = link
+        .resume_session(7, "sigue «así»")
+        .expect("resume_session");
+    assert!(plain < resumed, "ids crecientes: {plain} {resumed}");
+
+    let writes = rig.writes();
+    let [_hello, plain_line, resumed_line] = &writes[..] else {
+        panic!(
+            "se esperaban Hello y dos llamadas: {} escrituras",
+            writes.len()
+        );
+    };
+    assert_eq!(
+        call_of(plain_line),
+        Call {
+            id: plain,
+            call: CallKind::SendText {
+                text: "hola".to_owned(),
+                resume: None
+            }
+        }
+    );
+    assert!(!String::from_utf8_lossy(plain_line).contains("resume"));
+    assert_eq!(
+        call_of(resumed_line),
+        Call {
+            id: resumed,
+            call: CallKind::SendText {
+                text: "sigue «así»".to_owned(),
+                resume: Some(7)
+            }
+        }
+    );
 }
 
 /// W-11b: `reload_ui` no lleva argumentos y su respuesta vuelve con su `id`.

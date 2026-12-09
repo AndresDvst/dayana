@@ -157,7 +157,8 @@ fn a_full_conversation_with_the_real_client() {
         Call {
             id,
             call: CallKind::SendText {
-                text: "hola".to_owned()
+                text: "hola".to_owned(),
+                resume: None
             }
         }
     );

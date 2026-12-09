@@ -19,7 +19,7 @@
 //!   - `enum Opening { Hello { nonce: [u8; 32] }, OpenWindow }`. El `Debug` de `Hello` es a mano
 //!     y NO muestra el *nonce* (ni en hex ni en decimal), como `Nonce` de `dayana-win-ui`.
 //!   - `struct Call { pub id: u64, pub call: CallKind }`.
-//!   - `enum CallKind { SendText { text: String }, Approve { approval: u64, digest: [u8; 32] },
+//!   - `enum CallKind { SendText { text: String, resume: Option<i64> }, Approve { approval: u64, digest: [u8; 32] },
 //!     Reject { approval: u64 }, Cancel }`. Es lo que usa el `Link` de `dayana-win-ui`.
 //! - Del servidor al cliente (`Debug`, `Clone`, `PartialEq`, `Serialize`, `Deserialize`):
 //!   - `enum ServerMsg { Reply { id: u64, ok: bool, error: Option<String> }, Prop(Prop),
@@ -241,6 +241,7 @@ fn every_call_roundtrips_including_awkward_text() {
             id: 7,
             call: CallKind::SendText {
                 text: text.to_owned(),
+                resume: None,
             },
         });
     }
@@ -263,6 +264,45 @@ fn every_call_roundtrips_including_awkward_text() {
         id: 11,
         call: CallKind::ReloadUi,
     });
+}
+
+/// T8 (#117): `resume` es opcional en el cable. Un cliente viejo (sin él) sigue valiendo, y un cliente
+/// nuevo que no retoma no lo manda, para que un demonio viejo (`deny_unknown_fields`) no lo rechace.
+#[test]
+fn send_text_resume_is_optional_on_the_wire() {
+    let call = |resume| Call {
+        id: 7,
+        call: CallKind::SendText {
+            text: "hola".to_owned(),
+            resume,
+        },
+    };
+    assert_roundtrip_call(&call(Some(5)));
+    assert_roundtrip_call(&call(None));
+
+    // Sin `resume` (un cliente de antes) y con `null`: es no retomar.
+    for line in [
+        &br#"{"id":7,"call":{"send_text":{"text":"hola"}}}"#[..],
+        &br#"{"id":7,"call":{"send_text":{"text":"hola","resume":null}}}"#[..],
+    ] {
+        assert_eq!(parse_call(line).expect("sin resume"), call(None));
+    }
+    assert_eq!(
+        parse_call(br#"{"id":7,"call":{"send_text":{"text":"hola","resume":5}}}"#).expect("con"),
+        call(Some(5))
+    );
+
+    // Sin retomar no se escribe la clave; retomando, sí.
+    let none = String::from_utf8(encode_line(&call(None)).expect("codificar")).expect("utf8");
+    assert!(!none.contains("resume"), "no debía ir `resume`: {none}");
+    let some = String::from_utf8(encode_line(&call(Some(5))).expect("codificar")).expect("utf8");
+    assert!(some.contains(r#""resume":5"#), "{some}");
+
+    // Lo que no es un entero no se admite.
+    for bad in [r#""5""#, "5.5", "true", "[5]"] {
+        let line = format!(r#"{{"id":7,"call":{{"send_text":{{"text":"hola","resume":{bad}}}}}}}"#);
+        assert!(parse_call(line.as_bytes()).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -382,7 +422,8 @@ fn the_wire_format_is_the_documented_one() {
         Call {
             id: 7,
             call: CallKind::SendText {
-                text: "hola".to_owned()
+                text: "hola".to_owned(),
+                resume: None
             }
         }
     );

@@ -17,7 +17,7 @@ use dayana_common::ui_views::{
     NoteForm, Unread, action_subtitle, action_title, actions_empty_text, bubble_attachments,
     bubble_visible, channel_label, cleaned_notice, continues_from_text, editable_text,
     form_changed, more_text, note_error_text, note_subtitle, note_too_long, open_db, open_with,
-    reminder_input, reminder_line, sendable, skipped_text, tool_line, turn_time,
+    reminder_input, reminder_line, resume_offered, sendable, skipped_text, tool_line, turn_time,
 };
 
 use dayana_common::{AttachKind, attach_a11y, attach_line};
@@ -59,6 +59,8 @@ pub struct SessionItem {
     pub preview: String,
     /// «continúa de…», si resume otra sesión.
     pub continues: Option<String>,
+    /// Si es de un canal que se puede retomar (`resume_offered`).
+    pub resumable: bool,
 }
 
 /// Un turno como se pinta: su burbuja (si la tiene) y una línea `(icono, texto)` por llamada.
@@ -177,7 +179,7 @@ pub enum Reading {
     },
 }
 
-/// La página Historial. Solo lee la BD. «Retomar» queda fuera de W-11a.
+/// La página Historial. Solo lee la BD; «Retomar» (T8, #117) solo dice qué sesión se puede retomar.
 pub struct History {
     db_path: Option<PathBuf>,
     rows: Vec<SessionItem>,
@@ -279,11 +281,128 @@ impl History {
     pub fn reading(&self) -> &Reading {
         &self.reading
     }
+
+    /// La sesión elegida si se puede retomar (canal `text` o `voice`, `resume_offered`); `None` si no
+    /// hay ninguna elegida o es de otro canal (T8, #117).
+    pub fn resumable(&self) -> Option<i64> {
+        let id = self.selected?;
+        self.rows
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| r.resumable)
+            .then_some(id)
+    }
+}
+
+/// Envía lo escrito: con una sesión pendiente (`pending`, la que dejó «Retomar»), por
+/// `resume_session`; si no, por `send_text`. Si el envío sale bien (`Ok` solo dice que se escribió
+/// en la tubería, no que el demonio lo aceptara: eso lo vigila [`Resume`]), la pendiente se consume;
+/// si el envío falla de inmediato, se conserva para el siguiente intento (T8, #117).
+pub fn send_or_resume(
+    link: &mut dyn crate::Link,
+    pending: &mut Option<i64>,
+    text: &str,
+) -> Result<u64, crate::LinkError> {
+    let Some(id) = *pending else {
+        return link.send_text(text);
+    };
+    let sent = link.resume_session(id, text)?;
+    *pending = None;
+    Ok(sent)
+}
+
+/// La sesión que dejó «Retomar» y lo que falta para saber que el demonio la retomó (T8, #117).
+/// El `Ok` de `resume_session` solo dice que se escribió en la tubería. El demonio puede rechazarla
+/// de dos formas: con un `Reply` con error (ocupado, id no válido, texto demasiado largo…) o, una vez
+/// aceptado el texto, con un mensaje de error del turno (la sesión ya no existe o no se puede retomar
+/// es `Refused`, y llega como `Message`). En los dos casos la sesión vuelve a estar pendiente, para que
+/// el siguiente texto no caiga en una conversación nueva sin aviso.
+#[derive(Debug, Default)]
+pub struct Resume {
+    pending: Option<i64>,
+    in_flight: Option<InFlight>,
+}
+
+/// Un `resume_session` escrito y sin resolver.
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    /// El `id` de la llamada.
+    call: u64,
+    session: i64,
+    /// El demonio contestó `ok`: falta el resultado del turno.
+    accepted: bool,
+}
+
+impl Resume {
+    /// «Retomar» sobre la sesión `id`: lo próximo que se escriba va a ella.
+    pub fn choose(&mut self, id: i64) {
+        self.pending = Some(id);
+    }
+
+    pub fn pending(&self) -> Option<i64> {
+        self.pending
+    }
+
+    /// Como [`send_or_resume`]; si salió por `resume_session`, queda en vuelo hasta que se sepa si
+    /// el demonio la retomó.
+    pub fn send(
+        &mut self,
+        link: &mut dyn crate::Link,
+        text: &str,
+    ) -> Result<u64, crate::LinkError> {
+        let session = self.pending;
+        let call = send_or_resume(link, &mut self.pending, text)?;
+        // shortcut: una sola llamada de retomar en vuelo, y el mensaje del turno no lleva el `id` de
+        // la llamada: se da por suyo el siguiente. Si el turno se cancela (no llega mensaje), sigue en
+        // vuelo hasta el próximo envío; mejorar si el cable llevara el `id` en el mensaje.
+        self.in_flight = session.map(|session| InFlight {
+            call,
+            session,
+            accepted: false,
+        });
+        Ok(call)
+    }
+
+    /// Llega el `Reply` de la llamada `call`: el de otra no cambia nada; un rechazo devuelve la sesión
+    /// a pendiente (salvo que ya se haya elegido otra); una aceptación espera al resultado del turno.
+    pub fn on_reply(&mut self, call: u64, ok: bool) {
+        match self.in_flight {
+            Some(flight) if flight.call == call && ok => {
+                self.in_flight = Some(InFlight {
+                    accepted: true,
+                    ..flight
+                });
+            }
+            Some(flight) if flight.call == call => self.restore(flight.session),
+            _ => {}
+        }
+    }
+
+    /// Llega el resultado del turno (`error`: salió como error, p. ej. `Refused`). Con un retomar
+    /// aceptado y sin resolver: una respuesta lo libera; un error devuelve la sesión a pendiente.
+    pub fn on_turn_result(&mut self, error: bool) {
+        match self.in_flight {
+            Some(flight) if flight.accepted => {
+                if error {
+                    self.restore(flight.session);
+                } else {
+                    self.in_flight = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn restore(&mut self, session: i64) {
+        self.in_flight = None;
+        self.pending.get_or_insert(session);
+    }
 }
 
 fn session_item(row: &SessionRow, all: &[SessionRow]) -> SessionItem {
     let preview = clean(&row.preview);
     SessionItem {
+        resumable: resume_offered(&row.channel),
         id: row.id,
         title: format!(
             "{} · {}",
