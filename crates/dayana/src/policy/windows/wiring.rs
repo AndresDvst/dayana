@@ -250,7 +250,16 @@ pub fn command_risk(line: &str, apps_off: AppsOff) -> Risk {
 
 /// ¿Existe `path` como archivo? El `exists` de producción de [`plan_for`].
 pub fn disk_exists(path: &str) -> bool {
-    std::path::Path::new(path).is_file()
+    present(std::fs::metadata(path))
+}
+
+/// Solo `NotFound` es ausente: cualquier otro error (sin permiso…) cuenta como presente, falla cerrado
+/// (así no se ignora un `.exe` que sí está). `Ok` vale si es un archivo.
+fn present(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    match meta {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// El `CmdSpec` de una línea ya clasificada y autorizada.
@@ -1237,5 +1246,77 @@ mod tests {
         );
         let never = read(&paths().secrets_file.to_string_lossy());
         assert!(matches!(never, Risk::Deny(_)), "{never:?}");
+    }
+
+    // ---- #144: git con `-c core.*` y `disk_exists` ----
+
+    #[test]
+    fn git_con_c_core_del_usuario_se_niega_de_extremo_a_extremo() {
+        let git = only(&[GIT]);
+        for line in [
+            "git -c core.hooksPath=X status",
+            "git -ccore.pager=calc log",
+            "git --config-env=core.fsmonitor=V status",
+        ] {
+            assert!(
+                matches!(
+                    classify_action(line, &wp(), AppsOff::default(), &git),
+                    Risk::Deny(_)
+                ),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            classify_action("git -c user.name=x status", &wp(), AppsOff::default(), &git),
+            UNV
+        );
+    }
+
+    #[test]
+    fn present_solo_da_ausente_con_not_found() {
+        use std::io::{Error, ErrorKind};
+        assert!(!present(Err(Error::from(ErrorKind::NotFound))));
+        assert!(present(Err(Error::from(ErrorKind::PermissionDenied))));
+        assert!(present(Err(Error::from(ErrorKind::Other))));
+        let exe = std::env::current_exe().expect("ruta del ejecutable");
+        assert!(present(std::fs::metadata(&exe)));
+        let dir = exe.parent().expect("carpeta del ejecutable");
+        assert!(
+            !present(std::fs::metadata(dir)),
+            "una carpeta no es un archivo"
+        );
+    }
+
+    /// Un error que no es «no existe» (aquí, sin permiso para entrar en la carpeta) cuenta como presente:
+    /// falla cerrado, así no se ignora un `.exe` que sí está. Con Windows y Wine no hay modo de quitar el
+    /// permiso de lectura, así que solo corre en Linux; la decisión sale de `metadata`, no de `is_file`.
+    #[cfg(unix)]
+    #[test]
+    fn disk_exists_con_un_error_distinto_de_not_found_cuenta_como_presente() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let locked = dir.path().join("cerrada");
+        std::fs::create_dir(&locked).expect("crear la carpeta");
+        std::fs::write(locked.join("x.exe"), b"").expect("crear el archivo");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("quitar permisos");
+        let file = locked.join("x.exe");
+        let denied = std::fs::metadata(&file)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let got = disk_exists(file.to_str().expect("ruta UTF-8"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+            .expect("devolver permisos");
+        // shortcut: con root el permiso no se aplica; la prueba no dice nada, mejorar con un doble de `exists`.
+        if !denied {
+            return;
+        }
+        assert!(got, "PermissionDenied no puede contar como ausente");
+        // Lo que de verdad no existe sigue siendo falso.
+        assert!(!disk_exists(
+            dir.path()
+                .join("no-existe.exe")
+                .to_str()
+                .expect("ruta UTF-8")
+        ));
     }
 }
