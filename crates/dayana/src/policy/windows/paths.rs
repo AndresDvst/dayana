@@ -44,6 +44,8 @@ pub struct KnownFolders {
     program_files: String,
     /// `C:\Windows\System32` (`GetSystemDirectoryW`).
     system32: String,
+    /// `Documents`: por defecto `<profile>\Documents`; con OneDrive va redirigida ([`Self::with_documents`]).
+    documents: String,
 }
 
 impl KnownFolders {
@@ -65,18 +67,10 @@ impl KnownFolders {
             ("program_files", program_files),
             ("system32", system32),
         ] {
-            // `.` y `..` harían que la raíz protegida apuntara a otra carpeta.
-            let dotted = components(dir).iter().any(|c| matches!(*c, "." | ".."));
-            if !has_drive(dir) || dir.ends_with(['\\', '/']) || dotted {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "carpeta conocida `{what}` inválida: sin unidad, con barra final o con `.`/`..`"
-                    ),
-                ));
-            }
+            check_folder(what, dir)?;
         }
         Ok(Self {
+            documents: format!(r"{profile}\Documents"),
             profile: profile.to_string(),
             roaming_app_data: roaming_app_data.to_string(),
             local_app_data: local_app_data.to_string(),
@@ -84,6 +78,14 @@ impl KnownFolders {
             program_files: program_files.to_string(),
             system32: system32.to_string(),
         })
+    }
+
+    /// La carpeta Documentos real (`FOLDERID_Documents`), si no es `<profile>\Documents`: con OneDrive
+    /// los módulos y perfiles de PowerShell viven ahí. Se valida igual que las demás.
+    pub fn with_documents(mut self, documents: &str) -> io::Result<Self> {
+        check_folder("documents", documents)?;
+        self.documents = documents.to_string();
+        Ok(self)
     }
 
     /// `%USERPROFILE%`: contra él se resuelve lo relativo.
@@ -102,6 +104,21 @@ impl KnownFolders {
     }
 }
 
+/// Una carpeta conocida válida: con unidad, ni UNC ni relativa, sin barra final y sin `.` ni `..`.
+fn check_folder(what: &str, dir: &str) -> io::Result<()> {
+    // `.` y `..` harían que la raíz protegida apuntara a otra carpeta.
+    let dotted = components(dir).iter().any(|c| matches!(*c, "." | ".."));
+    if !has_drive(dir) || dir.ends_with(['\\', '/']) || dotted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "carpeta conocida `{what}` inválida: sin unidad, con barra final o con `.`/`..`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `p` es una letra de unidad, `:` y una barra (`C:\x`, `C:/x`).
 pub(super) fn has_drive(p: &str) -> bool {
     matches!(p.as_bytes(), [l, b':', b'\\' | b'/', ..] if l.is_ascii_alphabetic())
@@ -116,6 +133,8 @@ pub enum Base {
     ProgramData,
     ProgramFiles,
     System32,
+    /// La carpeta Documentos real, redirigida o no.
+    Documents,
 }
 
 /// Resultado de abrir y normalizar una ruta (ADR-68 M2).
@@ -211,10 +230,18 @@ pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[
     // Programas en el PATH del usuario, como `.local/bin`.
     (Base::Local, r"Microsoft\WindowsApps"),
     // Configuración que se ejecuta al abrir PowerShell, Neovim, Vim, Emacs o Claude Code.
-    // shortcut: `Documents` redirigida (OneDrive) solo queda cubierta por el nombre `*profile.ps1`;
-    // añadir la carpeta conocida a `KnownFolders` cuando se habilite escribir.
+    // Con `Documents` redirigida (OneDrive) mandan las dos de `Base::Documents`; las de `Profile` se
+    // quedan por si no lo está o se deshace la redirección.
     (Base::Profile, r"Documents\PowerShell"),
     (Base::Profile, r"Documents\WindowsPowerShell"),
+    (Base::Documents, "PowerShell"),
+    (Base::Documents, "WindowsPowerShell"),
+    // Lo que se ejecuta al abrir una consola, el editor o un cliente MCP (paridad con `.local/bin` y
+    // `.config/Code`): los `.cmd` globales de npm, Claude Desktop, Windows Terminal y VS Code.
+    (Base::Roaming, "npm"),
+    (Base::Roaming, r"Claude\claude_desktop_config.json"),
+    (Base::Roaming, r"Code\User"),
+    (Base::Local, r"Microsoft\Windows Terminal"),
     (Base::Profile, ".claude.json"),
     (Base::Profile, "_vimrc"),
     (Base::Profile, "vimfiles"),
@@ -236,6 +263,12 @@ pub const WIN_NAME_PATTERNS: &[&str] = &[
     "Cookies",
 ];
 
+/// Windows Terminal empaquetado: `Local\Packages\Microsoft.WindowsTerminal*_<id>\LocalState\settings.json`.
+/// La carpeta del paquete lleva el identificador del editor, así que no entra en las tablas.
+// shortcut: `Local\Packages` y la carpeta del paquete no cuentan como antepasado (`takes_protected`); añadirlo si
+// mover el paquete entero resulta un riesgo real.
+const TERMINAL_PACKAGE: &[&str] = &["microsoft.windowsterminal*"];
+
 /// Los perfiles de PowerShell se ejecutan al abrir una consola: piden confirmación solo al escribir.
 const WRITE_NAME_PATTERNS: &[&str] = &["profile.ps1", "*_profile.ps1"];
 
@@ -248,6 +281,7 @@ fn base_dir(base: Base, kf: &KnownFolders) -> &str {
         Base::ProgramData => &kf.program_data,
         Base::ProgramFiles => &kf.program_files,
         Base::System32 => &kf.system32,
+        Base::Documents => &kf.documents,
     }
 }
 
@@ -387,6 +421,8 @@ struct Roots {
     config: Vec<Vec<String>>,
     read: Vec<Vec<String>>,
     write: Vec<Vec<String>>,
+    /// `Local\Packages`, para los paquetes de Windows Terminal.
+    packages: Vec<String>,
 }
 
 impl Roots {
@@ -431,6 +467,7 @@ impl Roots {
             config: vec![dir(&paths.config_dir), dir(&paths.config_file)],
             read,
             write,
+            packages: norm(&format!(r"{}\Packages", kf.local_app_data)),
         })
     }
 }
@@ -453,11 +490,20 @@ pub(super) fn name_matches(name: &str, patterns: &[&str]) -> bool {
     })
 }
 
-/// Los hooks de git y las configuraciones de agentes de cualquier carpeta: los predicados de Linux
-/// sobre los componentes ya normalizados (en minúsculas y sin la unidad).
+/// Los hooks de git, las configuraciones de agentes y la `.vscode` (`tasks.json`, `settings.json`…) de
+/// cualquier carpeta: los predicados de Linux sobre los componentes ya normalizados (en minúsculas y
+/// sin la unidad). La `.vscode` entera, como `.claude`: moverla trae sus `tasks.json`.
 fn runs_on_its_own(comps: &[String]) -> bool {
     let below: PathBuf = comps.iter().skip(1).collect();
-    in_git_hooks(&below) || in_agent_config(&below)
+    in_git_hooks(&below) || in_agent_config(&below) || comps.iter().any(|c| c == ".vscode")
+}
+
+/// Dentro de la carpeta de un paquete de Windows Terminal (`packages` = `Local\Packages`, normalizada).
+fn in_terminal_package(comps: &[String], packages: &[String]) -> bool {
+    comps.starts_with(packages)
+        && comps
+            .get(packages.len())
+            .is_some_and(|c| name_matches(c, TERMINAL_PACKAGE))
 }
 
 /// La protección de UNA ruta ya final, sin mirar su texto de entrada.
@@ -478,6 +524,7 @@ fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection
                 under(&comps, &roots.write)
                     || name_matches(name, WRITE_NAME_PATTERNS)
                     || runs_on_its_own(&comps)
+                    || in_terminal_package(&comps, &roots.packages)
             }
             // Recorrer un antepasado acaba leyendo lo protegido que cuelga de él.
             Access::Search => {
@@ -1895,13 +1942,117 @@ mod tests {
             .map(|rel| format!(r"{ROAM}\{rel}")),
         );
         all.extend(
-            [r"Microsoft\WindowsApps\git.exe", r"nvim\init.lua"]
-                .map(|rel| format!(r"{LOCAL}\{rel}")),
+            [
+                r"Microsoft\WindowsApps\git.exe",
+                r"nvim\init.lua",
+                r"Microsoft\Windows Terminal\settings.json",
+                r"Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
+                r"Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json.bak",
+                r"Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json",
+                r"PACKAGES\MICROSOFT.WINDOWSTERMINAL_x\LocalState",
+            ]
+            .map(|rel| format!(r"{LOCAL}\{rel}")),
+        );
+        all.extend(
+            [
+                r"npm\codex.cmd",
+                r"npm\a.ps1",
+                r"npm\a.bat",
+                r"npm\a.exe",
+                r"Claude\claude_desktop_config.json",
+                r"Code\User\settings.json",
+                r"Code\User\tasks.json",
+            ]
+            .map(|rel| format!(r"{ROAM}\{rel}")),
         );
         all.push(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\a.lnk".to_string());
         for p in all {
             assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
             assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+    }
+
+    #[test]
+    fn la_vscode_de_cualquier_proyecto_se_protege_solo_al_escribir() {
+        for rel in [
+            r".vscode\settings.json",
+            r".vscode\tasks.json",
+            r".vscode\launch.json",
+            r".VSCODE\Tasks.json",
+            r".vscode",
+            r"sub\.vscode\tasks.json",
+        ] {
+            let p = format!(r"D:\repo\{rel}");
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+        for rel in [
+            r"vscode\tasks.json",
+            r".vscode-x\tasks.json",
+            r"x.vscode\a.json",
+        ] {
+            let p = format!(r"D:\repo\{rel}");
+            assert_eq!(prot(&p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
+    #[test]
+    fn lo_que_se_parece_a_los_destinos_nuevos_es_libre() {
+        for p in [
+            format!(r"{ROAM}\npm2\a.cmd"),
+            format!(r"{ROAM}\Claude\otro.json"),
+            format!(r"{ROAM}\Code\Cache\a"),
+            format!(r"{ROAM}\Code\User2\settings.json"),
+            format!(r"{LOCAL}\Packages\Otra.App_x\LocalState\settings.json"),
+            format!(r"{LOCAL}\Packages\WindowsTerminal_x\LocalState\settings.json"),
+            format!(r"{LOCAL}\Microsoft\Windows Terminal2\settings.json"),
+            r"D:\OneDrive\Documentos\PowerShell2\a.ps1".to_string(),
+        ] {
+            assert_eq!(prot(&p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
+    /// Con Documentos redirigida (OneDrive) los módulos y perfiles de PowerShell no cuelgan del perfil.
+    #[test]
+    fn con_documentos_redirigida_sus_modulos_y_perfiles_de_powershell_se_protegen() {
+        const DOCS: &str = r"D:\OneDrive\Documentos";
+        let kf = kf().with_documents(DOCS).expect("carpeta válida");
+        let ask = |p: &str, access| {
+            let r = Resolved {
+                final_path: p.to_string(),
+                links: 1,
+                handle: None,
+            };
+            protection_windows(p, &r, access, &kf, &paths())
+        };
+        for rel in [
+            r"PowerShell\Modules\m\m.psm1",
+            r"WindowsPowerShell\Modules\m.psm1",
+            r"PowerShell\Microsoft.PowerShell_profile.ps1",
+            r"WindowsPowerShell\profile.ps1",
+            r"powershell",
+        ] {
+            let p = format!(r"{DOCS}\{rel}");
+            assert_eq!(ask(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(ask(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+        let libre = format!(r"{DOCS}\Notas\a.txt");
+        assert_eq!(ask(&libre, Access::Write), Protection::Free, "{libre}");
+        // Sin redirección la carpeta es la de siempre: `<perfil>\Documents`.
+        assert_eq!(
+            prot(
+                &format!(r"{U}\Documents\PowerShell\Modules\m.psm1"),
+                Access::Write
+            ),
+            Protection::Confirm
+        );
+    }
+
+    #[test]
+    fn with_documents_valida_la_carpeta() {
+        for bad in ["", r"Documentos", r"\\srv\share", r"D:\a\", r"D:\a\..\b"] {
+            let err = kf().with_documents(bad).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
     }
 

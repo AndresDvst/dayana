@@ -380,7 +380,8 @@
     - **Escritura protegida como en Linux (#129).** Además de lo anterior, escribir pide confirmación en:
       - la lista de escritura de Linux (`CONFIRM_WRITE`) bajo `%USERPROFILE%` (`.gitconfig`, `.config\git`, `.cargo` con `config` y `config.toml`, `.bashrc` y demás perfiles de *shell*, `.local\bin`, `.claude`…);
       - sus equivalentes de Windows: `.claude.json`, `Documents\PowerShell`, `Documents\WindowsPowerShell`, `_vimrc`, `vimfiles`, `%APPDATA%\` `.emacs`, `.emacs.d`, el menú Inicio (usuario y común) y `SendTo`, y `%LOCALAPPDATA%\` `Microsoft\WindowsApps` y `nvim`;
-      - en cualquier carpeta: `.git` entera, `.git\…\hooks`, `.git\…\config`, `.claude\…` y `.mcp.json`;
+      - lo que se ejecuta al abrir una consola, un editor o un cliente MCP: `%APPDATA%\` `npm` (los `.cmd` globales), `Claude\claude_desktop_config.json` y `Code\User`; `%LOCALAPPDATA%\` `Microsoft\Windows Terminal` y los paquetes `Packages\Microsoft.WindowsTerminal*`; y, con la carpeta Documentos real (`FOLDERID_Documents`, también redirigida a OneDrive), `PowerShell` y `WindowsPowerShell` (módulos y perfiles);
+      - en cualquier carpeta: `.git` entera, `.git\…\hooks`, `.git\…\config`, `.claude\…`, `.mcp.json` y `.vscode` entera;
       - un **antepasado** de cualquier ruta protegida, cuando es lo que una acción crea, mueve, copia encima o borra (Linux solo cubre los antepasados con nombre y los de la configuración de Dayana). Mover un repositorio entero no pregunta, como en Linux;
       - un **enlace colgante**: se clasifica el destino recorrido y nunca es libre.
     - **Lectura sobre rutas protegidas** con `type`, `dir /s`, `findstr /s` o `where /r`: se aplica la regla del antepasado de Linux (si el argumento es un antepasado de una ruta protegida y hay búsqueda recursiva, se pide confirmación).

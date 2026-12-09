@@ -1046,6 +1046,37 @@ mod tests {
         }
     }
 
+    /// #129: lo que se ejecuta al abrir una consola, un editor o Claude Desktop pide confirmación al
+    /// escribir, también con Documentos redirigida (OneDrive); leerlo no.
+    #[test]
+    fn writing_what_runs_on_its_own_asks_even_with_redirected_documents() {
+        let kf = kf()
+            .with_documents(r"D:\OneDrive\Documentos")
+            .expect("carpeta válida");
+        let wp = WinPolicy::new(kf, paths(), Box::new(FakeResolver::identity()));
+        for path in [
+            r"C:\Users\x\AppData\Roaming\npm\codex.cmd",
+            r"C:\Users\x\AppData\Roaming\Claude\claude_desktop_config.json",
+            r"C:\Users\x\AppData\Roaming\Code\User\tasks.json",
+            r"C:\Users\x\AppData\Local\Microsoft\Windows Terminal\settings.json",
+            r"C:\Users\x\AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
+            r"D:\proyecto\.vscode\tasks.json",
+            r"D:\OneDrive\Documentos\PowerShell\Modules\m\m.psm1",
+            r"D:\OneDrive\Documentos\WindowsPowerShell\Microsoft.PowerShell_profile.ps1",
+        ] {
+            assert_eq!(
+                path_risk(path, Access::Write, Some(&wp)),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{path}"
+            );
+            assert_eq!(
+                path_risk(path, Access::Read, Some(&wp)),
+                Risk::Allow,
+                "{path} al leer"
+            );
+        }
+    }
+
     #[test]
     fn path_risk_without_a_policy_denies() {
         for access in [Access::Read, Access::Write] {
