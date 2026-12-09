@@ -23,16 +23,19 @@ use dayana_common::ui_settings::{
     speech_to_save, stt_provider, stt_warning, threshold_to_save, with_notes,
 };
 use dayana_common::ui_text::{one_line, provider_label, strip_unsafe};
+use dayana_common::ui_views::RESTARTING_NOTE;
 
 use crate::Focus;
 use crate::pages::Confirm;
 
-/// Lo primero que se dice tras un Guardar de algo que solo se aplica al reiniciar: en Windows, todo
-/// salvo el acento y la posición de la isla.
-pub const SAVED_NOTE: &str = "Guardado; se aplicará al reiniciar Dayana";
+/// Lo primero que se dice tras un Guardar que no cambió nada que aplicar, o cuando no se pudo pedir
+/// a Dayana que aplicara lo guardado.
+pub const SAVED_NOTE: &str = "Guardado";
 
 /// Lo que se dice mientras Dayana aplica el acento y la posición.
 pub const APPLYING_NOTE: &str = "Guardado; aplicando el acento y la posición de la isla…";
+/// Lo que se dice mientras Dayana decide si se reinicia para aplicar lo guardado (#117, T9).
+pub const ASKING_RESTART_NOTE: &str = "Guardado; pidiendo a Dayana que se reinicie…";
 /// Lo que se dice cuando Dayana confirma que los aplicó.
 pub const APPLIED_NOTE: &str = "Guardado; el acento y la posición de la isla ya se aplicaron";
 
@@ -73,7 +76,7 @@ pub enum ReloadKind {
 /// Un Guardar que cambió algo y espera que Dayana lo aplique.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingUi {
-    /// Además cambió algo que solo se aplica al reiniciar.
+    /// Además cambió algo que no es de `[ui]`: hace falta reiniciar, no solo releer `[ui]`.
     restart_too: bool,
     notes: Vec<String>,
 }
@@ -86,26 +89,36 @@ impl PendingUi {
         self
     }
 
-    /// Qué llamada hace falta. RED (#117, T9): sin implementar, siempre `Ui`.
+    /// Qué llamada hace falta: el reinicio ya aplica también el acento y la posición.
     #[must_use]
     pub fn kind(&self) -> ReloadKind {
-        ReloadKind::Ui
+        if self.restart_too {
+            ReloadKind::Config
+        } else {
+            ReloadKind::Ui
+        }
     }
 
     /// Lo que se dice mientras no llega la respuesta.
     fn waiting(&self) -> String {
-        with_notes(APPLYING_NOTE, &self.notes)
+        let head = match self.kind() {
+            ReloadKind::Ui => APPLYING_NOTE,
+            ReloadKind::Config => ASKING_RESTART_NOTE,
+        };
+        with_notes(head, &self.notes)
     }
 
     /// El mensaje según lo que contestó Dayana (o por qué no se le pudo pedir).
     #[must_use]
     pub fn finished(&self, result: Result<(), &str>) -> String {
-        let head = match result {
-            Ok(()) if self.restart_too => {
-                format!("{APPLIED_NOTE}; lo demás se aplicará al reiniciar Dayana.")
-            }
-            Ok(()) => format!("{APPLIED_NOTE}."),
-            Err(why) => format!(
+        let head = match (self.kind(), result) {
+            (ReloadKind::Config, Ok(())) => RESTARTING_NOTE.to_owned(),
+            (ReloadKind::Ui, Ok(())) => format!("{APPLIED_NOTE}."),
+            (ReloadKind::Config, Err(why)) => format!(
+                "{SAVED_NOTE}. No se pudo reiniciar Dayana para aplicarlo: {}.",
+                clean(&why)
+            ),
+            (ReloadKind::Ui, Err(why)) => format!(
                 "{SAVED_NOTE}. No se pudo aplicar ya el acento ni la posición de la isla: {}.",
                 clean(&why)
             ),
@@ -602,7 +615,7 @@ impl SettingsModel {
         self.mark_loaded(&shown.screen);
         self.load_keys();
         notes.extend(self.keys_note());
-        let (message, reload) = if ui_changed {
+        let (message, reload) = if ui_changed || restart_too {
             let pending = PendingUi { restart_too, notes };
             (pending.waiting(), Some(pending))
         } else {

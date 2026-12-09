@@ -25,9 +25,9 @@ use crate::LinkError;
 use crate::record_wake::{WAKE_BUTTON_LABEL, WAKE_BUTTON_NAME, WakeRecordUi};
 use crate::record_wake_proc::DayanaLauncher;
 use crate::settings::{
-    ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, STT_OPTIONS, Screen, SettingsModel, Shown,
-    WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index, kind_index,
-    row_config,
+    ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, ReloadKind, STT_OPTIONS, Screen, SettingsModel,
+    Shown, WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index,
+    kind_index, row_config,
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
@@ -38,14 +38,15 @@ const WAKE_POLL: Duration = Duration::from_millis(250);
 /// Una fila de proveedor: sus campos y la clave tecleada.
 type Row = (ProviderFields, SharedString);
 
-/// Pide a Dayana que relea `[ui]` ([`crate::Link::reload_ui`]); da el `id` de la llamada.
-type Reload = Box<dyn Fn() -> Result<u64, LinkError>>;
+/// Pide a Dayana que relea `[ui]` ([`crate::Link::reload_ui`]) o que valide y se reinicie
+/// ([`crate::Link::reload_config`]), según [`ReloadKind`]; da el `id` de la llamada.
+type Reload = Box<dyn Fn(ReloadKind) -> Result<u64, LinkError>>;
 
 pub(crate) struct SettingsView {
     model: RefCell<SettingsModel>,
     /// `None` sin conexión con Dayana.
     reload: RefCell<Option<Reload>>,
-    /// El `ReloadUi` sin contestar: su `id` y lo que se dirá.
+    /// El `ReloadUi` o `ReloadConfig` sin contestar: su `id` y lo que se dirá.
     pending: RefCell<Option<(u64, PendingUi)>>,
     apps: Rc<VecModel<AppRow>>,
     repos: Rc<VecModel<SharedString>>,
@@ -322,14 +323,17 @@ impl SettingsView {
             });
     }
 
-    /// Por dónde se pide a Dayana que aplique el acento y la posición.
-    pub(crate) fn on_reload_ui(&self, reload: impl Fn() -> Result<u64, LinkError> + 'static) {
+    /// Por dónde se pide a Dayana que aplique lo guardado.
+    pub(crate) fn on_reload(
+        &self,
+        reload: impl Fn(ReloadKind) -> Result<u64, LinkError> + 'static,
+    ) {
         *self.reload.borrow_mut() = Some(Box::new(reload));
     }
 
     fn apply(&self, window: &MainWindow, pending: PendingUi) {
         let sent = match self.reload.borrow().as_ref() {
-            Some(reload) => reload().map_err(|e| e.to_string()),
+            Some(reload) => reload(pending.kind()).map_err(|e| e.to_string()),
             None => Err("no hay conexión con Dayana".to_owned()),
         };
         match sent {
@@ -338,7 +342,7 @@ impl SettingsView {
         }
     }
 
-    /// La respuesta a la llamada `id`; `false` si no era el `ReloadUi` que se esperaba.
+    /// La respuesta a la llamada `id`; `false` si no era el reinicio o el `ReloadUi` que se esperaba.
     pub(crate) fn reload_answered(
         &self,
         window: &MainWindow,
@@ -487,7 +491,7 @@ mod tests {
 
     use crate::settings::{
         ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, REPOS_IDLE_NOTE,
-        SAVED_NOTE,
+        ReloadKind, SAVED_NOTE, WINDOWS_APPS,
     };
     use crate::ui::{MainWindow, SettingsForm};
 
@@ -608,7 +612,7 @@ accent = "#112233"
         assert_eq!(form.get_count(), 2);
         assert_eq!(form.get_row0().model, "llama");
         assert_eq!(form.get_row1().project, "mi-proyecto");
-        assert_eq!(form.get_apps().row_count(), 5);
+        assert_eq!(form.get_apps().row_count(), WINDOWS_APPS.len());
         assert!(form.get_key0().is_empty() && form.get_key1().is_empty());
         assert_eq!(form.get_accent(), 6, "el personalizado, en su fila");
         // Cargar y pintar no cuenta como cambio (ningún control retoca lo leído): cerrar no pregunta.
@@ -749,11 +753,15 @@ accent = "#112233"
         // W-11b: sin conexión con Dayana no se finge que la posición ya está aplicada.
         let message = form.get_message();
         assert!(message.starts_with(SAVED_NOTE), "{message}");
-        assert!(message.contains("No se pudo aplicar"), "{message}");
+        // Cambió más que `[ui]`: lo que se pide es el reinicio, y sin conexión se dice.
+        assert!(message.contains("No se pudo reiniciar"), "{message}");
+        assert!(!message.contains("se aplicará al reiniciar"), "{message}");
         // Con conexión: se pide, se espera y solo la respuesta a ESA llamada cierra el mensaje.
         let asked = Rc::new(std::cell::Cell::new(0_u64));
         let count = asked.clone();
-        view.on_reload_ui(move || {
+        view.on_reload(move |kind| {
+            // Solo cambia la posición: se relee `[ui]`, no se reinicia.
+            assert_eq!(kind, ReloadKind::Ui);
             count.set(count.get() + 1);
             Ok(40 + count.get())
         });

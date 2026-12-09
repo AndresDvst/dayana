@@ -445,8 +445,7 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
     }
 
     fn reload_config(&mut self) -> Result<u64, LinkError> {
-        // RED (#117, T9): sin implementar.
-        Err(LinkError::Closed)
+        self.call(true, || CallKind::ReloadConfig)
     }
 
     fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError> {

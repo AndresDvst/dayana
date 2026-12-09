@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use dayana_common::pipe::{
     Access, CallKind, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening,
 };
+use dayana_common::secrets::SecretsError;
 use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -31,7 +32,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{SessionId, TurnChannel, TurnError};
-use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
+use crate::daemon::{
+    self, Reply, Request, StartError, State, TurnSlot, VoiceLink, lock_recovering, state_str,
+};
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::meet_win::WHOLE_SYSTEM_TEXT;
 use crate::policy::approval::{ApprovalKind, ApprovalView, Approvals, ApprovedBy};
@@ -491,6 +494,56 @@ pub struct ReloadControl {
     pub paths: Paths,
     pub tx: mpsc::Sender<ReloadRequest>,
     pub reloading: AtomicBool,
+}
+
+/// `ReloadConfig` (#117, T9), en el orden de `reload_config` de D-Bus: ya pedido → archivos → ocupado →
+/// bandera → petición. Solo textos fijos: nada de lo que dicen los archivos llega al cliente.
+fn request_reload(ctx: &Ctx<'_>) -> Result<(), &'static str> {
+    let reload = ctx.reload;
+    if reload.reloading.load(Ordering::SeqCst) {
+        return Err(RELOAD_ALREADY);
+    }
+    if !reload_files_valid(&reload.paths) {
+        return Err(RELOAD_INVALID);
+    }
+    if !daemon::may_reload(*ctx.state.borrow()) || ctx.meet.link.is_on() {
+        return Err(RELOAD_BUSY);
+    }
+    // `swap` y no solo el `load` de arriba: dos llamadas a la vez no pasan las dos.
+    if reload.reloading.swap(true, Ordering::SeqCst) {
+        return Err(RELOAD_ALREADY);
+    }
+    // `try_send`: nunca bloquea. Con la bandera, `Full` no debería darse.
+    reload.tx.try_send(ReloadRequest).map_err(|e| match e {
+        mpsc::error::TrySendError::Full(_) => RELOAD_ALREADY,
+        mpsc::error::TrySendError::Closed(_) => "Dayana se está cerrando",
+    })?;
+    tracing::info!("ReloadConfig: Dayana se reinicia");
+    Ok(())
+}
+
+/// Lo que el demonio nuevo cargaría sin quejarse: `config.toml` válido y secretos válidos. Sin
+/// `secrets.bin` también vale: un usuario que nunca guardó una clave no lo tiene, y el arranque
+/// degradado (ADR-36) lo acepta. Un archivo que existe y no se lee sí falla.
+fn reload_files_valid(paths: &Paths) -> bool {
+    match daemon::load_files(paths) {
+        // `drop` al momento: las claves no se quedan en la memoria de este demonio.
+        Ok(loaded) => {
+            drop(loaded);
+            true
+        }
+        // `load_files` lee `config.toml` primero: un `NotFound` de los secretos implica que el config valió.
+        Err(StartError::Secrets(SecretsError::Io { source, .. }))
+            if source.kind() == io::ErrorKind::NotFound =>
+        {
+            true
+        }
+        // El `Display` del error nunca lleva valores (solo ruta y línea).
+        Err(e) => {
+            tracing::warn!(error = %e, "ReloadConfig: la configuración guardada no vale");
+            false
+        }
+    }
 }
 
 /// Meet para la tubería (W-12a). Solo la isla pide y ve reuniones (RF-06.5, RF-07.13).
@@ -1003,8 +1056,7 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
             tracing::warn!(error = %e, "no se pudo releer [ui]; se mantiene lo anterior");
             "no se pudo leer config.toml"
         }),
-        // RED (#117, T9): sin lógica todavía.
-        CallKind::ReloadConfig => Err("sin implementar"),
+        CallKind::ReloadConfig => request_reload(ctx).map(|()| Later::Done),
         CallKind::Reject { approval } => {
             let (id, by, _view) = pending_for(*approval, class, ctx)?;
             answer(ctx, id, by, false)
