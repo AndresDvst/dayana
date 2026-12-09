@@ -16,6 +16,22 @@ use dayana_common::config::AppsOff;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// La firma Authenticode de `claude.exe` (#124). En Windows es la de `dayana-win32`, que la calcula;
+/// `dayana-win32` no compila fuera de Windows (y `dayana-common` depende de él), así que en Linux
+/// hay una copia con las mismas variantes.
+#[cfg(windows)]
+pub use dayana_win32::authenticode::ClaudeSig;
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeSig {
+    Trusted,
+    Unsigned,
+    Invalid,
+    OtherSigner,
+    Unknown,
+}
+
 /// Motivo por el que una acción pide aprobación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -30,6 +46,8 @@ pub enum Reason {
     ProtectedPath,
     External,
     UnverifiedCommand,
+    /// `claude.exe` no lleva la firma esperada de Anthropic (#124): abrirlo es ejecutar algo ajeno.
+    ClaudeSignature(ClaudeSig),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +65,7 @@ impl Risk {
         format!("{self:?}")
     }
 
-    /// El más grave de dos riesgos: Deny > Sudo > Install > Execute > Delete > WriteFile >
+    /// El más grave de dos riesgos: Deny > Sudo > Install > ClaudeSignature > Execute > Delete > WriteFile >
     /// GitForge > Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve
     /// `self`.
     pub fn worst(self, other: Risk) -> Risk {
@@ -70,9 +88,11 @@ impl Risk {
             Risk::Confirm(Reason::WriteFile) => 6,
             Risk::Confirm(Reason::Delete) => 7,
             Risk::Confirm(Reason::Execute) => 8,
-            Risk::Confirm(Reason::Install) => 9,
-            Risk::Confirm(Reason::Sudo) => 10,
-            Risk::Deny(_) => 11,
+            // Un exe sin la firma esperada es de la clase `Execute`, y a la vista de la tarjeta gana.
+            Risk::Confirm(Reason::ClaudeSignature(_)) => 9,
+            Risk::Confirm(Reason::Install) => 10,
+            Risk::Confirm(Reason::Sudo) => 11,
+            Risk::Deny(_) => 12,
         }
     }
 }
@@ -95,6 +115,9 @@ pub struct PolicyEnv {
     /// Lo que el `Executor` ejecutó con `Ok` hace poco (CC-12.4): ráfagas de cierres y bucles de
     /// `lock`/`suspend`.
     pub recent: Recent,
+    /// La firma de `claude.exe` (#124), leída por `gate` justo antes de clasificar, solo en Windows y
+    /// solo para abrir Claude Code. En Linux y donde no se mira, `Trusted`.
+    pub claude_sig: ClaudeSig,
 }
 
 /// Cierres de procesos en `KILL_WINDOW` a partir de los cuales el siguiente pide aprobación.
@@ -136,6 +159,7 @@ impl PolicyEnv {
             tainted: false,
             apps_off: AppsOff::default(),
             recent: Recent::default(),
+            claude_sig: ClaudeSig::Trusted,
         }
     }
 }
@@ -391,10 +415,11 @@ mod tests {
     use crate::policy::windows::wiring::NO_POLICY_PATH;
 
     /// De más a menos grave. `slot` está ligada a un `match` sin `_ =>`.
-    const ORDER: [Risk; 12] = [
+    const ORDER: [Risk; 13] = [
         Risk::Deny("x"),
         Risk::Confirm(Reason::Sudo),
         Risk::Confirm(Reason::Install),
+        Risk::Confirm(Reason::ClaudeSignature(ClaudeSig::Unsigned)),
         Risk::Confirm(Reason::Execute),
         Risk::Confirm(Reason::Delete),
         Risk::Confirm(Reason::WriteFile),
@@ -411,15 +436,16 @@ mod tests {
             Risk::Deny(_) => 0,
             Risk::Confirm(Reason::Sudo) => 1,
             Risk::Confirm(Reason::Install) => 2,
-            Risk::Confirm(Reason::Execute) => 3,
-            Risk::Confirm(Reason::Delete) => 4,
-            Risk::Confirm(Reason::WriteFile) => 5,
-            Risk::Confirm(Reason::GitForge) => 6,
-            Risk::Confirm(Reason::Power) => 7,
-            Risk::Confirm(Reason::ProtectedPath) => 8,
-            Risk::Confirm(Reason::External) => 9,
-            Risk::Confirm(Reason::UnverifiedCommand) => 10,
-            Risk::Allow => 11,
+            Risk::Confirm(Reason::ClaudeSignature(_)) => 3,
+            Risk::Confirm(Reason::Execute) => 4,
+            Risk::Confirm(Reason::Delete) => 5,
+            Risk::Confirm(Reason::WriteFile) => 6,
+            Risk::Confirm(Reason::GitForge) => 7,
+            Risk::Confirm(Reason::Power) => 8,
+            Risk::Confirm(Reason::ProtectedPath) => 9,
+            Risk::Confirm(Reason::External) => 10,
+            Risk::Confirm(Reason::UnverifiedCommand) => 11,
+            Risk::Allow => 12,
         }
     }
 
@@ -458,6 +484,7 @@ mod tests {
                 Risk::Confirm(Reason::ProtectedPath) => "Confirm(ProtectedPath)",
                 Risk::Confirm(Reason::External) => "Confirm(External)",
                 Risk::Confirm(Reason::UnverifiedCommand) => "Confirm(UnverifiedCommand)",
+                Risk::Confirm(Reason::ClaudeSignature(_)) => "Confirm(ClaudeSignature(Unsigned))",
                 Risk::Deny(_) => "Deny(\"x\")",
             }
         }

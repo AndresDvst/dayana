@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::Os;
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
-use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use crate::policy::risk::{ClaudeSig, PolicyEnv, Reason, Risk, classify};
 use crate::tools::fs::PrepareError;
 use crate::tools::validate::{clean_field, is_session_id};
 use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
@@ -113,7 +113,8 @@ pub(crate) async fn run(
         if stop.is_cancelled() {
             return done(Outcome::Cancelled, CANCELLED);
         }
-        report(os.claude_launch(&args, &folder), opened)
+        // RED: esqueleto; la GREEN pasa `env.claude_sig`, la firma que vio quien autorizó.
+        report(os.claude_launch(&args, &folder, ClaudeSig::Unknown), opened)
     };
     match blocking(job, cancel, CANCEL_GRACE).await {
         Ok(out) => out,

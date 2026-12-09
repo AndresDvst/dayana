@@ -557,7 +557,8 @@ pub fn describe_for(
             | Reason::Power
             | Reason::ProtectedPath
             | Reason::External
-            | Reason::UnverifiedCommand,
+            | Reason::UnverifiedCommand
+            | Reason::ClaudeSignature(_),
         ) => ApprovalKind::Normal,
         Risk::Allow | Risk::Deny(_) => return Err(DescribeError::NotConfirm),
     };

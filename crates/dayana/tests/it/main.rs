@@ -27,6 +27,7 @@ mod approval;
 mod attach;
 mod calendar;
 mod claude_code;
+mod claude_signature;
 mod daemon;
 mod dbus;
 mod desktop;

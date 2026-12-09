@@ -95,6 +95,7 @@ fn trash_of_an_ancestor_of_dayana_is_denied() {
         tainted: false,
         apps_off: AppsOff::default(),
         recent: Recent::default(),
+        claude_sig: dayana::policy::risk::ClaudeSig::Trusted,
     };
     let risk = |path: &str| classify(&Action::Fs(FsAction::Trash { path: path.into() }), &env);
     for path in [

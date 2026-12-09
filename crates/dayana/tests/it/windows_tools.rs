@@ -52,7 +52,7 @@ use dayana::exec::{Executor, ToolOutput};
 use dayana::platform::windows::tools::{Os, ProcHandle, RealOs};
 use dayana::policy::approval::{Approvals, ApprovedBy};
 use dayana::policy::caller::SudoSlot;
-use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{ClaudeSig, PolicyEnv, Reason, Risk, classify};
 use dayana::policy::windows::process::Protected;
 use dayana::policy::{Denied, authorize};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
@@ -128,12 +128,21 @@ struct FakeOs {
     panic_on: Option<&'static str>,
     /// Lo que contesta `claude_launch` (W-10c).
     claude: Result<(), ErrorKind>,
+    /// La firma de `claude.exe` que da `claude_signature` (#124).
+    sig: ClaudeSig,
+    /// La firma «aprobada» que recibió cada `claude_launch` (#124).
+    approved_sigs: Mutex<Vec<ClaudeSig>>,
+    /// Cuántas veces se leyó la firma (`claude_signature` no se anota en `calls`).
+    sig_reads: AtomicUsize,
 }
 
 impl FakeOs {
     fn new() -> FakeOs {
         FakeOs {
             claude: Ok(()),
+            sig: ClaudeSig::Trusted,
+            approved_sigs: Mutex::new(Vec::new()),
+            sig_reads: AtomicUsize::new(0),
             calls: Arc::default(),
             procs: Vec::new(),
             table: Ok(()),
@@ -186,6 +195,11 @@ impl FakeOs {
         self.calls.lock().expect("registro").clone()
     }
 
+    /// Las firmas «aprobadas» con que se llamó a `claude_launch`.
+    fn approved_sigs(&self) -> Vec<ClaudeSig> {
+        self.approved_sigs.lock().expect("firmas").clone()
+    }
+
     fn note(&self, call: impl Into<String>) {
         self.calls.lock().expect("registro").push(call.into());
     }
@@ -225,9 +239,14 @@ fn lift<T: Clone>(r: &Result<T, ErrorKind>) -> io::Result<T> {
 }
 
 impl Os for FakeOs {
-    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()> {
+    fn claude_launch(&self, args: &[OsString], cwd: &Path, approved: ClaudeSig) -> io::Result<()> {
         self.note(format!("claude {args:?} @ {}", cwd.display()));
+        self.approved_sigs.lock().expect("firmas").push(approved);
         lift(&self.claude)
+    }
+    fn claude_signature(&self) -> ClaudeSig {
+        self.sig_reads.fetch_add(1, Ordering::SeqCst);
+        self.sig
     }
     fn power_status(&self) -> io::Result<PowerStatus> {
         self.note("power_status");
@@ -633,6 +652,14 @@ async fn ask_through_the_turn(
 async fn ask_script(
     script: Vec<Result<AssistantTurn, ProviderError>>,
 ) -> (Vec<(String, String, String, String)>, Vec<String>, usize) {
+    ask_script_with(Arc::new(FakeOs::new()), script).await
+}
+
+/// Como `ask_script`, con el `FakeOs` que se pasa (para programar, por ejemplo, la firma de `claude.exe`).
+async fn ask_script_with(
+    os: Arc<FakeOs>,
+    script: Vec<Result<AssistantTurn, ProviderError>>,
+) -> (Vec<(String, String, String, String)>, Vec<String>, usize) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("dayana.db");
     let db = Db::open(&path).expect("abrir BD");
@@ -646,7 +673,6 @@ async fn ask_script(
     };
     let router = Router::new(vec![(config, Ok(Box::new(provider) as Box<dyn Provider>))]);
 
-    let os = Arc::new(FakeOs::new());
     let runner = FakeRunner::default();
     let executor = Executor::new(runner.clone()).with_os(os.clone());
     let approvals = Approvals::rejecting();
@@ -3548,4 +3574,110 @@ async fn the_turn_records_what_claude_code_did_and_whether_it_was_approved() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "claude_code");
     assert_ne!(rows[0].3, "ok", "{rows:?}");
+}
+
+// ---- la firma de claude.exe (#124, T4b): RF-05, RF-07.8, RF-08.3 ----
+
+/// Las firmas que no son la de Anthropic.
+const DOUBTFUL_SIGS: [ClaudeSig; 4] = [
+    ClaudeSig::Unsigned,
+    ClaudeSig::Invalid,
+    ClaudeSig::OtherSigner,
+    ClaudeSig::Unknown,
+];
+
+/// El entorno de `env_for` con la firma que leyó `gate`.
+fn env_with_sig(ex: &Executor<FakeRunner>, sig: ClaudeSig) -> PolicyEnv {
+    PolicyEnv {
+        claude_sig: sig,
+        ..env_for(ex)
+    }
+}
+
+#[tokio::test]
+async fn untrusted_claude_not_launched_without_approval() {
+    for sig in DOUBTFUL_SIGS {
+        let os = Arc::new(FakeOs::new());
+        let ex = executor(&os);
+        let env = env_with_sig(&ex, sig);
+        for a in launches(FREE_FOLDER) {
+            assert_eq!(
+                classify(&a, &env),
+                Risk::Confirm(Reason::ClaudeSignature(sig)),
+                "{sig:?}: {a:?}"
+            );
+            assert!(
+                matches!(authorize(a.clone(), &env, None), Err(Denied::NotAsked)),
+                "{sig:?}: {a:?}"
+            );
+        }
+        assert!(os.calls().is_empty(), "{sig:?}: {:?}", os.calls());
+    }
+}
+
+#[tokio::test]
+async fn approved_sig_passed_to_launch() {
+    // Lo que se aprobó es la firma que vio el usuario: viaja hasta `claude_launch` para comprobarla de nuevo.
+    for sig in [ClaudeSig::Trusted].into_iter().chain(DOUBTFUL_SIGS) {
+        let os = Arc::new(FakeOs::new());
+        let ex = executor(&os);
+        let env = env_with_sig(&ex, sig);
+        let auth = authorize(
+            new_in(FREE_FOLDER),
+            &env,
+            approve::approved(ApprovedBy::Window),
+        )
+        .expect("aprobada");
+        let out = ex.run(auth, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{sig:?}: {}", out.content);
+        assert_eq!(os.approved_sigs(), [sig], "{sig:?}");
+    }
+}
+
+#[tokio::test]
+async fn sig_changed_reports_not_executed() {
+    // `InvalidData` de `claude_launch`: la firma de `claude.exe` cambió tras autorizar. No se abrió.
+    let os = Arc::new(FakeOs {
+        claude: Err(ErrorKind::InvalidData),
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), new_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        out.content
+            .contains("la firma de claude.exe cambió desde que se autorizó; no se ejecutó"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("Vuelve a pedirlo"), "{}", out.content);
+    assert!(!out.content.contains(MARKER), "{}", out.content);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_turn_reads_the_signature_and_asks_before_launching_an_untrusted_claude() {
+    // `gate` lee `Os::claude_signature` antes de clasificar: con otro firmante, la tarjeta se pide y, si se
+    // rechaza, `claude.exe` no se abre.
+    let os = Arc::new(FakeOs {
+        sig: ClaudeSig::OtherSigner,
+        ..FakeOs::new()
+    });
+    let (rows, os_calls, launched) = ask_script_with(os.clone(), claude_turn(FREE_FOLDER)).await;
+    assert!(os_calls.is_empty(), "{os_calls:?}");
+    assert_eq!(launched, 0);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (
+            rows[0].0.as_str(),
+            rows[0].1.as_str(),
+            rows[0].2.as_str(),
+            rows[0].3.as_str()
+        ),
+        (
+            "claude_code",
+            "Confirm(ClaudeSignature(OtherSigner))",
+            "rechazada",
+            "no_ejecutada"
+        )
+    );
+    assert_eq!(os.sig_reads.load(Ordering::SeqCst), 1);
 }

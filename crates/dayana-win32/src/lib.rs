@@ -10,6 +10,7 @@
 
 pub mod appearance;
 pub mod audio;
+pub mod authenticode;
 pub mod capture;
 mod com;
 pub mod console;
