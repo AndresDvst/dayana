@@ -95,7 +95,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
     FILE_LIST_DIRECTORY, FILE_RENAME_INFO, FILE_TRAVERSE, FileAttributeTagInfo,
-    FileDispositionInfo, ReOpenFile, SYNCHRONIZE, SetFileInformationByHandle,
+    FileDispositionInfo, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -393,7 +393,7 @@ fn open_disk(path: &Path, access: u32) -> io::Result<OwnedHandle> {
 }
 
 /// La ruta final de un *handle* ya abierto, sin el prefijo `\\?\` cuando es seguro quitarlo.
-fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
+fn final_of(file: &impl AsRawHandle) -> io::Result<PathBuf> {
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
 
     // Primera pasada: búfer nulo de tamaño 0, devuelve el tamaño necesario con el NUL.
@@ -2002,24 +2002,46 @@ pub fn open_child_file(dir: &File, name: &OsStr) -> io::Result<(File, PathBuf, u
     Ok((File::from(child), real, info.nNumberOfLinks))
 }
 
-/// Reabre, por `ReOpenFile` y sin pasar por ninguna ruta, el MISMO objeto de `file` con permiso para
-/// añadir archivos y carpetas, borrar y escribir. Los *handles* que da `open_final` y el resolutor de
-/// la política son de solo lectura, y [`create_in`] y [`rename_in`] necesitan este (TOCTOU: lo que se
-/// clasificó es lo que se modifica).
+/// Abre de nuevo el MISMO objeto de `file` (una carpeta) con permiso para añadir archivos y carpetas,
+/// borrar y escribir. Los *handles* que da `open_final` y el resolutor de la política son de solo lectura,
+/// y [`create_in`] y [`rename_in`] necesitan este (TOCTOU: lo que se clasificó es lo que se modifica).
+///
+/// No usa `ReOpenFile`: medido en un Windows 11 real (#131), da «acceso denegado» (5) sobre un *handle*
+/// de carpeta con TODAS las combinaciones de acceso, incluso pidiendo el mismo con el que se abrió.
+/// En su lugar: la ruta final del *handle* recibido, `CreateFileW` por esa ruta con `FOLDER_WRITE`, y la
+/// comprobación de que el *handle* nuevo es el mismo objeto (volumen + FileId) y tiene la misma ruta final.
+/// Si otro cambió la carpeta entre una cosa y otra (renombrada, sustituida o hecha una unión), no
+/// coinciden y falla cerrado: sin `NotFound`, y sin rutas en el mensaje.
+// shortcut: el FileId es el de 64 bits (`GetFileInformationByHandle`), no el de 128 de ReFS (`FileIdInfo`);
+// con el volumen y la ruta final iguales basta en NTFS, y si hace falta ReFS, pasar a `FileIdInfo`.
 pub fn reopen_for_write(file: &File) -> io::Result<File> {
-    // SAFETY: `file` es un handle abierto; `ReOpenFile` no toma punteros. `FILE_FLAG_BACKUP_SEMANTICS`
-    // permite reabrir carpetas.
-    let raw = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            FOLDER_WRITE,
-            ALL_SHARE,
-            FILE_FLAG_BACKUP_SEMANTICS,
-        )
-    };
-    Ok(File::from(
-        owned_handle(raw).map_err(|e| with_api("ReOpenFile", e))?,
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no es una carpeta",
+        ));
+    }
+    let path = final_of(file)?;
+    // Como `open_final`: una UNC no se abre desde aquí (conecta por SMB y filtra NTLM).
+    if path.to_string_lossy().starts_with(r"\\") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ruta rechazada: una UNC no se abre",
+        ));
+    }
+    let writable = File::from(open_disk(&path, FOLDER_WRITE)?);
+    if same_object(file, &writable)? && final_of(&writable)? == path {
+        return Ok(writable);
+    }
+    Err(io::Error::other(
+        "la carpeta cambió mientras se abría para escribir; no se escribe",
     ))
+}
+
+/// Dos *handles* abiertos son el mismo objeto del disco: mismo volumen y mismo FileId.
+fn same_object(a: &File, b: &File) -> io::Result<bool> {
+    let (a, b) = (file_stamp(a)?, file_stamp(b)?);
+    Ok(a.volume == b.volume && a.id == b.id)
 }
 
 /// Qué crea [`create_in`].
@@ -4594,6 +4616,58 @@ mod tests {
         assert!(dir.path().join("dentro.txt").exists());
     }
 
+    /// El FileId y el volumen distinguen carpetas con el mismo nombre en distinto momento.
+    #[test]
+    fn same_object_tells_the_same_folder_from_another_with_the_same_name() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let first = base.path().join("x");
+        std::fs::create_dir(&first).expect("crear");
+        let a = open_final(&first).expect("open_final").0;
+        let again = open_final(&first).expect("open_final").0;
+        assert!(same_object(&a, &again).expect("same_object"));
+        let other = base.path().join("y");
+        std::fs::create_dir(&other).expect("crear");
+        let b = open_final(&other).expect("open_final").0;
+        assert!(!same_object(&a, &b).expect("same_object"));
+        // Se borra y se crea otra con el mismo nombre: no es el mismo objeto.
+        drop((a, again));
+        std::fs::remove_dir(&first).expect("borrar");
+        let held = open_final(&other).expect("open_final").0;
+        std::fs::create_dir(&first).expect("recrear");
+        let reborn = open_final(&first).expect("open_final").0;
+        assert!(!same_object(&held, &reborn).expect("same_object"));
+    }
+
+    #[test]
+    fn reopen_for_write_refuses_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"x").expect("write");
+        let (file, _, _) = open_final(&path).expect("open_final");
+        let err = reopen_for_write(&file).expect_err("un archivo no es una carpeta");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// Lo medido en un Windows 11 real: `ReOpenFile` daba 5 sobre carpetas; por ruta con
+    /// `FILE_FLAG_BACKUP_SEMANTICS` funciona en el tempdir, en `%TEMP%` y en `C:\Users\Public`.
+    #[test]
+    #[ignore = "PC real: reabrir carpetas para escribir (ReOpenFile daba 5)"]
+    fn reopen_for_write_works_on_real_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = std::env::temp_dir();
+        for path in [dir.path(), temp.as_path(), Path::new(r"C:\Users\Public")] {
+            for _ in 0..3 {
+                let (read_only, _, _) = open_final(path).expect("open_final");
+                let writable = reopen_for_write(&read_only)
+                    .unwrap_or_else(|e| panic!("reopen_for_write en {path:?}: {e}"));
+                assert!(same_object(&read_only, &writable).expect("same_object"));
+            }
+        }
+        let writable = writable_dir(dir.path());
+        create_in(&writable, OsStr::new("dentro.txt"), NewKind::File).expect("create_in");
+        assert!(dir.path().join("dentro.txt").exists());
+    }
+
     #[test]
     fn create_in_makes_a_file_that_can_be_written_and_reports_its_final_path() {
         use std::io::Write;
@@ -4953,7 +5027,7 @@ mod tests {
     fn copy_zone_identifier_copies_the_stream_and_tolerates_a_source_without_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (with, without, copy) = (
-            dir.path().join("con.txt"),
+            dir.path().join("zona.txt"),
             dir.path().join("sin.txt"),
             dir.path().join("copia.txt"),
         );
