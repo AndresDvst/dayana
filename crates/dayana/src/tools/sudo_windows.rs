@@ -154,9 +154,18 @@ fn parse(line: &str) -> Result<(Target<'_>, Vec<String>), &'static str> {
             if SHELLS.contains(&name.trim_end_matches('.')) || name.contains('~') {
                 return Err(SUDO_SHELL);
             }
-            // #107: `sudo winget … --manifest` no puede saltarse el rechazo de la forma winget.
-            if name.eq_ignore_ascii_case("winget") && args.iter().copied().any(word_is_manifest) {
-                return Err(NO_MANIFEST);
+            if name.eq_ignore_ascii_case("winget") {
+                // #107: con `sudo` solo se instala, actualiza o desinstala; `configure`, `import`… no.
+                if !args
+                    .first()
+                    .is_some_and(|v| is(v, &["install", "upgrade", "uninstall"]))
+                {
+                    return Err(ElevateError::WingetVerb.text());
+                }
+                // #107: `sudo winget … --manifest` no puede saltarse el rechazo de la forma winget.
+                if args.iter().copied().any(word_is_manifest) {
+                    return Err(NO_MANIFEST);
+                }
             }
             Ok((Target::Program(program), owned(args)))
         }
@@ -698,6 +707,44 @@ mod tests {
             "winget install -m=C:\\x.yaml",
         ] {
             assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: `sudo winget` solo admite install, upgrade y uninstall; el resto de verbos no se eleva.
+    #[test]
+    fn sudo_winget_solo_admite_instalar_actualizar_y_desinstalar() {
+        let el = Fake::new();
+        let text = ElevateError::WingetVerb.text();
+        for line in [
+            "sudo winget configure -f x.yml",
+            "sudo winget import -i x.json",
+            "sudo winget export -o x.json",
+            "sudo winget settings",
+            "sudo winget download Git.Git",
+            "sudo winget source add x",
+            "sudo winget list",
+            "sudo winget",
+            "sudo winget -m x",
+            "sudo winget.exe configure -f x.yml",
+            "sudo WINGET CONFIGURE -f x.yml",
+        ] {
+            assert!(rejected(&el, line).contains(text), "{line:?}");
+        }
+        for line in [
+            "sudo winget install Git.Git",
+            "sudo winget INSTALL Git.Git",
+            "sudo winget upgrade Git.Git",
+            "sudo winget Uninstall Git.Git",
+        ] {
+            request(&el, line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+        }
+        // El manifiesto sigue rechazándose con su texto en los tres verbos.
+        for verb in ["install", "upgrade", "uninstall"] {
+            for opt in ["-m x", "--manifest x", "-mx"] {
+                let line = format!("sudo winget {verb} {opt}");
+                assert!(rejected(&el, &line).contains(NO_MANIFEST), "{line:?}");
+            }
         }
         assert!(el.runs().is_empty());
     }

@@ -44,6 +44,7 @@ pub enum ElevateError {
     UacUnreadable,
     WingetBadDir,
     WingetNotAdminDir,
+    WingetVerb,
     TrashReparse,
     TrashNoBin,
     TrashBadPath,
@@ -67,6 +68,9 @@ impl ElevateError {
             Self::WingetBadDir => "winget no está en la carpeta del paquete de Windows",
             Self::WingetNotAdminDir => {
                 "la carpeta de winget no solo la escriben los administradores"
+            }
+            Self::WingetVerb => {
+                "sudo winget solo instala, actualiza o desinstala: usa «sudo winget install|upgrade|uninstall <id>»"
             }
             Self::TrashReparse => "la ruta pasa por un enlace o punto de reanálisis; no se borra",
             Self::TrashNoBin => "el volumen no tiene papelera; no se borra",
@@ -467,7 +471,7 @@ mod tests {
     #[test]
     fn cada_error_de_elevacion_tiene_su_texto() {
         use ElevateError::*;
-        // Las 13 variantes con un trozo de su texto: un `match` sin comodín obliga a añadir la nueva aquí.
+        // Las 14 variantes con un trozo de su texto: un `match` sin comodín obliga a añadir la nueva aquí.
         let all = [
             SudoNameInvalid,
             SudoNotExe,
@@ -479,6 +483,7 @@ mod tests {
             UacUnreadable,
             WingetBadDir,
             WingetNotAdminDir,
+            WingetVerb,
             TrashReparse,
             TrashNoBin,
             TrashBadPath,
@@ -495,6 +500,7 @@ mod tests {
                 UacUnreadable => "no se pudo leer",
                 WingetBadDir => "carpeta del paquete",
                 WingetNotAdminDir => "carpeta de winget",
+                WingetVerb => "solo instala, actualiza o desinstala",
                 TrashReparse => "punto de reanálisis",
                 TrashNoBin => "no tiene papelera",
                 TrashBadPath => "tiene que ser absoluta",

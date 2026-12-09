@@ -205,7 +205,8 @@ impl Order {
         sudo_argv: bool,
     ) {
         let raw = &text[at.clone()];
-        let word = raw.replace('"', "").to_ascii_lowercase();
+        // `^` (y su salto de línea) no cambia el programa ni el subcomando para `cmd`: `n^et` es `net`.
+        let word = raw.replace(['"', '^', '\r', '\n'], "").to_ascii_lowercase();
         let option = word.starts_with('/');
         if std::mem::take(&mut self.password_next) && !option {
             if word != "*" {
@@ -936,6 +937,44 @@ mod tests {
             // sí (la clave es `Clave`): se tapan las dos.
             ("sudo net user ana ^\nClave", "sudo net user ana ***\n***"),
             ("sudo net user ana Pa^\r\nss", "sudo net user ana ***"),
+        ]);
+    }
+
+    // #107 (decisión de Andrés, 2026-12-09): `^` dentro del programa o del subcomando no lo cambia para `cmd`
+    // (`n^et` es `net`); se quita antes de comparar y la clave se tapa.
+    #[test]
+    fn a_caret_inside_the_program_or_subcommand_does_not_hide_the_order() {
+        check(&[
+            ("n^et user ana Clave", "n^et user ana ***"),
+            ("net ^user ana Clave", "net ^user ana ***"),
+            ("net us^er ana Clave", "net us^er ana ***"),
+            ("^n^e^t user ana Clave", "^n^e^t user ana ***"),
+            ("net1^ user ana Clave", "net1^ user ana ***"),
+            ("ne^\nt user ana Clave", "ne^\nt user ana ***"),
+            ("n^et use \\\\srv Clave", "n^et use \\\\srv ***"),
+            ("net ^use \\\\srv Clave", "net ^use \\\\srv ***"),
+            (
+                "sc^htasks /cr^eate /ru x /r^p Clave",
+                "sc^htasks /cr^eate /ru x /r^p ***",
+            ),
+            (
+                "r^eg ad^d HKCU\\x /v Password /d Clave",
+                "r^eg ad^d HKCU\\x /v Password /d ***",
+            ),
+            (
+                "st^art /d dir n^et user ana Clave",
+                "st^art /d dir n^et user ana ***",
+            ),
+            (
+                "^st^art /d dir n^et user ana Clave",
+                "^st^art /d dir n^et user ana ***",
+            ),
+            ("cm^d /c n^et user ana Clave", "cm^d /c n^et user ana ***"),
+            ("sudo n^et user ana Clave", "sudo n^et user ana ***"),
+            // Un `^` en la clave sigue tapado, con o sin `^` en el programa.
+            ("n^et user ana Pa^ss", "n^et user ana ***"),
+            ("net user ana Pa^ss", "net user ana ***"),
+            ("net ^user ana Pa^&ss & ver", "net ^user ana *** & ver"),
         ]);
     }
 
