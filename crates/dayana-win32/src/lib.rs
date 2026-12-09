@@ -2984,6 +2984,16 @@ pub fn protect_interactive_desktop() -> io::Result<()> {
         .map_err(|e| with_api("proteger WinSta0\\Default", e))
 }
 
+/// Las ACE de `aces` sin las que nombran `MARKER_SID` (#85): `None` si ninguna lo nombra (no hay nada que
+/// escribir); `Some(resto)` con las demás EN SU ORDEN si alguna lo nombra, sea `D` o `A` y esté o no
+/// heredada. Compara el SID entero: `…-1001` no es el marcador `…-1000`.
+// RED (#85): devuelve siempre `None` (valor erróneo) hasta la GREEN, que quita este `allow`.
+#[allow(dead_code)]
+fn strip_marker_aces(aces: &[AceInfo]) -> Option<Vec<AceInfo>> {
+    let _ = aces;
+    None
+}
+
 /// Los pasos nuevos de la barrera completa sobre los de `BarrierSys` (token, *job*, asignar, reanudar,
 /// terminar). Privado, igual que `BarrierSys`.
 trait FullSys: BarrierSys {
@@ -3000,6 +3010,15 @@ trait FullSys: BarrierSys {
     /// `CreateWindowStationW` propia del hijo, con nombre nulo (lo forma el sistema) y una DACL mínima:
     /// así `OpenDesktop` y `OpenInputDesktop` del hijo no actúan sobre `WinSta0`, la estación del usuario.
     fn create_window_station(&self) -> io::Result<Self::Station>;
+    /// Quita de la DACL de `station` las ACE que nombran `MARKER_SID` (#85, 0xC0000142). Con nombre nulo,
+    /// `CreateWindowStationW` puede devolver la estación COMPARTIDA de la sesión de inicio, creada antes
+    /// por otro programa (Chromium) copiando la DACL de `WinSta0`, que lleva la `D` del marcador: con ella
+    /// el hijo, que tiene el marcador entre sus SID restrictivos, no inicializa `user32`. Solo quita lo
+    /// nuestro (ninguna otra ACE ni su orden) y no escribe nada si no hay ninguna. Se llama justo tras
+    /// `create_window_station` y antes de `create_desktop`; si falla, la barrera falla cerrada.
+    // RED (#85): aún no la llama `barrier_with_io`; GREEN quita este `allow`.
+    #[allow(dead_code)]
+    fn sanitize_window_station(&self, station: &Self::Station) -> io::Result<()>;
     /// `CreateDesktopW` con `desktop_name` al azar, DENTRO de `station`. El proceso vuelve a su
     /// estación de siempre aunque falle.
     fn create_desktop(&self, station: &Self::Station) -> io::Result<Self::Desktop>;
@@ -3466,6 +3485,12 @@ impl FullSys for RealSys {
         };
         station.name = user_object_name(raw).map_err(station_error)?;
         Ok(station)
+    }
+
+    fn sanitize_window_station(&self, station: &RealStation) -> io::Result<()> {
+        // RED (#85): no hace nada hasta la GREEN.
+        let _ = station;
+        Ok(())
     }
 
     fn create_desktop(&self, station: &RealStation) -> io::Result<RealDesktop> {
@@ -5355,13 +5380,14 @@ mod tests {
     const STD_HANDLES: [usize; 3] = [101, 102, 103];
 
     /// Los pasos de `barrier_with` que llaman a Win32, en orden.
-    const STEPS: [&str; 13] = [
+    const STEPS: [&str; 14] = [
         "base_env",
         "token",
         "job",
         "job_limits",
         "job_ui",
         "station",
+        "sanitize_station",
         "desktop",
         "io",
         "std_handles",
@@ -5467,6 +5493,9 @@ mod tests {
         fn create_window_station(&self) -> io::Result<Obj> {
             self.step("station")?;
             Ok(self.obj("station"))
+        }
+        fn sanitize_window_station(&self, _station: &Obj) -> io::Result<()> {
+            self.step("sanitize_station")
         }
         fn create_desktop(&self, _station: &Obj) -> io::Result<Obj> {
             self.step("desktop")?;
@@ -9125,6 +9154,252 @@ mod tests {
             1,
             "install.ps1 debe tener exactamente una vez: {line}"
         );
+    }
+
+    // #85 (arreglo B del 0xC0000142): quitar de la estación compartida solo las ACE del marcador.
+
+    /// Una ACE de `sid` con una máscara cualquiera, para armar listas.
+    fn ace(allow: bool, sid: &str, mask: u32) -> AceInfo {
+        marker_ace(allow, false, sid, mask)
+    }
+
+    const OTHER_SID: &str = "S-1-5-21-3258657775-2065002515-2093347753-1001";
+
+    #[test]
+    fn strip_marker_aces_is_none_when_nothing_names_the_marker() {
+        let aces = [
+            ace(true, "S-1-5-18", 0x1f),
+            ace(true, OTHER_SID, 0x20),
+            ace(false, "S-1-5-32-544", 0x8),
+        ];
+        assert_eq!(strip_marker_aces(&aces), None);
+    }
+
+    #[test]
+    fn strip_marker_aces_is_none_for_an_empty_list() {
+        assert_eq!(strip_marker_aces(&[]), None);
+    }
+
+    #[test]
+    fn strip_marker_aces_removes_a_leading_deny() {
+        let rest = [ace(true, "S-1-5-18", 0x1f), ace(true, OTHER_SID, 0x20)];
+        let mut aces = vec![ace(false, MARKER_SID, 0x000f_037f)];
+        aces.extend(rest.clone());
+        assert_eq!(strip_marker_aces(&aces), Some(rest.to_vec()));
+    }
+
+    #[test]
+    fn strip_marker_aces_removes_it_in_the_middle_and_at_the_end_keeping_the_order() {
+        let (a, b, c) = (
+            ace(true, "S-1-5-18", 0x1f),
+            ace(true, OTHER_SID, 0x20),
+            ace(false, "S-1-5-32-544", 0x8),
+        );
+        let middle = [
+            a.clone(),
+            ace(false, MARKER_SID, 0x000f_037f),
+            b.clone(),
+            c.clone(),
+        ];
+        assert_eq!(
+            strip_marker_aces(&middle),
+            Some(vec![a.clone(), b.clone(), c.clone()])
+        );
+        let last = [a.clone(), b.clone(), c.clone(), ace(false, MARKER_SID, 1)];
+        assert_eq!(strip_marker_aces(&last), Some(vec![a, b, c]));
+    }
+
+    #[test]
+    fn strip_marker_aces_removes_both_the_deny_and_the_allow_of_the_marker() {
+        let (a, b) = (ace(true, "S-1-5-18", 0x1f), ace(true, OTHER_SID, 0x20));
+        let aces = [
+            ace(false, MARKER_SID, 0x000f_037f),
+            a.clone(),
+            ace(true, MARKER_SID, 0x0012_00a0),
+            b.clone(),
+        ];
+        assert_eq!(strip_marker_aces(&aces), Some(vec![a, b]));
+    }
+
+    #[test]
+    fn strip_marker_aces_keeps_inherit_only_aces_of_others_and_drops_an_inherit_only_marker() {
+        let inherit_only = marker_ace(true, true, OTHER_SID, 0x20);
+        let aces = [
+            inherit_only.clone(),
+            marker_ace(false, true, MARKER_SID, 0x000f_037f),
+            ace(true, "S-1-5-18", 0x1f),
+        ];
+        assert_eq!(
+            strip_marker_aces(&aces),
+            Some(vec![inherit_only, ace(true, "S-1-5-18", 0x1f)])
+        );
+    }
+
+    #[test]
+    fn strip_marker_aces_compares_the_whole_sid() {
+        // `…-1001` empieza igual que el marcador `…-1000`, y `…-10000` lo contiene: no son el marcador.
+        let near = [
+            ace(false, OTHER_SID, 0x000f_037f),
+            ace(false, &format!("{MARKER_SID}0"), 0x1),
+        ];
+        assert_eq!(strip_marker_aces(&near), None);
+    }
+
+    #[test]
+    fn barrier_with_sanitizes_the_station_right_after_creating_it_and_before_the_desktop() {
+        let sys = TrackSys::default();
+        let _launched = barrier_with(&sys, &good_spec()).expect("debe lanzar");
+        let calls = sys.calls();
+        let at = |name: &str| calls.iter().position(|c| *c == name);
+        assert_eq!(
+            at("sanitize_station"),
+            at("station").map(|i| i + 1),
+            "justo tras crear la estación: {calls:?}"
+        );
+        assert_eq!(at("desktop"), at("sanitize_station").map(|i| i + 1));
+        assert_eq!(
+            calls.iter().filter(|c| **c == "sanitize_station").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn barrier_with_piped_also_sanitizes_the_station() {
+        let sys = TrackSys::default();
+        let _launched = barrier_with_piped(&sys, &good_spec(), 64 * 1024 * 1024).expect("lanzar");
+        let calls = sys.calls();
+        let pos = |name: &str| calls.iter().position(|c| *c == name).expect(name);
+        assert!(
+            pos("station") < pos("sanitize_station") && pos("sanitize_station") < pos("desktop"),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn barrier_with_fails_closed_when_sanitizing_the_station_fails() {
+        let sys = TrackSys::failing_at("sanitize_station");
+        let err = match barrier_with(&sys, &good_spec()) {
+            Ok(_) => panic!("debía fallar"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        let calls = sys.calls();
+        for later in ["desktop", "io", "std_handles", "create", "assign", "resume"] {
+            assert!(
+                !calls.contains(&later),
+                "tras el fallo se llamó a {later}: {calls:?}"
+            );
+        }
+        // La estación (la compartida: solo se cierra nuestro handle) y el token se sueltan.
+        assert!(sys.live.borrow().is_empty(), "{:?}", sys.live);
+    }
+
+    #[test]
+    fn barrier_with_does_not_sanitize_when_the_station_was_not_created() {
+        let sys = TrackSys::failing_at("station");
+        assert!(barrier_with(&sys, &good_spec()).is_err());
+        assert!(
+            !sys.calls().contains(&"sanitize_station"),
+            "{:?}",
+            sys.calls()
+        );
+    }
+
+    /// El código de producción de este archivo: todo lo anterior al primer `cfg(test)`.
+    fn lib_production_source() -> &'static str {
+        include_str!("lib.rs")
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .expect("producción")
+    }
+
+    /// El cuerpo de la función que empieza en `header`, hasta su `}` en la columna 0.
+    fn fn_body<'a>(src: &'a str, header: &str) -> &'a str {
+        let start = src
+            .find(header)
+            .unwrap_or_else(|| panic!("no está {header}"));
+        let rest = &src[start..];
+        &rest[..rest.find("\n}\n").expect("fin de la función")]
+    }
+
+    #[test]
+    fn protect_interactive_desktop_still_puts_the_deny_on_winsta0_and_default() {
+        let body = fn_body(
+            lib_production_source(),
+            "pub fn protect_interactive_desktop()",
+        );
+        for needle in [
+            concat!(
+                "protect_object(station",
+                ".raw as HANDLE, SE_WINDOW_OBJECT, WINSTA_FULL)"
+            ),
+            concat!(
+                "protect_object(desktop",
+                ".raw as HANDLE, SE_WINDOW_OBJECT, DESKTOP_FULL)"
+            ),
+        ] {
+            assert!(body.contains(needle), "falta {needle}");
+        }
+        // El arreglo es de la estación de la barrera: no toca la protección de `WinSta0`.
+        for banned in [
+            concat!("strip_marker", "_aces"),
+            concat!("sanitize_window", "_station"),
+        ] {
+            assert!(!body.contains(banned), "no debe usar {banned}");
+        }
+    }
+
+    #[test]
+    fn only_barrier_with_io_calls_the_station_sanitizer_right_between_station_and_desktop() {
+        let src = lib_production_source();
+        let call = concat!(".sanitize_window", "_station(");
+        assert_eq!(
+            src.matches(call).count(),
+            1,
+            "una sola llamada, en producción"
+        );
+        let body = fn_body(src, "fn barrier_with_io<");
+        let at = |needle: &str| body.find(needle);
+        let (station, sanitize, desktop) = (
+            at(concat!("sys.create_window", "_station()")),
+            at(call),
+            at(concat!("sys.create_desktop", "(&station)")),
+        );
+        assert!(
+            matches!((station, sanitize, desktop), (Some(a), Some(b), Some(c)) if a < b && b < c),
+            "debe ir entre crear la estación y crear el escritorio: {station:?} {sanitize:?} {desktop:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "PC real (#85): toca la estación de ventanas COMPARTIDA de la sesión de inicio (`Service-0x0-<luid>$`, que puede haber creado Chromium/Edge/Cursor): le quita solo las ACE del marcador. Lánzala quien sepa lo que hace; en Wine no hay estación previa y pasa sin probar nada"]
+    fn real_shared_window_station_has_no_marker_ace_after_sanitizing() {
+        let sys = RealSys::PRODUCTION;
+        // Con nombre nulo, si la estación ya existía (ERROR_ALREADY_EXISTS) es la compartida y conserva
+        // la DACL de quien la creó, con la `D` del marcador heredada de `WinSta0`.
+        let station = sys.create_window_station().expect("estación");
+        let aces_of = |station: &RealStation| {
+            let (_sd, dacl) = save_window_dacl(station.raw as HANDLE).expect("GetSecurityInfo");
+            read_aces(dacl).expect("leer ACE").expect("DACL no nula")
+        };
+        let before = aces_of(&station);
+        eprintln!(
+            "ACE del marcador antes del paso: {}",
+            before.iter().filter(|a| a.sid == MARKER_SID).count()
+        );
+        sys.sanitize_window_station(&station).expect("sanear");
+        let after = aces_of(&station);
+        assert!(
+            after.iter().all(|a| a.sid != MARKER_SID),
+            "la estación sigue nombrando al marcador: {after:?}"
+        );
+        // Solo se quita lo nuestro, sin tocar el resto ni su orden.
+        let expected: Vec<AceInfo> = before.into_iter().filter(|a| a.sid != MARKER_SID).collect();
+        assert_eq!(after, expected);
+        // Idempotente: otra pasada no escribe ni falla.
+        sys.sanitize_window_station(&station)
+            .expect("sanear otra vez");
+        assert_eq!(aces_of(&station), expected);
     }
 
     // W-09a (2a): dueño por handle, D-95 por handle y versión del recurso.
