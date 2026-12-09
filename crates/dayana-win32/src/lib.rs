@@ -141,7 +141,7 @@ mod radio;
 mod wlan;
 
 pub use bt::{BtDevice, bt_connect, bt_devices, bt_disconnect};
-pub use radio::{RadioKind, radio_set, radio_state};
+pub use radio::{HARDWARE_OFF, RadioKind, radio_set, radio_state};
 pub use wlan::{WifiNetwork, wifi_connect, wifi_list};
 
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
@@ -1245,14 +1245,15 @@ pub fn check_file_not_writable_by_others(file: &File) -> io::Result<()> {
 }
 
 /// `FILE_FS_DEVICE_INFORMATION::Characteristics`: el volumen del handle es de red u otro dispositivo remoto.
-pub fn is_remote_device(characteristics: u32) -> bool {
+pub(crate) fn is_remote_device(characteristics: u32) -> bool {
     characteristics & FILE_REMOTE_DEVICE != 0
 }
 
 /// Comprueba, sobre el handle ya abierto, que el archivo no vive en un volumen remoto (`FILE_REMOTE_DEVICE`).
 pub fn check_local_volume(file: &File) -> io::Result<()> {
     // shortcut: solo mira el volumen del archivo; las carpetas superiores y las uniones intermedias siguen
-    // aceptadas (decisión de #79, opción c).
+    // aceptadas (decisión de #79, opción c); carpetas superiores y VSMB: riesgo aceptado (#79), mejorar
+    // solo si cambia el modelo de amenaza.
     let mut iosb = IO_STATUS_BLOCK::default();
     let mut info = FILE_FS_DEVICE_INFORMATION::default();
     // SAFETY: `file` tiene un handle válido; `iosb` e `info` son propios y del tamaño que se indica.
@@ -6037,7 +6038,7 @@ mod tests {
         DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, GetThreadDesktop, OpenDesktopW,
         OpenInputDesktop, OpenWindowStationW,
     };
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW};
 
     /// `MAXIMUM_ALLOWED`: lo máximo que la DACL deje (`Win32_System_SystemServices` no está activada).
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -8835,8 +8836,8 @@ mod tests {
     #[test]
     fn is_remote_device_matches_the_probe_characteristics() {
         assert!(!is_remote_device(0x0022_0020));
-        assert!(is_remote_device(0x10));
-        assert!(is_remote_device(0x0022_0030));
+        assert!(is_remote_device(FILE_REMOTE_DEVICE));
+        assert!(is_remote_device(0x0022_0020 | FILE_REMOTE_DEVICE));
     }
 
     #[test]
@@ -8861,17 +8862,25 @@ mod tests {
         }
         let (drive, suffix) = normal.split_once(':').expect("ruta con unidad");
         let unc = format!(r"\\localhost\{drive}${suffix}");
-        let file = match File::open(&unc) {
-            Ok(file) => file,
-            Err(e) => {
-                eprintln!(
-                    "no se pudo abrir {unc} sin elevar (se da por válido en este entorno): {e}"
-                );
-                return;
-            }
-        };
+        // Si no se puede abrir, la prueba FALLA: un `return` la daría por buena sin haber comprobado nada.
+        let file = File::open(&unc).expect("abrir \\localhost\\C$ (hace falta un Windows real)");
         let err = check_local_volume(&file).expect_err("admin$ vía localhost es remoto");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    fn check_local_volume_fails_closed_when_the_ntstatus_is_an_error() {
+        // Un evento no es un archivo: NtQueryVolumeInformationFile devuelve un NTSTATUS de error
+        // (STATUS_OBJECT_TYPE_MISMATCH) y la comprobación no puede dar `Ok`.
+        // SAFETY: sin atributos ni nombre (nulos); el handle resultante pasa a `OwnedHandle`.
+        let raw = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        let file = File::from(owned_handle(raw).expect("evento"));
+        let err = check_local_volume(&file).expect_err("un NTSTATUS de error falla cerrado");
+        assert!(
+            err.to_string().contains("NtQueryVolumeInformationFile"),
+            "{err}"
+        );
+        assert_ne!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 
     #[test]

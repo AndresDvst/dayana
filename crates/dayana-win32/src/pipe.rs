@@ -285,6 +285,16 @@ impl Child {
         self.creation_time
     }
 
+    /// Otro `Child` sobre el mismo proceso (duplica el *handle*). Sirve para seguir vigilando o
+    /// terminando un hijo cuyo `Child` original se entregó a otro dueño.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            handle: self.handle.try_clone()?,
+            pid: self.pid,
+            creation_time: self.creation_time,
+        })
+    }
+
     /// Espera como mucho `timeout` y da el código de salida; `Err(TimedOut)` si no termina.
     pub fn wait(&self, timeout: Duration) -> io::Result<u32> {
         wait_process(&self.handle, timeout)

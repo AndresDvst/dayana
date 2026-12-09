@@ -103,7 +103,7 @@ fn first_device_failure() -> io::Result<Vec<BtDevice>> {
         // Visto en el PC: con la radio apagada o sin adaptador da ERROR_INVALID_HANDLE (6).
         Some(code) if code == ERROR_INVALID_HANDLE.cast_signed() => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no hay radio Bluetooth disponible (apagada o sin adaptador)",
+            "no hay radio Bluetooth disponible (código 6: apagada o sin adaptador)",
         )),
         _ => Err(with_api("BluetoothFindFirstDevice", err)),
     }

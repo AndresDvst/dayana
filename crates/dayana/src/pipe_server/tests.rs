@@ -1691,10 +1691,10 @@ async fn a_connection_that_never_speaks_is_closed_at_the_limit() {
 // -- registro de pruebas --
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(in crate::pipe_server) struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Log {
-    fn text(&self) -> String {
+    pub(in crate::pipe_server) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().expect("candado")).into_owned()
     }
 }
@@ -1724,7 +1724,7 @@ fn pin_dispatchers() {
     OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
 }
 
-fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+pub(in crate::pipe_server) fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
     pin_dispatchers();
     let log = Log::default();
     let sub = tracing_subscriber::fmt()
