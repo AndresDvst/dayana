@@ -87,6 +87,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use super::RejectLimiter;
 use super::{
     Accept, BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
     MAX_CONNECTIONS, MeetControl, NonceTable, Rejection, SudoNonceSpawner, SudoUiChild,
@@ -1735,18 +1736,18 @@ pub(in crate::pipe_server) fn capture_log() -> (Log, tracing::subscriber::Defaul
     (log, tracing::subscriber::set_default(sub))
 }
 
-/// El cierre de la conexión: `Rejected` y `Protocol` (cliente hostil o fallo) con `warn!`; el resto
-/// (atendida, cierre limpio, inactividad) solo con `debug!`. Nunca se registra lo recibido.
+/// El cierre de la conexión se anota siempre con `debug!`: el `warn!` de `Rejected` y `Protocol` lo deja
+/// `handle_connection`, limitado (W1-T9). Nunca se registra lo recibido.
 #[test]
-fn rejected_and_protocol_closes_are_warned_and_the_rest_are_debug() {
+fn every_close_is_debug_and_never_warns_by_itself() {
     let (log, _guard) = capture_log();
     for closed in [Closed::Rejected, Closed::Protocol] {
         log.0.lock().expect("candado").clear();
         log_closed(closed);
         let text = log.text();
         assert!(
-            text.contains("WARN"),
-            "{closed:?} debía ser warn, salió:\n{text}"
+            text.contains("DEBUG") && !text.contains("WARN"),
+            "{closed:?} debía ser solo debug, salió:\n{text}"
         );
     }
     for closed in [Closed::Done, Closed::Eof, Closed::Idle] {
@@ -1754,12 +1755,8 @@ fn rejected_and_protocol_closes_are_warned_and_the_rest_are_debug() {
         log_closed(closed);
         let text = log.text();
         assert!(
-            text.contains("DEBUG"),
-            "{closed:?} debía ser debug, salió:\n{text}"
-        );
-        assert!(
-            !text.contains("WARN"),
-            "{closed:?} no debía ser warn:\n{text}"
+            text.contains("DEBUG") && !text.contains("WARN"),
+            "{closed:?} debía ser solo debug, salió:\n{text}"
         );
     }
 }
@@ -1947,6 +1944,178 @@ fn connect_failure_level_for_each_attempt_up_to_forty() {
     for (failures, level) in expected {
         assert_eq!(connect_failure_level(failures), level, "fallo {failures}");
     }
+}
+
+/// W1-T9 (#110): un motivo repetido escribe el 1.º y uno de cada diez, con cuántos se saltaron; los demás
+/// motivos cuentan aparte, y aceptar a un cliente lo reinicia.
+#[test]
+fn repeated_rejections_are_throttled_per_reason_and_reset_on_accept() {
+    let mut limiter = RejectLimiter::default();
+    let a = Rejection::Nonce.as_str();
+    let b = Rejection::Pid.as_str();
+    let logged: Vec<(u32, Option<u32>)> = (1..=21)
+        .filter_map(|n| limiter.hit(a).map(|omitted| (n, Some(omitted))))
+        .collect();
+    assert_eq!(logged, [(1, Some(0)), (10, Some(8)), (20, Some(9))]);
+    assert_eq!(limiter.hit(b), Some(0), "otro motivo empieza su cuenta");
+    limiter.reset();
+    assert_eq!(limiter.hit(a), Some(0), "tras aceptar vuelve a escribir");
+    assert_eq!(limiter.hit(a), None);
+}
+
+/// W1-T9 (#110) de punta a punta: doce conexiones rechazadas seguidas dejan dos `warn!` (la 1.ª y la
+/// 10.ª, con `omitidos = 8`), y un cliente aceptado reinicia la cuenta. Sin nada del cliente.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_loop_does_not_flood_the_log_and_an_accepted_client_resets_it() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..12 {
+        let closed = env
+            .run_as(client(), async |p| p.send(&hello([0xEE; 32])))
+            .await;
+        assert_eq!(closed, Closed::Rejected);
+    }
+    let text = log.text();
+    let warns: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(warns.len(), 2, "solo la 1.ª y la 10.ª:\n{text}");
+    assert!(warns[0].contains("omitidos=0"), "{}", warns[0]);
+    assert!(warns[1].contains("omitidos=8"), "{}", warns[1]);
+
+    let nonce = env.issue(NonceRole::Window);
+    env.run_as(client(), async |p| {
+        p.send(&hello(nonce));
+        p.close();
+    })
+    .await;
+    log.0.lock().expect("candado").clear();
+    let closed = env
+        .run_as(client(), async |p| p.send(&hello([0xEE; 32])))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+    assert!(
+        log.text().contains("omitidos=0"),
+        "tras aceptar escribe otra vez:\n{}",
+        log.text()
+    );
+}
+
+/// Las líneas `WARN` del registro capturado.
+fn warns(log: &Log) -> Vec<String> {
+    log.text()
+        .lines()
+        .filter(|l| l.contains("WARN"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Una conexión cuya primera línea no se entiende (`Closed::Protocol`), con un marcador reconocible.
+async fn protocol_close(env: &Env, junk: &[u8]) {
+    let closed = env.run(async |p| p.send_raw(junk)).await;
+    assert_eq!(closed, Closed::Protocol);
+}
+
+/// Una conexión con un *nonce* que no existe (`Rejection::Nonce`).
+async fn nonce_rejection(env: &Env) {
+    let closed = env
+        .run_as(client(), async |p| p.send(&hello([0xEE; 32])))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+}
+
+/// W1-T9 (#110): los cierres por protocolo también se limitan (1.º y uno de cada diez) y el registro
+/// no lleva ni un byte de lo que mandó el cliente.
+#[tokio::test(start_paused = true)]
+async fn a_protocol_loop_is_throttled_and_never_logs_what_the_client_sent() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let junk = b"MARCA-RARA-QZXJW-no-es-json-0xEE";
+    for _ in 0..12 {
+        protocol_close(&env, junk).await;
+    }
+    let lines = warns(&log);
+    assert_eq!(lines.len(), 2, "solo la 1.ª y la 10.ª:\n{}", log.text());
+    assert!(lines[0].contains("omitidos=0"), "{}", lines[0]);
+    assert!(lines[1].contains("omitidos=8"), "{}", lines[1]);
+    assert!(
+        lines.iter().all(|l| l.contains(super::PROTOCOL_REASON)),
+        "{lines:?}"
+    );
+    assert!(
+        !log.text().contains("MARCA-RARA"),
+        "el registro lleva lo que mandó el cliente:\n{}",
+        log.text()
+    );
+}
+
+/// W1-T9 (#110): cada motivo lleva su propia cuenta; el primero de cada uno escribe con `omitidos = 0`
+/// aunque otro motivo ya acumule rechazos.
+#[tokio::test(start_paused = true)]
+async fn each_reason_logs_its_own_first_occurrence_with_zero_omitted() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..3 {
+        nonce_rejection(&env).await;
+    }
+    protocol_close(&env, b"basura").await;
+    protocol_close(&env, b"basura").await;
+    let wrong_pid = env.issue_for(NonceRole::Window, PID + 1, BORN);
+    let closed = env.run(async |p| p.send(&hello(wrong_pid))).await;
+    assert_eq!(closed, Closed::Rejected);
+    nonce_rejection(&env).await;
+
+    let lines = warns(&log);
+    assert_eq!(lines.len(), 3, "uno por motivo:\n{}", log.text());
+    for (line, reason) in lines.iter().zip([
+        Rejection::Nonce.as_str(),
+        super::PROTOCOL_REASON,
+        Rejection::Pid.as_str(),
+    ]) {
+        assert!(line.contains(reason), "{line}");
+        assert!(line.contains("omitidos=0"), "{line}");
+    }
+}
+
+/// W1-T9 (#110): atender `OpenWindow` (un cliente que no pasó por el *nonce*) no reinicia la cuenta de
+/// rechazos: solo lo hace un cliente aceptado.
+#[tokio::test(start_paused = true)]
+async fn an_open_window_does_not_reset_the_rejection_count() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..2 {
+        nonce_rejection(&env).await;
+    }
+    let closed = env.run(async |p| p.send(&Opening::OpenWindow)).await;
+    assert_eq!(closed, Closed::Done);
+    log.0.lock().expect("candado").clear();
+    nonce_rejection(&env).await;
+    assert!(
+        warns(&log).is_empty(),
+        "el 3.º rechazo no es múltiplo de diez y no debía escribir:\n{}",
+        log.text()
+    );
+}
+
+/// W1-T9 (#110): un *nonce* válido presentado por otro proceso (PID u hora de creación distintos) se
+/// rechaza y no reinicia la cuenta de los demás rechazos.
+#[tokio::test(start_paused = true)]
+async fn a_failed_redeem_does_not_reset_the_rejection_count() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..2 {
+        nonce_rejection(&env).await;
+    }
+    for (pid, born) in [(PID + 1, BORN), (PID, BORN + 1)] {
+        let nonce = env.issue_for(NonceRole::Window, pid, born);
+        let closed = env.run(async |p| p.send(&hello(nonce))).await;
+        assert_eq!(closed, Closed::Rejected);
+    }
+    log.0.lock().expect("candado").clear();
+    nonce_rejection(&env).await;
+    assert!(
+        warns(&log).is_empty(),
+        "el 3.º rechazo por nonce no debía escribir:\n{}",
+        log.text()
+    );
 }
 
 #[test]

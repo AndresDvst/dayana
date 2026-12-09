@@ -4,6 +4,7 @@
 //! tubería es hostil: nada se concede por el contenido de un mensaje sino por la tabla de nonces
 //! (atados al PID y a la hora de creación del hijo) y por la tabla común `callers::allowed`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -278,7 +279,41 @@ pub struct NonceTable {
     // de un hijo, así que nadie más puede usarlo; crece como mucho uno por ventana lanzada, revisar si se
     // lanzan hijos en bucle
     live: Vec<Entry>,
+    /// Rechazos seguidos por motivo, para no llenar el registro (W1-T9, #110).
+    rejects: RejectLimiter,
 }
+
+/// W1-T9 (#110): cuántas líneas de rechazo se escriben en el registro. Cuenta los rechazos SEGUIDOS por
+/// motivo fijo (nunca por datos del cliente, RF-08.3) y deja pasar los que dice `should_log_failure`: un
+/// cliente roto o hostil que reintente en bucle no llena el registro. Se reinicia al aceptar a un cliente.
+#[derive(Debug, Default)]
+pub struct RejectLimiter {
+    /// Por motivo: rechazos seguidos y cuántos llevaba el último que se escribió.
+    seen: HashMap<&'static str, (u32, u32)>,
+}
+
+impl RejectLimiter {
+    /// Anota un rechazo más por `reason`. `Some(omitidos)` si toca escribirlo, con cuántos se saltaron desde
+    /// la última línea de ese motivo; `None` si se omite.
+    pub fn hit(&mut self, reason: &'static str) -> Option<u32> {
+        let (count, last) = self.seen.entry(reason).or_default();
+        *count = count.saturating_add(1);
+        if !should_log_failure(*count) {
+            return None;
+        }
+        let omitted = *count - 1 - *last;
+        *last = *count;
+        Some(omitted)
+    }
+
+    /// Un cliente se aceptó: los rechazos vuelven a contar desde cero.
+    pub fn reset(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// Texto fijo del motivo de un cierre por protocolo (no es una `Rejection`).
+const PROTOCOL_REASON: &str = "línea que no se entiende, no toca o demasiado larga";
 
 /// Un *nonce* emitido, con el rol, el PID y la hora de creación del hijo al que se dio.
 struct Entry {
@@ -294,7 +329,13 @@ impl NonceTable {
         Self {
             rng: Box::new(rng),
             live: Vec::new(),
+            rejects: RejectLimiter::default(),
         }
+    }
+
+    /// Ver [`RejectLimiter::hit`].
+    pub fn limit_rejection(&mut self, reason: &'static str) -> Option<u32> {
+        self.rejects.hit(reason)
     }
 
     /// Emite un *nonce* para el hijo `pid` nacido en `creation_time`. Si el generador falla, no emite nada.
@@ -328,6 +369,7 @@ impl NonceTable {
         } else if entry.creation_time != creation_time {
             Err(Rejection::CreationTime)
         } else {
+            self.rejects.reset();
             Ok(entry.role)
         }
     }
@@ -367,9 +409,14 @@ impl Rejection {
     }
 }
 
-/// Cierra con `Rejected` dejando UN `warn!` con el motivo fijo.
-fn reject(why: Rejection) -> Closed {
-    tracing::warn!(motivo = why.as_str(), "tubería: rechazo");
+/// Cierra con `Rejected` dejando, como mucho, UN `warn!` con el motivo fijo (W1-T9: el limitador
+/// salta los repetidos y dice cuántos).
+fn reject(nonces: &Mutex<NonceTable>, why: Rejection) -> Closed {
+    let logged =
+        lock_recovering(nonces, "de los nonce de la tubería").limit_rejection(why.as_str());
+    if let Some(omitidos) = logged {
+        tracing::warn!(motivo = why.as_str(), omitidos, "tubería: rechazo");
+    }
     Closed::Rejected
 }
 
@@ -486,17 +533,11 @@ pub enum Closed {
     Protocol,
 }
 
-/// Cómo se registra el cierre de una conexión: `Rejected` (la política dijo que no) y `Protocol` (una
-/// línea que no se entiende o no toca) se anotan con `warn!`, porque indican un cliente hostil o un
-/// fallo; el resto (atendida, cierre limpio, inactividad) solo con `debug!`. NUNCA se incluye lo
-/// recibido, solo el motivo.
+/// Cómo se registra el cierre de una conexión, siempre con `debug!`. `Rejected` y `Protocol` ya dejaron
+/// su `warn!` (con el motivo y limitado) en `reject` y en `handle_connection`: repetirlo aquí lo
+/// duplicaba y se saltaba el límite. NUNCA se incluye lo recibido, solo el motivo.
 pub fn log_closed(closed: Closed) {
-    match closed {
-        Closed::Rejected | Closed::Protocol => {
-            tracing::warn!(?closed, "tubería: conexión rechazada");
-        }
-        other => tracing::debug!(?other, "tubería: conexión cerrada"),
-    }
+    tracing::debug!(?closed, "tubería: conexión cerrada");
 }
 
 async fn send<T: Transport, M: serde::Serialize>(conn: &mut T, msg: &M) -> io::Result<()> {
@@ -565,12 +606,24 @@ pub async fn handle_connection<T: Transport>(
     client: ClientInfo,
     ctx: &Ctx<'_>,
 ) -> Closed {
+    let closed = serve_connection(conn, client, ctx).await;
+    if closed == Closed::Protocol {
+        let logged = lock_recovering(ctx.nonces, "de los nonce de la tubería")
+            .limit_rejection(PROTOCOL_REASON);
+        if let Some(omitidos) = logged {
+            tracing::warn!(motivo = PROTOCOL_REASON, omitidos, "tubería: protocolo");
+        }
+    }
+    closed
+}
+
+async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &Ctx<'_>) -> Closed {
     let ClientInfo::Verified {
         pid: client_pid,
         creation_time: client_born,
     } = client
     else {
-        return reject(Rejection::Exe);
+        return reject(ctx.nonces, Rejection::Exe);
     };
     // La cuenta empieza al aceptar: ocho conexiones mudas no pueden agotar las plazas.
     let mut deadline = Some(Instant::now() + IDLE_LIMIT);
@@ -584,7 +637,7 @@ pub async fn handle_connection<T: Transport>(
         Err(_) => return Closed::Protocol,
         Ok(Opening::OpenWindow) => {
             if classify_pipe_client(None) != Access::OpenWindowOnly {
-                return reject(Rejection::Class);
+                return reject(ctx.nonces, Rejection::Class);
             }
             if let Err(e) = (ctx.open_window)() {
                 tracing::warn!(error = %e, "no se pudo abrir la ventana");
@@ -593,16 +646,18 @@ pub async fn handle_connection<T: Transport>(
         }
         Ok(Opening::Hello { nonce }) => nonce,
     };
-    let role = match lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem_checked(
+    // El candado se suelta antes del `match`: `reject` lo vuelve a tomar.
+    let redeemed = lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem_checked(
         &nonce,
         client_pid,
         client_born,
-    ) {
+    );
+    let role = match redeemed {
         Ok(role) => role,
-        Err(why) => return reject(why),
+        Err(why) => return reject(ctx.nonces, why),
     };
     let Access::Class(class) = classify_pipe_client(Some(role)) else {
-        return reject(Rejection::Class);
+        return reject(ctx.nonces, Rejection::Class);
     };
     // Por la tubería nadie es `Terminal`: si `classify_pipe_client` lo diera, la tabla común lo trataría
     // como el usuario en su terminal.
