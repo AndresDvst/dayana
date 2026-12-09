@@ -206,8 +206,8 @@ pub fn provider_line(rows: Option<&[(String, String, String)]>) -> String {
     }
 }
 
-/// El Whisper local no se cargó por falta de RAM (W-13a, ADR-73): la voz y el dictado de la ventana;
-/// no es «repítelo», repetir no lo arregla. La isla no lo muestra: solo escucha al demonio por voz.
+/// Sin RAM para cargar Whisper local (W-13a, ADR-73): lo muestran la voz y el dictado de la ventana;
+/// no es «repítelo», repetir no lo arregla. La isla aún no lo pinta (hueco ADR-73, subtarea #102 en D3).
 pub const NO_MEMORY: &str = "No hay memoria para entenderte ahora";
 
 /// La pista bajo los botones de la tarjeta de aprobación (ADR-47 §6).
