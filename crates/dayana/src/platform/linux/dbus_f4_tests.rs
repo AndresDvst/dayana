@@ -582,6 +582,110 @@ async fn cancelling_the_turn_while_waiting_is_cancelled_and_frees_the_slot() {
     assert_eq!(finished(next).await.outcome, Outcome::Ok);
 }
 
+// ---- P2-T1 (#123, CC-12.4, D5): las apps cerradas cuentan en la ráfaga ----
+
+/// Corre un `close_app` y contesta la isla con `outcome`; devuelve lo que el ejecutor dio.
+async fn close_answered(
+    exec: &Arc<Executor<RealRunner>>,
+    client: &zbus::Connection,
+    stream: &mut MessageStream,
+    outcome: u32,
+) -> ToolOutput {
+    let task = {
+        let exec = Arc::clone(exec);
+        tokio::spawn(async move {
+            exec.run(close_app("Firefox"), &CancellationToken::new())
+                .await
+        })
+    };
+    let (req, _) = requested(stream).await;
+    assert!(
+        done(client, req, outcome, &["Firefox"])
+            .await
+            .expect("Done")
+    );
+    finished(task).await
+}
+
+#[tokio::test]
+async fn a_close_app_that_ends_ok_counts_for_the_burst_and_the_fourth_asks() {
+    let close = CloseSlot::new();
+    let (server, client) = connect(service(CallerClass::Island, Arc::clone(&close))).await;
+    let mut stream = MessageStream::from(&client);
+    let exec = Arc::new(Executor::new(RealRunner).with_close_app(Arc::clone(&close), server));
+    let asks = |exec: &Executor<RealRunner>| {
+        let env = crate::policy::risk::PolicyEnv {
+            recent: exec.recent(),
+            ..crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1)
+        };
+        let action = Action::Desktop(DesktopAction::CloseApp {
+            name: "Firefox".to_owned(),
+        });
+        matches!(
+            crate::policy::authorize(action, &env, None),
+            Err(crate::policy::Denied::NotAsked)
+        )
+    };
+    for n in 1..=3u8 {
+        assert!(!asks(&exec), "el cierre {n} no debía pedir aprobación");
+        let out = close_answered(&exec, &client, &mut stream, ASKED).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(exec.recent().kills_last_minute, n);
+    }
+    assert!(asks(&exec), "el 4.º cierre de app debía pedir aprobación");
+}
+
+#[tokio::test]
+async fn a_close_app_that_fails_or_is_cancelled_does_not_count() {
+    let close = CloseSlot::new();
+    let (server, client) = connect(service(CallerClass::Island, Arc::clone(&close))).await;
+    let mut stream = MessageStream::from(&client);
+    let exec = Arc::new(Executor::new(RealRunner).with_close_app(Arc::clone(&close), server));
+    // la isla no la encontró, es ambigua o se negó: `Error`, no cuenta
+    for outcome in [NOT_FOUND, AMBIGUOUS, REFUSED, ISLAND_FAILED] {
+        let out = close_answered(&exec, &client, &mut stream, outcome).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    }
+    // cancelada mientras espera a la isla: tampoco
+    let cancel = CancellationToken::new();
+    let task = {
+        let (exec, cancel) = (Arc::clone(&exec), cancel.clone());
+        tokio::spawn(async move { exec.run(close_app("Firefox"), &cancel).await })
+    };
+    requested(&mut stream).await;
+    cancel.cancel();
+    assert_eq!(finished(task).await.outcome, Outcome::Cancelled);
+    assert_eq!(exec.recent().kills_last_minute, 0);
+}
+
+#[tokio::test]
+async fn closing_apps_and_processes_share_one_burst_counter() {
+    let close = CloseSlot::new();
+    let (server, client) = connect(service(CallerClass::Island, Arc::clone(&close))).await;
+    let mut stream = MessageStream::from(&client);
+    let exec = Arc::new(Executor::new(RealRunner).with_close_app(Arc::clone(&close), server));
+    for _ in 0..2 {
+        close_answered(&exec, &client, &mut stream, ASKED).await;
+    }
+    // un `sleep` hijo cerrado por `ProcessKill` suma al mismo contador
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("1000")
+        .spawn()
+        .expect("lanzar sleep");
+    let pid = child.id().expect("pid del hijo");
+    let env = crate::policy::risk::PolicyEnv {
+        uid: rustix::process::getuid().as_raw(),
+        recent: exec.recent(),
+        ..crate::policy::risk::PolicyEnv::for_tests(std::env::temp_dir(), std::process::id())
+    };
+    let kill = Action::System(crate::tools::SystemAction::ProcessKill { pid });
+    let auth = crate::policy::authorize(kill, &env, None).expect("2 cierres: Allow");
+    let out = exec.run(auth, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    child.wait().await.expect("recoger el sleep");
+    assert_eq!(exec.recent().kills_last_minute, 3, "2 apps + 1 proceso");
+}
+
 // ---- F4-U10: ReloadConfig (D-18, ADR-31) ----
 
 const GOOD_CONFIG: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n";

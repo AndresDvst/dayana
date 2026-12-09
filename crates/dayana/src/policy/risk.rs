@@ -474,6 +474,34 @@ mod tests {
         assert!([a, b].contains(&a.worst(b)));
     }
 
+    /// P2-T1 (#123, CC-12.4, D5): cerrar apps entra en la misma ráfaga que cerrar procesos. Decisión:
+    /// `kills_last_minute` suma los dos (un solo contador), y el 4.º cierre en 60 s, sea del tipo que
+    /// sea, pide aprobación con la misma razón. Común a Windows y Linux.
+    #[test]
+    fn la_rafaga_de_cierres_cuenta_apps_y_procesos_juntos() {
+        let close_app = Action::Desktop(DesktopAction::CloseApp {
+            name: "firefox".into(),
+        });
+        let kill = Action::System(SystemAction::ProcessKill { pid: 500 });
+        for (n, want) in [
+            (0, Risk::Allow),
+            (2, Risk::Allow),
+            (KILL_BURST, Risk::Confirm(Reason::External)),
+            (KILL_BURST + 1, Risk::Confirm(Reason::External)),
+            (u8::MAX, Risk::Confirm(Reason::External)),
+        ] {
+            let env = PolicyEnv {
+                recent: Recent {
+                    kills_last_minute: n,
+                    power_recently: false,
+                },
+                ..PolicyEnv::for_tests("/home/prueba", 4242)
+            };
+            assert_eq!(classify(&close_app, &env), want, "close_app con {n}");
+            assert_eq!(classify(&kill, &env), want, "kill con {n}");
+        }
+    }
+
     #[test]
     fn open_app_de_un_programa_de_app_apagada_se_niega() {
         use dayana_common::config::App;
