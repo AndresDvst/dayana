@@ -29,6 +29,7 @@ pub mod media;
 pub mod net;
 pub mod process;
 pub(crate) mod screen;
+mod sessions;
 pub mod system;
 
 /// El sistema operativo visto por las herramientas: una función por cada llamada de `dayana-win32`.
@@ -93,6 +94,42 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// Le pide a la ventana `hwnd` que se cierre con `WM_CLOSE` (como la X) si sigue siendo del proceso
     /// `pid`; no espera ni termina nada. `Ok` es que el aviso salió, no que la app se cerrara.
     fn post_close(&self, pid: u32, hwnd: NonZeroIsize) -> io::Result<()>;
+    /// La carpeta de sesiones de Claude Code de `folder` bajo `home` (`.claude\projects\<carpeta codificada>`),
+    /// sin seguir enlaces ni uniones (#125, RF-07.8). `Err`: no se pudo leer.
+    fn claude_sessions(&self, home: &Path, folder: &Path) -> io::Result<SessionsDir>;
+}
+
+/// Lo que hay en el lugar de la carpeta de sesiones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsDir {
+    /// No existe: no hay sesiones.
+    Missing,
+    /// Es un enlace, una unión o no es una carpeta: no se lee su destino.
+    Link,
+    Listed(SessionList),
+}
+
+/// Las sesiones de una carpeta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionList {
+    /// Las más recientes primero, a lo sumo 10, con su cabecera leída.
+    pub found: Vec<SessionFile>,
+    /// Sesiones regulares vistas (no solo las de `found`).
+    pub total: usize,
+    /// Se cortó la lectura a las 1000 entradas: puede haber más.
+    pub capped: bool,
+    /// Sesiones que no se pudieron mirar.
+    pub failed: usize,
+}
+
+/// Un `<uuid>.jsonl` regular.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFile {
+    pub id: String,
+    /// Segundos Unix.
+    pub mtime: i64,
+    /// Los primeros 64 KiB; `None` si no se pudo leer.
+    pub head: Option<Vec<u8>>,
 }
 
 /// Lo que se leyó de los menús Inicio.
@@ -228,6 +265,9 @@ impl Os for RealOs {
     }
     fn post_close(&self, pid: u32, hwnd: NonZeroIsize) -> io::Result<()> {
         window_list::post_close(pid, hwnd)
+    }
+    fn claude_sessions(&self, home: &Path, folder: &Path) -> io::Result<SessionsDir> {
+        sessions::read(home, folder)
     }
 }
 

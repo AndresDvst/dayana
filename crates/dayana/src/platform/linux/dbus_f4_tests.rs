@@ -664,8 +664,14 @@ async fn closing_apps_and_processes_share_one_burst_counter() {
     let (server, client) = connect(service(CallerClass::Island, Arc::clone(&close))).await;
     let mut stream = MessageStream::from(&client);
     let exec = Arc::new(Executor::new(RealRunner).with_close_app(Arc::clone(&close), server));
-    for _ in 0..2 {
-        close_answered(&exec, &client, &mut stream, ASKED).await;
+    for n in 1..=2 {
+        let out = close_answered(&exec, &client, &mut stream, ASKED).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::Ok,
+            "cierre de app {n}: {}",
+            out.content
+        );
     }
     // un `sleep` hijo cerrado por `ProcessKill` suma al mismo contador
     #[allow(clippy::disallowed_methods)] // sin `reaper`; la prueba lo recoge con `wait`
@@ -674,6 +680,19 @@ async fn closing_apps_and_processes_share_one_burst_counter() {
         .spawn()
         .expect("lanzar sleep");
     let pid = child.id().expect("pid del hijo");
+    // `spawn` vuelve antes de que el núcleo cambie el `exe`: hasta entonces `/proc` da el de la
+    // prueba (`dayana-…`) y `ProcessKill` se niega con «no puedo cerrarme a mí misma». El nombre
+    // se pone el último, así que se espera a él (como `Sleeper` de `tests/it/process.rs`).
+    let status = format!("/proc/{pid}/status");
+    let mut execed = false;
+    for _ in 0..5000 {
+        if std::fs::read_to_string(&status).is_ok_and(|st| st.starts_with("Name:\tsleep\n")) {
+            execed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(execed, "sleep no terminó su execve en 5 s");
     let env = crate::policy::risk::PolicyEnv {
         uid: rustix::process::getuid().as_raw(),
         recent: exec.recent(),

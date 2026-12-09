@@ -38,8 +38,8 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Plazo de `DisconnectGoogle` (MB-11): las dos revocaciones van a la vez, 25 s como mucho.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(35);
-/// Plazo de `Dictate` (PN4c, PN4b): 60 s de escucha más 45 s de transcripción, con margen.
-pub(super) const DICTATE_TIMEOUT: Duration = Duration::from_secs(110);
+/// Plazo de `Dictate` (PN4c, PN4b): 60 s de escucha más 85 s de transcripción, con margen.
+pub(super) const DICTATE_TIMEOUT: Duration = Duration::from_secs(155);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -746,8 +746,8 @@ mod tests {
 
     #[test]
     fn dictate_waits_past_the_listening_and_says_each_error_apart() {
-        // PN4b: 60 s de escucha más 45 s de transcripción; el plazo de siempre la cortaría.
-        assert!(limit_for(&Order::Dictate) > Duration::from_secs(105));
+        // PN4b: 60 s de escucha más 85 s de transcripción; el plazo de siempre la cortaría.
+        assert!(limit_for(&Order::Dictate) > Duration::from_secs(145));
         let said = |e: fdo::Error| dictate_error(zbus::Error::FDO(Box::new(e)));
         // Cada variante, atada a su fragmento (no basta con que algún texto lo contenga).
         let cases = [

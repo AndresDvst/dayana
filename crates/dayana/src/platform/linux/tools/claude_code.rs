@@ -14,14 +14,17 @@ use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 pub use crate::tools::claude_sessions::encode_folder;
-use crate::tools::claude_sessions::{age, elapsed, first_user_message, session_of};
+use crate::tools::claude_sessions::{
+    BAD_NAME, MAX_DEPTH, MAX_ENTRIES, MAX_READ, MAX_SESSIONS, MAX_WALK, NO_SESSIONS, SEARCH_FAILED,
+    SESSIONS_FAILED, SESSIONS_NOT_DIR, Stop, WALK_TIME, folder_outcome, incomplete, list_footer,
+    session_line, session_of, unsure,
+};
 use crate::tools::command::utf8;
 use crate::tools::fs::{PrepareError, REOPEN};
 use crate::tools::system::{check, in_scope, launcher_env, prepare, spec, var_of};
-use crate::tools::validate::{clean_title, is_folder_name, is_session_id};
+use crate::tools::validate::{is_folder_name, is_session_id};
 use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
 use dayana_common::db::Outcome;
-use dayana_common::is_unsafe_char;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, StatxFlags, fstat, openat, statx};
 use rustix::io::Errno;
 use std::collections::VecDeque;
@@ -35,23 +38,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
-/// Sesiones que lista `list_sessions`.
-pub(crate) const MAX_SESSIONS: usize = 10;
-/// Bytes que se leen de cada `.jsonl`.
-pub(crate) const MAX_READ: usize = 64 * 1024;
-/// Candidatos que se enseñan cuando un nombre es ambiguo.
-pub(crate) const MAX_CANDIDATES: usize = 5;
-/// Profundidad máxima de la búsqueda de un nombre bajo `~` (los hijos de `~` son 1).
-pub(crate) const MAX_DEPTH: usize = 4;
-/// Para una sesión sin ningún mensaje de usuario que mostrar.
-pub(crate) const NO_TITLE: &str = "(sin título)";
-
-/// Entradas que mira la búsqueda de un nombre como mucho: `~` puede tener millones (D1).
-const MAX_WALK: usize = 10_000;
-/// Lo que puede durar la búsqueda de un nombre: el turno espera por ella (ronda 1 de la G2).
-const WALK_TIME: Duration = Duration::from_secs(2);
-/// Entradas de la carpeta de sesiones que se miran como mucho (D7).
-const MAX_ENTRIES: usize = 1_000;
 /// `gnome-terminal` pide la ventana a su servidor y sale: si tarda más, algo va mal (D5).
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Una carpeta, sin seguir el enlace final.
@@ -62,9 +48,6 @@ const SUBDIR: OFlags = OFlags::RDONLY
 /// Un `.jsonl`, sin seguir enlaces. `REOPEN` lleva `NONBLOCK`: una FIFO puesta en su lugar no espera
 /// a nadie.
 const SESSION_FILE: OFlags = REOPEN.union(OFlags::NOFOLLOW);
-const BAD_NAME: &str = "nombre de carpeta no válido; no se ejecutó";
-const SEARCH_FAILED: &str =
-    "no se pudo buscar la carpeta en tu carpeta personal; di su ruta completa";
 const UNRESOLVED: &str = "carpeta sin resolver; no se ejecutó";
 const NOT_A_FOLDER: &str = "la carpeta no existe o no es una carpeta; no se ejecutó";
 const FOLDER_FAILED: &str = "no se pudo comprobar la carpeta; no se ejecutó";
@@ -73,15 +56,6 @@ const FOLDER_CHANGED: &str = "la carpeta cambió o es protegida; no se ejecutó.
 const BAD_ID: &str = "identificador de sesión no válido; no se ejecutó";
 const MISSING_SESSION: &str = "esa sesión no existe en esa carpeta; no se ejecutó";
 const NO_PREVIOUS: &str = "no hay sesiones anteriores en esa carpeta; puedo abrir una nueva";
-const NO_SESSIONS: &str = "no hay sesiones de Claude Code en esa carpeta";
-const SESSIONS_FAILED: &str = "no se pudieron leer las sesiones de Claude Code";
-const SESSIONS_NOT_DIR: &str =
-    "la carpeta de sesiones de Claude Code es un enlace o no es una carpeta; no se leyó";
-const CAPPED_NONE: &str = "no se vio ninguna sesión entre las primeras 1000 entradas de la carpeta \
-     de sesiones; puede haber más";
-const CAPPED_LINE: &str =
-    "(solo se miraron las primeras 1000 entradas de la carpeta de sesiones; puede faltar alguna)";
-const UNREADABLE_TITLE: &str = "(no se pudo leer)";
 const NOT_LAUNCHED: &str = "cancelado; no se ejecutó";
 
 /// Convierte el nombre de una carpeta en una ruta (D1). Solo mira `Claude` con `Name`; el resto de
@@ -158,64 +132,11 @@ fn find_folder(
             break;
         }
     }
-    let shown = marked(name);
-    let why = walk.incomplete();
-    match (walk.hits.as_slice(), why.is_empty()) {
-        ([one], true) => Ok(one.clone()),
-        ([one], false) => Err(PrepareError::Refused(format!(
-            "encontré «{shown}» en {}, pero la búsqueda quedó incompleta ({}) y puede haber otra \
-             con el mismo nombre; di la ruta completa",
-            marked(&one.to_string_lossy()),
-            why.join("; ")
-        ))),
-        ([], _) => {
-            let mut text = format!(
-                "no encontré ninguna carpeta llamada «{shown}» en tu carpeta personal (hasta \
-                 {MAX_DEPTH} niveles, sin las ocultas)"
-            );
-            for reason in &why {
-                text.push_str("; ");
-                text.push_str(reason);
-            }
-            text.push_str("; di su ruta completa");
-            Err(PrepareError::Refused(text))
-        }
-        (many, _) => {
-            let mut text = format!("hay varias carpetas llamadas «{shown}»");
-            if !why.is_empty() {
-                text.push_str(&format!(
-                    " (y la búsqueda quedó incompleta: {})",
-                    why.join("; ")
-                ));
-            }
-            text.push_str("; pregunta cuál y usa su ruta:");
-            for hit in many.iter().take(MAX_CANDIDATES) {
-                text.push('\n');
-                text.push_str(&marked(&hit.to_string_lossy()));
-            }
-            if many.len() > MAX_CANDIDATES {
-                text.push_str(&format!("\n(y {} más)", many.len() - MAX_CANDIDATES));
-            }
-            Err(PrepareError::Refused(text))
-        }
-    }
-}
-
-/// Un nombre o una ruta para un texto de error: lo que no se ve o engaña (`is_unsafe_char`) pasa a
-/// U+FFFD, para que se note que en la ruta hay algo raro.
-fn marked(text: &str) -> String {
-    text.chars()
-        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
-        .collect()
-}
-
-/// Por qué un recorrido de [`find_folder`] se paró antes de acabar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stop {
-    /// Se miraron todas las entradas del tope.
-    Cap,
-    /// Se cumplió el plazo.
-    Time,
+    folder_outcome(
+        name,
+        &walk.hits,
+        &incomplete(walk.unreadable, walk.stopped, walk.cap, walk.time),
+    )
 }
 
 /// El recorrido de [`find_folder`].
@@ -316,28 +237,6 @@ impl Walk<'_> {
             }
         }
         true
-    }
-
-    /// Por qué la búsqueda no fue completa; vacío si lo fue.
-    fn incomplete(&self) -> Vec<String> {
-        let mut why = Vec::new();
-        match self.unreadable {
-            0 => {}
-            1 => why.push("1 carpeta no se pudo leer".to_owned()),
-            n => why.push(format!("{n} carpetas no se pudieron leer")),
-        }
-        match self.stopped {
-            Some(Stop::Cap) => why.push(format!(
-                "se dejó de buscar tras mirar {} entradas",
-                self.cap
-            )),
-            Some(Stop::Time) => why.push(format!(
-                "se dejó de buscar al cumplirse el plazo de {} s",
-                self.time.as_secs()
-            )),
-            None => {}
-        }
-        why
     }
 }
 
@@ -579,7 +478,7 @@ fn ready(
             if !scan.found.is_empty() {
                 return Ok(());
             }
-            match unsure(&scan) {
+            match unsure(scan.failed, scan.capped) {
                 Some(why) => Err(not_launched(done(Outcome::Error, why))),
                 None => Err(done(Outcome::NotExecuted, NO_PREVIOUS)),
             }
@@ -632,7 +531,7 @@ fn list_in(home: &Path, folder: &Path) -> ToolOutput {
         Err(out) => return out,
     };
     if scan.found.is_empty() {
-        return match unsure(&scan) {
+        return match unsure(scan.failed, scan.capped) {
             Some(why) => done(Outcome::Error, why),
             None => done(Outcome::Ok, NO_SESSIONS),
         };
@@ -649,43 +548,16 @@ fn list_in(home: &Path, folder: &Path) -> ToolOutput {
         .found
         .iter()
         .take(MAX_SESSIONS)
-        .map(|s| {
-            let title = match head(fd, &s.id) {
-                Some(bytes) => first_user_message(&bytes)
-                    .map(|text| clean_title(&text))
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| NO_TITLE.to_owned()),
-                None => UNREADABLE_TITLE.to_owned(),
-            };
-            format!("{} · {} · {title}", s.id, age(elapsed(now, s.modified.0)))
-        })
+        .map(|s| session_line(now, &s.id, s.modified.0, head(fd, &s.id).as_deref()))
         .collect();
-    // Sin esto, el modelo diría que no hay más (G2 de F2, SF B1).
-    if scan.found.len() > MAX_SESSIONS {
-        lines.push(format!("(y {} más)", scan.found.len() - MAX_SESSIONS));
-    }
-    match scan.failed {
-        0 => {}
-        1 => lines.push("(1 sesión no se pudo mirar; puede faltar)".to_owned()),
-        n => lines.push(format!(
-            "({n} sesiones no se pudieron mirar; puede faltar alguna)"
-        )),
-    }
-    if scan.capped {
-        lines.push(CAPPED_LINE.to_owned());
-    }
+    let shown = lines.len();
+    lines.extend(list_footer(
+        scan.found.len(),
+        shown,
+        scan.failed,
+        scan.capped,
+    ));
     done(Outcome::Ok, lines.join("\n"))
-}
-
-/// Por qué no se puede decir «no hay sesiones» sin haber visto ninguna: lecturas fallidas o el tope.
-fn unsure(scan: &Scan) -> Option<&'static str> {
-    if scan.failed > 0 {
-        Some(SESSIONS_FAILED)
-    } else if scan.capped {
-        Some(CAPPED_NONE)
-    } else {
-        None
-    }
 }
 
 /// Una sesión encontrada: su id y su `mtime` (segundos y nanosegundos Unix).
@@ -826,174 +698,6 @@ fn head(dir: BorrowedFd<'_>, id: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const SIMPLE: &[u8] = include_bytes!("../../../../tests/fixtures/claude/simple_text.jsonl");
-    const BLOCKS: &[u8] = include_bytes!("../../../../tests/fixtures/claude/content_blocks.jsonl");
-    const WRAPPERS: &[u8] =
-        include_bytes!("../../../../tests/fixtures/claude/meta_and_wrappers.jsonl");
-    const TOOL_RESULT: &[u8] =
-        include_bytes!("../../../../tests/fixtures/claude/tool_result_first.jsonl");
-    const MALFORMED: &[u8] =
-        include_bytes!("../../../../tests/fixtures/claude/malformed_line.jsonl");
-    const NO_NEWLINE: &[u8] =
-        include_bytes!("../../../../tests/fixtures/claude/no_trailing_newline.jsonl");
-    const TRUNCATED: &[u8] =
-        include_bytes!("../../../../tests/fixtures/claude/truncated_tail.jsonl");
-    const NO_USER: &[u8] = include_bytes!("../../../../tests/fixtures/claude/no_user.jsonl");
-    const SECRETS: &[u8] =
-        include_bytes!("../../../../tests/fixtures/claude/hidden_token_and_control.jsonl");
-
-    // ---- codificación de la carpeta (D3) ----
-
-    #[test]
-    fn la_carpeta_del_proyecto_se_codifica_como_la_que_hay_en_el_equipo() {
-        // Observada con `ls ~/.claude/projects` (R-13): `/` y el espacio pasan a `-`.
-        assert_eq!(
-            encode_folder(Path::new("/home/user/Documentos/Proyecto Dayana")),
-            "-home-user-Documentos-Proyecto-Dayana"
-        );
-    }
-
-    #[test]
-    fn todo_lo_que_no_es_ascii_alfanumerico_pasa_a_guion() {
-        // Hipótesis de D3 para lo que `ls` no confirmó; la G3 la comprueba con carpetas reales.
-        for (folder, expected) in [
-            ("/home/a/.config/x", "-home-a--config-x"),
-            ("/home/a/my_proj", "-home-a-my-proj"),
-            ("/home/a/a-b", "-home-a-a-b"),
-            ("/home/a/v1.2", "-home-a-v1-2"),
-            ("/home/a/Descripción", "-home-a-Descripci-n"),
-            ("/home/a/~x", "-home-a--x"),
-            ("/home/a/ab12", "-home-a-ab12"),
-            // Un `-` por unidad UTF-16: fuera del plano básico, un carácter son dos.
-            ("/home/a/🦜", "-home-a---"),
-            ("/home/a/x🦜y", "-home-a-x--y"),
-            ("/", "-"),
-        ] {
-            assert_eq!(encode_folder(Path::new(folder)), expected, "{folder}");
-        }
-    }
-
-    #[test]
-    fn la_codificacion_pierde_informacion_y_lo_dice_el_propio_test() {
-        // shortcut conocido de D3: `a.b` y `a-b` dan lo mismo.
-        assert_eq!(
-            encode_folder(Path::new("/h/a.b")),
-            encode_folder(Path::new("/h/a-b"))
-        );
-    }
-
-    // ---- primer mensaje (D7, D9) ----
-
-    #[test]
-    fn el_primer_mensaje_es_el_primero_del_usuario() {
-        assert_eq!(
-            first_user_message(SIMPLE).as_deref(),
-            Some("Arregla el fallo del login en la API")
-        );
-    }
-
-    #[test]
-    fn un_content_en_bloques_de_texto_tambien_vale() {
-        let first = first_user_message(BLOCKS).expect("hay mensaje");
-        // Cómo se unen los bloques no importa: queda en una línea tras sanear.
-        assert_eq!(clean_title(&first), "Revisa el README y la licencia");
-    }
-
-    #[test]
-    fn se_saltan_los_meta_y_los_envoltorios_que_empiezan_por_menor_que() {
-        assert_eq!(
-            first_user_message(WRAPPERS).as_deref(),
-            Some("Esta es la pregunta real")
-        );
-    }
-
-    #[test]
-    fn se_saltan_los_mensajes_con_tool_result() {
-        assert_eq!(
-            first_user_message(TOOL_RESULT).as_deref(),
-            Some("Después del resultado")
-        );
-    }
-
-    #[test]
-    fn las_lineas_mal_formadas_se_ignoran() {
-        assert_eq!(
-            first_user_message(MALFORMED).as_deref(),
-            Some("Tras las líneas rotas")
-        );
-    }
-
-    #[test]
-    fn la_ultima_linea_completa_cuenta_aunque_no_acabe_en_salto() {
-        assert_eq!(
-            first_user_message(NO_NEWLINE).as_deref(),
-            Some("Sin salto final")
-        );
-    }
-
-    #[test]
-    fn la_ultima_linea_cortada_se_ignora() {
-        assert_eq!(first_user_message(TRUNCATED), None);
-    }
-
-    #[test]
-    fn sin_mensaje_de_usuario_valido_no_hay_primer_mensaje() {
-        assert_eq!(first_user_message(NO_USER), None);
-        assert_eq!(first_user_message(b""), None);
-        assert_eq!(first_user_message(b"\n\n"), None);
-        // Bytes que no son UTF-8: no hay pánico ni mensaje.
-        assert_eq!(first_user_message(&[0xff, 0xfe, b'\n', 0x80]), None);
-    }
-
-    #[test]
-    fn el_primer_mensaje_conserva_el_texto_sin_sanear() {
-        // El saneado es de `clean_title`: aquí el secreto y el control siguen en el texto.
-        let raw = first_user_message(SECRETS).expect("hay mensaje");
-        assert!(raw.contains("token=abc123"), "{raw:?}");
-    }
-
-    // ---- saneado del título (D6) ----
-
-    #[test]
-    fn el_titulo_no_lleva_secretos_control_bidi_ni_saltos_de_linea() {
-        let raw = first_user_message(SECRETS).expect("hay mensaje");
-        let title = clean_title(&raw);
-        assert!(title.contains("token=***"), "{title:?}");
-        assert!(!title.contains("abc123"), "{title:?}");
-        assert!(!title.contains('\n'), "{title:?}");
-        assert!(!title.contains('\u{1b}'), "{title:?}");
-        assert!(
-            !title.contains('\u{202E}') && !title.contains('\u{202C}'),
-            "{title:?}"
-        );
-        assert!(!title.chars().any(char::is_control), "{title:?}");
-        // Los saltos de línea pasan a espacios: las dos líneas siguen separadas.
-        assert!(title.contains("entrar segunda"), "{title:?}");
-    }
-
-    // ---- antigüedad (D7) ----
-
-    #[test]
-    fn la_antiguedad_se_dice_en_minutos_horas_y_dias() {
-        let s = Duration::from_secs;
-        for (elapsed, expected) in [
-            (s(0), "hace un momento"),
-            (s(59), "hace un momento"),
-            (s(60), "hace 1 min"),
-            (s(5 * 60), "hace 5 min"),
-            (s(59 * 60 + 59), "hace 59 min"),
-            (s(3600), "hace 1 h"),
-            (s(3 * 3600 + 1800), "hace 3 h"),
-            (s(23 * 3600 + 3599), "hace 23 h"),
-            (s(86_400), "hace 1 día"),
-            (s(2 * 86_400), "hace 2 días"),
-            (s(2 * 86_400 + 86_399), "hace 2 días"),
-            (s(30 * 86_400), "hace 30 días"),
-        ] {
-            assert_eq!(age(elapsed), expected, "{elapsed:?}");
-        }
-    }
 
     // ---- tope de la búsqueda de un nombre (D1) ----
 

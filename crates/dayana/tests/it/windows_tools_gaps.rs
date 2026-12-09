@@ -22,7 +22,7 @@ use dayana::agent::turn::Input;
 use dayana::agent::{Conversation, Native, Part, Role, ToolCtx};
 use dayana::alerts::{AlertStore, Level};
 use dayana::exec::Executor;
-use dayana::platform::windows::tools::{Os, ProcHandle, StartMenu};
+use dayana::platform::windows::tools::{Os, ProcHandle, SessionsDir, StartMenu};
 use dayana::policy::approval::Approvals;
 use dayana::policy::authorize;
 use dayana::policy::caller::SudoSlot;
@@ -188,6 +188,9 @@ impl Os for MiniOs {
     }
     fn claude_signature(&self) -> ClaudeSig {
         ClaudeSig::Trusted
+    }
+    fn claude_sessions(&self, _: &Path, _: &Path) -> io::Result<SessionsDir> {
+        no()
     }
 }
 
