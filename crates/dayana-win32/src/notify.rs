@@ -1,20 +1,16 @@
-//! Bandeja y avisos (W-08b, ADR-64): el bucle de mensajes donde vive la bandeja, si la sesión está
-//! bloqueada y el *toast*. No hace nada crítico (RF-05): solo muestra y escucha.
+//! Bandeja y avisos (W-08b, ADR-64): el bucle de mensajes donde vive la bandeja y el *toast*. Si la sesión
+//! está bloqueada lo dice `session_lock`. No hace nada crítico (RF-05): solo muestra y escucha.
 
-use std::ffi::c_void;
 use std::io;
-use std::ptr::{null_mut, read_unaligned};
-use std::sync::mpsc;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::core::HSTRING;
-use windows_sys::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
-    WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
-};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
@@ -38,18 +34,44 @@ pub struct MessageLoop {
 impl MessageLoop {
     /// Crea el hilo, ejecuta `setup` en él y entra en el bucle.
     pub fn spawn(setup: impl FnOnce() + Send + 'static) -> io::Result<MessageLoop> {
-        let (tx, rx) = mpsc::channel::<u32>();
+        Self::spawn_fallible(move || {
+            setup();
+            Ok(())
+        })
+    }
+
+    /// Como [`MessageLoop::spawn`], pero si `setup` falla no se entra en el bucle y el error llega a quien
+    /// llama: así no queda un bucle vivo sin su icono.
+    pub fn spawn_fallible(
+        setup: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<MessageLoop> {
+        Self::spawn_fallible_with_wait(LOOP_WAIT, setup)
+    }
+
+    /// Como [`MessageLoop::spawn_fallible`], con el plazo de espera a `setup` elegido por quien llama.
+    pub fn spawn_fallible_with_wait(
+        wait: Duration,
+        setup: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<MessageLoop> {
+        let (tx, rx) = mpsc::channel::<io::Result<u32>>();
+        // «Me rendí»: si el hilo llega tarde, ni ejecuta `setup` ni deja nada vivo (un icono huérfano).
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let late = Arc::clone(&cancelled);
         let thread = thread::Builder::new()
             .name("tray-loop".to_owned())
-            .spawn(move || run_loop(&tx, setup))?;
-        match rx.recv_timeout(LOOP_WAIT) {
-            Ok(thread_id) => Ok(MessageLoop { thread_id, thread }),
+            .spawn(move || run_loop(&tx, &late, setup))?;
+        match rx.recv_timeout(wait) {
+            Ok(Ok(thread_id)) => Ok(MessageLoop { thread_id, thread }),
+            Ok(Err(setup_err)) => Err(setup_err),
             // El hilo murió antes de dar su id: su error es el que importa.
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(join_error(thread.join())),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "el hilo de la bandeja no arrancó",
-            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "el hilo de la bandeja no arrancó",
+                ))
+            }
         }
     }
 
@@ -93,19 +115,36 @@ fn join_error(joined: Joined) -> io::Error {
     }
 }
 
-/// El cuerpo del hilo: fuerza su cola de mensajes, avisa del id, ejecuta `setup` y reparte mensajes.
-fn run_loop(id_tx: &mpsc::Sender<u32>, setup: impl FnOnce()) -> io::Result<()> {
+/// El cuerpo del hilo: fuerza su cola de mensajes, ejecuta `setup`, avisa del id y reparte mensajes. El id
+/// se avisa después de `setup`: si este falla, `spawn_fallible` recibe el error en vez del id.
+fn run_loop(
+    id_tx: &mpsc::Sender<io::Result<u32>>,
+    cancelled: &AtomicBool,
+    setup: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut msg = MSG::default();
     // SAFETY: `msg` es un `MSG` válido y vivo; un filtro de un solo mensaje (`WM_USER`) con `PM_NOREMOVE`
     // no quita nada: solo crea la cola del hilo, para que el `PostThreadMessageW` de `stop` no se pierda.
     unsafe { PeekMessageW(&mut msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE) };
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::other(
+            "spawn se rindió antes de que arrancara el hilo",
+        ));
+    }
+    if let Err(e) = setup() {
+        // `io::Error` no es `Clone`: una copia para quien espera y el original para el hilo.
+        let reported = io::Error::new(e.kind(), e.to_string());
+        // Si `spawn` ya se rindió, nadie lee la copia; el error sigue saliendo por el hilo.
+        let _unread = id_tx.send(Err(reported));
+        return Err(e);
+    }
     // SAFETY: sin argumentos ni punteros.
     let thread_id = unsafe { GetCurrentThreadId() };
-    if id_tx.send(thread_id).is_err() {
-        // `spawn` ya se rindió: nadie va a parar este bucle.
+    if cancelled.load(Ordering::Acquire) || id_tx.send(Ok(thread_id)).is_err() {
+        // `spawn` ya se rindió: nadie va a parar este bucle. Al volver, lo que `setup` dejó en el hilo
+        // (el icono) se suelta con él.
         return Err(io::Error::other("nadie espera al hilo de la bandeja"));
     }
-    setup();
     loop {
         // SAFETY: `msg` es válido y vivo; ventana nula = los mensajes de todo el hilo.
         let got = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -113,10 +152,10 @@ fn run_loop(id_tx: &mpsc::Sender<u32>, setup: impl FnOnce()) -> io::Result<()> {
             // `WM_QUIT`.
             0 => return Ok(()),
             -1 => {
-                return Err(io::Error::other(format!(
-                    "GetMessageW: {}",
-                    io::Error::last_os_error()
-                )));
+                let e = io::Error::other(format!("GetMessageW: {}", io::Error::last_os_error()));
+                // Nadie más se entera hasta `stop`: la bandeja se queda sin bucle.
+                tracing::warn!(error = %e, "el bucle de mensajes de la bandeja murió");
+                return Err(e);
             }
             _ => {
                 // SAFETY: `msg` lo acaba de rellenar `GetMessageW`. Lo que devuelve es solo informativo.
@@ -126,60 +165,6 @@ fn run_loop(id_tx: &mpsc::Sender<u32>, setup: impl FnOnce()) -> io::Result<()> {
             }
         }
     }
-}
-
-/// Libera con `WTSFreeMemory` el búfer que devuelve `WTSQuerySessionInformationW`.
-struct WtsBuffer(*mut c_void);
-
-impl Drop for WtsBuffer {
-    fn drop(&mut self) {
-        // SAFETY: el puntero lo reservó `WTSQuerySessionInformationW` y solo se libera aquí, una vez.
-        unsafe { WTSFreeMemory(self.0) };
-    }
-}
-
-/// ¿La sesión está bloqueada? `WTSQuerySessionInformationW(WTSSessionInfoEx)`: `WTS_SESSIONSTATE_UNKNOWN`
-/// cuenta como bloqueada (falla cerrado). Un fallo de la API es `Err` con el nombre de la API.
-pub fn session_locked() -> io::Result<bool> {
-    const API: &str = "WTSQuerySessionInformationW";
-    let mut buffer: *mut u16 = null_mut();
-    let mut len = 0u32;
-    // SAFETY: servidor y sesión actuales; `buffer` y `len` son destinos válidos para escribir.
-    let ok = unsafe {
-        WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
-            WTSSessionInfoEx,
-            &mut buffer,
-            &mut len,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::other(format!(
-            "{API}: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    let buffer = WtsBuffer(buffer.cast());
-    let expected = size_of::<WTSINFOEXW>();
-    if buffer.0.is_null() || (len as usize) < expected {
-        return Err(io::Error::other(format!(
-            "{API}: devolvió {len} bytes y se esperaban {expected}"
-        )));
-    }
-    // SAFETY: el búfer no es nulo y tiene al menos `size_of::<WTSINFOEXW>()` bytes; la lectura sin
-    // alineación no supone nada sobre la dirección.
-    let info = unsafe { read_unaligned(buffer.0.cast::<WTSINFOEXW>()) };
-    if info.Level != 1 {
-        return Err(io::Error::other(format!(
-            "{API}: nivel {} y se esperaba 1",
-            info.Level
-        )));
-    }
-    // SAFETY: con `Level == 1` el miembro activo de la unión es `WTSInfoExLevel1`.
-    let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
-    // Solo `UNLOCK` es desbloqueada; `LOCK` y cualquier otro valor (`UNKNOWN`) cuentan como bloqueada.
-    Ok(flags.cast_unsigned() != WTS_SESSIONSTATE_UNLOCK)
 }
 
 /// Muestra un *toast* con `xml` (de `toast_xml`) a nombre de `aumid`. Todo error es `Err` que empieza por
@@ -271,22 +256,68 @@ mod tests {
         assert!(looped.stop().is_ok());
     }
 
-    /// En Wine puede dar `Ok` o `Err`, pero nunca `panic!`; si da `Err`, nombra la API que falló.
+    /// Si `setup` falla, `spawn_fallible` devuelve ese error y el hilo no entra en el bucle (sin bucle vivo
+    /// y sin icono).
     #[test]
-    fn session_locked_does_not_panic_and_names_the_api() {
-        match session_locked() {
-            Ok(_) => {}
-            Err(err) => {
-                let msg = err.to_string();
-                assert!(msg.contains("WTSQuerySessionInformationW"), "{msg}");
-            }
-        }
+    fn a_failing_setup_is_reported_and_leaves_no_loop() {
+        let (id_tx, id_rx) = mpsc::channel::<u32>();
+        let err = MessageLoop::spawn_fallible(move || {
+            // SAFETY: sin argumentos ni punteros.
+            let _ = id_tx.send(unsafe { GetCurrentThreadId() });
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "sin icono de prueba",
+            ))
+        })
+        .expect_err("un setup fallido no deja bucle");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("sin icono de prueba"), "{err}");
+        let id = id_rx.recv_timeout(TICKED_WAIT).expect("setup no corrió");
+        assert!(thread_is_gone(id), "el hilo siguió vivo tras el fallo");
     }
 
+    /// ¿Ya no existe el hilo `id`? Un hilo con bucle (o vivo) acepta el `WM_QUIT`; uno que acabó, no.
+    fn thread_is_gone(id: u32) -> bool {
+        let deadline = Instant::now() + TICKED_WAIT;
+        while Instant::now() < deadline {
+            // SAFETY: `PostThreadMessageW` no toca memoria; con un hilo ya terminado solo falla.
+            if unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) } == 0 {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Un `setup` más lento que el plazo: `spawn` se rinde con `TimedOut` y el hilo tardío acaba sin
+    /// entrar en el bucle (sin él, quedaría un bucle vivo con su icono y nadie que lo pare).
     #[test]
-    #[ignore = "pide la sesión real; se comprueba en el PC (#39)"]
-    fn session_locked_is_false_in_the_unlocked_session() {
-        assert_eq!(session_locked().ok(), Some(false));
+    fn a_setup_slower_than_the_wait_times_out_and_leaves_no_loop() {
+        let (id_tx, id_rx) = mpsc::channel::<u32>();
+        let err = MessageLoop::spawn_fallible_with_wait(Duration::from_millis(50), move || {
+            // SAFETY: sin argumentos ni punteros.
+            let _ = id_tx.send(unsafe { GetCurrentThreadId() });
+            thread::sleep(Duration::from_millis(400));
+            Ok(())
+        })
+        .expect_err("setup tarda más que el plazo");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let id = id_rx.recv_timeout(TICKED_WAIT).expect("setup no corrió");
+        assert!(thread_is_gone(id), "el hilo tardío entró en el bucle");
+    }
+
+    /// Si `spawn` ya se rindió cuando el hilo arranca, `setup` no llega a ejecutarse.
+    #[test]
+    fn a_cancelled_loop_does_not_run_setup() {
+        let (tx, _rx) = mpsc::channel::<io::Result<u32>>();
+        let cancelled = AtomicBool::new(true);
+        let ran = AtomicBool::new(false);
+        let out = run_loop(&tx, &cancelled, || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(out.is_err());
+        assert!(!ran.load(Ordering::SeqCst), "setup corrió tras rendirse");
     }
 
     /// Un XML roto nunca da pánico ni `Ok`; el error dice de dónde viene (en Wine, aunque no haya WinRT).

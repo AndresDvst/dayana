@@ -100,11 +100,13 @@ impl PendingUi {
 
 /// Las apps que existen en Windows, en el orden de `DISPLAY_ORDER`. Las demás no se muestran y se
 /// conservan como estén al guardar.
-// shortcut: «Abrir y cerrar apps» entra con W-10c, Meet con W-12a, y Google, Claude Code y las capturas cuando existan en Windows.
-pub const WINDOWS_APPS: [App; 5] = [
+// shortcut: «Abrir y cerrar apps» entra con #123, Meet con W-12a, y Google cuando exista en Windows.
+pub const WINDOWS_APPS: [App; 7] = [
     App::Music,
+    App::Screen,
     App::WifiBluetooth,
     App::Terminal,
+    App::ClaudeCode,
     App::Github,
     App::Gitlab,
 ];

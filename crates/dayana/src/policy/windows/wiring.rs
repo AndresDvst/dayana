@@ -492,6 +492,64 @@ mod tests {
         assert_eq!(p.kf(), &kf());
     }
 
+    // ---- el fondo de pantalla ----
+
+    /// El fondo se clasifica como cualquier ruta de acción que se lee (#115, `risk::classify`).
+    fn wallpaper_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
+        action_path_risk(std::path::Path::new(path), Access::Read, wp)
+    }
+
+    /// Una UNC se niega por el texto: ni se resuelve (abrirla filtraría NTLM).
+    #[test]
+    fn el_fondo_desde_una_unc_o_un_dispositivo_se_niega_sin_tocarlo() {
+        let seen = std::sync::Arc::new(FakeResolver::identity());
+        struct Shared(std::sync::Arc<FakeResolver>);
+        impl super::super::paths::PathResolver for Shared {
+            fn resolve(&self, input: &str) -> std::io::Result<super::super::paths::Resolved> {
+                self.0.resolve(input)
+            }
+        }
+        let wp = WinPolicy::new(kf(), paths(), Box::new(Shared(seen.clone())));
+        for bad in [
+            r"\\srv\x\a.png",
+            "//srv/x/a.png",
+            r"\/localhost\c$\a.png",
+            r"\\?\C:\a.png",
+            r"\??\UNC\srv\a.png",
+            "a.png",
+            r"C:\a.png:ads",
+            "C:\\a\n.png",
+        ] {
+            assert!(
+                matches!(wallpaper_risk(bad, Some(&wp)), Risk::Deny(_)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(seen.calls(), 0, "nada de esto llega al disco");
+    }
+
+    #[test]
+    fn el_fondo_sigue_las_rutas_protegidas() {
+        let wp = wp();
+        let risk = |p: &str| wallpaper_risk(p, Some(&wp));
+        assert_eq!(risk(r"C:\Users\x\Pictures\a.png"), Risk::Allow);
+        for protected in [r"C:\Users\x\.ssh\a.png", r"C:\Users\x\Pictures\.env.png"] {
+            assert_eq!(
+                risk(protected),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{protected}"
+            );
+        }
+        assert!(matches!(
+            risk(r"C:\Users\x\AppData\Local\Dayana\secrets.bin"),
+            Risk::Deny(_)
+        ));
+        assert_eq!(
+            wallpaper_risk(r"C:\Users\x\a.png", None),
+            Risk::Deny(NO_POLICY_PATH)
+        );
+    }
+
     // ---- plan_for ----
 
     #[test]
