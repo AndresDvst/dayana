@@ -6,11 +6,12 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,10 +22,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
-    WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
-    WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+    IsWindow, MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT,
+    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 
 use crate::{last_error, with_api};
@@ -33,6 +34,8 @@ use crate::{last_error, with_api};
 const INFO_LEVEL_1: u32 = 1;
 /// Tope para que el hilo del vigilante diga «registrado» o «error».
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tope de `Drop` para pedir el cierre y esperar al hilo; si vence, el hilo se suelta (#86, #89).
+const DROP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Mensaje propio: «consulta a WTS». Se manda con `PostMessageW` y se atiende en el bucle, nunca
 /// dentro del `wndproc`. Que otro proceso lo mande solo provoca una consulta de la verdad.
 const WM_REQUERY: u32 = WM_APP + 1;
@@ -131,19 +134,31 @@ impl Marks {
 
 /// Lo que se emite tras una reconsulta, sin llamar a WTS si hay marcas: desconectada (gana) →
 /// `Unknown`, bloqueada → `Locked`; si no, lo que diga WTS, y `Unknown` si la consulta falla
-/// (nunca un `Unlocked` inventado).
+/// (nunca un `Unlocked` inventado). Devuelve también por qué falló la consulta (#112: el crate no
+/// tiene `tracing`, la causa tiene que viajar en el valor de retorno).
+pub(crate) fn requery_state(
+    marks: Marks,
+    query: impl FnOnce() -> io::Result<SessionLock>,
+) -> (SessionLock, Option<io::Error>) {
+    if marks.disconnected {
+        return (SessionLock::Unknown, None);
+    }
+    if marks.locked {
+        return (SessionLock::Locked, None);
+    }
+    match query() {
+        Ok(state) => (state, None),
+        Err(e) => (SessionLock::Unknown, Some(e)),
+    }
+}
+
+/// Solo el estado de `requery_state`.
+#[cfg(test)]
 pub(crate) fn state_after_requery(
     marks: Marks,
     query: impl FnOnce() -> io::Result<SessionLock>,
 ) -> SessionLock {
-    if marks.disconnected {
-        return SessionLock::Unknown;
-    }
-    if marks.locked {
-        return SessionLock::Locked;
-    }
-    // El error no se pierde: se traduce en el estado más prudente, que es el que lee la voz.
-    query().unwrap_or(SessionLock::Unknown)
+    requery_state(marks, query).0
 }
 
 /// Comprueba los bytes que devolvió WTS antes de leer el búfer como `WTSINFOEXW` (lección del #76:
@@ -173,6 +188,8 @@ impl Drop for WtsBuffer {
 
 /// Estado actual de la sesión. Error si WTS falla o devuelve menos bytes de los esperados.
 pub fn current_session_lock() -> io::Result<SessionLock> {
+    #[cfg(test)]
+    assert!(!PANIC_IN_QUERY.with(Cell::get), "pánico inyectado");
     let mut buf: *mut u16 = ptr::null_mut();
     let mut bytes = 0u32;
     // SAFETY: `buf` y `bytes` son locales escribibles; WTS reserva el búfer, que se libera abajo.
@@ -223,7 +240,15 @@ thread_local! {
     static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     /// Marcas de «bloqueada» y «desconectada»; ver `Marks`.
     static MARKS: Cell<Marks> = const { Cell::new(Marks { locked: false, disconnected: false }) };
+    /// Dónde apuntar la última causa de un fallo de WTS al reconsultar; ver `SessionLockWatcher::last_error`.
+    static LAST_ERROR: RefCell<Option<LastError>> = const { RefCell::new(None) };
+    /// Solo pruebas: hace que la consulta a WTS de este hilo entre en pánico (#86).
+    #[cfg(test)]
+    static PANIC_IN_QUERY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Última causa de un fallo de WTS, compartida entre el hilo de la ventana y el vigilante.
+type LastError = Arc<Mutex<Option<String>>>;
 
 fn stop_requested() -> bool {
     STOP.with(|s| {
@@ -233,20 +258,54 @@ fn stop_requested() -> bool {
     })
 }
 
-/// Pregunta a WTS y emite lo que diga, salvo con alguna marca puesta.
+/// Pregunta a WTS y emite lo que diga, salvo con alguna marca puesta. Si WTS falla, emite `Unknown`
+/// y guarda la causa.
 fn requery_and_emit() {
-    emit(state_after_requery(
-        MARKS.with(Cell::get),
-        current_session_lock,
-    ));
+    let (state, cause) = requery_state(MARKS.with(Cell::get), current_session_lock);
+    record_cause(cause);
+    emit(state);
 }
 
-fn emit(state: SessionLock) {
-    CALLBACK.with(|c| {
-        if let Some(cb) = c.borrow().as_ref() {
-            cb(state);
+/// Apunta la causa del fallo de WTS para `last_error`.
+// shortcut: solo guarda la última causa, sin histórico; mejorar si W-09b la necesita.
+fn record_cause(cause: Option<io::Error>) {
+    let Some(cause) = cause else {
+        return;
+    };
+    LAST_ERROR.with(|slot| {
+        if let Some(shared) = slot.borrow().as_ref() {
+            // Un envenenamiento no quita validez al dato: se sobrescribe.
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(cause.to_string());
         }
     });
+}
+
+/// Avisa al callback. Un pánico suyo no puede cruzar el `extern "system" wndproc` (abortaría el
+/// proceso, #86): se contiene y, ante la duda, se avisa `Unknown` una sola vez (falla cerrado).
+fn emit(state: SessionLock) {
+    // Tras `Drop` ya no hay a quién avisar.
+    if stop_requested() {
+        return;
+    }
+    if call_callback(state).is_err() {
+        record_cause(Some(io::Error::other("el aviso entró en pánico")));
+        if state != SessionLock::Unknown && call_callback(SessionLock::Unknown).is_err() {
+            // El aviso falla también con `Unknown`: no hay a quién más avisar ni se reintenta.
+        }
+    }
+}
+
+fn call_callback(state: SessionLock) -> std::thread::Result<()> {
+    catch_unwind(AssertUnwindSafe(|| {
+        CALLBACK.with(|c| {
+            if let Some(cb) = c.borrow().as_ref() {
+                cb(state);
+            }
+        });
+    }))
 }
 
 /// Se ejecuta en el hilo de la ventana: `WM_WTSSESSION_CHANGE` llega aquí por `SendMessage`,
@@ -353,9 +412,11 @@ fn create_registered_window() -> io::Result<HWND> {
 fn watcher_thread(
     callback: Callback,
     stop: Arc<AtomicBool>,
+    last_error: LastError,
     started: &mpsc::Sender<io::Result<isize>>,
 ) {
     CALLBACK.with(|c| *c.borrow_mut() = Some(callback));
+    LAST_ERROR.with(|e| *e.borrow_mut() = Some(last_error));
     STOP.with(|s| *s.borrow_mut() = Some(stop));
     match create_registered_window() {
         Err(e) => {
@@ -367,10 +428,17 @@ fn watcher_thread(
                 // `start` se rindió por el tope: no queda nadie que pare la ventana.
                 destroy(hwnd);
             } else {
-                message_loop();
-                // Si el bucle acabó sin que lo pidiera `Drop` (`WM_QUIT` ajeno o error), el último
-                // estado queda congelado: se avisa `Unknown` y se limpia la ventana.
-                if !stop_requested() {
+                // Un pánico fuera del aviso (WTS, marcas) mataría el hilo con el último estado,
+                // quizá `Unlocked`, congelado: se contiene y se trata como un bucle que murió.
+                let panicked = catch_unwind(AssertUnwindSafe(message_loop)).is_err();
+                if panicked {
+                    record_cause(Some(io::Error::other(
+                        "el vigilante del bloqueo entró en pánico",
+                    )));
+                }
+                // Si el bucle acabó sin que lo pidiera `Drop` (`WM_QUIT` ajeno, error o pánico), el
+                // último estado queda congelado: se avisa `Unknown` y se limpia la ventana.
+                if panicked || !stop_requested() {
                     emit(SessionLock::Unknown);
                     destroy(hwnd);
                 }
@@ -380,6 +448,7 @@ fn watcher_thread(
     // Se suelta el aviso dentro del hilo: así, tras el `join`, ya no queda ningún clon suyo.
     CALLBACK.with(|c| c.borrow_mut().take());
     STOP.with(|s| s.borrow_mut().take());
+    LAST_ERROR.with(|e| e.borrow_mut().take());
 }
 
 /// Bucle de mensajes hasta `WM_QUIT` o error de `GetMessageW`; atiende `WM_REQUERY` aquí, fuera del
@@ -412,6 +481,8 @@ pub struct SessionLockWatcher {
     thread: Option<JoinHandle<()>>,
     /// Lo pone `Drop` antes de pedir el cierre.
     stop: Arc<AtomicBool>,
+    /// Última causa de un fallo de WTS al reconsultar (#112).
+    last_error: LastError,
 }
 
 impl SessionLockWatcher {
@@ -424,14 +495,19 @@ impl SessionLockWatcher {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let last_error: LastError = Arc::new(Mutex::new(None));
+        let thread_last_error = Arc::clone(&last_error);
         let thread = std::thread::Builder::new()
             .name("dayana-session-lock".into())
-            .spawn(move || watcher_thread(Box::new(on_change), thread_stop, &tx))?;
+            .spawn(move || {
+                watcher_thread(Box::new(on_change), thread_stop, thread_last_error, &tx);
+            })?;
         match rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(hwnd)) => Ok(SessionLockWatcher {
                 hwnd,
                 thread: Some(thread),
                 stop,
+                last_error,
             }),
             Ok(Err(e)) => {
                 // El hilo ya salió tras avisar del error: el `join` no espera.
@@ -440,11 +516,44 @@ impl SessionLockWatcher {
                 }
                 Err(e)
             }
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "el vigilante del bloqueo no arrancó a tiempo",
-            )),
+            Err(e) => Err(start_failure(e)),
         }
+    }
+
+    /// Por qué falló la última reconsulta a WTS (el estado emitido fue `Unknown`), si alguna falló.
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// El error de `start` cuando el hilo no avisó: tope vencido o hilo muerto sin avisar.
+fn start_failure(cause: mpsc::RecvTimeoutError) -> io::Error {
+    match cause {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(
+            io::ErrorKind::TimedOut,
+            "el vigilante del bloqueo no arrancó a tiempo",
+        ),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "el hilo del vigilante del bloqueo murió sin avisar",
+        ),
+    }
+}
+
+/// Espera al hilo hasta `deadline`; si vence, lo suelta (sigue solo y acaba con el `WM_CLOSE`).
+fn join_until(thread: JoinHandle<()>, deadline: Instant) {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if thread.join().is_err() {
+        // Entró en pánico; en `Drop` no hay a quién avisar.
     }
 }
 
@@ -457,21 +566,24 @@ impl Drop for SessionLockWatcher {
         if thread.is_finished() {
             // La ventana ya está destruida y su HWND podría estar reciclado: no se le manda
             // `WM_CLOSE` (llegaría a otra ventana del proceso); el `join` es inmediato.
-            if thread.join().is_err() {
-                // Entró en pánico; en `Drop` no hay a quién avisar.
+            join_until(thread, Instant::now());
+            return;
+        }
+        let deadline = Instant::now() + DROP_TIMEOUT;
+        let hwnd = self.hwnd as HWND;
+        // `DestroyWindow` solo vale desde el hilo de la ventana: se le pide con `WM_CLOSE`. Con la
+        // cola llena (aviso atascado) `PostMessageW` falla aunque la ventana viva: se reintenta
+        // hasta el tope; si la ventana ya no existe, no (#89).
+        // SAFETY: `PostMessageW` e `IsWindow` aceptan cualquier `HWND`.
+        while unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+            // SAFETY: igual.
+            if unsafe { IsWindow(hwnd) } == 0 || Instant::now() >= deadline {
+                break;
             }
-            return;
+            std::thread::sleep(Duration::from_millis(20));
         }
-        // `DestroyWindow` solo vale desde el hilo de la ventana: se le pide con `WM_CLOSE`.
-        // SAFETY: `PostMessageW` acepta cualquier `HWND`; si ya no existe, devuelve 0.
-        if unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) } == 0 {
-            // La ventana ya no existe (el hilo murió o salió): no se hace `join` para que `Drop`
-            // no se cuelgue por si el hilo siguiera atascado.
-            return;
-        }
-        if thread.join().is_err() {
-            // Entró en pánico; en `Drop` no hay a quién avisar.
-        }
+        // Con tope: un aviso colgado no puede colgar a quien suelta el vigilante (#86).
+        join_until(thread, deadline);
     }
 }
 
@@ -653,24 +765,192 @@ mod tests {
     #[test]
     fn el_vigilante_no_inventa_eventos_y_se_para_limpio() {
         let (tx, rx) = mpsc::channel();
-        match SessionLockWatcher::start(move |s| {
+        // Wine sí arranca el vigilante: un `Err` aquí es un fallo, no algo que aceptar.
+        let w = SessionLockWatcher::start(move |s| {
             // El receptor puede haber desaparecido ya al parar; no es un fallo.
             tx.send(s).ok();
-        }) {
-            // Sin sesión real no hay cambios: ni `Locked` ni `Unlocked` por sí solos.
-            Ok(w) => {
-                assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
-                let t = Instant::now();
-                drop(w);
-                assert!(
-                    t.elapsed() < Duration::from_secs(5),
-                    "Drop no espera para siempre"
-                );
-                // Parado de verdad: el hilo terminó y soltó el aviso (con él, el emisor).
-                assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        })
+        .unwrap();
+        // Sin sesión real no hay cambios: ni `Locked` ni `Unlocked` por sí solos.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let t = Instant::now();
+        drop(w);
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "Drop no espera para siempre"
+        );
+        // Parado de verdad: el hilo terminó y soltó el aviso (con él, el emisor).
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    // --- #86 y #89: contrato de `emit`, `start_failure` y `requery_state` (puras) ---
+
+    /// Instala `cb` como aviso del hilo de la prueba, igual que hace el hilo del vigilante.
+    fn set_callback(cb: impl Fn(SessionLock) + 'static) {
+        CALLBACK.with(|c| *c.borrow_mut() = Some(Box::new(cb)));
+    }
+
+    #[test]
+    fn un_panico_del_callback_no_sale_de_emit_y_se_avisa_unknown() {
+        // Un pánico que cruce el `extern "system" wndproc` aborta el proceso (#86): `emit` lo contiene
+        // y, ante la duda, avisa `Unknown`.
+        let (tx, rx) = mpsc::channel();
+        set_callback(move |s| {
+            assert_ne!(s, SessionLock::Locked, "el aviso falla con Locked");
+            tx.send(s).unwrap();
+        });
+        emit(SessionLock::Locked);
+        assert_eq!(rx.try_recv(), Ok(SessionLock::Unknown));
+    }
+
+    #[test]
+    fn un_callback_que_siempre_falla_no_tumba_a_emit() {
+        // También el aviso de `Unknown` puede fallar: no hay recursión y `emit` vuelve.
+        set_callback(|_| panic!("el aviso siempre falla"));
+        let r = std::panic::catch_unwind(|| emit(SessionLock::Locked));
+        assert!(r.is_ok(), "emit no deja pasar el pánico");
+    }
+
+    #[test]
+    fn si_el_hilo_murio_sin_avisar_el_error_no_dice_tope_vencido() {
+        let e = start_failure(mpsc::RecvTimeoutError::Timeout);
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let e = start_failure(mpsc::RecvTimeoutError::Disconnected);
+        assert_ne!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(!e.to_string().contains("a tiempo"), "{e}");
+    }
+
+    #[test]
+    fn la_reconsulta_que_falla_devuelve_la_causa_y_emite_unknown() {
+        let (s, cause) = requery_state(Marks::default(), || {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WTS: sin permiso",
+            ))
+        });
+        assert_eq!(s, SessionLock::Unknown);
+        let cause = cause.expect("la causa del fallo de WTS no se pierde");
+        assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+        assert!(cause.to_string().contains("sin permiso"), "{cause}");
+    }
+
+    #[test]
+    fn sin_fallo_de_wts_no_hay_causa() {
+        let (s, cause) = requery_state(Marks::default(), || Ok(SessionLock::Unlocked));
+        assert_eq!((s, cause.is_none()), (SessionLock::Unlocked, true));
+        // Con una marca no se consulta y tampoco hay error que contar.
+        let marks = Marks {
+            locked: true,
+            disconnected: false,
+        };
+        let (s, cause) = requery_state(marks, || panic!("no debe consultar a WTS"));
+        assert_eq!((s, cause.is_none()), (SessionLock::Locked, true));
+    }
+
+    #[test]
+    fn la_causa_del_fallo_de_wts_queda_en_last_error() {
+        let shared: LastError = Arc::new(Mutex::new(None));
+        LAST_ERROR.with(|e| *e.borrow_mut() = Some(Arc::clone(&shared)));
+        record_cause(None);
+        assert_eq!(*shared.lock().unwrap(), None);
+        record_cause(Some(io::Error::other("WTS falló")));
+        assert_eq!(shared.lock().unwrap().as_deref(), Some("WTS falló"));
+        // Una reconsulta buena no borra la última causa.
+        record_cause(None);
+        assert!(shared.lock().unwrap().is_some());
+    }
+
+    // --- #86 y #89 con el vigilante real (corren en Wine: ni el 6, ni el 7, ni WM_QUIT usan WTS) ---
+
+    #[test]
+    fn un_requery_enviado_con_sendmessage_no_consulta() {
+        let (w, rx) = start_watcher();
+        // `SendMessageW` no pasa por `GetMessageW`: el `wndproc` no atiende `WM_REQUERY`.
+        send(&w, WM_REQUERY, 0);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // Control: encolado con `PostMessageW` sí consulta (y emite algo, sea lo que sea).
+        post_requery(&w);
+        assert!(rx.recv_timeout(WAIT).is_ok(), "el requery encolado emite");
+    }
+
+    /// Encola un bloqueo (7) con `PostMessageW`: el aviso entra por el bucle, no por `SendMessage`.
+    fn post_lock(w: &SessionLockWatcher) {
+        // SAFETY: `hwnd` es la ventana viva del vigilante.
+        let posted = unsafe { PostMessageW(w.hwnd as HWND, WM_WTSSESSION_CHANGE, 7, 0) };
+        assert_ne!(posted, 0);
+    }
+
+    /// Callback que se queda parado en su primera llamada hasta que se suelta `gate`. `entered`
+    /// avisa de que ya está dentro y `probe` (con un clon en el aviso) dice si el aviso sigue vivo.
+    fn blocking_watcher(
+        gate: mpsc::Receiver<()>,
+        entered: mpsc::Sender<()>,
+        probe: Arc<()>,
+    ) -> SessionLockWatcher {
+        let gate = std::sync::Mutex::new(gate);
+        let first = AtomicBool::new(true);
+        SessionLockWatcher::start(move |_| {
+            let _alive = &probe;
+            if first.swap(false, Ordering::SeqCst) {
+                entered.send(()).unwrap();
+                gate.lock().unwrap().recv().ok();
             }
-            Err(e) => assert!(!e.to_string().is_empty(), "el error es claro"),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn drop_vuelve_aunque_el_callback_este_bloqueado() {
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let w = blocking_watcher(gate_rx, entered_tx, Arc::new(()));
+        post_lock(&w);
+        entered_rx.recv_timeout(WAIT).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(w);
+            done_tx.send(()).unwrap();
+        });
+        // Hoy el `join` no tiene tope: se cuelga hasta que el aviso vuelva. El tope esperado es de
+        // pocos segundos; 10 s da margen a un PC cargado.
+        let returned = done_rx.recv_timeout(Duration::from_secs(10));
+        // Se suelta el aviso antes de afirmar, para no dejar el hilo colgado si falla.
+        gate_tx.send(()).unwrap();
+        dropper.join().unwrap();
+        assert!(returned.is_ok(), "Drop no vuelve con el aviso bloqueado");
+    }
+
+    #[test]
+    #[ignore = "PC real: llena la cola de mensajes (en Wine no tiene tope y la prueba no aplica)"]
+    fn drop_con_la_cola_llena_espera_al_hilo() {
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let probe = Arc::new(());
+        let w = blocking_watcher(gate_rx, entered_tx, Arc::clone(&probe));
+        // Con la marca de bloqueada puesta, los `WM_REQUERY` siguientes no consultan a WTS.
+        post_lock(&w);
+        entered_rx.recv_timeout(WAIT).unwrap();
+        // Con el aviso parado, nadie vacía la cola: se llena (tope de Windows, 10 000).
+        let mut posted = 0u32;
+        // SAFETY: igual.
+        while unsafe { PostMessageW(w.hwnd as HWND, WM_REQUERY, 0, 0) } != 0 {
+            posted += 1;
+            assert!(posted < 100_000, "la cola no se llenó");
         }
+        // ERROR_NOT_ENOUGH_QUOTA: es cola llena, no «ventana muerta».
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(1816));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate_tx.send(()).unwrap();
+        });
+        drop(w);
+        release.join().unwrap();
+        // `Drop` reintenta y espera al hilo: al volver ya no queda ningún clon del aviso.
+        assert_eq!(
+            Arc::strong_count(&probe),
+            1,
+            "el hilo seguía vivo tras Drop"
+        );
     }
 
     // --- PC real (la orquestadora las pasa sin elevar; ninguna bloquea la sesión) ---
@@ -712,10 +992,9 @@ mod tests {
         unsafe { SendMessageW(w.hwnd as HWND, msg, wparam, 0) };
     }
 
-    const WAIT: Duration = Duration::from_secs(3);
+    const WAIT: Duration = Duration::from_secs(10);
 
     #[test]
-    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
     fn un_aviso_de_bloqueo_falso_falla_cerrado_con_locked() {
         let (w, rx) = start_watcher();
         send(&w, WM_WTSSESSION_CHANGE, 7);
@@ -735,7 +1014,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
     fn un_cierre_de_sesion_emite_unknown() {
         let (w, rx) = start_watcher();
         send(&w, WM_WTSSESSION_CHANGE, 6);
@@ -829,7 +1107,28 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "PC real: ventana de mensajes y WTS; no bloquea la sesión"]
+    fn un_panico_fuera_del_callback_emite_unknown_y_drop_vuelve() {
+        let (tx, rx) = mpsc::channel();
+        let w = SessionLockWatcher::start(move |s| {
+            if s == SessionLock::Locked {
+                // Corre en el hilo del vigilante: la siguiente consulta a WTS entra en pánico.
+                PANIC_IN_QUERY.with(|p| p.set(true));
+            }
+            tx.send(s).ok();
+        })
+        .unwrap();
+        send(&w, WM_WTSSESSION_CHANGE, 7);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Locked);
+        // El 8 quita la marca y reconsulta: ahí panica, fuera de `call_callback`.
+        send(&w, WM_WTSSESSION_CHANGE, 8);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), SessionLock::Unknown);
+        assert!(w.last_error().is_some_and(|e| e.contains("pánico")));
+        let t = Instant::now();
+        drop(w);
+        assert!(t.elapsed() < Duration::from_secs(5), "Drop vuelve");
+    }
+
+    #[test]
     fn un_wm_quit_ajeno_emite_unknown() {
         let (w, rx) = start_watcher();
         // SAFETY: `hwnd` es la ventana viva del vigilante.
