@@ -14,7 +14,7 @@ use crate::policy::approval::ApprovedBy;
 use crate::policy::risk::Reason;
 use crate::policy::windows::command::program_name;
 use crate::policy::windows::elevate::{
-    ElevatedExe, SUDO_NOT_ADMIN_DIR, quote_args, sudo_exe, uac_allows, winget_exe,
+    ElevateError, ElevatedExe, quote_args, sudo_exe, uac_allows, winget_exe,
 };
 use crate::policy::{Authorized, Clearance};
 use crate::tools::{Action, CANCELLED, Halted, blocking, done};
@@ -199,10 +199,10 @@ fn prepare(line: &str, why: &str, el: &dyn Elevator) -> Result<Prepared, &'stati
     // shortcut: la imagen de la ventana de administrador (`dayana-win-ui.exe`) no pasa por `admin_only`: la fija el demonio al lanzarla (`SudoUiSpawner`) y la tubería la exige (ADR-65.3); comprobar su carpeta con `admin_only_exe` al lanzarla, cuando se pueda tocar `pipe_server/os.rs` (#107, D1-T8 d)
     match el.admin_only(exe.path()) {
         Ok(true) => {}
-        Ok(false) => return Err(SUDO_NOT_ADMIN_DIR),
+        Ok(false) => return Err(ElevateError::SudoNotAdminDir.text()),
         Err(e) => {
             tracing::warn!(exe = ?exe.path(), error = %e, "sudo: no se pudo comprobar quién escribe el exe");
-            return Err(SUDO_NOT_ADMIN_DIR);
+            return Err(ElevateError::SudoNotAdminDir.text());
         }
     }
     // RF-05: la ventana quitaría o reordenaría esos caracteres y mostraría otra ruta.
@@ -397,8 +397,9 @@ mod tests {
     use super::*;
     use crate::policy::approval::{ApprovalId, Granted};
     use crate::policy::risk::PolicyEnv;
-    use crate::policy::windows::elevate::{
-        SUDO_NOT_EXE, SUDO_NOT_FOUND, UAC_CONSENT_OFF, UAC_DISABLED, UAC_UNREADABLE, WINGET_BAD_DIR,
+    use crate::policy::windows::elevate::ElevateError::{
+        SudoNotAdminDir, SudoNotExe, SudoNotFound, UacConsentOff, UacDisabled, UacUnreadable,
+        WingetBadDir,
     };
     use crate::tools::CommandLine;
     use crate::tools::command::left_running;
@@ -491,6 +492,7 @@ mod tests {
                 REG,
                 r"C:\Windows\System32\sc.exe",
                 r"C:\Windows\System32\msiexec.exe",
+                r"C:\Windows\System32\winget.exe",
                 r"C:\Users\x\bin\tool.exe",
             ]
             .iter()
@@ -709,10 +711,11 @@ mod tests {
             "sudo reg query HKLM /m=x",
             "sudo reg query HKLM -m=x --manifest",
             "sudo sc query -m",
-            // Con valor aparte: sigue siendo un argumento normal fuera de winget.
-            "sudo reg query HKLM -m x",
-            "sudo reg query HKLM --manifest x",
-            "sudo sc query /m x",
+            // Las formas pegadas y la de barra: argumentos normales fuera de winget.
+            "sudo reg query HKLM -m=x",
+            "sudo reg query HKLM --manifest=x",
+            "sudo reg query HKLM -mx",
+            "sudo sc query /m",
         ] {
             request(&el, line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
         }
@@ -841,14 +844,24 @@ mod tests {
         let el = Fake::new();
         for name in ["x.bat", "x.cmd", "x.ps1", "x.lnk", "x.msi"] {
             assert!(
-                rejected(&el, &format!("sudo {name}")).contains(SUDO_NOT_EXE),
+                rejected(&el, &format!("sudo {name}")).contains(SudoNotExe.text()),
                 "{name}"
             );
         }
-        assert!(rejected(&el, "sudo nada").contains(SUDO_NOT_FOUND));
+        assert!(rejected(&el, "sudo nada").contains(SudoNotFound.text()));
         // Un exe del usuario (`%USERPROFILE%`), por nombre y por ruta.
-        assert!(rejected(&el, "sudo tool").contains(SUDO_NOT_ADMIN_DIR));
+        assert!(rejected(&el, "sudo tool").contains(SudoNotAdminDir.text()));
         assert!(request(&el, r"sudo C:\Users\x\bin\tool.exe").is_err());
+        // El paquete de winget que la gente sin privilegios puede escribir: por el camino de `prepare`
+        // llega como el rechazo del exe (el mismo texto que en el caso de `sudo tool`).
+        el.set(|s| s.admin = false);
+        for line in ["winget install x", "sudo reg query HKLM"] {
+            assert!(
+                rejected(&el, line).contains(SudoNotAdminDir.text()),
+                "{line:?}"
+            );
+        }
+        el.set(|s| s.admin = true);
         // El alias de `winget` del usuario, una carpeta cualquiera y sin paquete.
         for dir in [
             Some(r"C:\Users\x\AppData\Local\Microsoft\WindowsApps"),
@@ -857,7 +870,7 @@ mod tests {
         ] {
             el.set(|s| s.appx = dir.map(str::to_owned));
             assert!(
-                rejected(&el, "winget install x").contains(WINGET_BAD_DIR),
+                rejected(&el, "winget install x").contains(WingetBadDir.text()),
                 "{dir:?}"
             );
         }
@@ -868,10 +881,10 @@ mod tests {
     fn con_uac_desactivado_o_ilegible_no_hay_sudo() {
         let el = Fake::new();
         for (uac, why) in [
-            ((Some(0), Some(5)), UAC_DISABLED),
-            ((Some(1), Some(0)), UAC_CONSENT_OFF),
-            ((None, Some(5)), UAC_UNREADABLE),
-            ((Some(1), None), UAC_UNREADABLE),
+            ((Some(0), Some(5)), UacDisabled.text()),
+            ((Some(1), Some(0)), UacConsentOff.text()),
+            ((None, Some(5)), UacUnreadable.text()),
+            ((Some(1), None), UacUnreadable.text()),
         ] {
             el.set(|s| s.uac = uac);
             for line in [LINE, "winget install x"] {
@@ -1011,6 +1024,27 @@ mod tests {
                 "inició un reinicio",
             ),
             ("winget install Git.Git", 1, Outcome::Error, ""),
+            // `sudo winget` y `sudo MSIEXEC.EXE`: el programa se toma del exe resuelto, no del texto.
+            (
+                "sudo winget install Git.Git",
+                3010,
+                Outcome::Ok,
+                "falta reiniciar",
+            ),
+            (
+                "sudo winget upgrade Git.Git",
+                1641,
+                Outcome::Ok,
+                "inició un reinicio",
+            ),
+            ("sudo winget install Git.Git", 1, Outcome::Error, ""),
+            (
+                "sudo MSIEXEC.EXE /i x.msi",
+                3010,
+                Outcome::Ok,
+                "falta reiniciar",
+            ),
+            ("sudo MSIEXEC.EXE /i x.msi", 1603, Outcome::Error, ""),
         ] {
             let el = Fake::new();
             let shown = request(&el, line).expect("válida");

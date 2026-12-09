@@ -168,7 +168,8 @@ enum Expect {
     Launcher {
         title_pending: bool,
     },
-    /// El valor de una opción de `start` que lo lleva (`/d dir`): no es el título ni la orden.
+    /// El valor de una opción de `start` que lo lleva (`/d dir`): no es el título ni la orden, salvo que
+    /// sea un programa conocido (se tapa de más, nunca de menos).
     LauncherValue {
         title_pending: bool,
     },
@@ -228,8 +229,13 @@ impl Order {
                     self.expect = Expect::LauncherValue { title_pending };
                 }
             }
+            // `call` no tiene `/d`, pero `call /d net user …` no debe dejar la clave a la vista: si lo
+            // que sigue es un programa conocido, se toma por la orden y no por el valor.
             Expect::LauncherValue { title_pending } => {
-                self.expect = Expect::Launcher { title_pending };
+                self.expect = match program(&word) {
+                    Expect::Nothing => Expect::Launcher { title_pending },
+                    known => known,
+                };
             }
             // El título de `start "t" orden`: una palabra entre comillas que no es un programa conocido.
             Expect::Launcher {
@@ -923,6 +929,13 @@ mod tests {
             ("net user ana Pa^\nss", "net user ana ***"),
             ("net user ana Pa^\r\nss & ver", "net user ana *** & ver"),
             ("net user ana\nClave", "net user ana\nClave"),
+            // Un `\r` suelto tras `^` también se une (se tapa de más, inocuo).
+            ("net user ana Pa^\rss", "net user ana ***"),
+            ("net user ana ^\rClave", "net user ana ^\r***"),
+            // Tras `sudo` (un solo argv) el `^` + salto no une (el `^` es la clave), pero la otra lectura
+            // sí (la clave es `Clave`): se tapan las dos.
+            ("sudo net user ana ^\nClave", "sudo net user ana ***\n***"),
+            ("sudo net user ana Pa^\r\nss", "sudo net user ana ***"),
         ]);
     }
 
@@ -1037,6 +1050,22 @@ mod tests {
                 r"start /d C:\x notepad a.txt",
                 r"start /d C:\x notepad a.txt",
             ),
+            // El valor al final de la línea: no hay orden y no se tapa nada.
+            ("start /d", "start /d"),
+            (r"start /d C:\x", r"start /d C:\x"),
+            (r#"start "t" /node"#, r#"start "t" /node"#),
+            // `call` no tiene `/d`: si lo que sigue es un programa conocido, es la orden. Para `start`
+            // también (se tapa de más).
+            ("call /d net user ana Clave", "call /d net user ana ***"),
+            (
+                r"call /d C:\x net user ana Clave",
+                r"call /d C:\x net user ana ***",
+            ),
+            (
+                "call /node 1 reg add K /v pwd /d x",
+                "call /node 1 reg add K /v pwd /d ***",
+            ),
+            ("start /d net user ana Clave", "start /d net user ana ***"),
         ]);
     }
 
