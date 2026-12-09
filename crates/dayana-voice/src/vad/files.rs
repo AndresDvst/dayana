@@ -12,6 +12,8 @@ use std::path::Path;
 use rustix::fs::{FileType, Mode, OFlags};
 
 use super::VadError;
+#[cfg(windows)]
+use dayana_common::fsutil::remote_volume_reason;
 use dayana_common::sha256::sha256_hex;
 
 /// Dueño que se exige a un archivo: el uid en Unix y el SID completo del usuario en Windows.
@@ -126,16 +128,6 @@ fn d95_reason(e: &std::io::Error) -> String {
         "admite escritura de otros usuarios".into()
     } else {
         format!("no se pudo comprobar sus permisos: {e}")
-    }
-}
-
-/// Windows: el motivo de un fallo de volumen local (`check_local_volume`).
-#[cfg(windows)]
-fn remote_volume_reason(e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::PermissionDenied {
-        "está en un volumen remoto".into()
-    } else {
-        format!("no se pudo comprobar su volumen: {e}")
     }
 }
 
@@ -1014,15 +1006,35 @@ mod windows_tests {
 #[cfg(test)]
 #[allow(clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
 mod volume_call_sites {
-    /// El texto de producción entre dos marcadores.
+    /// El texto de producción entre dos marcadores. Empieza en la ÚLTIMA aparición de `from`: las
+    /// funciones de Windows van detrás de las de Unix, que llevan la misma firma.
     fn between(from: &str, to: &str) -> &'static str {
         let src = include_str!("files.rs");
-        let start = src.find(from).expect("marcador de inicio");
+        let start = src.rfind(from).expect("marcador de inicio");
         let rest = &src[start..];
         &rest[..rest.find(to).expect("marcador de fin")]
     }
 
     const CALL: &str = concat!("dayana_win32::check_", "local_volume(&");
+
+    /// La llamada abre su línea (no es un `let _ =` ni un comentario) y su instrucción acaba en `?`
+    /// tras un `map_err`: el error del volumen se propaga, no se descarta.
+    fn propagates_error(body: &str) -> bool {
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Some(start) = code.find(CALL) else {
+            return false;
+        };
+        let line_start = code[..start].rfind('\n').map_or(0, |n| n + 1);
+        let stmt = &code[start..];
+        let stmt = &stmt[..stmt.find(';').unwrap_or(stmt.len())];
+        code[line_start..start].trim().is_empty()
+            && stmt.contains(".map_err(")
+            && stmt.trim_end().ends_with('?')
+    }
 
     #[test]
     fn check_library_de_windows_comprueba_el_volumen_local() {
@@ -1031,8 +1043,8 @@ mod volume_call_sites {
             concat!("fn file_", "name(path"),
         );
         assert!(
-            body.contains(CALL),
-            "check_library no llama a check_local_volume"
+            propagates_error(body),
+            "check_library no propaga el error de check_local_volume"
         );
     }
 
@@ -1043,8 +1055,8 @@ mod volume_call_sites {
             concat!("pub(crate) fn read_", "owned("),
         );
         assert!(
-            body.contains(CALL),
-            "open_checked no llama a check_local_volume"
+            propagates_error(body),
+            "open_checked no propaga el error de check_local_volume"
         );
     }
 }

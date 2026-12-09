@@ -30,6 +30,14 @@ cargo test --workspace
 cargo deny check
 ```
 
+The integration tests of `dayana` are grouped in a single binary, `it`. To run one module:
+
+```bash
+cargo test -p dayana --test it -- installer_contract::
+```
+
+The filter matches by substring (`sudo::` also matches `win_sudo::`). On the Windows PC, run `#[ignore]` tests with an exact module filter and `--include-ignored`; those that open the microphone, camera or speaker only with someone present.
+
 ## Island Tests (GJS)
 
 ```bash

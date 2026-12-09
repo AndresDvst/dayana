@@ -916,11 +916,12 @@ fn file_names(stem: &str) -> impl Iterator<Item = String> {
 }
 
 /// `AAAA-MM-DD_HHMM.md` nuevo dentro de `dir`; si existe, `_2` … `_99`. Con DACL privada al crear
-/// (`create_private_file_named`), aunque la carpeta `Reuniones` ya existiera con permisos amplios.
+/// (`create_private_file_shared_read`: se puede leer en caliente, no escribir ni borrar), aunque la
+/// carpeta `Reuniones` ya existiera con permisos amplios.
 #[cfg(windows)]
 fn create_file(dir: &Path, stamp: &str) -> Result<(NewFile, PathBuf, File), MeetError> {
     for name in file_names(&file_stem(stamp)?) {
-        match dayana_win32::create_private_file_named(dir, &name) {
+        match dayana_win32::create_private_file_shared_read(dir, &name) {
             Ok((file, path)) => {
                 let new = NewFile {
                     path: path.clone(),
@@ -1077,9 +1078,9 @@ mod tests {
         ));
     }
 
-    /// D-95 y ADR-37 en el PC real: la carpeta nace con DACL privada, y el `.md` no se puede borrar ni
-    /// renombrar mientras la sesión lo tiene abierto; `discard` (soltar el handle y el `NewFile`) sí
-    /// lo borra.
+    /// D-95 y ADR-37 en el PC real: la carpeta nace con DACL privada, y el `.md` se puede leer pero no
+    /// escribir, borrar ni renombrar mientras la sesión lo tiene abierto; `discard` (soltar el handle y
+    /// el `NewFile`) sí lo borra.
     #[cfg(windows)]
     #[test]
     #[ignore = "PC real: DACL y modos de compartición de NTFS"]
@@ -1101,11 +1102,16 @@ mod tests {
             std::fs::rename(&path, dir.join("otro.md")).is_err(),
             "no debe renombrarse"
         );
-        // shortcut: `create_private_file_named` abre sin compartir (modo 0), así que tampoco se puede
-        // LEER con otro handle mientras dura la sesión (error 32). Si se quiere poder ojear el `.md`
-        // en caliente, hace falta una variante con FILE_SHARE_READ en `dayana-win32`.
-        let read = std::fs::read(&path).expect_err("hoy no se puede leer en caliente");
-        assert_eq!(read.raw_os_error(), Some(32), "{read}");
+        // Leer en caliente sí (FILE_SHARE_READ, #140); escribir, borrar o renombrar, no.
+        assert!(
+            std::fs::read(&path).is_ok(),
+            "debe poder leerse en caliente"
+        );
+        let w = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect_err("no debe abrirse para escribir");
+        assert_eq!(w.raw_os_error(), Some(32), "{w}");
         assert!(path.exists());
 
         // `discard`: se suelta el handle y cae el `NewFile` con `keep == false`.
