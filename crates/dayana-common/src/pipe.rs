@@ -90,6 +90,8 @@ mod hex32 {
 }
 
 /// Primer mensaje del cliente.
+// `PartialEq` se queda: las pruebas de integración (otro crate, sin `cfg(test)` de esta biblioteca) lo
+// comparan con `assert_eq!`. El nonce se canjea con `ct_eq`, no con esto.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Opening {
@@ -160,9 +162,18 @@ pub enum ServerMsg {
     },
     Prop(Prop),
     Message {
-        role: String,
+        role: Role,
         text: String,
     },
+}
+
+/// Quién habla en un `ServerMsg::Message`; en el cable, `"assistant"` o `"error"`. Un rol desconocido es
+/// un mensaje no válido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Assistant,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,23 +241,21 @@ pub enum NonceRole {
     SudoWindow(ApprovalId),
 }
 
-/// Qué puede hacer un cliente de la tubería.
+/// Qué puede hacer un cliente de la tubería (el exe ya está comprobado: sin él no se llega aquí).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    Rejected,
     OpenWindowOnly,
     Class(CallerClass),
 }
 
-/// Exe desconocido: rechazado. Exe correcto sin *nonce*: solo `OpenWindow`. Con *nonce*, la clase del
-/// rol. Nunca `Terminal`: por la tubería no hay forma de serlo.
+/// Sin *nonce*: solo `OpenWindow`. Con *nonce*, la clase del rol. Nunca `Terminal`: por la tubería no
+/// hay forma de serlo.
 #[must_use]
-pub fn classify_pipe_client(exe_ok: bool, nonce: Option<NonceRole>) -> Access {
-    match (exe_ok, nonce) {
-        (false, _) => Access::Rejected,
-        (true, None) => Access::OpenWindowOnly,
-        (true, Some(NonceRole::Window)) => Access::Class(CallerClass::Window),
-        (true, Some(NonceRole::Island)) => Access::Class(CallerClass::Island),
-        (true, Some(NonceRole::SudoWindow(id))) => Access::Class(CallerClass::SudoWindow(id)),
+pub fn classify_pipe_client(nonce: Option<NonceRole>) -> Access {
+    match nonce {
+        None => Access::OpenWindowOnly,
+        Some(NonceRole::Window) => Access::Class(CallerClass::Window),
+        Some(NonceRole::Island) => Access::Class(CallerClass::Island),
+        Some(NonceRole::SudoWindow(id)) => Access::Class(CallerClass::SudoWindow(id)),
     }
 }

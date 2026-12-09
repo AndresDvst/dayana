@@ -23,7 +23,7 @@
 //!     Reject { approval: u64 }, Cancel }`. Es lo que usa el `Link` de `dayana-win-ui`.
 //! - Del servidor al cliente (`Debug`, `Clone`, `PartialEq`, `Serialize`, `Deserialize`):
 //!   - `enum ServerMsg { Reply { id: u64, ok: bool, error: Option<String> }, Prop(Prop),
-//!     Message { role: String, text: String } }`; `error` se omite del JSON si es `None`.
+//!     Message { role: Role, text: String } }`, con `enum Role { Assistant, Error }` (`"assistant"` o `"error"` en el cable); `error` se omite del JSON si es `None`.
 //!   - `enum Prop { Approval(Option<ApprovalWire>), State(String), Accent(String), IslandPosition(String) }`
 //!     (`None`: no hay aprobación pendiente; `State` lleva el texto de `WireState`, `Accent` el de
 //!     `Accent::as_config_str` e `IslandPosition` el de `IslandPosition::as_str`, W-10d).
@@ -33,8 +33,8 @@
 //! - `pub fn encode_line<T: Serialize>(msg: &T) -> Result<Vec<u8>, PipeError>`: el JSON y UN `\n` al
 //!   final; ningún otro salto de línea.
 //! - `enum NonceRole { Window, Island, SudoWindow(ApprovalId) }` y
-//!   `enum Access { Rejected, OpenWindowOnly, Class(CallerClass) }` (`Debug`, `Clone`, `Copy`,
-//!   `PartialEq`, `Eq`) y `pub fn classify_pipe_client(exe_ok: bool, nonce: Option<NonceRole>) -> Access`.
+//!   `enum Access { OpenWindowOnly, Class(CallerClass) }` (`Debug`, `Clone`, `Copy`,
+//!   `PartialEq`, `Eq`) y `pub fn classify_pipe_client(nonce: Option<NonceRole>) -> Access`.
 //!
 //! Forma en el cable (JSON, nombres en `snake_case`, enums con etiqueta externa de serde):
 //!   Opening:   `{"hello":{"nonce":"<64 hex>"}}` | `"open_window"`
@@ -54,7 +54,7 @@ use dayana_common::db::ApprovedBy;
 use dayana_common::dbus_api::{ApprovalWire, WireState};
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
-    Access, Call, CallKind, MAX_LINE, MeetProp, NonceRole, Opening, Prop, ServerMsg,
+    Access, Call, CallKind, MAX_LINE, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg,
     classify_pipe_client, encode_line, parse_call, parse_opening, parse_server_msg,
     read_bounded_line,
 };
@@ -290,7 +290,7 @@ fn every_server_message_roundtrips() {
         )));
     }
     assert_roundtrip_server(&ServerMsg::Message {
-        role: "assistant".to_owned(),
+        role: Role::Assistant,
         text: "línea 1\nlínea 2 😀".to_owned(),
     });
     for notice in [None, Some("grabo todo".to_owned())] {
@@ -462,7 +462,7 @@ fn the_wire_format_is_the_documented_one() {
     assert_eq!(
         parse_server_msg(br#"{"message":{"role":"assistant","text":"hola"}}"#).expect("mensaje"),
         ServerMsg::Message {
-            role: "assistant".to_owned(),
+            role: Role::Assistant,
             text: "hola".to_owned()
         }
     );
@@ -759,34 +759,22 @@ fn the_debug_of_a_hello_never_shows_the_nonce() {
 // ---- classify_pipe_client ----
 
 #[test]
-fn an_unknown_exe_is_rejected_whatever_the_nonce() {
-    for nonce in [
-        None,
-        Some(NonceRole::Window),
-        Some(NonceRole::Island),
-        Some(NonceRole::SudoWindow(id(5))),
-    ] {
-        assert_eq!(classify_pipe_client(false, nonce), Access::Rejected);
-    }
-}
-
-#[test]
-fn the_right_exe_without_nonce_can_only_open_the_window() {
-    assert_eq!(classify_pipe_client(true, None), Access::OpenWindowOnly);
+fn no_nonce_can_only_open_the_window() {
+    assert_eq!(classify_pipe_client(None), Access::OpenWindowOnly);
 }
 
 #[test]
 fn a_nonce_fixes_the_role() {
     assert_eq!(
-        classify_pipe_client(true, Some(NonceRole::Window)),
+        classify_pipe_client(Some(NonceRole::Window)),
         Access::Class(CallerClass::Window)
     );
     assert_eq!(
-        classify_pipe_client(true, Some(NonceRole::Island)),
+        classify_pipe_client(Some(NonceRole::Island)),
         Access::Class(CallerClass::Island)
     );
     assert_eq!(
-        classify_pipe_client(true, Some(NonceRole::SudoWindow(id(5)))),
+        classify_pipe_client(Some(NonceRole::SudoWindow(id(5)))),
         Access::Class(CallerClass::SudoWindow(id(5)))
     );
 }
@@ -794,7 +782,7 @@ fn a_nonce_fixes_the_role() {
 #[test]
 fn a_sudo_nonce_answers_only_its_own_id() {
     for own in [1, 5, u64::MAX] {
-        let Access::Class(class) = classify_pipe_client(true, Some(NonceRole::SudoWindow(id(own))))
+        let Access::Class(class) = classify_pipe_client(Some(NonceRole::SudoWindow(id(own))))
         else {
             panic!("un nonce de sudo da una clase");
         };
@@ -816,14 +804,12 @@ fn the_pipe_never_classifies_a_client_as_terminal() {
         Some(NonceRole::SudoWindow(id(1))),
         Some(NonceRole::SudoWindow(id(u64::MAX))),
     ];
-    for exe_ok in [false, true] {
-        for nonce in nonces {
-            assert_ne!(
-                classify_pipe_client(exe_ok, nonce),
-                Access::Class(CallerClass::Terminal),
-                "{exe_ok} {nonce:?}"
-            );
-        }
+    for nonce in nonces {
+        assert_ne!(
+            classify_pipe_client(nonce),
+            Access::Class(CallerClass::Terminal),
+            "{nonce:?}"
+        );
     }
 }
 
