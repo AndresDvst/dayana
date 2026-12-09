@@ -53,7 +53,7 @@ La tabla recoge Linux, construido en parte: GNOME en Wayland; otros escritorios,
 | Resumen de reuniones (tareas → notas) | ✅ | Al terminar la transcripción |
 | Google Calendar (reuniones de hoy, avisos antes) | ✅ | Conexión OAuth; app en Producción |
 | Gmail (enviar, leer, buscar, responder, borradores) | ✅ | Enviar/responder con aprobación (nunca por voz); borradores sin aprobación |
-| Google Drive (listar, subir, bajar, mover, renombrar, papelera, compartir) | ✅ | Con aprobación siempre; bajar = escribir archivo |
+| Google Drive (listar, subir, bajar, mover, renombrar, papelera, compartir) | ✅ | Buscar y listar, sin aprobación; subir, compartir y papelera, con aprobación siempre; bajar = escribir archivo; mover y renombrar, solo si la conversación está contaminada |
 | **Avisos y extras** | | |
 | "Dayana, para" (corte instantáneo) | ✅ | Mata `pw-play`, suelta HTTP, SIGTERM a hijo, aprobación→Cancelada |
 | Silenciar escucha (botón en isla + indicador) | ✅ | |

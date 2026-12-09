@@ -63,6 +63,14 @@ Verificación (si algo no cumple, no se sube):
   - comprobar que `cla.yml` valida (sin error en la pestaña *Actions*) y corre en ese PR de prueba;
   - la acción solo lee los primeros 30 comentarios del PR: una firma posterior se anota a mano en el JSON o se abre un PR nuevo;
   - antes de fusionar un PR, mirar que quien lo abre cuadre con los autores de los commits: el CLA se fía de esos metadatos y no mira los `Co-authored-by`.
+  - **Riesgo aceptado / al publicar** (hallazgos MEDIO y BAJO de la G2 de `cla.yml`, #103; no bloquean):
+    - el enlace del CLA apunta a `blob/main`; si cambia el texto, pasar a `signatures/version2`;
+    - al relanzar, la acción elige la última ejecución por nombre de rama: dos forks con la misma rama pueden cruzarse;
+    - grupo de concurrencia global y `recheck` abierto a cualquiera: más de 100 pendientes se cancelan;
+    - el nombre git de un autor sin cuenta se inserta sin escapar en el comentario del bot;
+    - proteger `main` desde que se publique, sin la app de Actions en las excepciones (`contents: write`); al exigir la comprobación `CLA`, fijar su origen y revisar los PR que toquen `.github/`;
+    - la acción es una copia mantenida por StepSecurity, no un fork de GitHub: subir el SHA cuando publiquen versión;
+    - comprobar que un `FUNDING.yml` todo comentado no deja aviso en GitHub.
 
 **Antes de aceptar la primera contribución de fuera (bloquea ese PR, no la publicación):**
 
