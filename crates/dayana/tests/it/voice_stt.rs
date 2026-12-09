@@ -450,27 +450,41 @@ async fn cancelled_del_local_se_propaga() {
     assert_eq!(go(&mut f).await, Err(SttError::Cancelled));
 }
 
-/// AR-06: el plazo local crece con el audio y el peor caso cabe en la ventana del bucle de voz.
+/// AR-06 / #151: el plazo local crece con el audio y el peor caso cabe en la ventana del bucle de voz.
 #[test]
 fn request_timeout_es_proporcional_con_suelo_y_tope() {
-    // Audio corto: el suelo. 3,7 s darían 10 + 7,4 = 17,4 s; 0,1 s dan el suelo de 15 s.
-    assert_eq!(request_timeout(0), secs(15));
-    assert_eq!(request_timeout(N), secs(15));
-    // 10 + 2 × 3 s = 16 s.
-    assert_eq!(request_timeout(3 * 16_000), secs(16));
+    // Audio corto: el suelo. 2 s de audio darían 10 + 4 = 14 s; el suelo es de 30 s.
+    assert_eq!(request_timeout(0), secs(30));
+    assert_eq!(request_timeout(N), secs(30));
+    assert_eq!(request_timeout(3 * 16_000), secs(30));
+    // 10 + 2 × 12 s = 34 s: ya por encima del suelo.
+    assert_eq!(request_timeout(12 * 16_000), secs(34));
     // Audio largo: el tope.
-    assert_eq!(request_timeout(MAX_SAMPLES), secs(25));
-    assert_eq!(request_timeout(20 * 16_000), secs(25));
+    assert_eq!(request_timeout(MAX_SAMPLES), secs(45));
+    assert_eq!(request_timeout(20 * 16_000), secs(45));
     let mut prev = Duration::ZERO;
     for n in (0..=MAX_SAMPLES).step_by(4001) {
         let t = request_timeout(n);
-        assert!(t >= prev && t >= secs(15) && t <= secs(25), "{n}: {t:?}");
+        assert!(t >= prev && t >= secs(30) && t <= secs(45), "{n}: {t:?}");
         prev = t;
     }
 }
 
+/// #151, medido en el PC de Andrés (release, con la barrera): la primera transcripción con la caché
+/// de disco fría carga `ggml-small-q5_1.bin` (190 MB) y tarda ~15 s. Un audio de 2 s tiene que
+/// tener plazo de sobra para eso.
+#[test]
+fn un_audio_de_2_s_tiene_plazo_para_la_carga_en_frio_del_modelo() {
+    assert!(
+        request_timeout(2 * 16_000) >= secs(30),
+        "{:?}",
+        request_timeout(2 * 16_000)
+    );
+}
+
 #[test]
 fn el_peor_caso_del_stt_cabe_en_la_ventana_de_transcripcion() {
+    // Ruta de Linux; la de Windows (con `LAUNCH_TIMEOUT`) está en una prueba de `stt/cli.rs`.
     let peor = REMOTE_TIMEOUT + READY_TIMEOUT + request_timeout(MAX_SAMPLES);
     assert!(
         peor <= TRANSCRIBE_WINDOW,
@@ -481,10 +495,11 @@ fn el_peor_caso_del_stt_cabe_en_la_ventana_de_transcripcion() {
 #[test]
 fn los_plazos_son_los_del_plan() {
     assert_eq!(READY_TIMEOUT, secs(10));
-    assert_eq!(REQUEST_TIMEOUT_MIN, secs(15));
-    assert_eq!(REQUEST_TIMEOUT_MAX, secs(25));
+    assert_eq!(REQUEST_TIMEOUT_MIN, secs(30));
+    assert_eq!(REQUEST_TIMEOUT_MAX, secs(45));
     assert_eq!(RELEASE_GRACE, secs(1));
     assert_eq!(REMOTE_TIMEOUT, secs(8));
+    assert_eq!(TRANSCRIBE_WINDOW, secs(85));
 }
 
 // ====================================================================================
@@ -863,7 +878,7 @@ fn sin_respuesta_en_el_plazo_muere_y_la_siguiente_lo_relanza() {
         let waited = t0.elapsed();
         assert!(
             (request_timeout(N)..=request_timeout(N) + ms(1)).contains(&waited),
-            "el plazo por petición con un audio corto es `request_timeout` (15 s): {waited:?}"
+            "el plazo por petición con un audio corto es `request_timeout` (30 s): {waited:?}"
         );
         tokio::time::resume();
         assert!(!exists(pid), "el ayudante colgado debe morir y recogerse");
@@ -873,11 +888,11 @@ fn sin_respuesta_en_el_plazo_muere_y_la_siguiente_lo_relanza() {
     });
 }
 
-/// G2 de AR-06: el plazo proporcional se aplica de punta a punta. 5 s de audio dan 20 s, no los 15
-/// del suelo: a los 19,9 s sigue esperando y a los 20 s vence.
+/// G2 de AR-06: el plazo proporcional se aplica de punta a punta. 15 s de audio dan 40 s, no los 30
+/// del suelo: a los 39,9 s sigue esperando y a los 40 s vence.
 #[test]
-fn con_5_s_de_audio_el_plazo_es_de_20_s() {
-    const N5: usize = 5 * 16_000;
+fn con_15_s_de_audio_el_plazo_es_de_40_s() {
+    const N15: usize = 15 * 16_000;
     bounded(false, || async {
         let env = Env::new();
         let script = env.script(
@@ -885,24 +900,24 @@ fn con_5_s_de_audio_el_plazo_es_de_20_s() {
             &format!(
                 "{}\nprintf '\\001'\n{HEAD} -c {} > /dev/null\n{}",
                 echo_pid(&env),
-                4 + 4 * N5,
+                4 + 4 * N15,
                 hang()
             ),
         );
         let mut t = env.transcriber(&script);
         t.start().await.expect("start");
         let pid = read_pid(&env.pid_file()).await;
-        assert_eq!(request_timeout(N5), secs(20));
+        assert_eq!(request_timeout(N15), secs(40));
         tokio::time::pause();
         let t0 = Instant::now();
-        let audio5 = vec![0.0; N5];
+        let audio5 = vec![0.0; N15];
         let cancel = CancellationToken::new();
         {
             let mut fut = t.transcribe(&audio5, &cancel);
             tokio::select! {
                 biased;
-                r = &mut fut => panic!("venció antes de los 20 s ({:?}): {r:?}", t0.elapsed()),
-                () = tokio::time::sleep(ms(19_900)) => {}
+                r = &mut fut => panic!("venció antes de los 40 s ({:?}): {r:?}", t0.elapsed()),
+                () = tokio::time::sleep(ms(39_900)) => {}
             }
             // Si venciera antes, el reloj pausado puede saltar a los 19,9 s mientras se recoge al
             // ayudante muerto: lo que lo delata es el instante final, no esta rama.
@@ -910,8 +925,8 @@ fn con_5_s_de_audio_el_plazo_es_de_20_s() {
         }
         let waited = t0.elapsed();
         assert!(
-            (secs(20)..=secs(20) + ms(1)).contains(&waited),
-            "con 5 s de audio el plazo es de 20 s: {waited:?}"
+            (secs(40)..=secs(40) + ms(1)).contains(&waited),
+            "con 15 s de audio el plazo es de 40 s: {waited:?}"
         );
         tokio::time::resume();
         assert!(!exists(pid), "el ayudante colgado debe morir y recogerse");
@@ -1642,7 +1657,7 @@ async fn from_config_lanza_el_ayudante_con_models_dir_whisper_model_y_de_1_a_4_h
         Arc::new(Semaphore::new(1)),
     );
     // GREEN: `said` manda `AUDIO` (160 muestras) y el ayudante falso espera `N` (1600): se colgaba
-    // hasta el plazo de 20 s. Va con `audio()`, como las demás pruebas del ciclo de vida.
+    // hasta el plazo de 30 s. Va con `audio()`, como las demás pruebas del ciclo de vida.
     let h = f
         .transcribe(&audio(), &CancellationToken::new())
         .await

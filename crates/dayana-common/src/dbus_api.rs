@@ -249,7 +249,7 @@ pub trait Dayana {
     ///   [`UNVERIFIED_CALLER`]).
     ///
     /// Tarda lo que dure la frase: la escucha dura hasta 60 s (8 s sin voz) y la transcripción, hasta
-    /// 45 s más, así que el cliente necesita un plazo de llamada de más de 105 s.
+    /// 85 s más, así que el cliente necesita un plazo de llamada de más de 145 s.
     fn dictate(&self) -> zbus::Result<String>;
 
     /// Voces `es` de Piper del catálogo: `(clave, etiqueta, bytes)`, ordenadas por clave (MB-08b).

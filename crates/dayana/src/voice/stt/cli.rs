@@ -32,9 +32,11 @@ pub const WHISPER_EXE: &str = "whisper-cli.exe";
 pub const MEMORY_LIMIT: usize = 1 << 30;
 /// Tope de stdout: un hijo que escriba más está desbocado; se mata y es un error.
 pub const STDOUT_CAP: usize = 64 * 1024;
-/// Plazo propio de verificar y lanzar (como el de Piper): no gasta el de la transcripción.
-// Duplicada a propósito de `tts/speaker_win.rs` (que solo compila en Windows).
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Plazo propio de verificar y lanzar: no gasta el de la transcripción. Cubre la verificación de
+/// ~13-25 s medida en el exe de depuración (en release, mucho menos). Con el remoto (8 s) y el
+/// plazo máximo de la petición (45 s), el peor caso en Windows es 8 + 30 + 45 = 83 s, y cabe en
+/// `TRANSCRIBE_WINDOW` (85 s). No es el de Piper (`tts/speaker_win.rs`, 60 s): ese no cuenta ahí.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Lo que se verifica antes de cada lanzamiento.
 #[derive(Debug, Clone)]
@@ -102,6 +104,8 @@ pub struct CliTranscriber<L: Launcher> {
     /// La ranura única del Whisper local (ADR-37).
     slot: Arc<Semaphore>,
     ram: fn() -> io::Result<RamInfo>,
+    /// Plazo de verificar y lanzar; las pruebas lo cambian para no depender del suelo de 30 s.
+    launch_timeout: Duration,
 }
 
 impl<L: Launcher> CliTranscriber<L> {
@@ -120,7 +124,14 @@ impl<L: Launcher> CliTranscriber<L> {
             threads,
             slot,
             ram,
+            launch_timeout: LAUNCH_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_launch_timeout(mut self, launch_timeout: Duration) -> Self {
+        self.launch_timeout = launch_timeout;
+        self
     }
 }
 
@@ -156,6 +167,7 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
             let launcher = Arc::clone(&self.launcher);
             // Verificar y lanzar en un hilo bloqueante: el permiso entra y vuelve con el hijo, así
             // nunca hay dos Whisper (la verificación y el `CreateProcess` bloquean).
+            let launch_timeout = self.launch_timeout;
             let launching = run_detached(move || {
                 let held = verify_files(&files)?;
                 let child = launcher.launch(&request).map_err(helper_from_io)?;
@@ -167,7 +179,7 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
             let launched = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(SttError::Cancelled),
-                () = tokio::time::sleep(LAUNCH_TIMEOUT) => return Err(SttError::Timeout),
+                () = tokio::time::sleep(launch_timeout) => return Err(SttError::Timeout),
                 r = launching => r,
             };
             // El plazo de la transcripción empieza al lanzar: verificar no lo gasta (#151).
@@ -1097,7 +1109,7 @@ mod tests {
             let rig = Rig::new();
             let mut stt = rig.stt(script, 2, plenty);
             let cancel = CancellationToken::new();
-            // 5 s de audio: 20 s de plazo.
+            // 5 s de audio: el suelo de 30 s.
             let audio = vec![0.0; 5 * 16_000];
             let deadline = request_timeout(audio.len());
             let mut work = stt.transcribe(&audio, &cancel);
@@ -1367,20 +1379,34 @@ mod tests {
         }
     }
 
+    /// #151: el peor caso de Windows (remoto + lanzar + petición máxima) cabe en la ventana de la
+    /// transcripción del bucle de voz.
+    #[test]
+    fn el_peor_caso_de_windows_cabe_en_la_ventana_de_transcripcion() {
+        use crate::voice::stt::fallback::REMOTE_TIMEOUT;
+        use crate::voice::voice_loop::TRANSCRIBE_WINDOW;
+        let peor = REMOTE_TIMEOUT + LAUNCH_TIMEOUT + request_timeout(MAX_SAMPLES);
+        assert_eq!(peor, Duration::from_secs(83));
+        assert!(
+            peor <= TRANSCRIBE_WINDOW,
+            "{peor:?} > {TRANSCRIBE_WINDOW:?}"
+        );
+    }
+
     /// #151: verificar y lanzar (13 binarios y el modelo, ~13 s en depuración) no gasta el plazo de
     /// la transcripción: este empieza al lanzar. Un lanzamiento más largo que `request_timeout`
-    /// pero dentro de `LAUNCH_TIMEOUT` sigue vivo, y el hijo tiene entonces su plazo completo.
+    /// pero dentro del plazo de lanzamiento sigue vivo, y el hijo tiene entonces su plazo completo.
+    /// El plazo de lanzamiento se amplía en la prueba: el real (30 s) es igual al suelo de
+    /// `request_timeout`, y no cabría un lanzamiento «más largo que la petición y menos que él».
     /// Falla hoy porque `request_timeout` corre desde antes de verificar y da `Timeout` al lanzar.
     #[tokio::test(start_paused = true)]
     async fn el_plazo_de_la_transcripcion_empieza_al_lanzar() {
         let rig = Rig::new();
-        let mut stt = rig.stt(Script::SlowLaunch(Duration::from_millis(300)), 2, plenty);
-        let cancel = CancellationToken::new();
         let deadline = request_timeout(AUDIO.len());
-        assert!(
-            deadline * 2 < LAUNCH_TIMEOUT,
-            "la prueba supone 2 plazos < 60 s"
-        );
+        let mut stt = rig
+            .stt(Script::SlowLaunch(Duration::from_millis(300)), 2, plenty)
+            .with_launch_timeout(deadline + Duration::from_secs(20));
+        let cancel = CancellationToken::new();
         let mut work = stt.transcribe(&AUDIO, &cancel);
         tokio::select! {
             biased;
@@ -1409,14 +1435,18 @@ mod tests {
         rig.slot_is_free().await;
     }
 
-    /// #151: un lanzamiento que no vuelve vence al cumplirse `LAUNCH_TIMEOUT`, no `request_timeout`.
-    /// Falla hoy porque vence con `request_timeout` (15 s), mucho antes de los 60 s.
+    /// #151: un lanzamiento que no vuelve vence al cumplirse el plazo de lanzamiento, no
+    /// `request_timeout` (ampliado en la prueba, como en la anterior).
+    /// Falla hoy porque vence con `request_timeout`, antes del plazo de lanzamiento.
     #[tokio::test(start_paused = true)]
     async fn un_lanzamiento_colgado_vence_con_el_plazo_de_lanzamiento() {
         let rig = Rig::new();
-        let mut stt = rig.stt(Script::HangLaunch, 2, plenty);
-        let cancel = CancellationToken::new();
         let deadline = request_timeout(AUDIO.len());
+        let launch_timeout = deadline + Duration::from_secs(20);
+        let mut stt = rig
+            .stt(Script::HangLaunch, 2, plenty)
+            .with_launch_timeout(launch_timeout);
+        let cancel = CancellationToken::new();
         let mut work = stt.transcribe(&AUDIO, &cancel);
         tokio::select! {
             biased;
@@ -1425,7 +1455,7 @@ mod tests {
         }
         tokio::time::advance(deadline + Duration::from_secs(1)).await;
         assert_still_pending(&mut work, "venció con el plazo de la transcripción").await;
-        tokio::time::advance(LAUNCH_TIMEOUT).await;
+        tokio::time::advance(launch_timeout).await;
         let start = std::time::Instant::now();
         assert_eq!(work.await, Err(SttError::Timeout));
         assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
