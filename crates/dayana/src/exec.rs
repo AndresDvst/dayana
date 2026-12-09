@@ -741,9 +741,11 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaStatus,
             ) => media::run(self.os.as_ref(), &a, cancel).await,
             #[cfg(windows)]
-            Action::Desktop(DesktopAction::ListApps | DesktopAction::OpenApp { .. }) => {
-                apps::run(self.os.as_ref(), self.shell_op.clone(), &a, cancel).await
-            }
+            Action::Desktop(
+                DesktopAction::ListApps
+                | DesktopAction::OpenApp { .. }
+                | DesktopAction::CloseApp { .. },
+            ) => apps::run(self.os.as_ref(), self.shell_op.clone(), &a, cancel).await,
             #[cfg(windows)]
             Action::System(_) => system::run(self.os.as_ref(), &a, cancel).await,
             #[cfg(windows)]

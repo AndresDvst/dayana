@@ -79,6 +79,13 @@ pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
     Ok(out)
 }
 
+/// Pide a la ventana `hwnd` que se cierre (`PostMessageW(WM_CLOSE)`, como la X): no espera ni termina nada
+/// (P2-T3, #123). El HWND viene de una lista vieja y pudo pasar a otro proceso: solo se avisa si su dueño
+/// sigue siendo `pid`; si no, o si no se pudo encolar, es un error.
+pub fn post_close(_pid: u32, _hwnd: NonZeroIsize) -> io::Result<()> {
+    todo!("P2-T3: comprobar el dueño con GetWindowThreadProcessId y encolar WM_CLOSE")
+}
+
 /// Si `pid` es el proceso del escritorio (`GetShellWindow`) o un `explorer.exe`: las carpetas abiertas
 /// son de ese proceso. Si no se puede saber, error (quien llama falla cerrado).
 pub fn is_shell_process(pid: u32) -> io::Result<bool> {
@@ -279,6 +286,13 @@ mod tests {
         for _ in 0..2 {
             std::thread::spawn(once).join().unwrap();
         }
+    }
+
+    /// Con un `pid` que no es el dueño no se manda nada y se dice (aquí, un HWND que no existe: dueño 0).
+    #[test]
+    fn post_close_refuses_a_window_that_is_not_the_process_s() {
+        let hwnd = NonZeroIsize::new(0x7FFF_FFF0).unwrap();
+        assert!(post_close(std::process::id(), hwnd).is_err());
     }
 
     #[test]

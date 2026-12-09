@@ -9,6 +9,7 @@ use crate::common;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
+use std::num::NonZeroIsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,6 +35,7 @@ use dayana_win32::audio::VolumeStep;
 use dayana_win32::media::{MediaOrder, MediaSession};
 use dayana_win32::power::{PowerStatus, SessionEnd};
 use dayana_win32::process::ProcessEntry;
+use dayana_win32::window_list::WindowInfo;
 use dayana_win32::{BtDevice, RadioKind, WifiNetwork};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -82,6 +84,12 @@ fn no<T>() -> io::Result<T> {
 
 impl Os for MiniOs {
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
+        no()
+    }
+    fn visible_windows(&self) -> io::Result<Vec<WindowInfo>> {
+        no()
+    }
+    fn post_close(&self, _: u32, _: NonZeroIsize) -> io::Result<()> {
         no()
     }
     fn power_status(&self) -> io::Result<PowerStatus> {

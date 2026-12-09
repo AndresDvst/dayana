@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::io;
+use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use dayana_win32::audio::{self, VolumeStep};
 use dayana_win32::media::{self as smtc, MediaOrder, MediaSession};
 use dayana_win32::power::{self, PowerStatus, SessionEnd};
 use dayana_win32::process::{Process, ProcessEntry};
+use dayana_win32::window_list::{self, WindowInfo};
 use dayana_win32::{BtDevice, KnownFolder, RadioKind, WifiNetwork};
 use tokio_util::sync::CancellationToken;
 
@@ -82,6 +84,11 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// Los `.lnk` de los menús Inicio del usuario y de todos (P2-T2, #123). El nombre de archivo es texto
     /// ajeno. `Err`: no se leyó nada.
     fn start_menu_apps(&self) -> io::Result<StartMenu>;
+    /// Las ventanas de primer nivel visibles y con título (P2-T3, #123); el título es texto ajeno.
+    fn visible_windows(&self) -> io::Result<Vec<WindowInfo>>;
+    /// Le pide a la ventana `hwnd` que se cierre con `WM_CLOSE` (como la X) si sigue siendo del proceso
+    /// `pid`; no espera ni termina nada. `Ok` es que el aviso salió, no que la app se cerrara.
+    fn post_close(&self, pid: u32, hwnd: NonZeroIsize) -> io::Result<()>;
 }
 
 /// Lo que se leyó de los menús Inicio.
@@ -208,6 +215,12 @@ impl Os for RealOs {
     }
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
         apps::read_start_menu()
+    }
+    fn visible_windows(&self) -> io::Result<Vec<WindowInfo>> {
+        window_list::visible_windows()
+    }
+    fn post_close(&self, pid: u32, hwnd: NonZeroIsize) -> io::Result<()> {
+        window_list::post_close(pid, hwnd)
     }
 }
 

@@ -1,4 +1,4 @@
-//! `list_apps` y `open_app` en Windows (P2-T2, #123; RF-07.9, RF-05, D1): las apps son los `.lnk` de los
+//! `list_apps`, `open_app` y `close_app` en Windows (P2-T2, #123; RF-07.9, RF-05, D1): las apps son los `.lnk` de los
 //! menús Inicio (`Programs` y `CommonPrograms`), sin las de la Tienda. Todo el sistema pasa por
 //! [`Os::start_menu_apps`].
 //!
@@ -70,6 +70,10 @@ pub(crate) async fn run(
     let Some(os) = os else {
         return unavailable();
     };
+    // Cerrar mira las ventanas abiertas, no el menú Inicio.
+    if let Action::Desktop(DesktopAction::CloseApp { name }) = a.action() {
+        return close(os, name, a, cancel).await;
+    }
     let menu = match call(os, cancel, None, LIST, |os| os.start_menu_apps()).await {
         Ok(menu) => menu,
         Err(out) => return out,
@@ -84,6 +88,16 @@ pub(crate) async fn run(
             done(Outcome::Error, NOT_APPS)
         }
     }
+}
+
+/// `close_app` (P2-T3, #123; D2: `WM_CLOSE`, nunca terminar el proceso).
+async fn close(
+    _os: &Arc<dyn Os>,
+    _name: &str,
+    _a: &Authorized,
+    _cancel: &CancellationToken,
+) -> ToolOutput {
+    todo!("P2-T3: cerrar con WM_CLOSE las ventanas de las apps con esa imagen")
 }
 
 /// Las apps con nombre, por orden (sin distinguir mayúsculas). Un nombre es texto ajeno.
