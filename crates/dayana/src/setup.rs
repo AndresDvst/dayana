@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::path::Path;
 
 use dayana_common::config::{
     ConfigDraft, ProviderConfig, ProviderKind, SaveConfigError, SttChoice, VERTEX_LOCATION_SIGNS,
@@ -114,10 +115,12 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<SetupCommand, UsageError>>
 
 /// Lee como mucho [`MAX_INPUT_BYTES`]; un byte más es `InputError::TooLarge`.
 pub fn read_limited(input: impl Read) -> Result<Vec<u8>, SetupError> {
-    let mut buf = Vec::new();
+    // Con capacidad para todo lo que se puede leer: `read_to_end` no realoca y deja una copia sin borrar.
+    let mut buf = Vec::with_capacity(MAX_INPUT_BYTES + 1);
     // `take` con un byte de más: así se distingue «justo en el límite» de «se pasa».
     let read = input.take(MAX_INPUT_BYTES as u64 + 1).read_to_end(&mut buf);
     // Puede llevar una clave: se borra lo leído en los caminos de error (en el bueno, quien llama).
+    // shortcut: borrado de mejor esfuerzo (el compilador puede omitirlo y una copia en el *swap* no se alcanza); zeroize si algún día hace falta.
     let failed = match read {
         Err(e) => Some(SetupError::Io(format!("no se pudo leer la entrada: {e}"))),
         Ok(_) if buf.len() > MAX_INPUT_BYTES => Some(InputError::TooLarge.into()),
@@ -167,6 +170,9 @@ fn is_model(model: &str) -> bool {
 
 fn stt_from_name(name: &str) -> Option<SttChoice> {
     // Un `match` sobre cada variante: añadir una a `SttChoice` obliga a revisar esta lista.
+    let exhaustive = |s: SttChoice| match s {
+        SttChoice::Groq | SttChoice::Local | SttChoice::Nvidia | SttChoice::OpenRouter => s,
+    };
     [
         SttChoice::Groq,
         SttChoice::Local,
@@ -174,9 +180,7 @@ fn stt_from_name(name: &str) -> Option<SttChoice> {
         SttChoice::OpenRouter,
     ]
     .into_iter()
-    .inspect(|s| match s {
-        SttChoice::Groq | SttChoice::Local | SttChoice::Nvidia | SttChoice::OpenRouter => {}
-    })
+    .map(exhaustive)
     .find(|s| s.name() == name)
 }
 
@@ -308,12 +312,12 @@ pub fn set_key(
     }
     let mut raw = read_limited(stdin)?;
     let parsed = parse_key(&raw);
-    // El `Vec` de stdin tenía la clave en claro: se borra pase lo que pase.
+    // El `Vec` de stdin tenía la clave en claro: se borra en cuanto se parsea (mejor esfuerzo, ver `read_limited`).
     raw.fill(0);
     let key = parsed?;
     // shortcut: `Written::dir_synced` no se mira; un corte de luz justo ahora devolvería la clave de antes y el instalador la vuelve a pedir.
     save_key(&paths.secrets_file, kind, key.expose())
-        .map(|_| ())
+        .map(|_written| ())
         .map_err(|e| match e {
             SaveKeyError::BadKey => InputError::InvalidKey.into(),
             // Ninguna variante lleva la clave.
@@ -337,6 +341,7 @@ pub fn init_config(paths: &Paths, stdin: impl Read, elevated: bool) -> Result<()
     let mut voice = VoiceConfig::default();
     voice.stt = init.stt;
     // `save_new`: si otro proceso crea `config.toml` mientras se lee stdin, no se pisa ni se deja `.bak`.
+    // shortcut: `Written::dir_synced` y `tmp_left` no se miran (la orden no tiene canal de avisos); el instalador comprueba el archivo después.
     ConfigDraft {
         providers: &init.providers,
         voice: &voice,
@@ -347,15 +352,50 @@ pub fn init_config(paths: &Paths, stdin: impl Read, elevated: bool) -> Result<()
         ram_total_mb: init.ram_total_mb,
     }
     .save_new(&paths.config_file)
-    .map(|_| ())
-    .map_err(|e| match e {
+    .map(|_written| ())
+    .map_err(|e| init_save_error(e, &paths.config_file))
+}
+
+/// Traduce el fallo de `save_new`. `AlreadyExists` puede venir del destino (alguien lo creó: 3) o del
+/// temporal `.config.toml.<pid>.tmp` de una ejecución anterior (E/S: el destino sigue sin existir).
+fn init_save_error(e: SaveConfigError, config_file: &Path) -> SetupError {
+    match e {
         SaveConfigError::Write { ref source, .. }
             if source.kind() == std::io::ErrorKind::AlreadyExists =>
         {
-            SetupError::ConfigExists
+            match std::fs::symlink_metadata(config_file) {
+                Ok(_) => SetupError::ConfigExists,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => SetupError::Io(
+                    "en la carpeta de configuración quedó un temporal .config.toml.*.tmp de otra \
+                     ejecución; bórralo y vuelve a intentarlo"
+                        .to_owned(),
+                ),
+                Err(e) => SetupError::Io(format!("no se pudo mirar config.toml: {e}")),
+            }
+        }
+        // `hard_link` falla en los sistemas de archivos sin enlaces duros (FAT, exFAT, algunos de red).
+        SaveConfigError::Write { ref source, .. } if lacks_hard_links(source) => {
+            SetupError::Io(format!(
+                "{e}. Dayana crea config.toml con un enlace duro: la carpeta está en un sistema de \
+                 archivos sin ellos (FAT, exFAT o de red) y no puede crearlo allí"
+            ))
         }
         other => SetupError::Io(other.to_string()),
-    })
+    }
+}
+
+/// ¿El error de `hard_link` dice que el sistema de archivos no admite enlaces duros?
+// shortcut: los códigos son los de Linux (EPERM, EOPNOTSUPP) y Windows (ERROR_INVALID_FUNCTION,
+// ERROR_NOT_SUPPORTED); en macOS habrá que añadir los suyos.
+pub fn lacks_hard_links(e: &std::io::Error) -> bool {
+    let codes: &[i32] = if cfg!(windows) { &[1, 50] } else { &[1, 95] };
+    e.kind() == std::io::ErrorKind::Unsupported
+        || e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// Si el proceso va elevado en Linux: como root, `--set-key` escribiría en el home de root.
+pub fn elevated_for_euid(euid: u32) -> bool {
+    euid == 0
 }
 
 #[cfg(test)]

@@ -764,6 +764,84 @@ fn init_config_with_an_existing_config_exits_3_without_reading_or_touching_it() 
     );
 }
 
+// Un temporal de otra ejecución (`.config.toml.<pid>.tmp`) no es un `config.toml` existente: E/S (2).
+// Solo Unix: en Windows el temporal privado lleva un nombre aleatorio y no choca.
+#[cfg(unix)]
+#[test]
+fn init_config_with_a_leftover_temp_is_an_io_error_not_config_exists() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let leftover = paths
+        .config_dir
+        .join(format!(".config.toml.{}.tmp", std::process::id()));
+    std::fs::write(&leftover, b"sobrante").expect("temporal");
+    let e = init_config(&paths, GOOD.as_bytes(), false).expect_err("temporal plantado");
+    assert!(matches!(e, SetupError::Io(_)), "{e}");
+    assert_eq!(code(&e), 2);
+    assert!(e.to_string().contains("temporal"), "{e}");
+    assert!(!paths.config_file.exists());
+    assert_eq!(std::fs::read(&leftover).expect("leer"), b"sobrante");
+}
+
+// El destino que no se puede ni mirar (carpeta sin permiso de búsqueda) no es «un temporal sobrante».
+#[cfg(unix)]
+#[test]
+fn init_save_error_names_the_real_cause_when_the_destination_cannot_be_inspected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // `ENOTDIR`: un archivo donde debería haber una carpeta.
+    let file = dir.path().join("archivo");
+    std::fs::write(&file, b"").expect("archivo");
+    let config_file = file.join("config.toml");
+    let exists = SaveConfigError::Write {
+        path: config_file.clone(),
+        source: std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+    };
+    let e = init_save_error(exists, &config_file);
+    assert!(matches!(e, SetupError::Io(_)), "{e}");
+    assert!(
+        e.to_string().contains("no se pudo mirar config.toml"),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("temporal"), "{e}");
+}
+
+#[test]
+fn only_an_unsupported_hard_link_gets_the_hint_about_hard_links() {
+    use std::io::{Error, ErrorKind};
+    assert!(lacks_hard_links(&Error::from(ErrorKind::Unsupported)));
+    #[cfg(unix)]
+    assert!(lacks_hard_links(&Error::from_raw_os_error(1)));
+    // Permisos, disco lleno o carpeta inexistente no son «sin enlaces duros».
+    assert!(!lacks_hard_links(&Error::from(ErrorKind::PermissionDenied)));
+    assert!(!lacks_hard_links(&Error::from(ErrorKind::NotFound)));
+    #[cfg(unix)]
+    assert!(!lacks_hard_links(&Error::from_raw_os_error(28)));
+    let write = |source| SaveConfigError::Write {
+        path: "config.toml".into(),
+        source,
+    };
+    let denied = init_save_error(
+        write(Error::from(ErrorKind::PermissionDenied)),
+        Path::new("config.toml"),
+    );
+    assert!(!denied.to_string().contains("enlace duro"), "{denied}");
+    let unsupported = init_save_error(
+        write(Error::from(ErrorKind::Unsupported)),
+        Path::new("config.toml"),
+    );
+    assert!(
+        unsupported.to_string().contains("enlace duro"),
+        "{unsupported}"
+    );
+}
+
+// RF-05: como root (euid 0) la orden se trata como elevada; con cualquier otro usuario, no.
+#[test]
+fn only_root_is_elevated_on_linux() {
+    assert!(elevated_for_euid(0));
+    assert!(!elevated_for_euid(1000));
+}
+
 #[test]
 fn init_config_counts_a_directory_as_existing() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -929,6 +1007,7 @@ fn set_key_with_an_unwritable_folder_exits_2_and_does_not_leak_the_key() {
     if std::fs::write(&probe, b"").is_ok() {
         std::fs::remove_file(&probe).expect("quitar sonda");
         chmod(0o700);
+        eprintln!("OMITIDA: la carpeta sigue siendo escribible (¿root?); no hay fallo que probar");
         return;
     }
     let result = set_key(

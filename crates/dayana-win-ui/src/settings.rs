@@ -492,6 +492,7 @@ impl SettingsModel {
         let mut written = Written {
             dir_synced: true,
             unreadable: false,
+            tmp_left: false,
         };
         let mut saved_keys = Vec::new();
         let failed: Vec<(SaveStep, String)> = run_steps(&plan, |step| match step {

@@ -1487,6 +1487,35 @@ fn draft_none(path: &Path) -> Result<Written, dayana_common::config::SaveConfigE
     .save(path)
 }
 
+/// `save_new` sobre un enlace colgante: el destino «existe» (no se sigue el enlace), da
+/// `AlreadyExists` y no escribe nada, ni el destino del enlace ni un temporal.
+#[test]
+#[cfg(unix)]
+fn save_new_over_a_dangling_symlink_is_already_exists_and_writes_nothing() {
+    let d = dir();
+    let path = d.path().join("config.toml");
+    let target = d.path().join("no-existe");
+    std::os::unix::fs::symlink(&target, &path).expect("enlace");
+    let e = dayana_common::config::ConfigDraft {
+        providers: &[prov(ProviderKind::Groq, "m")],
+        voice: &VoiceConfig::default(),
+        alerts: None,
+        apps_off: None,
+        island_position: None,
+        accent: None,
+        ram_total_mb: None,
+    }
+    .save_new(&path)
+    .expect_err("ya existe");
+    assert!(
+        matches!(&e, dayana_common::config::SaveConfigError::Write { source, .. }
+            if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "{e}"
+    );
+    assert!(!target.exists(), "no debe seguir el enlace");
+    assert_eq!(names(d.path()), vec!["config.toml".to_owned()]);
+}
+
 /// A1 de la G2: uno de más de 64 KiB existe aunque no se pueda leer: falla cerrado y se copia
 /// entero a `.ilegible` (600), sin leerlo en memoria.
 #[test]
@@ -1541,9 +1570,23 @@ fn written_and_keeps_unreadable_and_needs_both_syncs() {
     let w = |dir_synced, unreadable| Written {
         dir_synced,
         unreadable,
+        tmp_left: false,
     };
     assert_eq!(w(true, true).and(w(true, false)), w(true, true));
     assert_eq!(w(true, false).and(w(false, true)), w(false, true));
+}
+
+// Un temporal sobrante de cualquiera de los dos guardados se conserva al juntarlos.
+#[test]
+fn written_and_keeps_a_leftover_temp_from_either_side() {
+    let w = |tmp_left| Written {
+        dir_synced: true,
+        unreadable: false,
+        tmp_left,
+    };
+    assert!(w(true).and(w(false)).tmp_left);
+    assert!(w(false).and(w(true)).tmp_left);
+    assert!(!w(false).and(w(false)).tmp_left);
 }
 
 // ---------------------------------------------------------------- W-P8: [ui] island_position (RF-06.12, ADR-76)
