@@ -1853,9 +1853,9 @@ mod apps_off_prompt {
     }
 }
 
-/// RF-05 en Windows: un nombre de carpeta de Claude Code que no se encuentra bajo `~` lo para la puerta
-/// antes de clasificar, preguntar o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara a
-/// ejecutarse). `~` es una carpeta temporal vacía.
+/// RF-05 en Windows: un nombre de carpeta de Claude Code que no se puede buscar lo para la puerta antes
+/// de clasificar, preguntar o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara a
+/// ejecutarse). Aquí no hay política de Windows instalada: es un fallo al buscar, no un «no hay».
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
@@ -1873,10 +1873,10 @@ async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
     let Gate::Stop(out, entry) = gated else {
         panic!("la puerta debía parar la acción");
     };
-    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert!(out.is_error());
     assert!(
-        out.content.contains("ninguna carpeta llamada «proyecto»"),
+        out.content.contains("no se pudo buscar la carpeta") && !out.content.contains("ninguna"),
         "{}",
         out.content
     );

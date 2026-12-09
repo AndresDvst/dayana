@@ -94,6 +94,7 @@ const REPARSE_POINT: u32 = 0x400;
 /// La única carpeta llamada `name` bajo `~`, a [`MAX_DEPTH`] niveles como mucho, sin entrar en las
 /// ocultas, los enlaces ni lo que no sea `Free` para `Search` (D1). Solo vale como única si la
 /// búsqueda acabó entera: sin tope, sin plazo y sin carpetas ilegibles.
+/// Decidido: lo protegido no se nombra, ni cuenta como incompleta (D1).
 fn find_folder(
     name: &str,
     env: &PolicyEnv,
@@ -103,6 +104,11 @@ fn find_folder(
     // En un nombre de Windows, `\` separa componentes igual que `/`.
     if !is_folder_name(name) || name.contains('\\') {
         return Err(PrepareError::Refused(BAD_NAME.to_owned()));
+    }
+    // Sin política, todo daría `Deny` y la búsqueda diría «no hay»: un fallo de arranque no es una ausencia.
+    if wiring::get().is_none() {
+        tracing::error!("claude_code: la política de Windows no está instalada; no se busca");
+        return Err(PrepareError::Failed(SEARCH_FAILED.to_owned()));
     }
     let home = &env.home;
     match std::fs::metadata(home) {
@@ -405,6 +411,21 @@ mod tests {
     use crate::policy::risk::ClaudeSig;
 
     const PROTECTED: Risk = Risk::Confirm(Reason::ProtectedPath);
+
+    #[test]
+    fn without_an_installed_policy_a_name_search_fails_and_never_says_none_found() {
+        // En las pruebas de la biblioteca no se instala ninguna política.
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(home.path().join("proj")).expect("carpeta");
+        let env = PolicyEnv::for_tests(home.path(), 1);
+        match find_folder("proj", &env, MAX_WALK, WALK_TIME) {
+            Err(PrepareError::Failed(text)) => {
+                assert_eq!(text, SEARCH_FAILED);
+                assert!(!text.contains("ninguna carpeta llamada"), "{text}");
+            }
+            other => panic!("debía ser un fallo al buscar y fue {other:?}"),
+        }
+    }
 
     #[test]
     fn a_protected_folder_is_link_checked_whatever_won_in_the_risk() {
