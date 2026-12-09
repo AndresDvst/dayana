@@ -31,7 +31,7 @@ use dayana_common::island::{IslandPosition, Size, island_origin};
 use dayana_common::pipe::{
     CallKind, Opening, Prop, ServerMsg, encode_line, parse_call, parse_opening, pipe_name,
 };
-use dayana_win_ui::{island_shape, work_area_rect};
+use dayana_win_ui::{is_vertical, island_shape, work_area_rect};
 use dayana_win32::synthetic_input::{
     VK_RETURN, VK_TAB, cursor_position, inject_click, inject_key, inject_shift_key, move_cursor,
 };
@@ -170,7 +170,7 @@ fn styles_ok(style: u32, card: bool) -> bool {
     let wanted = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     style & wanted == wanted
         && style & WS_EX_APPWINDOW == 0
-        && (style & WS_EX_NOACTIVATE == 0) == island_shape(card).activatable
+        && (style & WS_EX_NOACTIVATE == 0) == island_shape(card, IslandPosition::Top).activatable
 }
 
 /// El rect de la isla si tiene sus estilos y su tamaño y está centrada en el borde `position` del área de
@@ -185,7 +185,7 @@ fn docked(hwnd: NonZeroIsize, card: bool, position: IslandPosition) -> Result<Re
     };
     let origin = island_origin(work_area_rect(left, top, right, bottom), size, position);
     // El tamaño lógico por la escala (de 100 % a 400 %), la misma en los dos ejes salvo el redondeo.
-    let logical = island_shape(card).size;
+    let logical = island_shape(card, position).size;
     let scale = f64::from(size.w) / f64::from(logical.w);
     let sized = (0.99..=4.01).contains(&scale)
         && (f64::from(size.h) - f64::from(logical.h) * scale).abs() <= 2.0;
@@ -279,7 +279,8 @@ impl Drop for CursorRestore {
 fn click(hwnd: NonZeroIsize, (x, y): (f64, f64), what: &str) {
     let rect = window_style::window_rect(hwnd).expect("rect de la isla");
     let origin = window_style::client_to_screen(hwnd, 0, 0).expect("origen de la isla");
-    let scale = f64::from(rect.2 - rect.0) / f64::from(island_shape(true).size.w);
+    let scale =
+        f64::from(rect.2 - rect.0) / f64::from(island_shape(true, IslandPosition::Top).size.w);
     let at = (
         origin.0 + (x * scale).round() as i32,
         origin.1 + (y * scale).round() as i32,
@@ -341,7 +342,7 @@ fn diagnosis(hwnd: NonZeroIsize) -> String {
     };
     format!(
         "{seen}; rect {rect:?} (tarjeta lógica {:?}), cursor {:?}, primer plano {:?}, isla {hwnd}",
-        island_shape(true).size,
+        island_shape(true, IslandPosition::Top).size,
         cursor_position(),
         window_style::foreground_window()
     )
@@ -450,8 +451,8 @@ fn show_card(
     still_docked(hwnd, false, kind);
 }
 
-/// W-10d (RF-06.12): con cada valor de `island_position`, la píldora y la tarjeta quedan en su borde y
-/// enteras dentro de `rcWork`, sin tomar el primer plano. Acaba con un valor desconocido, que es arriba.
+/// W-10d, #150 (RF-06.12): con cada valor de `island_position`, la píldora (columna a los lados) y la
+/// tarjeta quedan en su borde y enteras dentro de `rcWork`, sin tomar el primer plano. Acaba con un valor desconocido, que es arriba.
 fn every_position(
     runtime: &Runtime,
     pipe: &mut BufReader<NamedPipeServer>,
@@ -483,6 +484,22 @@ fn every_position(
                 rect.0 >= work.0 && rect.1 >= work.1 && rect.2 <= work.2 && rect.3 <= work.3,
                 "{text}, tarjeta {card}: {rect:?} fuera de {work:?}"
             );
+            // #150: a los lados y sin tarjeta, una columna (más alta que ancha) pegada a su borde; con
+            // tarjeta, en horizontal. `docked` ya comprobó el tamaño lógico por la escala y el centrado.
+            let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+            let column = is_vertical(position) && !card;
+            assert_eq!(h > w, column, "{text}, tarjeta {card}: {rect:?} {w}x{h}");
+            if column {
+                let edge = if position == IslandPosition::Left {
+                    rect.0 == work.0
+                } else {
+                    rect.2 == work.2
+                };
+                assert!(
+                    edge,
+                    "{text}: la columna no está pegada al borde: {rect:?} en {work:?}"
+                );
+            }
             pause_for_capture(pause, &format!("posición {text}, tarjeta {card}"));
         }
         send(runtime, pipe, Prop::Approval(None));
