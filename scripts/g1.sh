@@ -44,6 +44,7 @@ interrumpido() {
         # Si no obedece al TERM en 10 s, KILL. Sin stdio para no retener la salida del script.
         ( sleep 10; kill -KILL -- "-$HIJO" ) >/dev/null 2>&1 </dev/null 9>&- &
         vigilante=$!
+        # Último recurso (ver el comentario de PASO_TIMEOUT sobre sccache y los `rustc` matados).
         kill -TERM -- "-$HIJO" 2>/dev/null
         wait "$HIJO" 2>/dev/null
         kill -KILL -- "-$HIJO" 2>/dev/null
@@ -71,6 +72,9 @@ INICIO=$SECONDS
 # Líneas `== … EXIT` que imprime una G1 completa (se actualiza al añadir o quitar pasos).
 ESPERADAS=14
 # shortcut: al agotarse el tiempo, `timeout` solo alcanza al grupo del paso (setsid); un proceso que cree su propio grupo o sesión escaparía, vigilar huérfanos si aparecen.
+# El tope es generoso a propósito (90 min) y matar el grupo es el último recurso: cada `rustc` que se mata
+# hace que sccache 0.10.0 pierda un turno (#2874) y, agotados los 15, la compilación de todas las sesiones
+# queda casi parada hasta reiniciar el servidor.
 PASO_TIMEOUT="${G1_PASO_TIMEOUT:-5400}"
 
 # Mínimo de pruebas pasadas por paso `test`: un paso que "pasa" sin ejecutar nada no vale.
