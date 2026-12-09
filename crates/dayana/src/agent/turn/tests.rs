@@ -771,6 +771,32 @@ async fn gate_tool(
     voice_first: bool,
     cancel: CancellationToken,
 ) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    type Respond = Box<dyn Fn(&Approvals, &crate::policy::approval::ApprovalView)>;
+    let respond: Option<Respond> = answer.map(|yes| {
+        Box::new(
+            move |approvals: &Approvals, view: &crate::policy::approval::ApprovalView| {
+                if voice_first {
+                    assert!(
+                        !approvals.answer(view.id, ApprovedBy::Voice, yes),
+                        "la voz no puede contestar"
+                    );
+                }
+                assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
+            },
+        ) as Respond
+    });
+    gate_tool_with(executor, tool, args, tainted, respond.as_deref(), cancel).await
+}
+
+/// Como [`gate_tool`], con lo que hace quien contesta (`respond`) a mano. Sin él, nadie contesta.
+async fn gate_tool_with(
+    executor: Executor<NoRunner>,
+    tool: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    respond: Option<&dyn Fn(&Approvals, &crate::policy::approval::ApprovalView)>,
+    cancel: CancellationToken,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
     let approvals = Approvals::new();
@@ -806,7 +832,7 @@ async fn gate_tool(
     };
     let action = tools::Action::parse(tool, &args, &env).expect("acción válida");
     let ask = async {
-        let yes = answer?;
+        let respond = respond?;
         let mut rx = approvals.watch();
         // Acotado: si `gate` no llega a preguntar, la prueba falla en vez de quedarse esperando.
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -819,13 +845,7 @@ async fn gate_tool(
         })
         .await;
         let view = seen.ok()?;
-        if voice_first {
-            assert!(
-                !approvals.answer(view.id, ApprovedBy::Voice, yes),
-                "la voz no puede contestar"
-            );
-        }
-        assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
+        respond(&approvals, &view);
         Some(view)
     };
     // Acotado: si `gate` pregunta cuando no debía, la prueba falla pronto en vez de esperar 2 min.
@@ -1111,6 +1131,32 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     });
     assert_eq!(motive(&upload, &uploaded), Some("no_se_sabe_si_se_subio"));
     assert_eq!(motive(&upload, &applied), None);
+}
+
+/// #84, D1-T11: una aprobación anulada (se cortó al cliente lento de la tubería) llega al `gate` como
+/// `Cancelled`: la acción NO se ejecuta (`NoRunner` fallaría si se lanzara), la fila queda `cancelada`
+/// y el resultado, `AuthCancelled`.
+#[tokio::test]
+async fn gate_with_a_voided_approval_stops_as_cancelled_and_runs_nothing() {
+    let void = |approvals: &Approvals, view: &crate::policy::approval::ApprovalView| {
+        assert!(approvals.void(view.id), "debía anularse la pendiente");
+    };
+    let (gated, view) = gate_tool_with(
+        Executor::new(NoRunner),
+        "run_command",
+        json!({"command": "rm prueba.txt", "why": "prueba"}),
+        false,
+        Some(&void),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(view.is_some(), "debía preguntar");
+    let Gate::Stop(out, entry) = gated else {
+        panic!("anulada debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::AuthCancelled, "{}", out.content);
+    assert_eq!(entry.approval, Approval::Cancelled);
+    assert_eq!(entry.duration_ms, None, "no llegó a lanzarse");
 }
 
 // ---------------------------------------------------------------- G2 de MC-04
