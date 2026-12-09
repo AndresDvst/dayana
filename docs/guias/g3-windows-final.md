@@ -83,6 +83,7 @@ Los pasos D1, D4, D5 llevan la etiqueta **SOLO CON ANDRÉS: pantalla** (captura 
 | D6 | Bandeja: «Abrir ventana»; el Narrador lee el menú y la isla | La ventana sale delante | #149 |
 | D7 | Aprobaciones reales (#43): aprobar con el ratón, con Tab+Intro pasados 1,5 s, y cancelar | No roba el foco ni sale en Alt+Tab | #43 |
 | D8 | Escala al 125 % y 150 % (con 1366×768 vale lo simulado de W2-T2): isla en los 4 bordes, vertical a izquierda y derecha; con «Efectos de animación» desactivado, el personaje se queda quieto | Texto sin cortar; vertical correcta | #150 |
+| D8b | **SOLO CON ANDRÉS** (#84, D1-T11, RF-05). Con una tarjeta de aprobación pendiente, un cliente de la tubería (ventana o isla) deja de leer 10 s: se le corta y la aprobación se ANULA para todos | Turno «cancelada», no se ejecuta nada y una ventana nueva ya no recibe la tarjeta. Si falla, subtarea en el #84 | #84 |
 | D9 | Cierre: escribir `docs/guias/resultados-PC-<fecha>.md` y limpiar (sección 3). Si G3-E1 sale entera, cerrar el #105 | | #105 |
 
 - [ ] D1 · [ ] D2 · [ ] D3 · [ ] D4 · [ ] D5 · [ ] D6 · [ ] D7 · [ ] D8 · [ ] D9
