@@ -141,7 +141,7 @@ mod radio;
 mod wlan;
 
 pub use bt::{BtDevice, bt_connect, bt_devices, bt_disconnect};
-pub use radio::{RadioKind, radio_set, radio_state};
+pub use radio::{HARDWARE_OFF, RadioKind, radio_set, radio_state};
 pub use wlan::{WifiNetwork, wifi_connect, wifi_list};
 
 /// SID marcador de la barrera (ADR-67, D-87): único y estable, no secreto.
