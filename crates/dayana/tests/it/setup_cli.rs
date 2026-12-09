@@ -78,6 +78,20 @@ mod usage {
         }
     }
 
+    /// BAJO 11 de #93: el uso que se imprime es el de estas dos órdenes, no el del demonio.
+    #[test]
+    fn a_malformed_command_prints_the_usage_of_the_setup_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for args in [&["--set-key"][..], &["--init-config", "extra"]] {
+            let out = run(args, b"", &[("HOME", dir.path())]);
+            let err = text(&out.stderr);
+            assert!(
+                err.contains("--set-key") && err.contains("--init-config"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn init_config_with_extra_arguments_exits_2() {
         let dir = tempfile::tempdir().expect("tempdir");
