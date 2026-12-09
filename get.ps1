@@ -4,7 +4,7 @@ Instalacion de Dayana en Windows con un solo comando (I-T4, #99; RF-05, CC-05).
 
 .DESCRIPTION
 Descarga el zip de una release de GitHub de AndresDvst/dayana, comprueba su sha256 contra el hash FIJADO en este
-mismo script, comprueba que el zip trae exactamente los 5 archivos esperados, lo descomprime en una carpeta nueva
+mismo script, comprueba que el zip trae exactamente los 6 archivos esperados, lo descomprime en una carpeta nueva
 de %TEMP% y ejecuta el install.ps1 del zip (sin elevar: el propio install.ps1 pide el UAC cuando lo necesita).
 No ejecuta nada descargado como texto: solo un .ps1 ya verificado, en un proceso aparte.
 
@@ -31,7 +31,7 @@ $ExpectedSha256 = 'PENDIENTE-DE-LA-RELEASE'
 $Repo = 'AndresDvst/dayana'
 $ZipName = 'dayana-windows-x86_64.zip'
 # Lista blanca EXACTA del zip: ni un archivo mas, ni directorios, ni duplicados (cubre CON/NUL, punto final, mayusculas).
-$PackageFiles = @('dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'install.ps1', 'SHA256SUMS')
+$PackageFiles = @('dayana.exe', 'dayana-win-ui.exe', 'dayana.com', 'dayana.ico', 'install.ps1', 'SHA256SUMS')
 # El zip de GitHub redirige a su almacen de releases; da igual, el hash fijado es lo que manda.
 $ZipUrl = "https://github.com/$Repo/releases/download/v$Version/$ZipName"
 
@@ -77,7 +77,7 @@ try {
     # 3. El hash se comprueba ANTES de abrir el zip.
     if ((Get-Sha256Hex $zip) -ine $ExpectedSha256) { Stop-Get 'el sha256 del zip descargado no coincide con el fijado. No se ha descomprimido nada.' }
 
-    # 4. Lista blanca exacta: cinco entradas, cada una una sola vez y con el nombre exacto (sin mayusculas distintas).
+    # 4. Lista blanca exacta: seis entradas, cada una una sola vez y con el nombre exacto (sin mayusculas distintas).
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
     try {

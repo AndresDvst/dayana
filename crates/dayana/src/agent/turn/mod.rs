@@ -25,7 +25,7 @@ use crate::daemon::TurnState;
 use crate::exec::{CommandRunner, Executor, ToolOutput};
 use crate::policy::approval::Approvals;
 use crate::policy::caller::SudoSlot;
-use crate::policy::risk::PolicyEnv;
+use crate::policy::risk::{ClaudeSig, PolicyEnv};
 use crate::providers::http::{TOTAL_TIMEOUT, TURN_BUDGET};
 use crate::providers::{Router, RouterError};
 
@@ -208,6 +208,8 @@ impl<R: CommandRunner> ToolCtx<'_, R> {
             tainted,
             apps_off: self.apps_off,
             recent: self.executor.recent(),
+            // Lo cambia `gate` solo para abrir Claude Code en Windows (#124).
+            claude_sig: ClaudeSig::Trusted,
         }
     }
 }

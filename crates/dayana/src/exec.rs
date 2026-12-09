@@ -349,13 +349,14 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
-    /// Anota un cierre o un `lock`/`suspend` que salió con `Ok`; lo demás no cuenta.
+    /// Anota un cierre (de proceso o de app) o un `lock`/`suspend` que salió con `Ok`; lo demás no cuenta.
     fn note_recent(&self, action: &Action, out: &ToolOutput) {
         if out.outcome != Outcome::Ok {
             return;
         }
         let kill = match action {
-            Action::System(SystemAction::ProcessKill { .. }) => true,
+            Action::System(SystemAction::ProcessKill { .. })
+            | Action::Desktop(DesktopAction::CloseApp { .. }) => true,
             Action::System(SystemAction::Lock | SystemAction::Suspend) => false,
             _ => return,
         };
@@ -463,6 +464,12 @@ impl<R: CommandRunner> Executor<R> {
 
     pub(crate) fn elevator(&self) -> Option<Arc<dyn Elevator>> {
         self.elevator.clone()
+    }
+
+    /// El sistema de Windows, para que `gate` lea la firma de `claude.exe` antes de clasificar (#124).
+    #[cfg(windows)]
+    pub(crate) fn os(&self) -> Option<Arc<dyn Os>> {
+        self.os.clone()
     }
 
     /// La música del bus de sesión, para que la voz la pause al oír «Dayana» (MA-06): la misma

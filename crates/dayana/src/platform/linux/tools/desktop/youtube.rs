@@ -374,6 +374,7 @@ mod tests {
                 tainted: false,
                 apps_off: dayana_common::config::AppsOff::default(),
                 recent: crate::policy::risk::Recent::default(),
+                claude_sig: crate::policy::risk::ClaudeSig::Trusted,
             };
             let action = Action::Desktop(DesktopAction::Youtube {
                 query: query.to_owned(),

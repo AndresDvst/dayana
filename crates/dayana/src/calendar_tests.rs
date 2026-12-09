@@ -1441,6 +1441,7 @@ mod wired {
             tainted,
             apps_off: dayana_common::config::AppsOff::default(),
             recent: crate::policy::risk::Recent::default(),
+            claude_sig: crate::policy::risk::ClaudeSig::Trusted,
         }
     }
 
