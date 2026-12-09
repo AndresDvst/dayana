@@ -168,7 +168,8 @@ enum Expect {
     Launcher {
         title_pending: bool,
     },
-    /// El valor de una opción de `start` que lo lleva (`/d dir`): no es el título ni la orden.
+    /// El valor de una opción de `start` que lo lleva (`/d dir`): no es el título ni la orden, salvo que
+    /// sea un programa conocido (se tapa de más, nunca de menos).
     LauncherValue {
         title_pending: bool,
     },
@@ -204,10 +205,14 @@ impl Order {
         sudo_argv: bool,
     ) {
         let raw = &text[at.clone()];
-        let word = raw.replace('"', "").to_ascii_lowercase();
+        // `^` (y su salto de línea) no cambia el programa ni el subcomando para `cmd`: `n^et` es `net`.
+        let word = raw.replace(['"', '^', '\r', '\n'], "").to_ascii_lowercase();
+        // El valor conserva el `^`: es parte de la clave (`*^`, `^/x`, `/p:^`) y quitarlo la destapa.
+        let value = raw.replace(['"', '\r', '\n'], "").to_ascii_lowercase();
         let option = word.starts_with('/');
-        if std::mem::take(&mut self.password_next) && !option {
-            if word != "*" {
+        let value_option = value.starts_with('/');
+        if std::mem::take(&mut self.password_next) && !value_option {
+            if value != "*" {
                 hidden.push(at);
             }
             return;
@@ -221,15 +226,20 @@ impl Order {
                 self.expect = program(&word);
                 self.argv = if sudo_argv { Argv::One } else { Argv::Split };
             }
-            Expect::Runas if option => self.switch(&word, raw, at, hidden),
+            Expect::Runas if option => self.switch(&word, &value, raw, at, hidden),
             Expect::Runas => self.expect = program(&word),
             Expect::Launcher { title_pending } if option => {
                 if matches!(word.as_str(), "/d" | "/node" | "/affinity") {
                     self.expect = Expect::LauncherValue { title_pending };
                 }
             }
+            // `call` no tiene `/d`, pero `call /d net user …` no debe dejar la clave a la vista: si lo
+            // que sigue es un programa conocido, se toma por la orden y no por el valor.
             Expect::LauncherValue { title_pending } => {
-                self.expect = Expect::Launcher { title_pending };
+                self.expect = match program(&word) {
+                    Expect::Nothing => Expect::Launcher { title_pending },
+                    known => known,
+                };
             }
             // El título de `start "t" orden`: una palabra entre comillas que no es un programa conocido.
             Expect::Launcher {
@@ -253,21 +263,21 @@ impl Order {
             Expect::Cmd if option => {}
             Expect::Net if word == "user" || word == "users" => self.expect = Expect::NetUser(0),
             Expect::Net if word == "use" => self.expect = Expect::NetUse(false),
-            Expect::NetUser(seen) if !option => {
+            Expect::NetUser(seen) if !value_option => {
                 // El primero es el usuario; el segundo, la clave.
-                if seen == 1 && word != "*" {
+                if seen == 1 && value != "*" {
                     hidden.push(at);
                 }
                 self.expect = Expect::NetUser(seen + 1);
             }
             // `/p` aquí es `/persistent`.
             Expect::NetUse(_) if word.starts_with("/password") => {
-                self.switch(&word, raw, at, hidden);
+                self.switch(&word, &value, raw, at, hidden);
             }
-            Expect::NetUse(true) if !option && word != "*" => hidden.push(at),
+            Expect::NetUse(true) if !value_option && value != "*" => hidden.push(at),
             Expect::NetUse(false) if word.starts_with(r"\\") => self.expect = Expect::NetUse(true),
             Expect::NetUser(_) | Expect::NetUse(_) => {}
-            Expect::Schtasks => self.switch(&word, raw, at, hidden),
+            Expect::Schtasks => self.switch(&word, &value, raw, at, hidden),
             Expect::Psexec => self.password_next = word == "-p",
             Expect::Reg if word == "add" => self.expect = Expect::RegAdd,
             Expect::RegAdd => match self.reg_option.take() {
@@ -288,11 +298,16 @@ impl Order {
     }
 
     /// `/pass`, `/password`, `/rp` y `/p`, con el valor tras `:` o en la palabra siguiente.
-    fn switch(&mut self, word: &str, raw: &str, at: Range<usize>, hidden: &mut Vec<Range<usize>>) {
-        let (name, value) = match word.split_once(':') {
-            Some((name, value)) => (name, Some(value)),
-            None => (word, None),
-        };
+    fn switch(
+        &mut self,
+        word: &str,
+        literal: &str,
+        raw: &str,
+        at: Range<usize>,
+        hidden: &mut Vec<Range<usize>>,
+    ) {
+        let name = word.split_once(':').map_or(word, |(name, _)| name);
+        let value = literal.split_once(':').map(|(_, value)| value);
         if !matches!(name, "/pass" | "/password" | "/rp" | "/p") {
             return;
         }
@@ -923,6 +938,51 @@ mod tests {
             ("net user ana Pa^\nss", "net user ana ***"),
             ("net user ana Pa^\r\nss & ver", "net user ana *** & ver"),
             ("net user ana\nClave", "net user ana\nClave"),
+            // Un `\r` suelto tras `^` también se une (se tapa de más, inocuo).
+            ("net user ana Pa^\rss", "net user ana ***"),
+            ("net user ana ^\rClave", "net user ana ^\r***"),
+            // Tras `sudo` (un solo argv) el `^` + salto no une (el `^` es la clave), pero la otra lectura
+            // sí (la clave es `Clave`): se tapan las dos.
+            ("sudo net user ana ^\nClave", "sudo net user ana ***\n***"),
+            ("sudo net user ana Pa^\r\nss", "sudo net user ana ***"),
+        ]);
+    }
+
+    // #107 (decisión de Andrés, 2026-12-09): `^` dentro del programa o del subcomando no lo cambia para `cmd`
+    // (`n^et` es `net`); se quita antes de comparar y la clave se tapa.
+    #[test]
+    fn a_caret_inside_the_program_or_subcommand_does_not_hide_the_order() {
+        check(&[
+            ("n^et user ana Clave", "n^et user ana ***"),
+            ("net ^user ana Clave", "net ^user ana ***"),
+            ("net us^er ana Clave", "net us^er ana ***"),
+            ("^n^e^t user ana Clave", "^n^e^t user ana ***"),
+            ("net1^ user ana Clave", "net1^ user ana ***"),
+            ("ne^\nt user ana Clave", "ne^\nt user ana ***"),
+            ("n^et use \\\\srv Clave", "n^et use \\\\srv ***"),
+            ("net ^use \\\\srv Clave", "net ^use \\\\srv ***"),
+            (
+                "sc^htasks /cr^eate /ru x /r^p Clave",
+                "sc^htasks /cr^eate /ru x /r^p ***",
+            ),
+            (
+                "r^eg ad^d HKCU\\x /v Password /d Clave",
+                "r^eg ad^d HKCU\\x /v Password /d ***",
+            ),
+            (
+                "st^art /d dir n^et user ana Clave",
+                "st^art /d dir n^et user ana ***",
+            ),
+            (
+                "^st^art /d dir n^et user ana Clave",
+                "^st^art /d dir n^et user ana ***",
+            ),
+            ("cm^d /c n^et user ana Clave", "cm^d /c n^et user ana ***"),
+            ("sudo n^et user ana Clave", "sudo n^et user ana ***"),
+            // Un `^` en la clave sigue tapado, con o sin `^` en el programa.
+            ("n^et user ana Pa^ss", "n^et user ana ***"),
+            ("net user ana Pa^ss", "net user ana ***"),
+            ("net ^user ana Pa^&ss & ver", "net ^user ana *** & ver"),
         ]);
     }
 
@@ -1037,6 +1097,22 @@ mod tests {
                 r"start /d C:\x notepad a.txt",
                 r"start /d C:\x notepad a.txt",
             ),
+            // El valor al final de la línea: no hay orden y no se tapa nada.
+            ("start /d", "start /d"),
+            (r"start /d C:\x", r"start /d C:\x"),
+            (r#"start "t" /node"#, r#"start "t" /node"#),
+            // `call` no tiene `/d`: si lo que sigue es un programa conocido, es la orden. Para `start`
+            // también (se tapa de más).
+            ("call /d net user ana Clave", "call /d net user ana ***"),
+            (
+                r"call /d C:\x net user ana Clave",
+                r"call /d C:\x net user ana ***",
+            ),
+            (
+                "call /node 1 reg add K /v pwd /d x",
+                "call /node 1 reg add K /v pwd /d ***",
+            ),
+            ("start /d net user ana Clave", "start /d net user ana ***"),
         ]);
     }
 
@@ -1075,6 +1151,75 @@ mod tests {
         assert_eq!(hide_params(net, "user ana Pa&ss;(w)"), "user ana ***");
         let winget = r"C:\Program Files\WindowsApps\x\winget.exe";
         assert_eq!(hide_params(winget, "install a.b"), "install a.b");
+    }
+
+    // #107: en un argv literal (`sudo …`, parámetros de una elevación) `^` es parte de la clave: quitarlo
+    // no puede convertir `*^`, `^/secreto` o `/p:^` en «nada que tapar».
+    #[test]
+    fn a_caret_in_a_literal_argv_value_stays_part_of_the_password() {
+        check(&[
+            ("sudo net user ana *^", "sudo net user ana ***"),
+            ("sudo net user ana ^*", "sudo net user ana ***"),
+            ("sudo net user ana ^/secreto", "sudo net user ana ***"),
+            (
+                "sudo schtasks /create /p:^ /tn x",
+                "sudo schtasks /create /p:*** /tn x",
+            ),
+            (
+                "sudo runas /user:x /rp:^^ cmd",
+                "sudo runas /user:x /rp:*** cmd",
+            ),
+            ("sudo net use \\\\srv *^", "sudo net use \\\\srv ***"),
+            ("sudo psexec -p ^/x cmd", "sudo psexec -p *** cmd"),
+        ]);
+        let net = r"C:\Windows\System32\net.exe";
+        assert_eq!(hide_params(net, "user ana *^"), "user ana ***");
+        assert_eq!(hide_params(net, "user ana ^/secreto"), "user ana ***");
+        let schtasks = r"C:\Windows\System32\schtasks.exe";
+        assert_eq!(
+            hide_params(schtasks, "/create /p:^ /tn x"),
+            "/create /p:*** /tn x"
+        );
+        assert_eq!(
+            hide_params(schtasks, "/create /rp:^^ /tn x"),
+            "/create /rp:*** /tn x"
+        );
+        // El `^` del programa o del subcomando sigue sin cambiarlo.
+        assert_eq!(hide_params(net, "u^ser ana Clave"), "u^ser ana ***");
+    }
+
+    // #107: el `^` solo se quita del nombre del programa y del subcomando; en un valor (`*^^`, `^^/x`,
+    // `/p:^^`) forma parte de la clave también en modo cmd, y quitarlo la destapa.
+    #[test]
+    fn a_caret_in_a_cmd_value_stays_part_of_the_password() {
+        check(&[
+            ("net user ana *^^", "net user ana ***"),
+            ("net user ana ^^/x", "net user ana ***"),
+            ("net user ana ^/secreto", "net user ana ***"),
+            (
+                "schtasks /create /p:^^ /tn x",
+                "schtasks /create /p:*** /tn x",
+            ),
+            (
+                "schtasks /create /p:\"^\" /tn x",
+                "schtasks /create /p:*** /tn x",
+            ),
+            ("psexec -p ^/x cmd", "psexec -p *** cmd"),
+            (
+                "powershell -c \"net user ana *^\"",
+                // La comilla de cierre cae dentro de la palabra: se tapa de más, nunca de menos.
+                "powershell -c \"net user ana ***",
+            ),
+            // El `^` dentro del nombre de la opción sigue reconociéndola.
+            (
+                "schtasks /create /r^p:x /tn y",
+                "schtasks /create /r^p:*** /tn y",
+            ),
+            (
+                "sudo schtasks /create /r^p:x /tn y",
+                "sudo schtasks /create /r^p:*** /tn y",
+            ),
+        ]);
     }
 
     #[test]
