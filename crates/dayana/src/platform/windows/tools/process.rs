@@ -160,6 +160,8 @@ fn kill_now(os: &dyn Os, pid: u32, daemon_pid: u32, stop: &CancellationToken) ->
     // 2. Qué es y quién depende de él.
     let image = match handle.image() {
         Ok(image) => image,
+        // Terminó entre abrirlo y leer su imagen: ya no hay nada que cerrar.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return no_such(pid),
         Err(e) => return unknown(pid, "su imagen", &e),
     };
     if let Some(why) = protected.refusal(&image) {

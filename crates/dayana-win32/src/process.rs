@@ -6,13 +6,16 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, STILL_ACTIVE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE,
 };
 
 use crate::{last_error, owned_handle, process_image, terminate_process, to_u32, with_api};
@@ -97,9 +100,27 @@ impl Process {
         }
     }
 
-    /// La ruta Win32 de su imagen, sin normalizar.
+    /// La ruta Win32 de su imagen, sin normalizar. `NotFound` si el proceso ya terminó (Windows da
+    /// entonces «error 31» al consultar un *handle* que sigue abierto).
     pub fn image_path(&self) -> io::Result<PathBuf> {
-        process_image(&self.0).map_err(|e| with_api("QueryFullProcessImageNameW", e))
+        process_image(&self.0).map_err(|e| {
+            let e = if self.has_exited() {
+                io::Error::new(io::ErrorKind::NotFound, e)
+            } else {
+                e
+            };
+            with_api("QueryFullProcessImageNameW", e)
+        })
+    }
+
+    /// `true` solo si Windows confirma que terminó. Cualquier duda es `false`: falla cerrado.
+    // shortcut: un proceso que sale con el código 259 (STILL_ACTIVE) parece vivo; solo se
+    // pierde el aviso «ya no existe», nunca se cierra nada de más.
+    fn has_exited(&self) -> bool {
+        let mut code = 0u32;
+        // SAFETY: handle abierto con acceso de consulta; `code` es una variable propia de salida.
+        let ok = unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &mut code) };
+        ok != 0 && code != STILL_ACTIVE.cast_unsigned()
     }
 
     /// Memoria residente (*working set*) en bytes.
@@ -189,6 +210,21 @@ mod tests {
             let image = p.image_path().unwrap_or_else(|e| panic!("imagen: {e}"));
             assert!(image.is_absolute(), "{}", image.display());
             assert!(p.working_set().unwrap_or_else(|e| panic!("memoria: {e}")) > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "crea un ping.exe PROPIO y lo termina; se pasa en el PC con --include-ignored"]
+    fn la_imagen_de_un_proceso_ya_terminado_es_not_found() {
+        let mut child = Own::ping();
+        let p = Process::open_to_terminate(child.0.id()).unwrap_or_else(|e| panic!("abrir: {e}"));
+        p.image_path()
+            .unwrap_or_else(|e| panic!("vivo, debe leerse: {e}"));
+        p.terminate().unwrap_or_else(|e| panic!("terminar: {e}"));
+        child.0.wait().unwrap_or_else(|e| panic!("esperar: {e}"));
+        // Con el proceso muerto y el handle abierto, Windows da «error 31» al leer la imagen.
+        if let Err(e) = p.image_path() {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
         }
     }
 

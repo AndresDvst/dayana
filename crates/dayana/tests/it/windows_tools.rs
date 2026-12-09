@@ -2514,6 +2514,23 @@ async fn what_cannot_be_checked_is_not_terminated() {
     assert!(terminated(&os).is_empty(), "{:?}", os.calls());
 }
 
+/// Terminó entre abrirlo y leer su imagen (en Windows, «error 31» → `NotFound`): no existe, no se cierra.
+/// Cualquier otro fallo de la imagen sigue siendo «no se pudo comprobar» (`what_cannot_be_checked…`).
+#[tokio::test]
+async fn a_process_that_ends_before_reading_its_image_is_gone_not_unknown() {
+    let mut gone = proc(540, EXPLORER, r"C:\Temp\a.exe");
+    gone.image = Err(ErrorKind::NotFound);
+    let mut procs = table();
+    procs.push(gone);
+    let os = with_table(procs);
+    let ex = executor(&os);
+    let out = run_free(&ex, sys(kill(540))).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "no existe ningún proceso con ese número");
+    assert!(terminated(&os).is_empty(), "{:?}", os.calls());
+    assert_eq!(ex.recent().kills_last_minute, 0, "no se cerró nada");
+}
+
 #[tokio::test]
 async fn without_the_folders_or_the_ancestors_nothing_is_terminated() {
     let no_places = FakeOs {
@@ -3005,6 +3022,25 @@ fn sleeper_child() {
 
 const SLEEPER: &str = "DAYANA_TEST_SLEEPER";
 
+/// Este mismo binario ejecutando solo `sleeper_child`. El filtro `--exact` lleva el módulo entero
+/// (`windows_tools::…`): con `sleeper_child` a secas no casa y el hijo sale al instante con 0.
+fn sleeper_command() -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("exe"));
+    command
+        .args(["--exact", "windows_tools::sleeper_child", "--ignored"])
+        .env(SLEEPER, "1");
+    command
+}
+
+/// Falla con un mensaje claro si el hijo ya terminó, en vez de dejar que `kill` diga otra cosa.
+fn assert_alive(child: &mut OwnChild, round: usize) {
+    let state = child.0.try_wait().expect("estado del hijo");
+    assert!(
+        state.is_none(),
+        "{round}: el hijo de prueba terminó antes del kill ({state:?})"
+    );
+}
+
 /// Se mata al soltarlo, también si la prueba falla.
 struct OwnChild(std::process::Child);
 
@@ -3046,20 +3082,79 @@ async fn real_run(ex: &Executor<FakeRunner>, a: SystemAction) -> ToolOutput {
     ex.run(auth, &CancellationToken::new()).await
 }
 
+/// Manda los `tracing::warn!` de `kill_now` (qué paso falló y el error de Windows) a stderr; con
+/// `--nocapture` se ven. Global porque `kill_now` corre en un hilo de `spawn_blocking`.
+fn real_trace() {
+    let sub = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    // Si ya hay uno, vale: lo único que se pierde es la salida.
+    if tracing::subscriber::set_global_default(sub).is_err() {
+        eprintln!("real_trace: ya había un suscriptor global");
+    }
+}
+
+/// Los pasos de `kill_now` uno a uno sobre un hijo propio, con el error entero de cada uno.
+fn diagnose_kill_steps(label: &str, pid: u32) {
+    let os = RealOs;
+    eprintln!("== {label} (PID {pid})");
+    let protected = os.protected();
+    eprintln!("protected: {protected:?}");
+    let raw = dayana_win32::process::Process::open_to_terminate(pid);
+    match &raw {
+        Ok(p) => eprintln!("image_path (sin normalizar): {:?}", p.image_path()),
+        Err(e) => eprintln!(
+            "Process::open_to_terminate: {e:?} raw={:?}",
+            e.raw_os_error()
+        ),
+    }
+    if let Ok(Ok(path)) = raw.as_ref().map(|p| p.image_path()) {
+        let fin = dayana_win32::final_path(&path);
+        eprintln!(
+            "final_path(image_path): {fin:?} raw={:?}",
+            fin.as_ref().err().and_then(io::Error::raw_os_error)
+        );
+    }
+    let handle = match os.process_open(pid, true) {
+        Ok(handle) => handle,
+        Err(e) => return eprintln!("process_open: {e:?} raw={:?}", e.raw_os_error()),
+    };
+    eprintln!("handle.pid(): {:?}", handle.pid());
+    let image = handle.image();
+    eprintln!("handle.image(): {image:?}");
+    if let (Ok(protected), Ok(image)) = (protected, image) {
+        eprintln!("protected.refusal(image): {:?}", protected.refusal(&image));
+    }
+}
+
+#[test]
+#[ignore = "diagnóstico en el PC: abre un hijo PROPIO (it.exe dormido) y un ping.exe, y NO los cierra; imprime cada paso de kill_now"]
+fn the_real_os_diagnoses_kill_steps() {
+    let own = OwnChild::spawn(sleeper_command());
+    let mut ping = std::process::Command::new(
+        dayana_win32::system_dir()
+            .expect("System32")
+            .join("ping.exe"),
+    );
+    ping.args(["-n", "60", "127.0.0.1"]);
+    let ping = OwnChild::spawn(ping);
+    diagnose_kill_steps("it.exe propio", own.0.id());
+    diagnose_kill_steps("ping.exe de System32", ping.0.id());
+}
+
 #[tokio::test]
 #[ignore = "crea hijos PROPIOS y los cierra de verdad, 3 veces; se pasa en el PC con --include-ignored"]
 async fn the_real_os_closes_a_child_of_our_own() {
+    real_trace();
     let ex = Executor::new(FakeRunner::default()).with_os(Arc::new(RealOs));
     for round in 0..3 {
-        let mut command = std::process::Command::new(std::env::current_exe().expect("exe"));
-        command
-            .args(["--exact", "sleeper_child", "--ignored"])
-            .env(SLEEPER, "1");
-        let mut child = OwnChild::spawn(command);
+        let mut child = OwnChild::spawn(sleeper_command());
         let pid = child.0.id();
         let list = real_run(&ex, SystemAction::ProcessList).await;
         assert_eq!(list.outcome, Outcome::Ok, "{round}: {}", list.content);
         println!("{}", list.content);
+        assert_alive(&mut child, round);
         let out = real_run(&ex, kill(pid)).await;
         assert_eq!(out.outcome, Outcome::Ok, "{round}: {}", out.content);
         assert_eq!(
@@ -3074,6 +3169,7 @@ async fn the_real_os_closes_a_child_of_our_own() {
 #[tokio::test]
 #[ignore = "crea un ping.exe PROPIO de System32, comprueba que no se cierra y lo mata; en el PC con --include-ignored"]
 async fn the_real_os_refuses_a_child_that_runs_from_system32() {
+    real_trace();
     let ex = Executor::new(FakeRunner::default()).with_os(Arc::new(RealOs));
     let ping = dayana_win32::system_dir()
         .expect("System32")
@@ -3081,6 +3177,7 @@ async fn the_real_os_refuses_a_child_that_runs_from_system32() {
     let mut command = std::process::Command::new(ping);
     command.args(["-n", "60", "127.0.0.1"]);
     let mut child = OwnChild::spawn(command);
+    assert_alive(&mut child, 0);
     let out = real_run(&ex, kill(child.0.id())).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert!(
