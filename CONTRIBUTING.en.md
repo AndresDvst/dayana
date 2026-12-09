@@ -12,7 +12,7 @@ Thanks for wanting to help. Before you start, read the [code of conduct](CODE_OF
 
 ## Every change starts with an issue
 
-Nothing is worked on without an issue. Find an existing one or open a new one, and cite its number in the PR.
+Nothing is worked on without an issue. Find an existing one or open a new one, and cite its number in the PR. A new bug that comes out of the work on another issue does not open a new issue: it is added as a sub-task (`- [ ]`) to that issue.
 
 The `#n` numbers in commits and documents from before publication belong to the original repository and do not match the issues here.
 
