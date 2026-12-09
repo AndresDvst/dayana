@@ -135,6 +135,14 @@ fn a_rejection_says_the_user_rejected_it() {
 }
 
 #[test]
+fn a_rejection_tells_the_model_not_to_invent_reasons() {
+    let text = denied_text(Denied::Rejected);
+    assert!(text.contains("rechazó"), "{text}");
+    assert!(text.contains("no hubo ningún error"), "{text}");
+    assert!(text.contains("sin inventar motivos"), "{text}");
+}
+
+#[test]
 fn denied_rows_follow_the_answer_and_a_wrong_approver_is_a_rejection() {
     let window = Approval::Approved(ApprovedBy::Window);
     let not_run = Outcome::NotExecuted;
