@@ -110,7 +110,33 @@ async fn run_with(
         }
         report(&op, runner.run(&op, RUN_TIMEOUT))
     };
-    match blocking(job, cancel, CANCEL_GRACE).await {
+    ended(blocking(job, cancel, CANCEL_GRACE).await)
+}
+
+/// Abre `target` con el hijo, sin clasificar: quien llama ya lo validó (P2-T2, el `.lnk` de una app del
+/// menú Inicio). Sin [`ShellOpRunner`] no se ejecuta nada.
+pub async fn open_target(
+    runner: Option<Arc<dyn ShellOpRunner>>,
+    target: String,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    let Some(runner) = runner else {
+        return done(Outcome::NotExecuted, NO_RUNNER);
+    };
+    let op = ShellOp::Open { target };
+    ended(
+        blocking(
+            move || report(&op, runner.run(&op, RUN_TIMEOUT)),
+            cancel,
+            CANCEL_GRACE,
+        )
+        .await,
+    )
+}
+
+/// Lo que recibe el modelo cuando la tarea del hijo se cancela o se rompe.
+fn ended(joined: Result<ToolOutput, Halted>) -> ToolOutput {
+    match joined {
         Ok(out) => out,
         Err(Halted::Cancelled) => done(Outcome::Cancelled, format!("cancelado; {UNKNOWN_END}")),
         Err(Halted::Failed(e)) => {

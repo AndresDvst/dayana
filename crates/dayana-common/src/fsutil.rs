@@ -473,6 +473,29 @@ mod windows_tests {
     }
 }
 
+/// Windows: el motivo de un fallo de `check_local_volume` (#79), compartido por los dos crates que la
+/// llaman. `PermissionDenied` es el veredicto; cualquier otro error es que no se pudo comprobar.
+pub fn remote_volume_reason(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        "está en un volumen remoto".to_owned()
+    } else {
+        format!("no se pudo comprobar su volumen: {e}")
+    }
+}
+
+#[cfg(test)]
+mod remote_volume_reason_tests {
+    use super::*;
+
+    #[test]
+    fn el_veredicto_y_el_fallo_de_comprobacion_se_distinguen() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(remote_volume_reason(&denied), "está en un volumen remoto");
+        let other = io::Error::other("boom");
+        assert!(remote_volume_reason(&other).starts_with("no se pudo comprobar su volumen"));
+    }
+}
+
 #[cfg(test)]
 mod write_new_tests {
     use super::*;

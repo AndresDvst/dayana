@@ -20,6 +20,7 @@ use dayana_win32::process::{Process, ProcessEntry};
 use dayana_win32::{BtDevice, KnownFolder, RadioKind, WifiNetwork};
 use tokio_util::sync::CancellationToken;
 
+pub mod apps;
 pub mod claude_code;
 pub mod media;
 pub mod net;
@@ -78,6 +79,28 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// `claude.exe` del perfil en una consola nueva, con `cwd` de directorio de trabajo; no lo espera.
     /// `NotFound`: no está instalado.
     fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()>;
+    /// Los `.lnk` de los menús Inicio del usuario y de todos (P2-T2, #123). El nombre de archivo es texto
+    /// ajeno. `Err`: no se leyó nada.
+    fn start_menu_apps(&self) -> io::Result<StartMenu>;
+}
+
+/// Lo que se leyó de los menús Inicio.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartMenu {
+    /// Las carpetas `Programs` y `CommonPrograms`: un `.lnk` que no cuelgue de una de ellas no se abre.
+    pub roots: Vec<PathBuf>,
+    pub apps: Vec<StartApp>,
+    /// `false` si el recorrido se cortó (un error al leer, el tope de entradas): puede faltar alguna.
+    pub complete: bool,
+}
+
+/// Un acceso directo del menú Inicio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartApp {
+    /// La ruta completa del `.lnk`; el nombre de la app es su nombre sin extensión.
+    pub lnk: PathBuf,
+    /// El `.lnk` o alguna carpeta de su ruta es un enlace o una unión: no se abre.
+    pub reparse: bool,
 }
 
 /// Un proceso abierto: se comprueba y se termina con el mismo (M6).
@@ -182,6 +205,9 @@ impl Os for RealOs {
     }
     fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()> {
         dayana_win32::console::spawn_claude(args, cwd)
+    }
+    fn start_menu_apps(&self) -> io::Result<StartMenu> {
+        apps::read_start_menu()
     }
 }
 
