@@ -4,7 +4,7 @@ Instalador de Dayana para Windows (W-08c y W-13b, CC-05, ADR-67 y ADR-68).
 
 .DESCRIPTION
 Uso, desde la carpeta del paquete (la que genera scripts/build-windows.sh: install.ps1, dayana.exe,
-dayana-win-ui.exe, dayana.ico y SHA256SUMS), en una PowerShell SIN elevar y de 64 bits:
+dayana-win-ui.exe, dayana.com, dayana.ico y SHA256SUMS), en una PowerShell SIN elevar y de 64 bits:
 
     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 [-Uninstall] [-WhatIf]
 
@@ -247,7 +247,7 @@ function Expand-Zip {
 # Fase 2, elevada. Devuelve el código de salida (tabla en la cabecera). No usa nada del script.
 # Los argumentos llegan en base64 (UTF-8). Solo escribe en %ProgramFiles%\Dayana, nunca en rutas del usuario.
 function Invoke-Phase2 {
-    param([string]$ModeB64, [string]$PackageDirB64, [string]$DayanaShaB64, [string]$UiShaB64, [string]$IcoShaB64, [string]$StageB64)
+    param([string]$ModeB64, [string]$PackageDirB64, [string]$DayanaShaB64, [string]$UiShaB64, [string]$IcoShaB64, [string]$ComShaB64, [string]$StageB64)
     $decode = { param([string]$Text) [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Text)) }
     $mode = ''
     $files = @()
@@ -266,8 +266,8 @@ function Invoke-Phase2 {
         $mode = & $decode $ModeB64
         $packageDir = & $decode $PackageDirB64
         $stage = & $decode $StageB64
-        $files = @(@{ Name = 'dayana.exe'; Sha = (& $decode $DayanaShaB64) }, @{ Name = 'dayana-win-ui.exe'; Sha = (& $decode $UiShaB64) }, @{ Name = 'dayana.ico'; Sha = (& $decode $IcoShaB64) })
-        $shaOk = ($files[0].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[1].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[2].Sha -cmatch '^[0-9a-fA-F]{64}\z')
+        $files = @(@{ Name = 'dayana.exe'; Sha = (& $decode $DayanaShaB64) }, @{ Name = 'dayana-win-ui.exe'; Sha = (& $decode $UiShaB64) }, @{ Name = 'dayana.ico'; Sha = (& $decode $IcoShaB64) }, @{ Name = 'dayana.com'; Sha = (& $decode $ComShaB64) })
+        $shaOk = ($files[0].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[1].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[2].Sha -cmatch '^[0-9a-fA-F]{64}\z') -and ($files[3].Sha -cmatch '^[0-9a-fA-F]{64}\z')
         if ((($mode -cne 'install') -and ($mode -cne 'uninstall')) -or -not $shaOk) { return 17 }
         if ($mode -ceq 'install') {
             # shortcut: solo rutas con letra de unidad (no UNC); mejorar en W-13b si hace falta instalar desde una red.
@@ -501,7 +501,7 @@ function Read-Manifest {
             throw "SHA256SUMS tiene una línea que no es válida: '$line'"
         }
     }
-    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico') {
+    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'dayana.com') {
         if ($IcoOptional -and ($name -ceq 'dayana.ico')) { continue }
         if (-not $hashes.ContainsKey($name)) { throw "SHA256SUMS no trae la entrada de $name." }
     }
@@ -657,7 +657,7 @@ function Add-AclEntries {
 
 # Lanza la fase 2 con un solo UAC y devuelve su código de salida, o lanza un error si se cancela.
 function Invoke-ElevatedPhase {
-    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$Stage)
+    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$ComSha, [string]$Stage)
     # Lo primero que hace el proceso elevado: que no se autocarguen módulos de carpetas del usuario.
     # shortcut: PowerShell 5.1 ya leyó PSModulePath al arrancar y Start-Process -Verb RunAs no admite -Environment, así que
     # esto no cubre el arranque; el riesgo es bajo (las funciones propias tienen prioridad y los cmdlets son del módulo integrado). Mejorar si hay otra vía.
@@ -671,7 +671,7 @@ function Invoke-ElevatedPhase {
     }
     # Todos los argumentos van en base64: el texto de la llamada solo lleva [A-Za-z0-9+/=].
     $text += '$r = @(Invoke-Phase2' + " -ModeB64 '$(ConvertTo-Base64 $Mode)'" + " -PackageDirB64 '$(ConvertTo-Base64 $PackageDir)'" +
-        " -DayanaShaB64 '$(ConvertTo-Base64 $DayanaSha)'" + " -UiShaB64 '$(ConvertTo-Base64 $UiSha)'" + " -IcoShaB64 '$(ConvertTo-Base64 $IcoSha)'" + " -StageB64 '$(ConvertTo-Base64 $Stage)'" + ")`nexit ([int]`$r[-1])`n"
+        " -DayanaShaB64 '$(ConvertTo-Base64 $DayanaSha)'" + " -UiShaB64 '$(ConvertTo-Base64 $UiSha)'" + " -IcoShaB64 '$(ConvertTo-Base64 $IcoSha)'" + " -ComShaB64 '$(ConvertTo-Base64 $ComSha)'" + " -StageB64 '$(ConvertTo-Base64 $Stage)'" + ")`nexit ([int]`$r[-1])`n"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
     # Medido en el PC: 24 304 caracteres de argumentos funcionan y 37 104 fallan (límite de la línea de órdenes de Windows).
     if ($encoded.Length -gt 30000) {
@@ -740,11 +740,11 @@ function Get-Phase2Detail {
 }
 
 function Invoke-Phase2OrReport {
-    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$Stage)
+    param([string]$Mode, [string]$PackageDir, [string]$DayanaSha, [string]$UiSha, [string]$IcoSha, [string]$ComSha, [string]$Stage)
     $target = Get-InstallDir
     $action = 'Pedir permiso de administrador (UAC) y ' + $(if ($Mode -eq 'install') { 'instalar' } else { 'desinstalar' })
     if (-not $script:Cmdlet.ShouldProcess($target, $action)) { return $false }
-    $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha -IcoSha $IcoSha -Stage $Stage
+    $code = Invoke-ElevatedPhase -Mode $Mode -PackageDir $PackageDir -DayanaSha $DayanaSha -UiSha $UiSha -IcoSha $IcoSha -ComSha $ComSha -Stage $Stage
     if ($code -ne 0) { throw ('Falló la parte de administrador: ' + (Get-Phase2Message $code) + (Get-Phase2Detail $code $Stage)) }
     return $true
 }
@@ -953,14 +953,14 @@ function Save-InstallAnswers {
         if ($null -eq $bytes) { throw "La clave de $($entry.Name) ya no es válida." }
         try { $code = Invoke-DayanaStdin $Exe "--set-key $($entry.Name)" $bytes } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
         $entry.Secure.Dispose()
-        if ($code -eq 4) { throw "Dayana no aceptó la clave de $($entry.Name) (no es válida)." }
+        if ($code -eq 4) { throw "Dayana no aceptó la clave de $($entry.Name) (no es válida). $script:LastDayanaStderr" }
         if ($code -ne 0) { throw "dayana.exe --set-key $($entry.Name) falló (código $code). $script:LastDayanaStderr" }
         Write-Host "  Clave de $($entry.Name) guardada."
     }
     if ($null -ne $Answers.ConfigText) {
         $code = Invoke-DayanaStdin $Exe '--init-config' ([Text.Encoding]::ASCII.GetBytes($Answers.ConfigText))
         if ($code -eq 3) { Write-Host '  La configuración ya existía: no se toca.' }
-        elseif ($code -eq 4) { throw 'dayana.exe --init-config no aceptó las respuestas (es un fallo del instalador, no tuyo).' }
+        elseif ($code -eq 4) { throw "dayana.exe --init-config no aceptó las respuestas (es un fallo del instalador, no tuyo). $script:LastDayanaStderr" }
         elseif ($code -ne 0) { throw "dayana.exe --init-config falló (código $code). $script:LastDayanaStderr" }
         else { Write-Host '  Configuración guardada.' }
     }
@@ -1282,7 +1282,7 @@ function Get-VerifiedPackage {
     param([switch]$ForUninstall)
     $null = Get-InstallDir   # falla pronto si no es la PowerShell de 64 bits
     $package = $PSScriptRoot
-    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'SHA256SUMS') {
+    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'dayana.com', 'SHA256SUMS') {
         if ($ForUninstall -and ($name -ceq 'dayana.ico')) { continue }
         if (-not (Test-Path -LiteralPath (Join-Path $package $name) -PathType Leaf)) {
             throw "Falta $name en la carpeta del paquete ($package)."
@@ -1292,6 +1292,7 @@ function Get-VerifiedPackage {
     Assert-FileHash (Join-Path $package 'dayana.exe') $hashes['dayana.exe']
     Assert-FileHash (Join-Path $package 'dayana-win-ui.exe') $hashes['dayana-win-ui.exe']
     if (-not $ForUninstall) { Assert-FileHash (Join-Path $package 'dayana.ico') $hashes['dayana.ico'] }
+    Assert-FileHash (Join-Path $package 'dayana.com') $hashes['dayana.com']
     return [pscustomobject]@{ Dir = $package; Exe = (Join-Path $package 'dayana.exe'); Hashes = $hashes }
 }
 
@@ -1301,7 +1302,7 @@ function Get-VerifiedPackage {
 function Unblock-Package {
     param([string]$Package)
     if (-not $script:Cmdlet.ShouldProcess($Package, 'Quitar la marca de Internet a los programas ya verificados')) { return }
-    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico') {
+    foreach ($name in 'dayana.exe', 'dayana-win-ui.exe', 'dayana.ico', 'dayana.com') {
         try { Unblock-File -LiteralPath (Join-Path $Package $name) } catch {
             Write-Host "  Aviso: no se pudo quitar la marca de Internet de $name ($($_.Exception.Message)); Windows podría avisar al arrancar."
         }
@@ -1366,7 +1367,7 @@ function Install-Dayana {
     }
 
     Write-Host 'Program Files (pide permiso de administrador):'
-    $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe'] $hashes['dayana.ico'] $stage
+    $installed = Invoke-Phase2OrReport 'install' $package $hashes['dayana.exe'] $hashes['dayana-win-ui.exe'] $hashes['dayana.ico'] $hashes['dayana.com'] $stage
     if ($installed) {
         # Cada archivo, otra vez, sobre la copia protegida de Program Files.
         foreach ($p in Get-Zips) {
@@ -1430,7 +1431,7 @@ function Uninstall-Dayana {
         $deleteData = Read-YesNo '¿Borrar también tus datos (configuración, claves, notas, modelos y tus grabaciones de «Dayana», en Dayana-models\wake)?' $false
     }
     Write-Host 'Program Files (pide permiso de administrador):'
-    $removed = Invoke-Phase2OrReport 'uninstall' $PSScriptRoot ('0' * 64) ('0' * 64) ('0' * 64) ''
+    $removed = Invoke-Phase2OrReport 'uninstall' $PSScriptRoot ('0' * 64) ('0' * 64) ('0' * 64) ('0' * 64) ''
     if ($removed -or $WhatIfPreference) {
         if ($null -ne (Get-RegistryValue $RunKey 'Dayana')) {
             if ($script:Cmdlet.ShouldProcess("$RunKey\Dayana", 'Quitar el valor')) {
