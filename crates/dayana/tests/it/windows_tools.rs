@@ -54,7 +54,9 @@ use dayana::platform::windows::tools::{Os, ProcHandle, RealOs, StartApp, StartMe
 use dayana::policy::approval::{Approvals, ApprovedBy};
 use dayana::policy::caller::SudoSlot;
 use dayana::policy::risk::{APP_OFF, ClaudeSig, PolicyEnv, Reason, Risk, classify};
-use dayana::policy::windows::process::{ANCESTOR, CHAIN_UNKNOWN, MYSELF, Protected, UNKNOWN};
+use dayana::policy::windows::process::{
+    ANCESTOR, CHAIN_UNKNOWN, MYSELF, Protected, UNKNOWN, ancestors, pid_refusal,
+};
 use dayana::policy::{Denied, authorize};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::fs::PrepareError;
@@ -4820,39 +4822,91 @@ fn with_the_apps_app_off_close_app_is_denied_even_if_approved_and_touches_nothin
     assert!(os.calls().is_empty(), "{:?}", os.calls());
 }
 
-/// Con un `notepad.exe` PROPIO (una copia con otro nombre en una carpeta temporal, para no tocar ningún
-/// bloc de notas del usuario), `close_app` lo cierra de verdad con `WM_CLOSE`. Sin micrófono, cámara ni altavoz.
+/// Programas Win32 clásicos de `System32`, con ventana propia y sin ser lanzadores (en Windows 11,
+/// `notepad.exe`, `mspaint.exe` y `calc.exe` de `System32` son alias de la Store: abren OTRO proceso y la
+/// copia nunca tiene ventana). Ninguno es de la Store, ni pide elevación, ni abre otro proceso para
+/// mostrarse; la prueba prueba uno por uno y usa el primero que enseñe ventana copiado fuera de `System32`.
+const CLASSIC_WINDOWED: [&str; 6] = ["charmap", "winver", "dialer", "mstsc", "msinfo32", "dxdiag"];
+
+/// Mata y espera al hijo propio si la prueba termina (o falla) con él vivo.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    #[allow(clippy::disallowed_methods)] // un hijo de prueba propio
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+}
+
+/// Copia `System32\<stem>.exe` a `<dir>\<stem>\<name>.exe`, con sus `.mui` (`System32\<idioma>\<stem>.exe.mui`
+/// a `<dir>\<stem>\<idioma>\<name>.exe.mui`), y lo lanza. `Err` si no existe o no arranca.
+#[allow(clippy::disallowed_methods)] // un hijo de prueba: se mata siempre (`KillOnDrop`)
+fn spawn_own_copy(dir: &Path, stem: &str, name: &str) -> Result<KillOnDrop, String> {
+    let system32 = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+    let target = dir.join(stem);
+    std::fs::create_dir_all(&target).map_err(|e| format!("crear carpeta: {e}"))?;
+    let copy = target.join(format!("{name}.exe"));
+    std::fs::copy(system32.join(format!("{stem}.exe")), &copy)
+        .map_err(|e| format!("copiar: {e}"))?;
+    for entry in std::fs::read_dir(&system32)
+        .map_err(|e| format!("leer System32: {e}"))?
+        .flatten()
+    {
+        let mui = entry.path().join(format!("{stem}.exe.mui"));
+        if mui.is_file() {
+            let lang = target.join(entry.file_name());
+            std::fs::create_dir_all(&lang).map_err(|e| format!("crear idioma: {e}"))?;
+            std::fs::copy(&mui, lang.join(format!("{name}.exe.mui")))
+                .map_err(|e| format!("copiar mui: {e}"))?;
+        }
+    }
+    std::process::Command::new(&copy)
+        .spawn()
+        .map(KillOnDrop)
+        .map_err(|e| format!("lanzar: {e}"))
+}
+
+/// Con un programa clásico PROPIO (una copia con otro nombre en una carpeta temporal, para no tocar ninguna
+/// app del usuario), `close_app` lo cierra de verdad con `WM_CLOSE`. Sin micrófono, cámara ni altavoz.
 #[tokio::test]
-#[ignore = "PC real: abre y cierra un notepad.exe propio"]
-#[allow(clippy::disallowed_methods)] // un hijo de prueba: se espera aquí mismo y se mata si queda vivo
+#[ignore = "PC real: abre y cierra un programa propio"]
 async fn the_real_os_closes_its_own_notepad_with_wm_close() {
     let dir = tempfile::tempdir().expect("carpeta temporal");
     let name = format!("dayana-p2t3-{}", std::process::id());
-    let copy = dir.path().join(format!("{name}.exe"));
-    let system = std::env::var_os("SystemRoot").expect("SystemRoot");
-    std::fs::copy(
-        Path::new(&system).join("System32").join("notepad.exe"),
-        &copy,
-    )
-    .expect("copiar notepad.exe");
-    let mut child = std::process::Command::new(&copy)
-        .spawn()
-        .expect("lanzar la copia");
-    let pid = child.id();
-    // Espera a que tenga una ventana visible con título.
-    let mut shown = false;
-    for _ in 0..100 {
-        let windows = RealOs.visible_windows().expect("listar las ventanas");
-        if windows.iter().any(|w| w.pid == pid) {
-            shown = true;
+    let mut tried: Vec<String> = Vec::new();
+    let mut chosen: Option<KillOnDrop> = None;
+    for stem in CLASSIC_WINDOWED {
+        let child = match spawn_own_copy(dir.path(), stem, &name) {
+            Ok(child) => child,
+            Err(why) => {
+                tried.push(format!("{stem}: {why}"));
+                continue;
+            }
+        };
+        let pid = child.0.id();
+        // Espera (≤ 5 s) a que tenga una ventana visible con título.
+        let mut shown = false;
+        for _ in 0..50 {
+            let windows = RealOs.visible_windows().expect("listar las ventanas");
+            if windows.iter().any(|w| w.pid == pid) {
+                shown = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if shown {
+            chosen = Some(child);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tried.push(format!("{stem}: sin ventana visible propia en 5 s"));
+        // Al soltarlo, `KillOnDrop` lo mata antes de probar el siguiente.
     }
-    if !shown {
-        child.kill().expect("matar el hijo");
-        panic!("la copia de notepad no mostró ninguna ventana en 10 s");
-    }
+    let Some(mut child) = chosen else {
+        panic!("ninguna copia mostró ventana; probé: {tried:?}");
+    };
     let ex = Executor::new(FakeRunner::default()).with_os(Arc::new(RealOs));
     let env = PolicyEnv {
         recent: ex.recent(),
@@ -4862,20 +4916,75 @@ async fn the_real_os_closes_its_own_notepad_with_wm_close() {
     let out = ex.run(auth, &CancellationToken::new()).await;
     let mut exited = false;
     for _ in 0..100 {
-        if child.try_wait().expect("estado del hijo").is_some() {
+        if child.0.try_wait().expect("estado del hijo").is_some() {
             exited = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if !exited {
-        child.kill().expect("matar el hijo");
-    }
+    // Si no salió, `KillOnDrop` lo mata al terminar la prueba.
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(
         ex.recent().kills_last_minute,
         1,
         "el cierre cuenta en la ráfaga"
     );
-    assert!(exited, "notepad no se cerró con WM_CLOSE en 10 s");
+    assert!(exited, "la copia no se cerró con WM_CLOSE en 10 s");
+}
+
+/// SONDA de solo lectura: qué vería `close_app("notepad")` en este PC (p. ej. si el Bloc de notas de la
+/// Store, `Notepad.exe` bajo `WindowsApps`, se encuentra por nombre y no lo rechaza `Protected::refusal`).
+/// Una línea por proceso con ventana visible: imagen (solo el nombre), PID, nº de ventanas y veredicto.
+/// No muestra títulos ni rutas completas y no manda mensajes ni abre procesos para escribir.
+/// Lanzar: `cargo test -p dayana --test it -- windows_tools::probe_what_close_app_would_see --include-ignored --nocapture`
+#[test]
+#[ignore = "PC real: solo lee ventanas y procesos"]
+fn probe_what_close_app_would_see() {
+    let windows = RealOs.visible_windows().expect("listar las ventanas");
+    let protected = RealOs.protected().expect("carpetas protegidas");
+    let table: Vec<(u32, u32)> = RealOs
+        .processes()
+        .expect("procesos")
+        .iter()
+        .map(|p| (p.pid, p.parent))
+        .collect();
+    let daemon_pid = std::process::id();
+    let chain = ancestors(daemon_pid, &table).unwrap_or_default();
+    let stem = |image: &str| {
+        let file = image
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(image)
+            .to_lowercase();
+        file.strip_suffix(".exe")
+            .map_or(file.clone(), str::to_owned)
+    };
+    let mut seen: Vec<u32> = Vec::new();
+    let mut matches = 0usize;
+    for pid in windows.iter().map(|w| w.pid) {
+        if seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
+        let count = windows.iter().filter(|w| w.pid == pid).count();
+        let (image, verdict) = match RealOs.process_open(pid, false) {
+            Err(e) => ("?".to_owned(), format!("process_open: {:?}", e.kind())),
+            Ok(handle) => match handle.image() {
+                Err(e) => ("?".to_owned(), format!("image: {:?}", e.kind())),
+                Ok(image) => {
+                    let verdict = pid_refusal(pid, daemon_pid)
+                        .map(str::to_owned)
+                        .or_else(|| protected.refusal(&image))
+                        .or_else(|| chain.contains(&pid).then(|| ANCESTOR.to_owned()))
+                        .unwrap_or_else(|| "se cerraría".to_owned());
+                    if stem(&image) == "notepad" {
+                        matches += usize::from(verdict == "se cerraría");
+                    }
+                    (stem(&image), verdict)
+                }
+            },
+        };
+        eprintln!("PID {pid} imagen={image} ventanas={count} -> {verdict}");
+    }
+    eprintln!("coincidencias para «notepad»: {matches}");
 }
