@@ -571,10 +571,6 @@ mod tests {
 
     // ---- #111 T3: un STT sin `no_speech` (whisper-cli y remotos en Windows) nunca aprueba (RF-05) ----
 
-    /// El texto fijo que sustituye a la pregunta y al «Di sí o no» (el nombre de la constante lo
-    /// decide la GREEN; aquí va el literal del plan).
-    const IN_ISLAND: &str = "Apruébalo en la isla";
-
     /// Conversación de voz con la pantalla desbloqueada. `gives_no_speech`: el dato de T3.
     struct Talk {
         lp: VoiceLoop,

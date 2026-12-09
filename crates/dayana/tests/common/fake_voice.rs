@@ -96,6 +96,11 @@ pub fn heard(text: &str) -> Heard {
 }
 
 impl Transcriber for FakeTranscriber {
+    // Modela a whisper-rs: sus `Heard` llevan `no_speech`.
+    fn gives_no_speech(&self) -> bool {
+        true
+    }
+
     fn transcribe<'a>(
         &'a mut self,
         audio: &'a [f32],

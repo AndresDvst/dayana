@@ -42,12 +42,11 @@ pub(super) type SttResult = Option<(u64, Result<Heard, SttError>)>;
 pub(super) type SttJob = Pin<Box<dyn Future<Output = (Fallback, SttResult)> + Send>>;
 type ReplyJoin = (u64, Result<Reply, RecvError>);
 
-/// El bucle de voz según el STT. El «sí / no» siempre lo oye el Whisper local: en Linux es
-/// whisper-rs y da `no_speech`; en Windows es whisper-cli y da `None`, así que ahí la voz no puede
-/// aprobar (#111).
+/// El bucle de voz según el STT. El «sí / no» siempre lo oye el Whisper local: whisper-rs (Linux)
+/// da `no_speech`; whisper-cli (Windows) no, y entonces la voz no puede aprobar (#111).
 fn stt_loop(stt: &Fallback) -> VoiceLoop {
     let mut lp = VoiceLoop::new(!stt.has_remote());
-    lp.set_stt_gives_no_speech(cfg!(target_os = "linux"));
+    lp.set_stt_gives_no_speech(stt.local_gives_no_speech());
     lp
 }
 
