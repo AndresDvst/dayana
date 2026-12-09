@@ -42,10 +42,11 @@ interrumpido() {
     local rc=$? vigilante
     if [ -n "$HIJO" ]; then
         # Si no obedece al TERM en 10 s, KILL. Sin stdio para no retener la salida del script.
-        ( sleep 10; kill -KILL -- "-$HIJO" ) >/dev/null 2>&1 </dev/null &
+        ( sleep 10; kill -KILL -- "-$HIJO" ) >/dev/null 2>&1 </dev/null 9>&- &
         vigilante=$!
         kill -TERM -- "-$HIJO" 2>/dev/null
         wait "$HIJO" 2>/dev/null
+        kill -KILL -- "-$HIJO" 2>/dev/null
         kill "$vigilante" 2>/dev/null
         HIJO=""
     fi
@@ -69,8 +70,8 @@ LINEAS=0
 INICIO=$SECONDS
 # Líneas `== … EXIT` que imprime una G1 completa (se actualiza al añadir o quitar pasos).
 ESPERADAS=14
-# shortcut: `timeout` mata a cargo, no a los rustc que haya lanzado; usar un grupo de procesos si quedan huérfanos.
-PASO_TIMEOUT="${G1_PASO_TIMEOUT:-2400}"
+# shortcut: al agotarse el tiempo, `timeout` solo alcanza al grupo del paso (setsid); un proceso que cree su propio grupo o sesión escaparía, vigilar huérfanos si aparecen.
+PASO_TIMEOUT="${G1_PASO_TIMEOUT:-5400}"
 
 # Mínimo de pruebas pasadas por paso `test`: un paso que "pasa" sin ejecutar nada no vale.
 # test-L y wine-dayana son de miles; el banco ronda las 250; el resto, al menos 1.

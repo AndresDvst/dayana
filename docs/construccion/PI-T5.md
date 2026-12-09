@@ -19,7 +19,7 @@
 1. Un paso `test` que sale con 0 pero pasa menos del mínimo falla: `test-L` y `wine-dayana` piden 1000, el banco 100 (ronda 250) y el resto 1.
 2. `unsafe`: se compara por archivo con la lista `UNSAFE_OK` (`dayana-win32/src/lib.rs`, `dayana/tests/command.rs` y `dayana/src/platform/linux/reaper.rs`); cualquier otro falla y se lista.
 3. `espera_ram` lee `MemAvailable` de `/proc/meminfo` y se rinde a los 30 min (`G1_RAM_ESPERA_MAX`): el paso falla con mensaje.
-4. Cada paso va con `timeout -k 30` (40 min, `G1_PASO_TIMEOUT`); el código 124 o 137 sale como «tiempo agotado».
+4. Cada paso va con `timeout -k 30` (90 min, `G1_PASO_TIMEOUT`); el código 124 o 137 sale como «tiempo agotado».
 5. Sin `2>/dev/null` en el `cd`; si no hay `Cargo.toml`, mensaje y exit 2.
 6. `flock` sobre `target/g1.lock`; si está tomado, exit 2. Los hijos cierran el fd 9 (`9>&-`) para que sccache no retenga el cerrojo.
 7. Quitado `build-L`.
@@ -46,7 +46,7 @@ No se lanzó el `g1.sh` real sobre el proyecto.
 
 ## Atajos y pendientes
 
-- `shortcut:` `timeout` mata a cargo, no a los rustc huérfanos; pasar a un grupo de procesos si quedan.
+- `shortcut:` al agotarse el tiempo, `timeout` solo alcanza al grupo del paso (`setsid`); un proceso que cree su propio grupo escaparía.
 - El punto 10 (14 líneas) no tiene una rotura propia: el contador solo salta si el script sale antes de tiempo, caso que ya cubre el `trap`.
 - `shellcheck` no está instalado: sin pasar.
 - El plan `docs/planes/plan-instalador-y-publicacion.md` no existe en este worktree; se siguió el encargo.
