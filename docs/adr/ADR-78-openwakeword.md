@@ -1,6 +1,6 @@
 # ADR-78: Detector de «Dayana» con un modelo propio estilo openWakeWord (#146)
 
-**Estado:** aprobado por Andrés el 2026-12-09, con los cambios de §0 · **Requisitos:** RF-03.1, RF-03.2, CC-01, CC-01.6, CC-04, CC-05
+**Estado:** aprobado por Andrés el 2026-12-09, con los cambios de §0; implementación en curso (ver §11) · **Requisitos:** RF-03.1, RF-03.2, CC-01, CC-01.6, CC-04, CC-05
 **[NV]** = no verificado: se comprueba antes de la unidad que depende de ello.
 
 ## 0. Decidido por Andrés (2026-12-09)
@@ -22,12 +22,12 @@ Parámetros (de `openwakeword/utils.py` y su cuaderno; son los de `torchlibrosa`
 
 ## 3. Embedding y entrenamiento
 - **Embedding:** `speech_embedding` de Google (Kaggle, antes TFHub; arXiv 2002.01322). El `embedding_model.onnx` de openWakeWord son los mismos pesos reimplementados en Keras: es un derivado de Google. Vía elegida: reconstruir en Keras como su cuaderno `converting_google_speech_embedding_model.ipynb` (Apache-2.0, con atribución), copiar los pesos y convertir con `tf2onnx` 1.17.0 (Apache-2.0). Necesita `tensorflow` y `tensorflow_hub` en un venv de conversión de un solo uso; no se distribuyen. Se descartan `tflite2onnx` (abandonada) y convertir el SavedModel completo (10× más CPU).
-- **Licencia del embedding [NV]:** solo el README de openWakeWord afirma Apache-2.0. **Antes de distribuir el ONNX hay que abrir la ficha de Kaggle a mano** y guardar el texto de la licencia (`docs/licencias/`).
+- **Licencia del embedding:** comprobada (2026-12-09): Apache-2.0 en la API de Kaggle (ver §11.2). El paquete descargado no trae archivo de licencia y el texto no se pudo guardar; queda por guardarlo en `docs/licencias/`.
 - **Dónde se entrena:** en la VPS (16 vCPU, sin GPU, Python 3.13), venv en el proyecto. Estimación [EST]: 1,5-4 h de CPU, 4-12 GB de RAM, 10-60 GB de disco. Sin TensorFlow para entrenar (`--train_model` exporta `.onnx`); el cuaderno de upstream pinea versiones que no instalan en 3.13.
 - **Rasgos de entrenamiento:** el entrenamiento calcula los rasgos con **nuestro** mel y **nuestro** embedding (no los `.onnx` de upstream); por eso el orden es: mel + prueba → embedding ONNX → entrenar.
 - **Clips de «Dayana»:** con el binario `piper` y voces onnx en español (no `piper-sample-generator`, que es VITS `.pt` en inglés), variando `length_scale`, `noise_scale` y `noise_w`, más negativos adversariales propios (Diana, Dayanara, Daniela, Mariana…). Se escriben a mano en las carpetas de `train.py` [NV rutas exactas].
 - **Datos (solo CC0 y CC-BY):** negativos de voz: Common Voice es (CC0) y MLS es (CC-BY 4.0, atribución); ruido y música: MUSAN (CC-BY 4.0) y FSD50K **filtrado por clip a CC0 y CC-BY**; RIR: BUT ReverbDB (CC-BY 4.0) o RIRS_NOISES (Apache-2.0). DEMAND se descarta mientras su licencia sea contradictoria (CC BY-SA 3.0 / CC BY 4.0).
-- **Voces de Piper (licencias de su dataset):** aceptables: es_ES carlfm (dominio público), davefx (CC0), mls_10246 y mls_9972 (CC BY, con atribución), sharvard (CC BY 3.0), es_MX ald (Unlicense). **Evitar** es_AR daniela (CC BY-SA 4.0: riesgo de ShareAlike sobre el modelo) y tratar con cautela es_MX claude (origen poco claro). Piper no da licencia sobre los pesos de voz y deja abierta si un modelo entrenado con su audio sintético es obra derivada: se usan solo voces CC0/dominio público/Unlicense/CC BY, y se anota la atribución en el NOTICE. **[NV]** el campo `Training` (base afinada) de cada voz. Esto no es asesoría legal.
+- **Voces de Piper (licencias de su dataset):** aceptables: es_ES carlfm (dominio público), davefx (CC0), sharvard (CC BY 3.0), es_MX ald (Unlicense). **Corrección (2026-12-09): las `mls_*` NO se usan** (base NC; `mls_10246` y `mls_9972` NO USAR). **No se usan:** es_AR daniela (CC BY-SA 4.0: riesgo de ShareAlike sobre el modelo) y es_MX claude (origen poco claro). Piper no da licencia sobre los pesos de voz y deja abierta si un modelo entrenado con su audio sintético es obra derivada: se usan solo voces CC0/dominio público/Unlicense/CC BY, y se anota la atribución en el NOTICE. **[NV]** el campo `Training` (base afinada) de cada voz. Esto no es asesoría legal.
 - **Límite:** solo hay pocas voces con un hablante cada una → poca diversidad. Mitigación: variaciones de Piper, tono, reverb y ruido; las 5 grabaciones reales de Andrés solo para validar (si él lo permite).
 - **Se entrega:** `dayana.onnx` y `dayana.json` (voces y datasets, negativos, versión de las herramientas, umbral, sha256).
 
@@ -82,3 +82,54 @@ Parámetros (de `openwakeword/utils.py` y su cuaderno; son los de `torchlibrosa`
 | T1c | `OwwDetector` con `ort`, `commit_from_memory` y validaciones | medio | los de T1a + security-reviewer |
 | T2 | `PINNED`, `detector()` (orden oww / DTW), medición de RAM y CPU en el PC | medio | los de T1c |
 | T3 | Instalador: descarga, sha256 y permisos (`install.ps1`) | alto | los de T2 + shell-reviewer si toca `.sh` |
+
+## 11. Estado de la implementación (2026-12-09)
+Fuentes: `models/entreno-oww/` (`informe.md`, `datos/LICENCIAS.md`, `embedding/ORIGEN.md`, `modelo/dayana.json`; fuera de git) y las bitácoras `docs/construccion/PV-T1a.md` y `PV-T1c.md`. Las bitácoras de T2 y T3 no estaban en esta rama: lo de T2 y T3 viene del encargo, no de ellas. Dependencias del entrenamiento: `docs/adr/ADR-78-requirements.txt`.
+
+### 11.1 Voces de Piper usadas
+carlfm (dominio público), davefx (CC0), sharvard (CC BY 3.0, 2 hablantes) y ald (Unlicense). Las `mls_*` no se usan; daniela y claude tampoco. En total, 4 voces y 5 hablantes.
+
+### 11.2 Embedding
+- Origen: `speech_embedding` v1 de Google, bajado por la API de Kaggle (antes TFHub). **Licencia Apache-2.0**, comprobada por el mantenedor en esa API; el paquete no incluye texto de licencia.
+- `embedding.onnx` es el **convertido por nosotros** con `tf2onnx` desde los pesos del SavedModel de Google, no el `embedding_model.onnx` NC de openWakeWord, que no se descargó ni se usó. Entrada `[batch,76,32,1]`, salida `[batch,1,1,96]`, opset 13.
+- Tamaños y sha256 (de `dayana.json` y `ORIGEN.md`), los que van en `PINNED`:
+  - `embedding.onnx`: 1 322 264 B, `efd24edf57f73a26e86d1b439c059fd9f3b511a91046b38b8d8e4f4d47fd6adb`.
+  - `dayana.onnx`: 203 232 B, `26c6b45032014a1c192754e0871b50310f8000d7bae95ac8d39c1801ee43e4fa`.
+  - `dayana.json`: 2 338 bytes, sha256 `a1859b76b1f2ae6cea7b9efcc9e43821e3cad077fc40b5805daf26fb0f590878` (el de `PINNED`).
+
+### 11.3 Entrenamiento
+- Venv en `models/entreno-oww/venv` (ignorado por git) con `requirements.txt` de versiones fijadas con `==`. **No lleva hashes**, así que §5 («`--require-hashes`») no se cumple tal cual.
+- Desvíos:
+  - pip instalado sin `ensurepip`, comprobando su sha256;
+  - `pyarrow` para leer el audio Opus de MLS;
+  - `piper-tts==1.9.0`;
+  - `speexdsp-ns` (no existe en PyPI para Python 3.13) con `--no-deps`: el clon de openWakeWord (commit 368c037) se instala con `pip install --no-deps -e`;
+  - un shim de `sph_harm` para `acoustics`.
+- Se usó TensorFlow solo para convertir el embedding (el entrenamiento es con torch).
+- Datos solo CC0/CC-BY/dominio público (`datos/LICENCIAS.md`): MLS español (CC BY 4.0), MUSAN filtrado por archivo (CC BY 4.0, sin SA/ND) y RIRS_NOISES (Apache-2.0).
+- **Las 5 grabaciones del mantenedor se usan SOLO para validar**: no entrenan, no se publican y se borran al cerrar el #146.
+- Modelo: `final_s0`, 50 401 parámetros, umbral 0,855.
+
+### 11.4 Código
+- **T1a:** `crates/dayana-voice/src/mel.rs`, mel en Rust con DFT directa (`// shortcut:` de §2) y fixtures generados con torchlibrosa.
+- **T1c:** `OwwDetector` (`oww.rs`) con tramas de 512 muestras, bloques de 1280, ventana de 1760, primer score en la trama 64 y accesor `consecutive_failures()` (arreglo de un ALTO de la G2).
+- **T2 (carga):**
+  - lectura única y sha256 sobre el mismo búfer (sin TOCTOU);
+  - el JSON se cruza con los pins;
+  - del JSON solo se aplica el umbral; `aciertos_seguidos` y el refractario son fijos en `VoiceGated` (`// shortcut:`).
+- **T3 (instalador):** assets `embedding-v1.onnx`, `dayana-v1.onnx` y `dayana-v1.json` del release `wake-oww-v1`, con el host final anclado.
+
+### 11.5 Resultados medidos (honestos)
+- **Grabaciones del mantenedor:** 5/5 pasan con 2 aciertos seguidos a 0,855 (umbral fijado antes de verlas; muestra pequeña, una sola persona).
+- **Voces sintéticas no vistas** (modelo del informe, 2 seguidos, umbral 0,88): recall total ≈ 0,77 (ald 0,65; sharvard-1 0,89).
+- **Falsas por hora** (audio reservado, 0,855, 2 seguidos): ≈ 2,5/h de media, 0 en música y ruido, pero ≈ 10,6/h con voz con reverb+ruido (peor caso).
+- **Palabras parecidas:** ≈ 1/3 de los clips dan 2 seguidos.
+- Solo 4 voces de Piper aceptables por licencia: poca diversidad.
+- **Sin medir:** RAM y CPU en el i5-7300U y en Windows, y el criterio de §8 en el PC con el mantenedor. La comprobación en el PC está pendiente.
+- **Plan B (§8):** más negativos adversariales; si no basta, pedir grabar «Dayana».
+
+### 11.6 Pendientes
+- Canal de salud: que `consecutive_failures()` llegue a `VoiceGated` y a la isla.
+- Publicar el release inmutable `wake-oww-v1`. **T2 y T3 deben subir juntas**, porque los pins de uno son los assets del otro.
+- Guardar el texto de la licencia del embedding en `docs/licencias/`.
+- Deuda MEDIO/BAJO: voz en #154 e instalador en #159.
