@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Next<'a> {
     /// Tramas enteras para escribir ahora.
     Data(&'a [u8]),
+    /// Ahora no cabe ninguna trama (`max_frames == 0`): esperar al evento, sin escribir nada.
+    Wait,
     /// No queda nada por escribir.
     Finished,
     /// Alguien pidió parar: no se escribe nada más.
@@ -59,11 +61,40 @@ impl<'a> PcmCursor<'a> {
         if left == 0 {
             return Next::Finished;
         }
+        if max_frames == 0 {
+            return Next::Wait;
+        }
         let bytes = (max_frames.saturating_mul(self.frame_bytes)).min(left);
         let chunk = &self.pcm[self.pos..self.pos + bytes];
         self.pos += bytes;
         Next::Data(chunk)
     }
+}
+
+/// Valida los argumentos del reproductor: PCM de tramas i16 enteras y `rate > 0`.
+pub fn validate_player_args(pcm_len: usize, sample_rate: u32) -> io::Result<()> {
+    if sample_rate == 0 || !pcm_len.is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el PCM debe ser i16 (longitud par) y la tasa mayor que 0",
+        ));
+    }
+    Ok(())
+}
+
+/// Corre la reproducción solo si no hay parada pedida: con la señal puesta, `open` (que abre el
+/// dispositivo) no se llama nunca.
+pub fn run_play(
+    pcm: &[u8],
+    frame_bytes: usize,
+    stop: &AtomicBool,
+    open: impl FnOnce(&mut PcmCursor<'_>) -> io::Result<PlayOutcome>,
+) -> io::Result<PlayOutcome> {
+    let mut cursor = PcmCursor::new(pcm, frame_bytes)?;
+    if stop.load(Ordering::SeqCst) {
+        return Ok(PlayOutcome::Stopped);
+    }
+    open(&mut cursor)
 }
 
 /// Bytes de una trama i16 mono.
@@ -82,30 +113,46 @@ pub struct WasapiPlayer {
     pcm: Vec<u8>,
     sample_rate: u32,
     stop: AtomicBool,
+    /// `play` solo vale una vez: la señal de parada es permanente.
+    played: AtomicBool,
 }
 
 #[cfg(windows)]
 impl WasapiPlayer {
-    /// `pcm`: i16 little-endian mono a `sample_rate` Hz.
+    /// `pcm`: i16 little-endian mono a `sample_rate` Hz. Sin validar: `play` falla con
+    /// `InvalidInput` si el PCM es impar.
+    // shortcut: `new` no valida para no tocar capture.rs/speaker_win.rs (T3), migrar a `try_new`.
     #[must_use]
     pub fn new(pcm: Vec<u8>, sample_rate: u32) -> WasapiPlayer {
         WasapiPlayer {
             pcm,
             sample_rate,
             stop: AtomicBool::new(false),
+            played: AtomicBool::new(false),
         }
+    }
+
+    /// Como `new`, pero valida (PCM impar y `rate == 0` son `InvalidInput`).
+    pub fn try_new(pcm: Vec<u8>, sample_rate: u32) -> io::Result<WasapiPlayer> {
+        validate_player_args(pcm.len(), sample_rate)?;
+        Ok(WasapiPlayer::new(pcm, sample_rate))
     }
 
     /// Reproduce hasta el final o hasta `stop`. Bloquea al que llama (W-09b lo lleva a un hilo).
     /// Error claro, nunca un pánico, si no hay salida de audio.
     pub fn play(&self) -> io::Result<PlayOutcome> {
-        let mut cursor = PcmCursor::new(&self.pcm, FRAME_BYTES)?;
-        // La señal es permanente: si ya está puesta, ni se abre el dispositivo.
-        if self.stop.load(Ordering::SeqCst) {
-            return Ok(PlayOutcome::Stopped);
+        // Primero validar: un fallo de validación se repite igual y no gasta el único uso.
+        validate_player_args(self.pcm.len(), self.sample_rate)?;
+        if self.played.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::other(
+                "WasapiPlayer::play solo se puede llamar una vez",
+            ));
         }
-        let _com = super::ComGuard::init()?;
-        play_stream(&mut cursor, self.sample_rate, &self.stop)
+        // Con la parada ya puesta, `run_play` ni abre el dispositivo.
+        run_play(&self.pcm, FRAME_BYTES, &self.stop, |cursor| {
+            let _com = super::ComGuard::init()?;
+            play_stream(cursor, self.sample_rate, &self.stop)
+        })
     }
 
     /// Corta la reproducción al momento (el bucle mira la señal en cada trozo). Vale desde cualquier hilo.
@@ -160,6 +207,7 @@ fn play_stream(
                     .map_err(|e| werr("write", e))?;
                 Ok(None)
             }
+            Next::Wait => Ok(None),
             Next::Finished => Ok(Some(PlayOutcome::Finished)),
             Next::Stopped => Ok(Some(PlayOutcome::Stopped)),
         }
@@ -301,7 +349,102 @@ mod tests {
         );
     }
 
+    // --- NUEVAS de D2-T2 (#86) ---
+
+    // NUEVA: con espacio 0 no se escribe un trozo vacío: se espera.
+    #[test]
+    fn sin_espacio_espera_y_no_da_datos_vacios() {
+        let p = pcm(4);
+        let stop = AtomicBool::new(false);
+        let mut c = PcmCursor::new(&p, 2).unwrap();
+        assert_eq!(c.next_chunk(0, &stop), Next::Wait);
+        // Esperar no consume nada: luego sale todo.
+        assert_eq!(data(c.next_chunk(100, &stop)), p.as_slice());
+    }
+
+    // NUEVA: PCM impar o tasa 0 se rechazan al construir.
+    #[test]
+    fn rechaza_pcm_impar_y_tasa_cero() {
+        let kind = |r: io::Result<()>| r.err().map(|e| e.kind());
+        assert_eq!(
+            kind(validate_player_args(3, 22_050)),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            kind(validate_player_args(4, 0)),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(validate_player_args(4, 22_050).is_ok());
+        assert!(validate_player_args(0, 22_050).is_ok());
+    }
+
+    // NUEVA: con la parada puesta, NO se abre el dispositivo (el cierre `open` no se llama).
+    #[test]
+    fn parar_antes_de_reproducir_no_abre_el_dispositivo() {
+        let p = pcm(10);
+        let stop = AtomicBool::new(true);
+        let abierto = AtomicBool::new(false);
+        let r = run_play(&p, 2, &stop, |_| {
+            abierto.store(true, Ordering::SeqCst);
+            Ok(PlayOutcome::Finished)
+        });
+        assert_eq!(r.unwrap(), PlayOutcome::Stopped);
+        assert!(!abierto.load(Ordering::SeqCst), "se abrió el dispositivo");
+    }
+
+    // NUEVA: sin parada, `open` sí corre y su resultado sale tal cual.
+    #[test]
+    fn sin_parada_se_abre_y_se_devuelve_su_resultado() {
+        let p = pcm(10);
+        let stop = AtomicBool::new(false);
+        let r = run_play(&p, 2, &stop, |_| Ok(PlayOutcome::Finished));
+        assert_eq!(r.unwrap(), PlayOutcome::Finished);
+    }
+
     // --- Wine (sin audio real) ---
+
+    // NUEVA: `try_new` rechaza lo mismo que la función pura.
+    #[cfg(windows)]
+    #[test]
+    fn try_new_rechaza_pcm_impar_y_tasa_cero() {
+        assert_eq!(
+            WasapiPlayer::try_new(vec![0; 3], 22_050)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            WasapiPlayer::try_new(vec![0; 4], 0).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+    }
+
+    // NUEVA: `play` solo se puede llamar una vez; la segunda es un error claro (con `stop` puesto
+    // la primera no abre el dispositivo, así que la prueba no depende del audio de Wine).
+    #[cfg(windows)]
+    #[test]
+    fn play_dos_veces_es_un_error_claro() {
+        let p = WasapiPlayer::new(pcm(100), 22_050);
+        p.stop();
+        assert_eq!(p.play().unwrap(), PlayOutcome::Stopped);
+        let e = p.play().expect_err("la segunda reproducción debe fallar");
+        assert!(!e.to_string().is_empty());
+    }
+
+    // NUEVA: PCM impar o tasa 0 en `play` es `InvalidInput`, y repetible (no consume el uso).
+    #[cfg(windows)]
+    #[test]
+    fn play_con_argumentos_invalidos_es_invalid_input_siempre() {
+        let odd = WasapiPlayer::new(vec![0; 3], 22_050);
+        for _ in 0..2 {
+            assert_eq!(odd.play().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        let rate0 = WasapiPlayer::new(vec![0; 4], 0);
+        assert_eq!(
+            rate0.play().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     #[cfg(windows)]
     #[test]
