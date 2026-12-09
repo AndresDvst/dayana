@@ -107,7 +107,7 @@ pub const POWER_REPEAT: Duration = Duration::from_secs(10 * 60);
 /// Lo reciente que cuenta para la política (CC-12.4); lo calcula `Executor::recent`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Recent {
-    /// Cierres de procesos con `Ok` en `KILL_WINDOW`.
+    /// Cierres de procesos y de apps con `Ok` en `KILL_WINDOW`.
     pub kills_last_minute: u8,
     /// Hubo un `lock` o `suspend` con `Ok` en `POWER_REPEAT`.
     pub power_recently: bool,
@@ -230,13 +230,17 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
                     on_path(path, Access::Read, env).worst(opens)
                 }
             }
+            // Cerrar una app cuenta en la misma ráfaga que cerrar un proceso (CC-12.4).
+            DesktopAction::CloseApp { .. } if env.recent.kills_last_minute >= KILL_BURST => {
+                Risk::Confirm(Reason::External)
+            }
+            DesktopAction::CloseApp { .. } => Risk::Allow,
             DesktopAction::MediaPlay
             | DesktopAction::MediaPause
             | DesktopAction::MediaNext
             | DesktopAction::MediaPrev
             | DesktopAction::MediaStatus
             | DesktopAction::OpenApp { .. }
-            | DesktopAction::CloseApp { .. }
             | DesktopAction::ListApps
             | DesktopAction::ClipboardRead
             | DesktopAction::Screenshot => Risk::Allow,
@@ -472,6 +476,34 @@ mod tests {
     fn worst_con_dos_deny_devuelve_uno_de_los_dos() {
         let (a, b) = (Risk::Deny("a"), Risk::Deny("b"));
         assert!([a, b].contains(&a.worst(b)));
+    }
+
+    /// P2-T1 (#123, CC-12.4, D5): cerrar apps entra en la misma ráfaga que cerrar procesos. Decisión:
+    /// `kills_last_minute` suma los dos (un solo contador), y el 4.º cierre en 60 s, sea del tipo que
+    /// sea, pide aprobación con la misma razón. Común a Windows y Linux.
+    #[test]
+    fn la_rafaga_de_cierres_cuenta_apps_y_procesos_juntos() {
+        let close_app = Action::Desktop(DesktopAction::CloseApp {
+            name: "firefox".into(),
+        });
+        let kill = Action::System(SystemAction::ProcessKill { pid: 500 });
+        for (n, want) in [
+            (0, Risk::Allow),
+            (2, Risk::Allow),
+            (KILL_BURST, Risk::Confirm(Reason::External)),
+            (KILL_BURST + 1, Risk::Confirm(Reason::External)),
+            (u8::MAX, Risk::Confirm(Reason::External)),
+        ] {
+            let env = PolicyEnv {
+                recent: Recent {
+                    kills_last_minute: n,
+                    power_recently: false,
+                },
+                ..PolicyEnv::for_tests("/home/prueba", 4242)
+            };
+            assert_eq!(classify(&close_app, &env), want, "close_app con {n}");
+            assert_eq!(classify(&kill, &env), want, "kill con {n}");
+        }
     }
 
     #[test]
