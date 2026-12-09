@@ -23,6 +23,7 @@ const UNREADABLE_TITLE: &str = "(no se pudo leer)";
 
 use crate::tools::fs::PrepareError;
 use crate::tools::validate::{clean_title, is_session_id};
+use dayana_common::is_unsafe_char;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -163,6 +164,9 @@ pub(crate) const MAX_DEPTH: usize = 4;
 pub(crate) const MAX_WALK: usize = 10_000;
 /// Lo que puede durar la búsqueda de un nombre: el turno espera por ella.
 pub(crate) const WALK_TIME: Duration = Duration::from_secs(2);
+/// No se pudo ni empezar a buscar (la carpeta personal no se abre): no es «no hay ninguna».
+pub(crate) const SEARCH_FAILED: &str =
+    "no se pudo buscar la carpeta en tu carpeta personal; di su ruta completa";
 /// Un nombre que no vale como nombre de carpeta; no se toca el disco.
 pub(crate) const BAD_NAME: &str = "nombre de carpeta no válido; no se ejecutó";
 
@@ -175,35 +179,85 @@ pub(crate) enum Stop {
     Time,
 }
 
-// RED (#125 T7): esqueletos. El GREEN los hace de verdad y los usan Linux y Windows.
-
 /// Un nombre o una ruta para un texto de error: lo que no se ve o engaña (`is_unsafe_char`) pasa a
 /// U+FFFD, para que se note que en la ruta hay algo raro.
-#[allow(dead_code)]
-pub(crate) fn marked(_text: &str) -> String {
-    todo!("#125 T7")
+pub(crate) fn marked(text: &str) -> String {
+    text.chars()
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
+        .collect()
 }
 
 /// Por qué la búsqueda no fue completa; vacío si lo fue.
-#[allow(dead_code)]
 pub(crate) fn incomplete(
-    _unreadable: usize,
-    _stopped: Option<Stop>,
-    _cap: usize,
-    _time: Duration,
+    unreadable: usize,
+    stopped: Option<Stop>,
+    cap: usize,
+    time: Duration,
 ) -> Vec<String> {
-    todo!("#125 T7")
+    let mut why = Vec::new();
+    match unreadable {
+        0 => {}
+        1 => why.push("1 carpeta no se pudo leer".to_owned()),
+        n => why.push(format!("{n} carpetas no se pudieron leer")),
+    }
+    match stopped {
+        Some(Stop::Cap) => why.push(format!("se dejó de buscar tras mirar {cap} entradas")),
+        Some(Stop::Time) => why.push(format!(
+            "se dejó de buscar al cumplirse el plazo de {} s",
+            time.as_secs()
+        )),
+        None => {}
+    }
+    why
 }
 
 /// El resultado de buscar `name`: la carpeta si hay una sola y la búsqueda acabó entera (`why` vacío); si
 /// no, el rechazo con el texto que corresponda (una incompleta, ninguna o varias).
-#[allow(dead_code)]
 pub(crate) fn folder_outcome(
-    _name: &str,
-    _hits: &[PathBuf],
-    _why: &[String],
+    name: &str,
+    hits: &[PathBuf],
+    why: &[String],
 ) -> Result<PathBuf, PrepareError> {
-    todo!("#125 T7")
+    let shown = marked(name);
+    match (hits, why.is_empty()) {
+        ([one], true) => Ok(one.clone()),
+        ([one], false) => Err(PrepareError::Refused(format!(
+            "encontré «{shown}» en {}, pero la búsqueda quedó incompleta ({}) y puede haber otra \
+             con el mismo nombre; di la ruta completa",
+            marked(&one.to_string_lossy()),
+            why.join("; ")
+        ))),
+        ([], _) => {
+            let mut text = format!(
+                "no encontré ninguna carpeta llamada «{shown}» en tu carpeta personal (hasta \
+                 {MAX_DEPTH} niveles, sin las ocultas)"
+            );
+            for reason in why {
+                text.push_str("; ");
+                text.push_str(reason);
+            }
+            text.push_str("; di su ruta completa");
+            Err(PrepareError::Refused(text))
+        }
+        (many, _) => {
+            let mut text = format!("hay varias carpetas llamadas «{shown}»");
+            if !why.is_empty() {
+                text.push_str(&format!(
+                    " (y la búsqueda quedó incompleta: {})",
+                    why.join("; ")
+                ));
+            }
+            text.push_str("; pregunta cuál y usa su ruta:");
+            for hit in many.iter().take(MAX_CANDIDATES) {
+                text.push('\n');
+                text.push_str(&marked(&hit.to_string_lossy()));
+            }
+            if many.len() > MAX_CANDIDATES {
+                text.push_str(&format!("\n(y {} más)", many.len() - MAX_CANDIDATES));
+            }
+            Err(PrepareError::Refused(text))
+        }
+    }
 }
 
 #[cfg(test)]

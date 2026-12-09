@@ -1853,9 +1853,9 @@ mod apps_off_prompt {
     }
 }
 
-/// RF-05 en Windows: buscar una carpeta de Claude Code por su nombre todavía no existe y la puerta lo
-/// para antes de clasificar, preguntar o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara
-/// a ejecutarse). Listar por ruta sí existe (#125).
+/// RF-05 en Windows: un nombre de carpeta de Claude Code que no se encuentra bajo `~` lo para la puerta
+/// antes de clasificar, preguntar o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara a
+/// ejecutarse). `~` es una carpeta temporal vacía.
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
@@ -1875,7 +1875,11 @@ async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
     };
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert!(out.is_error());
-    assert!(out.content.contains("no se ejecutó"), "{}", out.content);
+    assert!(
+        out.content.contains("ninguna carpeta llamada «proyecto»"),
+        "{}",
+        out.content
+    );
     assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
 }
 
