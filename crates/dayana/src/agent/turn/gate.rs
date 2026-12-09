@@ -468,7 +468,9 @@ pub(super) fn denied_text(d: Denied) -> String {
         // AR-23: NVIDIA decía «rechazada (probablemente por permisos o aprobación del sistema)»;
         // hay que decir que lo rechazó el usuario.
         Denied::Rejected => {
-            "el usuario rechazó esta acción; no se ejecutó y no lo intentes por otro camino"
+            "el usuario rechazó esta acción a propósito; no se ejecutó, no hubo ningún error \
+             ni fallo. Díselo así, sin inventar motivos (no digas que no existe ni que falló), y \
+             no lo intentes por otro camino"
                 .to_owned()
         }
         Denied::WrongApprover => {

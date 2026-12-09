@@ -1,0 +1,176 @@
+//! `claude_code` en Windows (W-10c; RF-07.8, RF-05, RF-08.3, ADR-70): `new`, `continue` y `resume`
+//! abren `%USERPROFILE%\.local\bin\claude.exe` en una consola nueva, con la carpeta como directorio
+//! de trabajo ([`Os::claude_launch`]). La carpeta nunca es un argumento.
+//!
+//! Listar las sesiones y buscar una carpeta por su nombre, todavía no (#125).
+
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dayana_common::db::Outcome;
+use tokio_util::sync::CancellationToken;
+
+use super::Os;
+use crate::exec::{ToolOutput, unavailable};
+use crate::policy::Authorized;
+use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use crate::tools::fs::PrepareError;
+use crate::tools::validate::{clean_field, is_session_id};
+use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
+
+/// Lo que se espera tras un «para» a saber si la terminal llegó a abrirse.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+const NO_LIST: &str =
+    "listar las sesiones de Claude Code todavía no disponible en Windows; no se ejecutó";
+const NO_SEARCH: &str = "buscar una carpeta por su nombre todavía no disponible en Windows; no se \
+     ejecutó: usa su ruta completa";
+const NOT_CLAUDE: &str = "no es una acción de Claude Code; no se ejecutó";
+const UNRESOLVED: &str = "carpeta sin resolver; no se ejecutó";
+const BAD_ID: &str = "identificador de sesión no válido; no se ejecutó";
+const FOLDER_CHANGED: &str = "la carpeta cambió desde que se autorizó, o es protegida y pasa por un \
+     enlace o una unión; no se ejecutó. Vuelve a pedirlo";
+const NOT_A_FOLDER: &str = "la carpeta no existe o no es una carpeta; no se ejecutó";
+const NOT_INSTALLED: &str = r"Claude Code no está en %USERPROFILE%\.local\bin\claude.exe (su instalador nativo); no se ejecutó";
+const DENIED: &str = "claude.exe pasa por un enlace o Windows negó el acceso; no se ejecutó";
+const FAILED: &str = "no se pudo abrir Claude Code";
+const UNKNOWN_END: &str = "cancelado; no se sabe si la terminal llegó a abrirse";
+
+/// Antes de clasificar: lo que en Windows todavía no existe se rechaza sin tocar el disco ni
+/// preguntar al usuario; el resto pasa tal cual.
+pub fn resolve(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError> {
+    let why = match &action {
+        Action::ClaudeCode(ClaudeAction::ListSessions { .. }) => NO_LIST,
+        Action::ClaudeCode(
+            ClaudeAction::New {
+                folder: FolderRef::Name(_),
+            }
+            | ClaudeAction::Continue {
+                folder: FolderRef::Name(_),
+            }
+            | ClaudeAction::Resume {
+                folder: FolderRef::Name(_),
+                ..
+            },
+        ) => NO_SEARCH,
+        _ => return Ok(action),
+    };
+    Err(PrepareError::Refused(why.to_owned()))
+}
+
+/// Abre la terminal de la acción autorizada. Justo antes vuelve a clasificar y mira la carpeta.
+pub(crate) async fn run(
+    os: Option<&Arc<dyn Os>>,
+    a: &Authorized,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    let Some(os) = os else {
+        return unavailable();
+    };
+    let (folder, args, opened) = match order(a.action()) {
+        Ok(order) => order,
+        Err(why) => return done(Outcome::NotExecuted, why),
+    };
+    if cancel.is_cancelled() {
+        return done(Outcome::Cancelled, CANCELLED);
+    }
+    let (os, action, env) = (Arc::clone(os), a.action().clone(), a.env().clone());
+    let (authorized, stop) = (a.risk(), cancel.clone());
+    // Clasificar y mirar la carpeta leen el disco: fuera del hilo de tokio.
+    let job = move || {
+        // Primero: una UNC da `Deny` por su texto, antes de que nada la toque.
+        let now = classify(&action, &env);
+        if now != authorized {
+            tracing::warn!(?authorized, ?now, "claude_code: el riesgo cambió");
+            return done(Outcome::NotExecuted, FOLDER_CHANGED);
+        }
+        match std::fs::metadata(&folder) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return done(Outcome::Error, NOT_A_FOLDER),
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "claude_code: no se pudo mirar la carpeta");
+                return done(Outcome::Error, NOT_A_FOLDER);
+            }
+        }
+        // Como en Linux: la aprobación de una carpeta protegida vale para la que vio el usuario, no
+        // para otra a la que lleve un enlace.
+        // shortcut: entre esto y `CreateProcessW` la carpeta puede cambiar; retenerla abierta durante
+        // el lanzamiento si llega a importar.
+        if authorized == Risk::Confirm(Reason::ProtectedPath) {
+            match dayana_win32::elevate::has_reparse_in_path(&folder) {
+                Ok(false) => {}
+                Ok(true) => return done(Outcome::NotExecuted, FOLDER_CHANGED),
+                Err(e) => {
+                    tracing::warn!(kind = ?e.kind(), "claude_code: no se pudo mirar la ruta");
+                    return done(Outcome::NotExecuted, FOLDER_CHANGED);
+                }
+            }
+        }
+        // Un «para» durante las comprobaciones todavía llega a tiempo.
+        if stop.is_cancelled() {
+            return done(Outcome::Cancelled, CANCELLED);
+        }
+        report(os.claude_launch(&args, &folder), opened)
+    };
+    match blocking(job, cancel, CANCEL_GRACE).await {
+        Ok(out) => out,
+        Err(Halted::Cancelled) => done(Outcome::Cancelled, UNKNOWN_END),
+        Err(Halted::Failed(e)) => {
+            tracing::error!("claude_code: falló la tarea de lanzamiento: {e}");
+            done(Outcome::Error, FAILED)
+        }
+    }
+}
+
+/// La carpeta, los argumentos de `claude` y el texto de éxito.
+fn order(action: &Action) -> Result<(PathBuf, Vec<OsString>, &'static str), &'static str> {
+    let Action::ClaudeCode(claude) = action else {
+        tracing::error!(action = action.kind(), "claude_code: acción ajena");
+        return Err(NOT_CLAUDE);
+    };
+    let (folder, args, opened): (_, &[&str], _) = match claude {
+        ClaudeAction::New { folder } => (folder, &[], "terminal abierta con Claude Code"),
+        ClaudeAction::Continue { folder } => (
+            folder,
+            &["--continue"],
+            "terminal abierta para continuar la última sesión de Claude Code; no compruebo que exista",
+        ),
+        // `parse` ya lo exige, pero aquí empiezan los argumentos: con `-` delante sería una opción.
+        ClaudeAction::Resume { session_id, .. } if !is_session_id(session_id) => {
+            return Err(BAD_ID);
+        }
+        ClaudeAction::Resume { folder, session_id } => (
+            folder,
+            &["--resume", session_id],
+            "terminal abierta para retomar la sesión de Claude Code; no compruebo que exista",
+        ),
+        ClaudeAction::ListSessions { .. } => return Err(NO_LIST),
+    };
+    // `classify` niega un nombre sin resolver, y `parse` solo da rutas Unicode.
+    let Some(folder) = folder.path().and_then(|p| p.to_str()) else {
+        tracing::error!("claude_code: llegó al ejecutor una carpeta sin resolver");
+        return Err(UNRESOLVED);
+    };
+    let args = args.iter().map(OsString::from).collect();
+    Ok((PathBuf::from(folder.replace('/', r"\")), args, opened))
+}
+
+/// Lo que recibe el modelo; el detalle del sistema solo va a `tracing`.
+fn report(launched: io::Result<()>, opened: &str) -> ToolOutput {
+    let Err(e) = launched else {
+        return done(Outcome::Ok, opened);
+    };
+    tracing::warn!(
+        "claude_code: no se pudo lanzar: {}",
+        clean_field(&e.to_string())
+    );
+    let why = match e.kind() {
+        io::ErrorKind::NotFound => NOT_INSTALLED,
+        io::ErrorKind::PermissionDenied => DENIED,
+        _ => FAILED,
+    };
+    done(Outcome::Error, why)
+}

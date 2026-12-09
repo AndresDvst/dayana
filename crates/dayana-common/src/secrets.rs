@@ -341,6 +341,7 @@ pub fn remove_google(path: &Path) -> Result<Written, SaveKeyError> {
         return Ok(Written {
             dir_synced: true,
             unreadable: false,
+            tmp_left: false,
         });
     }
     rewrite(path, |secrets| {

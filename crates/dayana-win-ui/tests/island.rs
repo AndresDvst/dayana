@@ -21,8 +21,8 @@ use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::{IslandPosition, Size};
 use dayana_win_ui::{
     Connector, Event, IslandShape, IslandUpdate, IslandView, Launch, Link, LinkError, MessageRole,
-    island_shape, island_view, open_main_window, open_main_window_detached, place, run_events,
-    tint, work_area_rect,
+    is_vertical, island_shape, island_view, open_main_window, open_main_window_detached, place,
+    run_events, tint, work_area_rect,
 };
 
 const OPEN_HINT: &str = "Abrir la ventana de Dayana";
@@ -402,7 +402,7 @@ fn each_position_moves_the_island_to_its_edge_of_a_displaced_work_area() {
 /// posiciones, con la barra de tareas a un lado y con un monitor en coordenadas negativas.
 #[test]
 fn the_card_stays_inside_the_work_area_in_every_position() {
-    let card = island_shape(true).size;
+    let card = island_shape(true, IslandPosition::Top).size;
     let areas = [
         (0, 0, 1920, 1008),
         (48, 0, 1366, 768),
@@ -509,26 +509,119 @@ fn a_failed_open_returns_the_error_and_the_next_click_tries_again() {
 
 // ---- W-10a C4: la forma de la isla y abrir la ventana sin bloquear ----
 
-/// Sin tarjeta, la píldora: 240x40, no activable y pulsable. Con tarjeta crece, se puede activar y el
-/// cuerpo no responde (RF-05.11).
+/// La columna de la isla en `left` y `right` sin tarjeta (RF-06.12, #150): 40 px de ancho y alto para el
+/// personaje (18), el botón del micro y el de Meet, compactos.
+const COLUMN: Size = Size { w: 40, h: 120 };
+const PILL: Size = Size { w: 240, h: 40 };
+const CARD: Size = Size { w: 440, h: 400 };
+
+/// El tamaño lógico que fija el diseño, escrito aparte de la implementación para que la prueba no
+/// dependa de ella.
+fn wanted_size(card: bool, position: IslandPosition) -> Size {
+    match (card, position) {
+        (true, _) => CARD,
+        (false, IslandPosition::Left | IslandPosition::Right) => COLUMN,
+        (false, IslandPosition::Top | IslandPosition::Bottom) => PILL,
+    }
+}
+
+/// Solo `left` y `right` son verticales.
 #[test]
-fn the_shape_follows_the_card() {
-    assert_eq!(
-        island_shape(false),
-        IslandShape {
-            size: Size { w: 240, h: 40 },
-            activatable: false,
-            body_responds: true,
+fn only_the_sides_are_vertical() {
+    for position in IslandPosition::ALL {
+        let sides = matches!(position, IslandPosition::Left | IslandPosition::Right);
+        assert_eq!(is_vertical(position), sides, "{position:?}");
+    }
+}
+
+/// Sin tarjeta, arriba y abajo la píldora (240x40) y a los lados la columna; no activable y pulsable. Con
+/// tarjeta, en los cuatro bordes la misma 440x400 horizontal: crece, se puede activar y el cuerpo no
+/// responde (RF-05.11).
+#[test]
+fn the_shape_follows_the_card_and_the_edge() {
+    for position in IslandPosition::ALL {
+        assert_eq!(
+            island_shape(false, position),
+            IslandShape {
+                size: wanted_size(false, position),
+                activatable: false,
+                body_responds: true,
+            },
+            "{position:?}"
+        );
+        assert_eq!(
+            island_shape(true, position),
+            IslandShape {
+                size: wanted_size(true, position),
+                activatable: true,
+                body_responds: false,
+            },
+            "{position:?} con tarjeta"
+        );
+    }
+}
+
+/// El tamaño físico: el lógico por la escala de Windows.
+fn physical(size: Size, scale: f64) -> (i32, i32) {
+    let by = |v: i32| (f64::from(v) * scale).round() as i32;
+    (by(size.w), by(size.h))
+}
+
+/// A 1366x768 (área de trabajo de 728 de alto, o con la barra a la izquierda), al 100, 125 y 150 %, con y
+/// sin tarjeta: siempre entera dentro del área, la columna pegada al borde y centrada en vertical, la
+/// tarjeta abierta hacia el centro y la píldora de arriba y abajo centrada en horizontal.
+#[test]
+fn every_edge_and_scale_places_the_island_whole_inside_a_small_work_area() {
+    let areas = [(0, 0, 1366, 728), (48, 0, 1366, 768)];
+    for work_area in areas {
+        let (left, top, right, bottom) = work_area;
+        for scale in [1.0, 1.25, 1.5] {
+            for position in IslandPosition::ALL {
+                for card in [false, true] {
+                    // El tamaño lógico es el del diseño, no el que dé la implementación.
+                    let logical = island_shape(card, position).size;
+                    assert_eq!(logical, wanted_size(card, position), "{position:?} {card}");
+                    let (w, h) = physical(logical, scale);
+                    let got = moves(work_area, (0, 0, w, h), position);
+                    let &[(x, y)] = got.as_slice() else {
+                        panic!("{position:?}: un solo movimiento, no {got:?}");
+                    };
+                    let step = format!(
+                        "{position:?} {work_area:?} x{scale} tarjeta {card}: ({x}, {y}) {w}x{h}"
+                    );
+                    assert!(
+                        x >= left && y >= top && x + w <= right && y + h <= bottom,
+                        "{step}: se sale"
+                    );
+                    match position {
+                        IslandPosition::Left => {
+                            assert_eq!(x, left + MARGIN, "{step}: pegada a la izquierda");
+                            assert_eq!(
+                                y,
+                                top + (bottom - top - h).div_euclid(2),
+                                "{step}: centrada"
+                            );
+                        }
+                        IslandPosition::Right => {
+                            assert_eq!(x + w, right - MARGIN, "{step}: pegada a la derecha");
+                            assert_eq!(
+                                y,
+                                top + (bottom - top - h).div_euclid(2),
+                                "{step}: centrada"
+                            );
+                        }
+                        IslandPosition::Top | IslandPosition::Bottom => {
+                            assert_eq!(
+                                x,
+                                left + (right - left - w).div_euclid(2),
+                                "{step}: centrada"
+                            );
+                        }
+                    }
+                }
+            }
         }
-    );
-    assert_eq!(
-        island_shape(true),
-        IslandShape {
-            size: Size { w: 440, h: 400 },
-            activatable: true,
-            body_responds: false,
-        }
-    );
+    }
 }
 
 /// Una tubería que no contesta hasta que se le deja.

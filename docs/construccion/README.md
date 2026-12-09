@@ -360,3 +360,17 @@
 | D2-T4 | 2026-12-09 | `check_bin_dir` recorre toda la carpeta de binarios verificados (Piper, Whisper), con tope de 4096 entradas y 6 niveles; PC `voice::verified::` 27/27 elevado (el enlace simbólico pide el privilegio) (D2) [RF-05] ([D2-T4](D2-T4.md), #112) |
 | D2-T2 | 2026-12-09 | La consulta inicial del bloqueo de sesión tiene plazo y el reproductor WASAPI rechaza argumentos inválidos y trozos vacíos (D2) [RF-05] ([D2-T2](D2-T2.md), #86, #118) |
 | D4-T8 | 2026-12-09 | Lectura de PDF en Windows: abrir y copiar con plazo y cancelación, y la copia se borra al desistir; PC `pdf_windows::` 39/40, la que falla es `pdftotext` real por el 0xC0000142 de la barrera (#85) (D4) [RF-05] ([D4-T8](D4-T8.md), #109) |
+| W2-T4 | 2026-12-09 | Herramientas de Windows: procesos (listar y cerrar con comprobación de identidad), fondo, captura y Claude Code; arreglo del PC: un proceso que ya terminó da «no existe» y la prueba mantiene vivo al hijo; PC `windows_tools::the_real_os_` 9/9 (W2) [RF-05] ([W-10c](W-10c.md), #45) |
+| D4-T6 | 2026-12-09 | Bandeja de Windows: arranque con plazo, cancelación del hilo tardío y avisos con plazo (D4) [RF-05] ([D4-T6](D4-T6.md), #91) |
+| W1-T3 | 2026-12-09 | Voz: `end_listen` y diagnóstico de nivel y de muestras perdidas por escucha; no arregla aún «Dayana» sin orden, falta medir con Andrés (W1) [RF-02.2] (bitácora pendiente, #151) |
+| D4-T12 | 2026-12-09 | Contratos de `install.ps1` más estrictos: rutas, fase 2 sin variables de script, longitud (D4) [CC-05] ([D4-T12](D4-T12.md), #93, #136) |
+| D4-T13 | 2026-12-09 | `icon-ico.sh`: icono escrito de forma atómica y SVG cuadrado obligatorio (D4) [CC-05] ([D4-T13](D4-T13.md), #93) |
+| D1-T8 | 2026-12-09 | Órdenes elevadas en Windows: ocultar secretos tras `sudo`, `ElevateError` con 12 casos y códigos 3010/1641 solo con msiexec y winget (D1) [RF-05] ([I107](I107.md), #107) |
+| #149.2 | 2026-12-09 | El texto de un rechazo dice que no hubo error y que no se inventen motivos (D1, Grok) [RF-05] (#149) |
+| W2-T2 | 2026-12-09 | Isla vertical a la izquierda y a la derecha, tarjeta en horizontal; PC `island_real` en los 4 bordes, al 100, 125 y 150 % (W2) [RF-06.12] ([W2-T2](W2-T2.md), #150) |
+| W1-T7 | 2026-12-09 | `install.ps1` instala el VC++ (firma de Microsoft, lectura compartida contra TOCTOU); la instalación real con UAC, con Andrés (W1) [CC-05] (bitácora pendiente, #135) |
+| D4-T11 | 2026-12-09 | Guardado de ajustes y claves más robusto (temporal que queda, enlaces duros, `symlink_metadata`); `--set-key` e `--init-config` no corren como root en Linux (D4) [CC-03] ([D4-T11](D4-T11.md), #93) |
+| D3-T3 | 2026-12-09 | Nota de sistema de Windows con el PC real (D3) [RF-04] ([D3-T3](D3-T3.md), #134) |
+| D3-T4a | 2026-12-09 | Traer al frente una ventana minimizada o fuera del área; PC `window_style::` 33/33 y `work_area::` 5/5 (D3) [RF-06] ([D3-T4a](D3-T4a.md), #100, #127, #116) |
+| D2-T7 | 2026-12-09 | Pausa tardía del reproductor y marco de datos en todas las ramas de la música (D2) [RF-04] ([D2-T7](D2-T7.md), #118, #140) |
+| D2-T3 | 2026-12-09 | Captura de audio de Windows (WASAPI) sin silencios ni cuelgues; las pruebas del micro, con Andrés (D2) [RF-02] ([D2-T3](D2-T3.md), #86, #118, #101) |

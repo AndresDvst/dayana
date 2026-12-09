@@ -1279,14 +1279,24 @@ fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
     use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
     use std::cell::RefCell;
 
-    let text = r"C:\Users\x\a b.txt";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("a b.png");
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0\0\r").expect("imagen");
+    let text = file.to_str().expect("UTF-8");
     let trash = || ShellOp::Trash {
         path: text.to_owned(),
     };
     let open = || ShellOp::Open {
         target: text.to_owned(),
     };
-    for (op, want) in [(trash(), "recycle"), (open(), "open")] {
+    let wallpaper = || ShellOp::Wallpaper {
+        path: text.to_owned(),
+    };
+    for (op, want) in [
+        (trash(), "recycle"),
+        (open(), "open"),
+        (wallpaper(), "wallpaper"),
+    ] {
         for (fails, code) in [(false, EXIT_OK), (true, EXIT_FAILED)] {
             let calls = RefCell::new(Vec::new());
             let answer = |api: &str, got: &str| {
@@ -1301,6 +1311,7 @@ fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
                 op.clone(),
                 |p| answer("recycle", p.to_str().expect("UTF-8")),
                 |t| answer("open", t),
+                |p| answer("wallpaper", p.to_str().expect("UTF-8")),
             );
             assert_eq!(got, code, "{want}");
             assert_eq!(calls.into_inner(), [format!("{want} {text}")]);
@@ -1308,9 +1319,34 @@ fn each_shell_op_calls_only_its_own_operation_and_maps_to_its_exit_code() {
     }
 }
 
+/// El hijo no se fía de la orden: lo que no es una imagen (o es una UNC) no llega a la API.
+#[test]
+fn the_child_never_sets_a_wallpaper_that_is_not_a_local_image() {
+    use dayana_common::shell_op::{EXIT_FAILED, ShellOp};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = dir.path().join("a.png");
+    std::fs::write(&text, "no soy una imagen").expect("archivo");
+    for path in [
+        text.to_str().expect("UTF-8"),
+        dir.path().to_str().expect("UTF-8"),
+        r"\\srv\x\a.png",
+    ] {
+        let got = perform(
+            ShellOp::Wallpaper {
+                path: path.to_owned(),
+            },
+            |_| panic!("papelera"),
+            |_| panic!("abrir"),
+            |_| panic!("fondo con {path}"),
+        );
+        assert_eq!(got, EXIT_FAILED, "{path}");
+    }
+}
+
 /// `main.rs` solo compila su reparto en Windows: aquí se fija que pasa las dos API reales en su sitio.
 #[test]
-fn the_binary_hands_recycle_and_shell_open_to_perform_in_that_order() {
+fn the_binary_hands_the_real_apis_to_perform_in_order() {
     let main = include_str!("../src/main.rs");
     let production: String = main
         .split("#[cfg(test)]")
@@ -1320,7 +1356,7 @@ fn the_binary_hands_recycle_and_shell_open_to_perform_in_that_order() {
         .collect();
     let wired = concat!(
         "perform(op,dayana_win32::elevate::",
-        "recycle,dayana_win32::elevate::shell_open"
+        "recycle,dayana_win32::elevate::shell_open,dayana_win32::wallpaper::set_wallpaper"
     );
     assert!(production.contains(wired), "falta: {wired}");
 }

@@ -52,6 +52,8 @@ windows-sys = { version = "0.61", default-features = false, features = [
     "Win32_System_Pipes",
     # CompareStringOrdinal (`same_image`, comparar rutas sin distinguir mayúsculas, W-05).
     "Win32_Globalization",
+    # K32GetProcessMemoryInfo y PROCESS_MEMORY_COUNTERS: la memoria de `process_list` (W-10c).
+    "Win32_System_ProcessStatus",
     # GetSystemPowerStatus y SetSuspendState (batería y suspender, W-10b).
     "Win32_System_Power",
     # LockWorkStation y ExitWindowsEx con sus indicadores EWX_* (bloquear, apagar y reiniciar, W-10b).
@@ -69,7 +71,7 @@ windows-sys = { version = "0.61", default-features = false, features = [
     # OpenProcess, OpenProcessToken, QueryFullProcessImageNameW y CreateProcessAsUserW.
     "Win32_System_Threading",
     # CreateToolhelp32Snapshot, Thread32First y Thread32Next: los hilos del propio proceso
-    # (`protect_own_process`, W-07b).
+    # (`protect_own_process`, W-07b), y Process32FirstW y Process32NextW (`process`, W-10c).
     "Win32_System_Diagnostics_ToolHelp",
     # VK_SPACE y VK_RETURN: las teclas que activan un botón (`input_guard`, M10).
     "Win32_UI_Input_KeyboardAndMouse",
@@ -117,12 +119,36 @@ windows = { version = "0.62", default-features = false, features = [
     "UI_Notifications",
     # XmlDocument: el XML del toast (W-08b).
     "Data_Xml_Dom",
-    # IFileOperation, IShellItem y SHCreateItemFromParsingName: la papelera (`elevate::recycle`, W-08a).
+    # IFileOperation, IShellItem y SHCreateItemFromParsingName: la papelera (`elevate::recycle`, W-08a);
+    # IDesktopWallpaper: el fondo de pantalla (`wallpaper`, W-10c).
     "Win32_UI_Shell",
     # Tipos comunes del shell que exigen las firmas de IFileOperation (W-08a).
     "Win32_UI_Shell_Common",
     # UISettings y UIColorType: el color de acento del sistema (`appearance`, W-11b).
     "UI_ViewManagement",
+    # Desde aquí, la captura de pantalla (`capture`, W-10c).
+    # GraphicsCaptureItem, Direct3D11CaptureFramePool y GraphicsCaptureSession.
+    "Graphics_Capture",
+    # DirectXPixelFormat.
+    "Graphics_DirectX",
+    # IDirect3DDevice e IDirect3DSurface: sin ella el grupo de fotogramas no tiene constructor.
+    "Graphics_DirectX_Direct3D11",
+    # D3D_DRIVER_TYPE y D3D_FEATURE_LEVEL, que pide la creación del dispositivo.
+    "Win32_Graphics_Direct3D",
+    # ID3D11Device, su contexto y la textura de lectura (`D3D11CreateDevice` se carga a mano, CC-01).
+    "Win32_Graphics_Direct3D11",
+    # IDXGIDevice (el paso a WinRT) y DXGI_ERROR_WAS_STILL_DRAWING.
+    "Win32_Graphics_Dxgi",
+    # DXGI_FORMAT: sin ella no existe D3D11_TEXTURE2D_DESC.
+    "Win32_Graphics_Dxgi_Common",
+    # MonitorFromPoint y HMONITOR: el monitor principal.
+    "Win32_Graphics_Gdi",
+    # WIC: el codificador PNG de Windows.
+    "Win32_Graphics_Imaging",
+    # IDirect3DDxgiInterfaceAccess: la textura que hay detrás de cada fotograma.
+    "Win32_System_WinRT_Direct3D11",
+    # IGraphicsCaptureItemInterop: capturar un monitor sin el selector de Windows.
+    "Win32_System_WinRT_Graphics_Capture",
 ] }
 # `IAsyncOperation` y `AsyncStatus` (las esperas con plazo): `windows` no los reexporta. `windows-future` ya
 # entra en el grafo con `windows`; se declara aquí solo para poder nombrar esos dos tipos.

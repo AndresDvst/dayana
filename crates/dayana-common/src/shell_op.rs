@@ -13,17 +13,26 @@ pub const MAX_SHELL_OP_BYTES: usize = 256 * 1024;
 
 /// La orden terminó bien.
 pub const EXIT_OK: u8 = 0;
-/// La orden era válida pero la operación falló (papelera u open).
+/// La orden era válida pero la operación falló (papelera, open o fondo).
 pub const EXIT_FAILED: u8 = 1;
 /// La petición no se entendió o no se pudo leer.
 pub const EXIT_BAD_REQUEST: u8 = 2;
 
-/// Una orden de un solo uso del demonio: mandar una ruta a la papelera o abrir un destino.
+/// Una orden de un solo uso del demonio: mandar una ruta a la papelera, abrir un destino o poner un
+/// fondo de pantalla.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields, rename_all = "snake_case")]
 pub enum ShellOp {
-    Trash { path: String },
-    Open { target: String },
+    Trash {
+        path: String,
+    },
+    Open {
+        target: String,
+    },
+    /// Poner `path` de fondo de pantalla (W-10c).
+    Wallpaper {
+        path: String,
+    },
 }
 
 /// Un error de la orden de la tubería. No lleva nada de la línea: serde_json repite valores.
@@ -68,6 +77,7 @@ impl fmt::Display for ShellOp {
         match self {
             Self::Trash { .. } => f.write_str("Trash(..)"),
             Self::Open { .. } => f.write_str("Open(..)"),
+            Self::Wallpaper { .. } => f.write_str("Wallpaper(..)"),
         }
     }
 }
@@ -84,6 +94,9 @@ mod tests {
             },
             ShellOp::Open {
                 target: "https://example.com".to_owned(),
+            },
+            ShellOp::Wallpaper {
+                path: r"C:\Users\u\foto.png".to_owned(),
             },
         ] {
             let line = op.to_line().expect("codificar");
@@ -108,6 +121,10 @@ mod tests {
     fn rejects_an_extra_field_or_an_unknown_op() {
         assert!(ShellOp::from_line(b"{\"op\":\"trash\",\"path\":\"x\",\"extra\":1}\n").is_err());
         assert!(ShellOp::from_line(b"{\"op\":\"borrar\",\"path\":\"x\"}\n").is_err());
+        assert!(
+            ShellOp::from_line(b"{\"op\":\"wallpaper\",\"path\":\"x\",\"extra\":1}\n").is_err()
+        );
+        assert!(ShellOp::from_line(b"{\"op\":\"wallpaper\",\"target\":\"x\"}\n").is_err());
     }
 
     #[test]

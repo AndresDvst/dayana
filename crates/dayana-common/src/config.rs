@@ -977,13 +977,20 @@ impl ConfigDraft<'_> {
     fn save_with(&self, path: &Path, only_new: bool) -> Result<Written, SaveConfigError> {
         let providers = self.providers;
         let voice = self.voice;
-        let previous = previous_config(path)?;
-        if only_new && !matches!(previous, Previous::Missing) {
-            return Err(SaveConfigError::Write {
+        let previous = if only_new {
+            // Basta mirar si existe (un enlace roto también cuenta): no hace falta leerlo.
+            let write_error = |source| SaveConfigError::Write {
                 path: path.to_path_buf(),
-                source: io::Error::from(io::ErrorKind::AlreadyExists),
-            });
-        }
+                source,
+            };
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Err(write_error(io::Error::from(io::ErrorKind::AlreadyExists))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Previous::Missing,
+                Err(e) => return Err(write_error(e)),
+            }
+        } else {
+            previous_config(path)?
+        };
         let bytes = match &previous {
             Previous::Bytes(bytes) => Some(bytes.as_slice()),
             _ => None,
@@ -1151,6 +1158,7 @@ impl ConfigDraft<'_> {
             _ => Written {
                 dir_synced: true,
                 unreadable: false,
+                tmp_left: false,
             },
         };
         let written = if only_new {

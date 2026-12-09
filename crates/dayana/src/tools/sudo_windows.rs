@@ -30,9 +30,14 @@ use tokio_util::sync::CancellationToken;
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// `ERROR_CANCELLED`: el usuario dijo que no en UAC.
 const UAC_CANCELLED: i32 = 1223;
+/// `ERROR_SUCCESS_REBOOT_REQUIRED`: «hecho, falta reiniciar».
+const REBOOT_REQUIRED: u32 = 3010;
+/// `ERROR_SUCCESS_REBOOT_INITIATED`: «hecho, el instalador inició un reinicio».
+const REBOOT_INITIATED: u32 = 1641;
 /// Los que elevan: no se aceptan como programa de otro `sudo`.
 const ELEVATORS: [&str; 5] = ["sudo", "runas", "gsudo", "psexec", "psexec64"];
 /// Los intérpretes: con ellos lo que muestra la ventana no es lo que se haría (ADR-66).
+// shortcut: es una lista de nombres; otro intérprete (python, perl, node, ruby, java…) que esté en el PATH del sistema pasa, con su ventana de administrador mostrando el comando; ampliar si aparece en actions
 const SHELLS: [&str; 9] = [
     "cmd",
     "powershell",
@@ -50,8 +55,8 @@ const SUDO_SHELL: &str = "un sudo no puede lanzar cmd, PowerShell ni otro intér
 const NO_ELEVATOR: &str = "no hay quien eleve en este equipo; sudo no se ejecutó";
 const BAD_FORM: &str = "en Windows manda «sudo programa argumentos» (o runas o gsudo), sin opciones \
      suyas, o «winget install|upgrade|uninstall …»";
-const BAD_WORD: &str =
-    "un sudo no puede llevar comillas, %, caracteres de control ni espacios que no se vean";
+const BAD_WORD: &str = "un sudo no puede llevar comillas, %, caracteres de control, espacios que no \
+     se vean ni letras de derecha a izquierda o de uso privado";
 const HIDDEN_PATH: &str = "la ruta del programa lleva caracteres que la ventana de administrador no puede mostrar tal cual";
 const NO_SYSTEM_PATH: &str = "no se pudo leer el PATH del sistema";
 const NO_WINGET: &str = "no se pudo buscar el paquete de winget";
@@ -121,16 +126,11 @@ fn is_rtl_or_private_use(c: char) -> bool {
         || (0x100000..=0x10FFFD).contains(&u)
 }
 
-/// Un token de manifiesto local en winget (`--manifest`, `-m`, …).
+/// Un token de manifiesto local en winget: `--manifest`, `-m` o `/m`, solos o con algo pegado
+/// (`-mC:\x.yaml`, `-m:x`, `/m=x`, `--manifest:x`). Se tapa de más: cualquier palabra que empiece así.
 fn word_is_manifest(w: &str) -> bool {
-    let flag = |word: &str, any: &[&str]| any.iter().any(|a| word.eq_ignore_ascii_case(a));
-    flag(w, &["--manifest", "-m", "/manifest", "/m"])
-        || w.get(..11)
-            .is_some_and(|p| p.eq_ignore_ascii_case("--manifest="))
-        || w.get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("/manifest="))
-        || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("-m="))
-        || w.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("/m="))
+    let w = w.to_ascii_lowercase();
+    ["-m", "/m", "--manifest"].iter().any(|p| w.starts_with(p))
 }
 
 /// Las dos formas válidas, partidas por ` ` y tab: como no hay comillas, así no es ambiguo.
@@ -196,6 +196,7 @@ fn prepare(line: &str, why: &str, el: &dyn Elevator) -> Result<Prepared, &'stati
             winget_exe(dir.as_deref(), el.program_files().as_deref(), &later)?
         }
     };
+    // shortcut: la imagen de la ventana de administrador (`dayana-win-ui.exe`) no pasa por `admin_only`: la fija el demonio al lanzarla (`SudoUiSpawner`) y la tubería la exige (ADR-65.3); comprobar su carpeta con `admin_only_exe` al lanzarla, cuando se pueda tocar `pipe_server/os.rs` (#107, D1-T8 d)
     match el.admin_only(exe.path()) {
         Ok(true) => {}
         Ok(false) => return Err(SUDO_NOT_ADMIN_DIR),
@@ -308,6 +309,7 @@ pub async fn run(
     if cancel.is_cancelled() {
         return (done(Outcome::Cancelled, CANCELLED), Some(record));
     }
+    let installer = program_name(ready.exe.path());
     let stop = cancel.clone();
     let launch = move || {
         // El *handle* sigue abierto hasta que `runas` vuelve: nadie cambia el exe entre medias.
@@ -316,7 +318,7 @@ pub async fn run(
         (!stop.is_cancelled()).then(|| el.runas(&ready.exe, &ready.params, APPROVED_TIMEOUT))
     };
     let out = match blocking(launch, cancel, CANCEL_GRACE).await {
-        Ok(Some(ended)) => report(ended),
+        Ok(Some(ended)) => report(ended, &installer),
         Ok(None) => done(Outcome::Cancelled, CANCELLED),
         // Fuera del *job* y elevado: Dayana no lo puede parar.
         Err(Halted::Cancelled) => done(
@@ -334,11 +336,18 @@ pub async fn run(
     (out, Some(record))
 }
 
-/// El resultado para el modelo: solo el código de salida (A5).
-fn report(ended: io::Result<u32>) -> ToolOutput {
+/// El resultado para el modelo: solo el código de salida (A5). 3010 y 1641 son un éxito solo en los
+/// instaladores que los usan (`msiexec`, `winget`); en cualquier otro programa son un código de error.
+fn report(ended: io::Result<u32>, program: &str) -> ToolOutput {
     match ended {
         Ok(code) => {
-            let outcome = if code == 0 {
+            let installer = matches!(program, "msiexec" | "winget");
+            let tail = match code {
+                REBOOT_REQUIRED if installer => "; hecho, falta reiniciar el equipo",
+                REBOOT_INITIATED if installer => "; hecho, el instalador inició un reinicio",
+                _ => "",
+            };
+            let outcome = if code == 0 || !tail.is_empty() {
                 Outcome::Ok
             } else {
                 Outcome::Error
@@ -346,7 +355,7 @@ fn report(ended: io::Result<u32>) -> ToolOutput {
             let code = code.cast_signed();
             ToolOutput {
                 content: format!(
-                    "[el programa de administrador acabó con código {code}; su salida no se captura]"
+                    "[el programa de administrador acabó con código {code}{tail}; su salida no se captura]"
                 ),
                 outcome,
                 exit_code: Some(code),
@@ -659,10 +668,102 @@ mod tests {
             "sudo winget install -m x.yaml",
             "sudo winget upgrade /manifest C:\\x.yaml",
             "sudo WINGET install -m=C:\\x.yaml",
+            r"sudo winget install -mC:\x.yaml",
+            "sudo winget install -m:x",
+            "sudo winget install /m:x",
+            "sudo winget install --manifest:x",
+            r"winget install -mC:\x.yaml",
+            "winget install -m:x",
+            "winget install /m:x",
+            "winget install --manifest:x",
         ] {
             assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
         }
         assert!(el.runs().is_empty());
+    }
+
+    /// #107: `sudo winget.exe … -m` tampoco se salta el rechazo, con o sin ruta y `.exe`.
+    #[test]
+    fn sudo_winget_exe_con_manifest_tambien_se_rechaza() {
+        let el = Fake::new();
+        for line in [
+            "sudo winget.exe install -m x.yaml",
+            "sudo WINGET.EXE install --manifest=x.yaml",
+            r"sudo C:\Windows\System32\winget.exe install /m=x.yaml",
+            "sudo winget install /m=x.yaml",
+            "winget install /m=C:\\x.yaml",
+            "winget install -m=C:\\x.yaml",
+        ] {
+            assert!(rejected(&el, line).contains(NO_MANIFEST), "{line:?}");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: `-m` y `/m=` solo se rechazan con winget; en otros programas son argumentos normales.
+    #[test]
+    fn m_vale_en_otros_programas() {
+        let el = Fake::new();
+        for line in [
+            "sudo reg query HKLM -m",
+            "sudo reg query HKLM /m=x",
+            "sudo reg query HKLM -m=x --manifest",
+            "sudo sc query -m",
+        ] {
+            request(&el, line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: el texto de `BAD_WORD` dice todo lo que rechaza, también RTL y uso privado.
+    #[test]
+    fn el_texto_de_bad_word_es_el_exacto() {
+        let text = "un sudo no puede llevar comillas, %, caracteres de control, espacios que no se \
+             vean ni letras de derecha a izquierda o de uso privado";
+        assert_eq!(BAD_WORD, text);
+        let el = Fake::new();
+        assert_eq!(
+            rejected(&el, "sudo reg query \u{05d0}"),
+            format!("{text}; no se ejecutó")
+        );
+    }
+
+    /// #107: los ocho rangos RTL y de uso privado, en sus dos extremos y justo fuera.
+    #[test]
+    fn los_ocho_rangos_rtl_y_de_uso_privado() {
+        let ranges = [
+            (0x0590, 0x08FF),
+            (0xFB1D, 0xFDFF),
+            (0xFE70, 0xFEFE),
+            (0x10800, 0x10FFF),
+            (0x1E800, 0x1EFFF),
+            (0xE000, 0xF8FF),
+            (0xF0000, 0xFFFFD),
+            (0x100000, 0x10FFFD),
+        ];
+        let el = Fake::new();
+        for (from, to) in ranges {
+            for cp in [from, to] {
+                let c = char::from_u32(cp).expect("escalar válido");
+                assert!(is_rtl_or_private_use(c), "{cp:X}");
+                let line = format!("sudo reg query {c}");
+                assert!(rejected(&el, &line).contains(BAD_WORD), "{cp:X}");
+            }
+        }
+        // Un ejemplo real de cada familia: hebreo, árabe, sirio, árabe de presentación.
+        for c in ['\u{05d0}', '\u{0627}', '\u{0710}', '\u{fb50}', '\u{fe80}'] {
+            assert!(rejected(&el, &format!("sudo reg query {c}")).contains(BAD_WORD));
+        }
+        // Justo fuera de cada rango se acepta (armenio, devanágari, latinas de ancho completo…).
+        // Uno por cada borde: antes del inicio y después del final (el de antes de 0xE000 es un
+        // sustituto, que no es un `char`). Solo se mira este predicado: `is_unsafe_char` rechaza aparte
+        // algunos (0xFE00, 0xFEFF) con el mismo texto.
+        for cp in [
+            0x058F, 0x0900, 0xFB1C, 0xFE00, 0xFE6F, 0xFEFF, 0x107FF, 0x11000, 0x1E7FF, 0x1F000,
+            0xF900, 0xEFFFF, 0xFFFFE, 0xFFFFF, 0x10FFFE,
+        ] {
+            let c = char::from_u32(cp).expect("escalar válido");
+            assert!(!is_rtl_or_private_use(c), "{cp:X}");
+        }
     }
 
     /// #107: cirílico, tildes y caracteres CJK siguen válidos.
@@ -810,6 +911,57 @@ mod tests {
             );
             assert!(record.is_some(), "{ends:?}: se apunta igual");
         }
+    }
+
+    /// #107: 3010 y 1641 son un éxito solo en `msiexec` y `winget`, con su texto; en otro programa, un error.
+    #[test]
+    fn los_codigos_3010_y_1641_son_exito_solo_en_instaladores() {
+        for program in ["msiexec", "winget"] {
+            let out = report(Ok(3010), program);
+            assert_eq!(out.outcome, Outcome::Ok, "{program}: {out:?}");
+            assert_eq!(out.exit_code, Some(3010), "{program}");
+            assert!(
+                out.content.contains("falta reiniciar"),
+                "{program}: {out:?}"
+            );
+            let out = report(Ok(1641), program);
+            assert_eq!(out.outcome, Outcome::Ok, "{program}: {out:?}");
+            assert_eq!(out.exit_code, Some(1641), "{program}");
+            assert!(
+                out.content.contains("el instalador inició un reinicio"),
+                "{program}: {out:?}"
+            );
+            assert!(
+                !out.content.contains("falta reiniciar"),
+                "{program}: {out:?}"
+            );
+        }
+        for (program, code) in [
+            ("reg", 3010),
+            ("reg", 1641),
+            ("sc", 3010),
+            ("msiexec", 3011),
+        ] {
+            let out = report(Ok(code), program);
+            assert_eq!(out.outcome, Outcome::Error, "{program} {code}: {out:?}");
+            assert!(
+                !out.content.contains("reinici"),
+                "{program} {code}: {out:?}"
+            );
+        }
+        assert_eq!(report(Ok(0), "reg").outcome, Outcome::Ok);
+    }
+
+    /// #107: el programa que llega a `report` es el que se lanzó (aquí `reg`: 3010 es un error).
+    #[tokio::test]
+    async fn run_pasa_el_programa_lanzado_a_report() {
+        let el = Fake::new();
+        let shown = request(&el, LINE).expect("válida");
+        el.set(|s| s.ends = Ends::Code(3010));
+        let (out, record) = launch(&el, &by_window(LINE), &shown).await;
+        assert_eq!(out.outcome, Outcome::Error, "{out:?}");
+        assert!(!out.content.contains("reiniciar"), "{out:?}");
+        assert!(record.is_some());
     }
 
     #[tokio::test]

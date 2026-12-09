@@ -25,6 +25,7 @@ use crate::tools::validate::{
 };
 use crate::tools::{Action, CANCELLED, DesktopAction, Halted, blocking, done};
 use dayana_common::db::Outcome;
+use dayana_common::image::{IMAGE_HEAD, is_image};
 use dayana_common::is_unsafe_char;
 use rustix::fs::{FileType, Mode, fstat};
 use rustix::io::Errno;
@@ -52,8 +53,6 @@ const MAX_APPS: usize = 100;
 const MAX_CANDIDATES: usize = 5;
 /// Entradas que se miran por carpeta de aplicaciones; lo que pase cuenta como no leído.
 const MAX_ENTRIES: usize = 5_000;
-/// Bytes de la cabecera de una imagen que se miran (E7).
-const IMAGE_HEAD: u64 = 12;
 /// `systemd-run --scope` registra el scope y ejecuta el programa, que sale en seguida (E6).
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// `gsettings` y `wl-paste` contestan en seguida (E8, E9).
@@ -203,18 +202,6 @@ fn clean_name(name: &str) -> String {
         .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
         .take(MAX_APP_NAME)
         .collect()
-}
-
-/// ¿Empieza `head` (los primeros 12 bytes del archivo) con la cabecera de PNG, JPEG, WebP, GIF o
-/// BMP? (E7) En BMP, «BM» solo es muy poco: también los 4 bytes reservados (6–9) a cero.
-// shortcut: SVG, AVIF, HEIC, TIFF y JPEG XL no se aceptan aunque GNOME los muestre; añadir su cabecera si el usuario los usa.
-fn is_image(head: &[u8]) -> bool {
-    head.starts_with(b"\x89PNG\r\n\x1a\n")
-        || head.starts_with(b"\xFF\xD8\xFF")
-        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
-        || head.starts_with(b"GIF87a")
-        || head.starts_with(b"GIF89a")
-        || (head.starts_with(b"BM") && head.get(6..10) == Some(&[0; 4]))
 }
 
 /// El texto del portapapeles para el modelo: `\r\n` pasa a `\n` y los caracteres inseguros, salvo

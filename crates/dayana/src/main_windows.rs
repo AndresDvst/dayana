@@ -301,6 +301,7 @@ async fn serve(
     let voice_link = VoiceLink::new();
     let executor = Executor::new(RealRunner)
         .with_os(Arc::new(RealOs))
+        .with_alerts(Arc::clone(&alerts))
         .with_elevator(Arc::new(RealElevator))
         .with_shell_op(Arc::new(ShellOpSpawner::new(ui_exe)));
     let state = watch::Sender::new(TurnState::Idle);

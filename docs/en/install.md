@@ -108,6 +108,7 @@ If you use local Whisper, download a quantized model (default: `ggml-small-q5_1.
 - The package is built from Linux with `scripts/build-windows.sh` (mingw-w64).
 - Run it from the package folder, in a non-elevated 64-bit PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
 - It asks for 3 providers and their models (suggests Vertex, NVIDIA and AI Studio, in that order), the Whisper option, the API keys (not shown) and auto-start at login.
+- If the Visual C++ Redistributable 2015-2022 (x64) that voice needs is missing, it asks permission, downloads it from Microsoft, checks its signature and installs it after the UAC prompt.
 - With a single UAC prompt it copies the program to `%ProgramFiles%\Dayana` and verifies its SHA256.
 - `-WhatIf` changes nothing; `-Uninstall` uninstalls.
 

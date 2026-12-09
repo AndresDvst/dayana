@@ -20,6 +20,8 @@ struct State {
     /// `io::Error` no es `Clone`: se guarda lo que hace falta para darlo siempre igual.
     error: Option<(io::ErrorKind, String)>,
     dropped: u64,
+    /// Huecos que marcó WASAPI (`data_discontinuity`).
+    discontinuities: u64,
 }
 
 impl State {
@@ -50,7 +52,8 @@ impl CaptureBuffer {
         CaptureBuffer {
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
-            capacity_bytes: capacity_samples * SAMPLE_BYTES,
+            // Mínimo de una muestra (con 0 se descartaría todo) y sin desbordar con capacidades enormes.
+            capacity_bytes: capacity_samples.max(1).saturating_mul(SAMPLE_BYTES),
         }
     }
 
@@ -83,14 +86,24 @@ impl CaptureBuffer {
     }
 
     /// El productor terminó: tras vaciarse, `read` da 0.
+    /// Gana el primer evento terminal: tras un `fail` no cambia nada.
     pub fn finish(&self) {
-        self.lock().finished = true;
+        let mut st = self.lock();
+        if st.error.is_none() {
+            st.finished = true;
+        }
+        drop(st);
         self.ready.notify_all();
     }
 
     /// El productor falló: tras vaciarse, `read` y `wait_readable` devuelven este error, siempre.
+    /// Gana el primer evento terminal: tras un `finish` o un `fail` anterior no cambia nada.
     pub fn fail(&self, error: io::Error) {
-        self.lock().error = Some((error.kind(), error.to_string()));
+        let mut st = self.lock();
+        if st.error.is_none() && !st.finished {
+            st.error = Some((error.kind(), error.to_string()));
+        }
+        drop(st);
         self.ready.notify_all();
     }
 
@@ -196,6 +209,97 @@ pub(crate) fn on_idle(
     }
 }
 
+/// Huecos que marca WASAPI (`data_discontinuity`): se cuentan para que W-09b avise de ellos.
+impl CaptureBuffer {
+    /// Anota un hueco marcado por WASAPI.
+    pub fn note_discontinuity(&self) {
+        self.lock().discontinuities += 1;
+    }
+
+    /// Huecos anotados desde el principio.
+    #[must_use]
+    pub fn discontinuities(&self) -> u64 {
+        self.lock().discontinuities
+    }
+}
+
+/// Guarda del hilo de captura: si el hilo muere por un pánico sin haber llamado a `finish` ni a `fail`,
+/// su `Drop` deja un error en la cola (si no, el lector vería silencio para siempre).
+#[cfg(any(windows, test))]
+pub(crate) struct CaptureGuard<'a> {
+    buffer: &'a CaptureBuffer,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> CaptureGuard<'a> {
+    pub(crate) fn new(buffer: &'a CaptureBuffer) -> Self {
+        CaptureGuard { buffer }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for CaptureGuard<'_> {
+    fn drop(&mut self) {
+        // `fail` no pisa un `finish` ni un `fail` previos, así que solo actúa si nadie avisó.
+        if std::thread::panicking() {
+            self.buffer
+                .fail(io::Error::other("el hilo de captura murió por un pánico"));
+        }
+    }
+}
+
+/// Resultado de esperar a un hilo con plazo.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinOutcome {
+    /// El hilo terminó bien dentro del plazo.
+    Clean,
+    /// El hilo terminó con un pánico.
+    Panicked,
+    /// El plazo venció: el hilo se suelta sin esperarlo más.
+    TimedOut,
+}
+
+/// `join` con plazo: un hilo atascado dentro de WASAPI no cuelga a quien lo suelta (#118).
+#[cfg(any(windows, test))]
+pub(crate) fn join_until(t: std::thread::JoinHandle<()>, limit: Duration) -> JoinOutcome {
+    // shortcut: sondeo cada 5 ms (std no tiene `join` con plazo), cambiar si hiciera falta algo más fino.
+    let deadline = std::time::Instant::now() + limit;
+    while !t.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return JoinOutcome::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if t.join().is_ok() {
+        JoinOutcome::Clean
+    } else {
+        JoinOutcome::Panicked
+    }
+}
+
+/// Error cuando `open` no recibe el aviso de arranque del hilo: una desconexión no es un plazo vencido.
+#[cfg(any(windows, test))]
+fn start_error(e: std::sync::mpsc::RecvTimeoutError, name: &str) -> io::Error {
+    match e {
+        std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{name}: no respondió al abrirlo"),
+        ),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            io::Error::other(format!("{name}: el hilo de captura murió al abrirlo"))
+        }
+    }
+}
+
+/// Error de una espera de eventos fallida, con la causa.
+#[cfg(any(windows, test))]
+fn wait_failed_error(name: &str, cause: &dyn std::fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "{name}: falló la espera de eventos del audio: {cause}"
+    ))
+}
+
 /// Cómo se llama lo que se captura, para los errores y el nombre del hilo (sin el PID).
 #[cfg(windows)]
 fn target_name(target: CaptureTarget) -> &'static str {
@@ -234,6 +338,9 @@ const QUEUE_SAMPLES: usize = 2 * CAPTURE_RATE as usize;
 /// Espera máxima a que el hilo diga «arrancado» o «error al abrir».
 #[cfg(windows)]
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Plazo para esperar al hilo de captura al soltar la fuente.
+#[cfg(windows)]
+const DROP_JOIN_LIMIT: Duration = Duration::from_secs(2);
 /// Búfer pedido a WASAPI (100 ns por unidad): 100 ms.
 #[cfg(windows)]
 const BUFFER_HNS: i64 = 1_000_000;
@@ -296,13 +403,10 @@ impl WasapiSource {
                 }
                 Err(e)
             }
-            Err(_) => {
+            Err(e) => {
                 // Atascado dentro de WASAPI: no se espera (colgaría); verá `stop` y saldrá solo.
                 stop.store(true, Ordering::SeqCst);
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{}: no respondió al abrirlo", target_name(target)),
-                ))
+                Err(start_error(e, target_name(target)))
             }
         }
     }
@@ -330,12 +434,20 @@ impl io::Read for WasapiSource {
 impl Drop for WasapiSource {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(t) = self.thread.take()
-            && t.join().is_err()
-        {
-            // El hilo ya dejó el error en la cola; en `Drop` no hay a quién más avisar.
-            self.buffer
-                .fail(io::Error::other("el hilo de captura entró en pánico"));
+        if let Some(t) = self.thread.take() {
+            // Con plazo: un hilo atascado dentro de WASAPI no debe colgar el `Drop` (#118). Si vence,
+            // se suelta; verá `stop` y saldrá solo.
+            match join_until(t, DROP_JOIN_LIMIT) {
+                JoinOutcome::Clean => {}
+                // El hilo ya dejó el error en la cola; en `Drop` no hay a quién más avisar.
+                JoinOutcome::Panicked => self
+                    .buffer
+                    .fail(io::Error::other("el hilo de captura entró en pánico")),
+                JoinOutcome::TimedOut => self.buffer.fail(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "el hilo de captura no paró a tiempo",
+                )),
+            }
         }
     }
 }
@@ -350,6 +462,8 @@ fn capture_thread(
 ) {
     use super::ComGuard;
 
+    // Un pánico en este hilo deja un error en la cola en vez de un silencio eterno.
+    let _guard = CaptureGuard::new(buffer);
     let _com = match ComGuard::init() {
         Ok(c) => c,
         Err(e) => {
@@ -431,7 +545,8 @@ fn run_capture(
         while !stop.load(Ordering::SeqCst) {
             // `Err` = no hubo evento en 100 ms (u otro retorno): lo decide `on_idle`.
             let waited = Instant::now();
-            if event.wait_for_event(100).is_ok() {
+            let waited_for = event.wait_for_event(100);
+            if waited_for.is_ok() {
                 idle = Instant::now();
             } else {
                 match on_idle(
@@ -441,10 +556,10 @@ fn run_capture(
                     since_probe.elapsed(),
                 ) {
                     Idle::WaitFailed => {
-                        return Err(io::Error::other(format!(
-                            "{}: falló la espera de eventos del audio",
-                            target_name(target)
-                        )));
+                        let cause = waited_for
+                            .err()
+                            .map_or_else(String::new, |e| format!("{e:?}"));
+                        return Err(wait_failed_error(target_name(target), &cause));
                     }
                     Idle::Dead => {
                         return Err(io::Error::new(
@@ -455,8 +570,8 @@ fn run_capture(
                             ),
                         ));
                     }
-                    // La sonda es el `GetNextPacketSize` del bucle de abajo: falla si la salida
-                    // desaparece o cambia, y `get_current_padding` no funciona en el loopback por
+                    // La sonda es el `GetNextPacketSize` del bucle de abajo: se espera que falle
+                    // si el dispositivo desaparece (sin comprobar en un PC real, #101), y `get_current_padding` no funciona en el loopback por
                     // proceso. La muerte del proceso de `App(pid)` no da error: la vigila la tanda B.
                     Idle::Probe => since_probe = Instant::now(),
                     Idle::Keep => continue,
@@ -474,6 +589,9 @@ fn run_capture(
                 let (read, info) = reader
                     .read_from_device(&mut raw)
                     .map_err(|e| werr("GetBuffer", e))?;
+                if info.flags.data_discontinuity {
+                    buffer.note_discontinuity();
+                }
                 samples.clear();
                 if info.flags.silent {
                     // Con SILENT el contenido no vale: son ceros.
@@ -837,6 +955,233 @@ mod tests {
         }
     }
 
+    // --- RED de D2-T3 (#86, #118, #101) ---
+
+    // Guarda del hilo de captura: un pánico sin `finish`/`fail` no puede dejar un micro mudo sin error.
+
+    #[test]
+    fn un_panico_del_hilo_de_captura_deja_un_error_y_no_un_silencio() {
+        let b = Arc::new(CaptureBuffer::new(16));
+        let p = Arc::clone(&b);
+        let h = thread::spawn(move || {
+            let _g = CaptureGuard::new(&p);
+            panic!("pánico de prueba en el hilo de captura");
+        });
+        assert!(h.join().is_err());
+        // Falla hoy: sin guarda, la espera da `Ok(false)` para siempre.
+        let e = b.wait_readable(Duration::from_millis(50)).unwrap_err();
+        assert!(e.to_string().contains("pánico"), "{e}");
+        assert!(b.read(&mut [0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn la_guarda_no_pisa_un_finish_ni_un_fail_ya_dados() {
+        let b = CaptureBuffer::new(16);
+        {
+            let _g = CaptureGuard::new(&b);
+            b.finish();
+        }
+        assert!(b.wait_readable(Duration::from_millis(10)).unwrap());
+        assert_eq!(b.read(&mut [0u8; 8]).unwrap(), 0);
+
+        let b = CaptureBuffer::new(16);
+        {
+            let _g = CaptureGuard::new(&b);
+            b.fail(io::Error::new(io::ErrorKind::BrokenPipe, "original"));
+        }
+        let e = b.wait_readable(Duration::from_millis(10)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        assert!(e.to_string().contains("original"), "{e}");
+    }
+
+    // `wait_readable` espera sin girar: se cuentan los cambios de contexto voluntarios del hilo
+    // (un bucle con `sleep(1ms)` daría cientos en 300 ms; la espera de la `Condvar`, un puñado).
+
+    #[cfg(target_os = "linux")]
+    fn voluntary_switches() -> u64 {
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_readable_vacia_no_gira() {
+        let b = CaptureBuffer::new(16);
+        let antes = voluntary_switches();
+        assert!(!b.wait_readable(Duration::from_millis(300)).unwrap());
+        let despertares = voluntary_switches() - antes;
+        assert!(
+            despertares <= 5,
+            "giró: {despertares} despertares en 300 ms"
+        );
+    }
+
+    // `join` con plazo en `Drop` (#118): un hilo atascado dentro de WASAPI no cuelga a quien lo suelta.
+
+    #[test]
+    fn join_until_no_espera_a_un_hilo_atascado_mas_alla_del_plazo() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let t = thread::spawn(move || {
+            gate.recv().ok();
+        });
+        let start = Instant::now();
+        let out = join_until(t, Duration::from_millis(100));
+        let e = start.elapsed();
+        // Se suelta al hilo para que la prueba no deje nada vivo.
+        release.send(()).unwrap();
+        assert_eq!(out, JoinOutcome::TimedOut);
+        assert!(e >= Duration::from_millis(100), "no espera el plazo: {e:?}");
+        assert!(e < Duration::from_secs(2), "{e:?}");
+    }
+
+    #[test]
+    fn join_until_distingue_hilo_limpio_de_hilo_con_panico() {
+        let limpio = thread::spawn(|| {});
+        assert_eq!(
+            join_until(limpio, Duration::from_secs(5)),
+            JoinOutcome::Clean
+        );
+        let roto = thread::spawn(|| panic!("pánico de prueba"));
+        assert_eq!(
+            join_until(roto, Duration::from_secs(5)),
+            JoinOutcome::Panicked
+        );
+    }
+
+    #[test]
+    fn join_until_espera_a_un_hilo_lento_dentro_del_plazo() {
+        let t = thread::spawn(|| thread::sleep(Duration::from_millis(100)));
+        assert_eq!(join_until(t, Duration::from_secs(5)), JoinOutcome::Clean);
+    }
+
+    // Huecos de WASAPI (`data_discontinuity`).
+
+    #[test]
+    fn los_huecos_de_wasapi_se_cuentan_aparte_de_lo_descartado() {
+        let b = CaptureBuffer::new(4);
+        assert_eq!(b.discontinuities(), 0);
+        b.note_discontinuity();
+        b.note_discontinuity();
+        b.push(&[1.0]);
+        assert_eq!(b.discontinuities(), 2);
+        assert_eq!(b.dropped_samples(), 0);
+    }
+
+    // Capacidad 0 y desbordamiento de `capacity * 4`.
+
+    #[test]
+    fn capacidad_cero_no_descarta_todo() {
+        let b = CaptureBuffer::new(0);
+        b.push(&[1.0]);
+        // Mínimo de una muestra: lo último que llegó se conserva.
+        assert_eq!(b.dropped_samples(), 0);
+        assert_eq!(drain(&b), le(&[1.0]));
+    }
+
+    #[test]
+    fn una_capacidad_enorme_no_desborda() {
+        // Falla hoy: `usize::MAX * 4` entra en pánico (desbordamiento) en depuración.
+        let b = CaptureBuffer::new(usize::MAX);
+        b.push(&[1.0, 2.0]);
+        assert_eq!(b.dropped_samples(), 0);
+        assert_eq!(drain(&b), le(&[1.0, 2.0]));
+    }
+
+    // Precedencia entre error y EOF: manda lo que ocurrió primero y no se reescribe.
+
+    #[test]
+    fn un_fail_posterior_a_finish_no_convierte_el_eof_en_error() {
+        let b = CaptureBuffer::new(16);
+        b.finish();
+        b.fail(io::Error::other("tarde"));
+        assert!(b.wait_readable(Duration::from_millis(10)).unwrap());
+        assert_eq!(b.read(&mut [0u8; 8]).unwrap(), 0);
+    }
+
+    #[test]
+    fn un_finish_posterior_a_fail_deja_el_error() {
+        let b = CaptureBuffer::new(16);
+        b.fail(io::Error::new(io::ErrorKind::BrokenPipe, "primero"));
+        b.finish();
+        assert_eq!(
+            b.read(&mut [0u8; 8]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(b.wait_readable(Duration::from_millis(10)).is_err());
+    }
+
+    #[test]
+    fn un_segundo_fail_no_pisa_al_primero() {
+        let b = CaptureBuffer::new(16);
+        b.fail(io::Error::new(io::ErrorKind::BrokenPipe, "primero"));
+        b.fail(io::Error::new(io::ErrorKind::TimedOut, "segundo"));
+        let e = b.read(&mut [0u8; 8]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        assert!(e.to_string().contains("primero"), "{e}");
+    }
+
+    // `recv_timeout`: una desconexión del hilo no es un plazo vencido.
+
+    #[test]
+    fn el_hilo_que_muere_antes_de_avisar_no_se_informa_como_plazo_vencido() {
+        let e = start_error(std::sync::mpsc::RecvTimeoutError::Disconnected, "micrófono");
+        assert_ne!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(e.to_string().contains("micrófono"), "{e}");
+        let e = start_error(std::sync::mpsc::RecvTimeoutError::Timeout, "micrófono");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // #101: causa del error de espera, umbral de 50 ms y borde `idle == límite`.
+
+    #[test]
+    fn el_error_de_espera_fallida_lleva_la_causa() {
+        let e = wait_failed_error("micrófono", &"WAIT_FAILED (6)");
+        assert!(e.to_string().contains("micrófono"), "{e}");
+        assert!(e.to_string().contains("WAIT_FAILED (6)"), "{e}");
+    }
+
+    #[test]
+    fn el_umbral_de_espera_fallida_es_de_50_ms() {
+        let con = |waited_ms| {
+            on_idle(
+                None,
+                Duration::from_millis(waited_ms),
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(con(49), Idle::WaitFailed);
+        assert_eq!(con(50), Idle::Keep);
+    }
+
+    #[test]
+    fn el_micro_muere_solo_cuando_idle_supera_el_limite() {
+        let limit = idle_limit(CaptureTarget::Microphone).unwrap();
+        let con = |idle| {
+            on_idle(
+                Some(limit),
+                Duration::from_millis(100),
+                idle,
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(con(limit), Idle::Keep, "idle == límite aún no es muerto");
+        assert_eq!(con(limit + Duration::from_millis(1)), Idle::Dead);
+    }
+
+    #[test]
+    fn la_sonda_del_loopback_toca_justo_en_el_intervalo() {
+        let con = |since| on_idle(None, Duration::from_millis(100), Duration::ZERO, since);
+        assert_eq!(con(PROBE_EVERY - Duration::from_millis(1)), Idle::Keep);
+        assert_eq!(con(PROBE_EVERY), Idle::Probe);
+    }
+
     // --- Wine (sin audio real) ---
 
     #[cfg(windows)]
@@ -848,6 +1193,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "PC real: abre el micrófono; solo con Andrés delante"]
     fn abrir_sin_audio_da_un_error_claro_y_no_un_panico() {
         match WasapiSource::open() {
             Ok(mut s) => {
