@@ -164,6 +164,17 @@ impl PolicyEnv {
     }
 }
 
+/// El riesgo de la firma de `claude.exe` (#124): solo `Trusted` no añade nada; cualquier otra, y una que
+/// no se pudo comprobar, pide aprobación (falla cerrado).
+fn sig_risk(sig: ClaudeSig) -> Risk {
+    match sig {
+        ClaudeSig::Trusted => Risk::Allow,
+        ClaudeSig::Unsigned | ClaudeSig::Invalid | ClaudeSig::OtherSigner | ClaudeSig::Unknown => {
+            Risk::Confirm(Reason::ClaudeSignature(sig))
+        }
+    }
+}
+
 /// `match` exhaustivo, sin `_ =>`: una variante nueva de `Action` no compila sin clasificarla.
 pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
     // ADR-43: una app apagada se niega antes que nada, así que tampoco la autorizan una aprobación ni
@@ -312,9 +323,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // Un repositorio traído con `git pull` puede tener hooks que Claude Code ejecuta al abrirse.
             ClaudeAction::New { folder }
             | ClaudeAction::Continue { folder }
-            | ClaudeAction::Resume { folder, .. } => {
-                external.worst(on_folder(folder, Access::Read, env))
-            }
+            | ClaudeAction::Resume { folder, .. } => external
+                .worst(on_folder(folder, Access::Read, env))
+                .worst(sig_risk(env.claude_sig)),
             // Solo lee: sin `external`, pero la carpeta cuenta como una lectura (F2-U17, D2).
             ClaudeAction::ListSessions { folder } => on_folder(folder, Access::Read, env),
         },

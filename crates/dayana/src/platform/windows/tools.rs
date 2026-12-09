@@ -183,9 +183,8 @@ impl Os for RealOs {
     fn claude_launch(&self, args: &[OsString], cwd: &Path, approved: ClaudeSig) -> io::Result<()> {
         dayana_win32::console::spawn_claude(args, cwd, approved)
     }
-    // RED: esqueleto; la GREEN abre `claude.exe` del perfil y llama a `authenticode::verify`.
     fn claude_signature(&self) -> ClaudeSig {
-        ClaudeSig::Unknown
+        dayana_win32::console::claude_signature()
     }
 }
 

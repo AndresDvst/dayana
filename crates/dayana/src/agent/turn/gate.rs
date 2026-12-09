@@ -8,6 +8,8 @@ use tokio::sync::watch;
 
 use crate::daemon::TurnState;
 use crate::exec::CommandRunner;
+#[cfg(windows)]
+use crate::platform::windows::tools::Os;
 use crate::policy::approval::{ApprovalId, Decision, DescribeError, describe_for};
 use crate::policy::caller::{SudoLaunchError, SudoRequest, SudoWindowGuard, sudo_window_launch};
 use crate::policy::recipients::{self, UnverifiedRecipients};
@@ -24,6 +26,19 @@ use super::{
     CANCELLED_RESULT, CHECK_FAILED, MAX_SUMMARY_CHARS, NOT_ASKED_AFTER_EXPIRY, RISK_CHANGED,
     SUDO_WINDOW_BUSY, SUDO_WINDOW_CLOSED, SUDO_WINDOW_FAILED, ToolCtx, TurnCtx,
 };
+
+/// `env` con la firma de `claude.exe` que ve `os`, solo para abrir Claude Code (`new`, `continue` y
+/// `resume`); para el resto, `env` queda como está. Sin `os` no se puede lanzar nada (la herramienta da
+/// `unavailable`), así que ahí no se lee.
+#[cfg(windows)]
+fn with_claude_sig(mut env: PolicyEnv, action: &Action, os: Option<&dyn Os>) -> PolicyEnv {
+    if let (Action::ClaudeCode(c), Some(os)) = (action, os)
+        && !matches!(c, tools::ClaudeAction::ListSessions { .. })
+    {
+        env.claude_sig = os.claude_signature();
+    }
+    env
+}
 
 /// Lo que decide el hilo de [`gate`] antes de preguntar.
 enum Checked {
@@ -52,6 +67,8 @@ pub(super) async fn gate<R: CommandRunner>(
     untyped: UnverifiedRecipients,
 ) -> Gate {
     let elevator = ctx.tools.executor.elevator();
+    #[cfg(windows)]
+    let os = ctx.tools.executor.os();
     let check = move || {
         // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
         // (F2-U17, D1).
@@ -60,6 +77,9 @@ pub(super) async fn gate<R: CommandRunner>(
             // No se clasificó nada: lo que había era un nombre sin resolver, que `classify` niega.
             Err(e) => return (Risk::Deny(UNRESOLVED_FOLDER), Checked::Unprepared(e)),
         };
+        // #124: la firma se lee justo antes de clasificar, y `classify` sigue siendo una función pura.
+        #[cfg(windows)]
+        let env = with_claude_sig(env, &action, os.as_deref());
         let risk = recipients::raise(classify(&action, &env), &action, &untyped);
         // Después de `classify`: lo prohibido no se lee ni para el diff (F2-U10).
         let action = match risk {

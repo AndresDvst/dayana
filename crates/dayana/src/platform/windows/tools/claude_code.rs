@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::Os;
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
-use crate::policy::risk::{ClaudeSig, PolicyEnv, Reason, Risk, classify};
+use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::tools::fs::PrepareError;
 use crate::tools::validate::{clean_field, is_session_id};
 use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
@@ -36,6 +36,8 @@ const FOLDER_CHANGED: &str = "la carpeta cambió desde que se autorizó, o es pr
 const NOT_A_FOLDER: &str = "la carpeta no existe o no es una carpeta; no se ejecutó";
 const NOT_INSTALLED: &str = r"Claude Code no está en %USERPROFILE%\.local\bin\claude.exe (su instalador nativo); no se ejecutó";
 const DENIED: &str = "claude.exe pasa por un enlace o Windows negó el acceso; no se ejecutó";
+const SIG_CHANGED: &str =
+    "la firma de claude.exe cambió desde que se autorizó; no se ejecutó. Vuelve a pedirlo";
 const FAILED: &str = "no se pudo abrir Claude Code";
 const UNKNOWN_END: &str = "cancelado; no se sabe si la terminal llegó a abrirse";
 
@@ -113,8 +115,8 @@ pub(crate) async fn run(
         if stop.is_cancelled() {
             return done(Outcome::Cancelled, CANCELLED);
         }
-        // RED: esqueleto; la GREEN pasa `env.claude_sig`, la firma que vio quien autorizó.
-        report(os.claude_launch(&args, &folder, ClaudeSig::Unknown), opened)
+        // La firma que vio quien autorizó: se vuelve a comprobar sobre el exe retenido al lanzar.
+        report(os.claude_launch(&args, &folder, env.claude_sig), opened)
     };
     match blocking(job, cancel, CANCEL_GRACE).await {
         Ok(out) => out,
@@ -169,6 +171,8 @@ fn report(launched: io::Result<()>, opened: &str) -> ToolOutput {
         clean_field(&e.to_string())
     );
     let why = match e.kind() {
+        // `launch_in` rechaza con `InvalidData` una firma distinta de la aprobada (#124).
+        io::ErrorKind::InvalidData => return done(Outcome::NotExecuted, SIG_CHANGED),
         io::ErrorKind::NotFound => NOT_INSTALLED,
         io::ErrorKind::PermissionDenied => DENIED,
         _ => FAILED,

@@ -90,18 +90,20 @@ fn launch_in<T>(
     args: &[OsString],
     cwd: &Path,
     lookup: &dyn Fn(&str) -> Option<OsString>,
-    _verify: impl Fn(&File) -> ClaudeSig,
-    _approved: ClaudeSig,
+    verify: impl Fn(&File) -> ClaudeSig,
+    approved: ClaudeSig,
     create: impl FnOnce(Launch) -> io::Result<T>,
 ) -> io::Result<T> {
-    let exe = profile.join(r".local\bin\claude.exe");
-    // Antes de abrirlo: a través de un enlace hacia una UNC, abrir ya conectaría.
-    reject_remote(&exe)?;
-    reject_reparse(&exe)?;
-    // Retenido hasta que el proceso existe: nadie lo escribe, lo borra ni mueve una carpeta suya.
-    let _held = open_deny_write(&exe)?;
-    // Otra vez con el archivo ya retenido: lo que cambiara entre la comprobación y la apertura.
-    reject_reparse(&exe)?;
+    // `held` se retiene hasta el final: durante `create`, nadie escribe, borra ni mueve el exe.
+    let (exe, held) = open_claude(profile)?;
+    // La firma del archivo ya retenido: no puede cambiar hasta que el proceso existe. Si no es la que
+    // vio quien autorizó, no se lanza nada.
+    if verify(&held) != approved {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "la firma de claude.exe no es la que se autorizó",
+        ));
+    }
     reject_remote(cwd)?;
     if !std::fs::metadata(cwd).map_err(not_a_folder)?.is_dir() {
         return Err(not_a_folder(io::Error::other("es un archivo")));
@@ -118,6 +120,32 @@ fn launch_in<T>(
         exe,
         cwd: cwd.to_owned(),
     })
+}
+
+/// Abre `<perfil>\.local\bin\claude.exe` con las comprobaciones de siempre y lo RETIENE (nadie lo
+/// escribe, lo borra ni mueve una carpeta suya mientras el `File` viva).
+fn open_claude(profile: &Path) -> io::Result<(PathBuf, File)> {
+    let exe = profile.join(r".local\bin\claude.exe");
+    // Antes de abrirlo: a través de un enlace hacia una UNC, abrir ya conectaría.
+    reject_remote(&exe)?;
+    reject_reparse(&exe)?;
+    let held = open_deny_write(&exe)?;
+    // Otra vez con el archivo ya retenido: lo que cambiara entre la comprobación y la apertura.
+    reject_reparse(&exe)?;
+    Ok((exe, held))
+}
+
+/// La firma de `claude.exe` del perfil ahora (#124). Cualquier fallo al abrirlo o al leer su firma es
+/// `Unknown`: falla cerrado, nunca `Trusted` por defecto. El archivo se suelta al volver; al lanzar se
+/// vuelve a comprobar sobre el que se retiene (`spawn_claude`).
+pub fn claude_signature() -> ClaudeSig {
+    let Ok(profile) = known_folder(KnownFolder::Profile) else {
+        return ClaudeSig::Unknown;
+    };
+    match open_claude(&profile) {
+        Ok((_, held)) => authenticode::verify(&held),
+        Err(_) => ClaudeSig::Unknown,
+    }
 }
 
 /// Una ruta absoluta de disco local: ni UNC (abrirla filtra NTLM) ni de dispositivo.

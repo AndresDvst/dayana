@@ -389,7 +389,7 @@ fn open_disk(path: &Path, access: u32) -> io::Result<OwnedHandle> {
 }
 
 /// La ruta final de un *handle* ya abierto, sin el prefijo `\\?\` cuando es seguro quitarlo.
-fn final_of(file: &OwnedHandle) -> io::Result<PathBuf> {
+fn final_of(file: &impl AsRawHandle) -> io::Result<PathBuf> {
     let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
 
     // Primera pasada: búfer nulo de tamaño 0, devuelve el tamaño necesario con el NUL.

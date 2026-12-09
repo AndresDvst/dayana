@@ -1,7 +1,7 @@
 //! Identificador de aprobación, decisión del usuario y máquina de aprobaciones (ADR-12, ADR-16, §5.5).
 
 use super::recipients::UnverifiedRecipients;
-use super::risk::{Reason, Risk};
+use super::risk::{ClaudeSig, Reason, Risk};
 use super::windows::command::program_name;
 use crate::tools::command::SudoRequest;
 use crate::tools::{
@@ -570,6 +570,13 @@ pub fn describe_for(
     {
         detail.push_str("\nAtención: esto puede ejecutar o instalar algo.");
     }
+    // #124: por qué se pregunta; en la parte del demonio, fuera del `why`.
+    if let Risk::Confirm(Reason::ClaudeSignature(sig)) = risk {
+        detail.push_str(&format!(
+            "\nclaude.exe no lleva la firma esperada de Anthropic: {}. ¿Lo abro igualmente?",
+            signature_reason(*sig)
+        ));
+    }
     // RF-05.12: delante, para que se vea primero en la isla; en la parte del demonio, fuera del `why`.
     if !untyped.is_empty() {
         let notice: Vec<String> = untyped
@@ -597,6 +604,17 @@ pub fn describe_for(
         action: daemon_part,
         voice_ok: untyped.is_empty() && voice_approvable(action, said.all_pronounceable()),
     })
+}
+
+/// El motivo de la tarjeta de `claude.exe` (#124). `Trusted` no llega (no pregunta); si llegara, se dice
+/// lo más prudente.
+fn signature_reason(sig: ClaudeSig) -> &'static str {
+    match sig {
+        ClaudeSig::Unsigned => "no está firmado",
+        ClaudeSig::Invalid => "su firma no es válida o está dañada",
+        ClaudeSig::OtherSigner => "lo firmó otra persona u organización",
+        ClaudeSig::Unknown | ClaudeSig::Trusted => "no se pudo comprobar su firma",
+    }
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? `values_ok` dice si cada valor que lee la voz
