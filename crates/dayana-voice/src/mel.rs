@@ -18,33 +18,151 @@ pub enum MelError {
     TooShort { got: usize, min: usize },
 }
 
+/// Bins de la DFT (`n_fft / 2 + 1`).
+const N_BINS: usize = 257;
+/// Muestras de la ventana Hann.
+const WIN: usize = 400;
+/// Desplazamiento de la ventana dentro del marco de 512 (centrada, 56 a cada lado).
+const PAD: usize = 56;
+const HOP: usize = 160;
+const SR: f64 = 16000.0;
+const N_FFT: f64 = 512.0;
+const TOP_DB: f64 = 80.0;
+
 /// Calculador con las tablas precalculadas.
-#[allow(dead_code)] // RED: la GREEN lee las tablas
 pub struct Mel {
-    /// Ventana Hann periódica, 400 valores.
+    /// Ventana Hann periódica, 400 valores (la lee solo la prueba: el cálculo usa `cos` y `sin`).
+    #[allow(dead_code)]
     hann: Vec<f32>,
     /// Banco mel Slaney, 32×257 por filas.
     bank: Vec<f32>,
+    /// `cos(2πkn/512)·hann[n]`, 257×400 por filas.
+    cos: Vec<f32>,
+    /// `sin(2πkn/512)·hann[n]`, 257×400 por filas.
+    sin: Vec<f32>,
+}
+
+/// Hz a mel, escala Slaney (librosa con `htk=False`).
+fn hz_to_mel(f: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    if f >= 1000.0 {
+        1000.0 / f_sp + (f / 1000.0).ln() / (6.4f64.ln() / 27.0)
+    } else {
+        f / f_sp
+    }
+}
+
+fn mel_to_hz(m: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_mel = 1000.0 / f_sp;
+    if m >= min_log_mel {
+        1000.0 * ((6.4f64.ln() / 27.0) * (m - min_log_mel)).exp()
+    } else {
+        f_sp * m
+    }
 }
 
 impl Mel {
     /// Construye las tablas (ventana, DFT 257×400 y banco mel).
     pub fn new() -> Mel {
-        // RED: sin implementar.
+        let hann64: Vec<f64> = (0..WIN)
+            .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / WIN as f64).cos())
+            .collect();
+
+        let mut cos = Vec::with_capacity(N_BINS * WIN);
+        let mut sin = Vec::with_capacity(N_BINS * WIN);
+        for k in 0..N_BINS {
+            for (n, w) in hann64.iter().enumerate() {
+                // k·n mod 512 mantiene exacto el ángulo (y la periodicidad de la tabla).
+                let ang = 2.0 * std::f64::consts::PI * ((k * n) % 512) as f64 / N_FFT;
+                cos.push((ang.cos() * w) as f32);
+                sin.push((ang.sin() * w) as f32);
+            }
+        }
+
+        let (lo, hi) = (hz_to_mel(60.0), hz_to_mel(3800.0));
+        let mel_f: Vec<f64> = (0..N_MELS + 2)
+            .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (N_MELS + 1) as f64))
+            .collect();
+        let mut bank = Vec::with_capacity(N_MELS * N_BINS);
+        for i in 0..N_MELS {
+            let (d_lo, d_hi) = (mel_f[i + 1] - mel_f[i], mel_f[i + 2] - mel_f[i + 1]);
+            let norm = 2.0 / (mel_f[i + 2] - mel_f[i]);
+            for k in 0..N_BINS {
+                let f = k as f64 * SR / N_FFT;
+                let lower = (f - mel_f[i]) / d_lo;
+                let upper = (mel_f[i + 2] - f) / d_hi;
+                bank.push((lower.min(upper).max(0.0) * norm) as f32);
+            }
+        }
+
         Mel {
-            hann: Vec::new(),
-            bank: Vec::new(),
+            hann: hann64.iter().map(|&w| w as f32).collect(),
+            bank,
+            cos,
+            sin,
         }
     }
 
     /// DB antes de `x/10 + 2`: una fila de 32 bandas por trama.
-    pub fn compute_db(&self, _samples: &[i16]) -> Result<Vec<[f32; N_MELS]>, MelError> {
-        todo!("GREEN: melspectrograma en dB")
+    pub fn compute_db(&self, samples: &[i16]) -> Result<Vec<[f32; N_MELS]>, MelError> {
+        if samples.len() < MIN_SAMPLES {
+            return Err(MelError::TooShort {
+                got: samples.len(),
+                min: MIN_SAMPLES,
+            });
+        }
+        let frames = (samples.len() - MIN_SAMPLES) / HOP + 1;
+        let mut db = Vec::with_capacity(frames);
+        let mut power = [0f64; N_BINS];
+        for t in 0..frames {
+            let start = t * HOP + PAD;
+            let seg: Vec<f64> = samples[start..start + WIN]
+                .iter()
+                .map(|&s| f64::from(s))
+                .collect();
+            // shortcut: DFT directa O(N·K), mejorar solo si el perfil lo pide
+            for (k, p) in power.iter_mut().enumerate() {
+                let row = k * WIN..(k + 1) * WIN;
+                let dot = |table: &[f32]| -> f64 {
+                    table[row.clone()]
+                        .iter()
+                        .zip(&seg)
+                        .map(|(&c, &x)| f64::from(c) * x)
+                        .sum()
+                };
+                let (re, im) = (dot(&self.cos), dot(&self.sin));
+                *p = re * re + im * im;
+            }
+            let mut frame = [0f64; N_MELS];
+            for (m, v) in frame.iter_mut().enumerate() {
+                let w = &self.bank[m * N_BINS..(m + 1) * N_BINS];
+                let mel: f64 = w.iter().zip(&power).map(|(&b, &p)| f64::from(b) * p).sum();
+                *v = 10.0 * mel.max(1e-10).log10();
+            }
+            db.push(frame);
+        }
+        // top_db sobre el máximo de toda la llamada, no por trama.
+        let floor = db.iter().flatten().copied().fold(f64::MIN, f64::max) - TOP_DB;
+        Ok(db
+            .iter()
+            .map(|f| {
+                let mut out = [0f32; N_MELS];
+                for (o, &v) in out.iter_mut().zip(f) {
+                    *o = v.max(floor) as f32;
+                }
+                out
+            })
+            .collect())
     }
 
     /// Salida final que consume el embedding: `db/10 + 2`.
-    pub fn compute(&self, _samples: &[i16]) -> Result<Vec<[f32; N_MELS]>, MelError> {
-        todo!("GREEN: db/10 + 2")
+    pub fn compute(&self, samples: &[i16]) -> Result<Vec<[f32; N_MELS]>, MelError> {
+        let mut db = self.compute_db(samples)?;
+        for v in db.iter_mut().flatten() {
+            *v = *v / 10.0 + 2.0;
+        }
+        Ok(db)
     }
 }
 
