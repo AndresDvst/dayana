@@ -280,6 +280,13 @@
     - lista de SID restringidos: el usuario, el SID de inicio de sesión (`TokenLogonSid`), Everyone, BUILTIN\Users, Authenticated Users, RESTRICTED y **el marcador**. Así pasan las ACL normales de System32 y del perfil.
     - **se mantienen los 7 SID:** quitar el SID de inicio de sesión rompe `user32` (los hijos mueren con 0xC0000142), así que esa vía no sirve y el cierre de `WinSta0` se hace con la denegación al marcador;
     - **`TokenDefaultDacl` propia** (usuario, SYSTEM e inicio de sesión, **sin el marcador**). Si no, el hijo heredaba la de Dayana, con la denegación al marcador, y `user32` fallaba con `STATUS_DLL_INIT_FAILED` (0xC0000142).
+  - **Integridad según la aprobación (#85):**
+    - las órdenes de `run_command` **sin aprobación** corren en **integridad Baja**; las **aprobadas** siguen en Media. Los demás hijos con barrera (voz, `pdftotext`, etc.) no cambian;
+    - el modo viaja de la autorización al lanzamiento (`CmdMode::Unapproved` → `barrier_spawn_low`); ante la duda, Baja, y si no se puede bajar el token, **la orden no se ejecuta**;
+    - la **estación sin nombre** lleva **siempre** la etiqueta Baja `S:(ML;;NW;;;LW)`, la cree quien la cree: se comparte por sesión y conserva la de su creador, y sin ella `user32` muere con 0xC0000142 en un hijo Bajo. No da más derechos (la DACL no cambia y dentro solo hay escritorios de la barrera);
+    - el **escritorio**, que es de cada hijo, solo se etiqueta Baja si el hijo es Bajo: un hijo Bajo no puede escribir en el de uno aprobado;
+    - un hijo Bajo **no puede escribir** en nada Medio, tampoco en `TEMP` (`Dayana-tmp`). A propósito no se abre ninguna carpeta; una orden sin aprobación que necesite escribir falla (por ejemplo, `sort` de un archivo grande, que vuelca a `TEMP`);
+    - sonda en el PC: `whoami`, `git status`, `dir`, `type`, `findstr` y `where` funcionan igual a Baja; `OpenProcess(PROCESS_VM_WRITE)` sobre un proceso Medio da acceso denegado; `winget list` ya fallaba dentro de la barrera en Media.
   - **La denegación del marcador, en los datos de Dayana (C1).** El marcador tiene una ACE `D` (`GA`, más `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` y `WRITE_OWNER`) **explícita y primera**:
     - en cada archivo que escribe `write_atomic(Private)`: `D:P(D;;FA;;;<marcador>)(A;;FA;;;<usuario>)(A;;FA;;;SY)(A;;;;;OW)`, puesta **al crear el archivo** con `SECURITY_ATTRIBUTES`, nunca después; `FA` y no `GA` (un bit genérico puede quedar sin traducir), y la ACE de OWNER RIGHTS sin derechos (`OW`) quita al dueño el READ_CONTROL y el WRITE_DAC implícitos (MS-DTYP 2.5.3.2), como en la tubería (W-03, SEC, 2026-12-04);
     - en `%APPDATA%\Dayana` y `%LOCALAPPDATA%\Dayana`: `(D;OICI;FA;;;<marcador>)`, que heredan `dayana.db`, `-wal`, `-shm` y los registros. La ACE de OWNER RIGHTS que deben heredar los archivos se decide y se prueba en W-08c y en la G3 de W-07s;
@@ -320,7 +327,7 @@
   **No contiene código malicioso aprobado:**
   - puede persistir con el Programador de tareas o WMI por COM, con claves Run o con servicios (si es administrador);
   - lee todo el perfil del usuario;
-  - y puede inyectarse en otros procesos del usuario de integridad media (`PROCESS_VM_WRITE` sobre `explorer`, el navegador o una PowerShell abierta) y salir de la barrera con el token completo. Pasa porque el SID del usuario es uno de los SID restrictivos (sin él no se podría leer el perfil) y porque el hijo sigue en integridad media. Es la misma clase de riesgo que el Programador de tareas o WMI. La mejora, integridad baja para las órdenes sin aprobación, está en el #85 (A4 de la re-revisión de SEC de W-07b T1, 2026-12-04).
+  - y, **si está aprobado**, puede inyectarse en otros procesos del usuario de integridad media (`PROCESS_VM_WRITE` sobre `explorer`, el navegador o una PowerShell abierta) y salir de la barrera con el token completo. Pasa porque el SID del usuario es uno de los SID restrictivos (sin él no se podría leer el perfil) y porque el hijo aprobado sigue en integridad media. Es la misma clase de riesgo que el Programador de tareas o WMI. Las órdenes **sin aprobación** ya no pueden: corren en integridad Baja (#85; A4 de la re-revisión de SEC de W-07b T1, 2026-12-04).
 
   **La defensa real es la aprobación (RF-05) y la lista negra (ADR-70).**
 - **Descartado:**
@@ -334,6 +341,10 @@
   - **R3:** se confirmó A1 (el hijo abría el escritorio del usuario). Una estación con nombre dio acceso denegado.
   - **R4:** estación sin nombre; el hijo ya no abre `Default`, pero volvía a `WinSta0` por el SID de inicio de sesión, y quitarlo rompe `user32`.
   - **R5** (aprobada por el mantenedor tras el límite de 3 rondas): `protect_interactive_desktop()`. En el PC, `user32`, los objetos con nombre, `cmd` y `powershell` funcionan; `winsta_escape` y `desktop_escape` dan acceso denegado; la DACL se restauró idéntica. **A1 cerrado.**
+- **Estación compartida de la sesión (#85, 2026-12-09).**
+  - **Problema:** Chromium (Cursor, Edge) crea la estación sin nombre de la sesión (`Service-0x0-<luid>$`) copiando la DACL de `WinSta0`, con la Deny al marcador. `CreateWindowStationW(NULL)` devolvía esa misma estación y los hijos con el marcador no inicializaban user32 (0xC0000142).
+  - **Arreglo:** tras crearla, `sanitize_window_station` quita de su DACL solo las ACE del marcador (idempotente; falla cerrado si es `WinSta0` o si la DACL quedaría vacía; se relee para verificar). Una estación con nombre propio no vale: sin admin da error 5.
+  - **Limitación (SEC, aceptada por el mantenedor):** esa DACL es de la sesión, así que cualquier hijo con barrera puede modificarla (quitar nuestras Deny al marcador) mientras viva la estación, y la Deny de `WinSta0` se copia a objetos de otras aplicaciones.
 - **Consecuencias:**
   - todo va en `dayana-win32`;
   - las pruebas de seguridad son manuales en el PC (§17).
@@ -472,6 +483,8 @@
 | Borrar | `del`, `erase`, `rd`, `rmdir`, `format`, `Remove-Item`; git destructivo como en Linux | `Confirm(Delete)` |
 | Energía | `shutdown`, `logoff` | `Confirm(Power)` |
 
+- **`reg query` también pide confirmación (a propósito, #149.10):** la clase «Ajustes del sistema y persistencia» se decide por el programa, no por la subcomando, y el registro puede contener secretos y rutas sensibles. Un `reg query` de solo lectura sin tarjeta sería una excepción nueva; hoy no la hay. Si el mantenedor la quiere, iría junto a `dir` y `findstr`, con una lista blanca de `query` y sin `add`, `delete`, `import`, `export`, `save`, `load`, `restore` ni `copy`.
+
 - **Ejecución:**
   - los programas externos van por `CreateProcessW` directo, **solo `.exe`**, con la ruta absoluta resuelta en el PATH del sistema, **no a través de `cmd`**;
   - las órdenes internas (`dir`, `type`, `echo`, `where`) usan `cmd.exe /d /c` con la ruta de `GetSystemDirectoryW`, nunca `%COMSPEC%` ni el PATH. Antes, los metacaracteres ya habrán dado «no analizable».
@@ -487,6 +500,11 @@
   - `IFileOperation` (papelera), `ShellExecuteExW` e `IDesktopWallpaper` se ejecutan en un hijo bajo demanda (`dayana-win-ui --shell-op`), no en el demonio. Así las extensiones de shell de terceros no se cargan en el demonio ni le suman RAM;
   - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza. Borrar es mandar a la papelera.
   - **cómo recibe la orden (desvío de «con *nonce*», 2026-12-05, #38):** el demonio la escribe en una tubería anónima que solo hereda ese hijo; no hay *nonce* ni conexión de vuelta, y el resultado es el código de salida. Quien lance el exe a mano no gana nada que no pueda hacer ya como el mismo usuario.
+- **Claude Code sin `wt` (2026-12-05, #45; sustituye a `wt.exe` + `claude` de la tabla):**
+  - `claude.exe` se lanza directamente con `CreateProcessW` y `CREATE_NEW_CONSOLE`, con la carpeta como directorio de trabajo. Motivo: `wt` parte su línea de órdenes por `;`, y una carpeta puede llevarlo;
+  - solo la ruta exacta `<perfil>\.local\bin\claude.exe`, con el perfil de `SHGetKnownFolderPath`: nunca PATH, `.cmd` ni un alias. Se rechaza si él o un antepasado es un punto de reanálisis, y queda abierto sin compartir escritura ni borrado mientras se lanza. **Provisional hasta que el mantenedor lo ratifique;** la firma Authenticode es el #124;
+  - la terminal no entra en la barrera ni en ningún *job* de Dayana, no hereda *handles* y recibe una lista cerrada de variables (`dayana-win32/src/console.rs`), `USERPROFILE` y `NoDefaultCurrentDirectoryInExePath=1`;
+  - listar sesiones y buscar la carpeta por su nombre quedan para el #125.
 - **Cerrar procesos (M6):**
   - nunca se cierran `lsass`, `csrss`, `wininit`, `winlogon`, `services`, `smss`, `explorer`, `dwm`, `svchost`, `sihost`, `consent`, `MsMpEng`, `SecurityHealth*` ni `dayana*`;
   - se compara por la **ruta de la imagen**, no por el nombre;
@@ -507,7 +525,7 @@
 | isla, bloqueo y pausar la música | ADR-64, WTS y SMTC | 2 |
 | volumen, MPRIS, UPower | `IAudioEndpointVolume`, SMTC, `GetSystemPowerStatus` | 2 |
 | bloquear, suspender y apagar | `LockWorkStation`, `SetSuspendState`, `shutdown` (crítico) | 2 |
-| fondo, captura, `ps`/`kill`, terminal | `IDesktopWallpaper` (`--shell-op`), `Windows.Graphics.Capture`, Toolhelp y M6, `wt.exe` | 2 |
+| fondo, captura, `ps`/`kill`, terminal | `IDesktopWallpaper` (`--shell-op`), `Windows.Graphics.Capture`, Toolhelp y M6, `claude.exe` en una consola nueva | 2 |
 | Meet, Wi-Fi, Bluetooth y `pdftotext` | ADR-69, WLAN API, WinRT y `pdftotext.exe` (D-81, con barrera) | 3 |
 
 - **Descartado:** PowerShell como ejecutor general.

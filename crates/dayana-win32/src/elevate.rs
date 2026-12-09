@@ -317,10 +317,8 @@ fn walk_admin_only(
     can_change: impl Fn(&Path) -> io::Result<bool>,
 ) -> io::Result<bool> {
     // Primero los enlaces de toda la ruta: abrir para leer una ACL los sigue.
-    for level in path.ancestors() {
-        if reparse(level)? {
-            return Ok(false);
-        }
+    if any_reparse(path, reparse)? {
+        return Ok(false);
     }
     for (depth, level) in path.ancestors().enumerate() {
         let (owner, aces) = match acl(level) {
@@ -391,10 +389,18 @@ pub(crate) fn open_deny_write(path: &Path) -> io::Result<File> {
 /// ¿El destino o algún antepasado es un punto de reanálisis (enlace simbólico o unión)?
 pub fn has_reparse_in_path(path: &Path) -> io::Result<bool> {
     check_input_path(path)?;
-    // El propio `path` y cada antepasado, de abajo arriba; `symlink_metadata` no sigue el enlace y, si
-    // algo no existe o no se puede leer, es un error (fallo cerrado).
-    for ancestor in path.ancestors() {
-        if is_reparse(ancestor)? {
+    // `symlink_metadata` no sigue el enlace y, si algo no existe o no se puede leer, es un error
+    // (fallo cerrado).
+    any_reparse(path, is_reparse)
+}
+
+/// ¿El propio `path` o algún antepasado es un punto de reanálisis? Se mira de la RAÍZ a la hoja y se
+/// corta en el primero: con una carrera, un enlace (p. ej. hacia la red) en un antepasado no se
+/// atraviesa para mirar lo que cuelga de él antes de haberlo detectado.
+fn any_reparse(path: &Path, reparse: impl Fn(&Path) -> io::Result<bool>) -> io::Result<bool> {
+    let levels: Vec<&Path> = path.ancestors().collect();
+    for level in levels.into_iter().rev() {
+        if reparse(level)? {
             return Ok(true);
         }
     }
@@ -891,7 +897,7 @@ fn recycle_in_sta(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsString;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
@@ -1221,7 +1227,7 @@ mod tests {
     }
 
     /// `mklink /J enlace destino` con `cmd`, que no pide privilegios.
-    fn make_junction(link: &Path, target: &Path) {
+    pub(crate) fn make_junction(link: &Path, target: &Path) {
         let cmd = system_cmd_exe().expect("cmd.exe");
         let args = [
             OsString::from("/d"),
@@ -1431,6 +1437,36 @@ mod tests {
             )
             .expect_err("no se pudo leer la ACL");
         }
+    }
+
+    #[test]
+    fn reparse_is_checked_from_the_root_down_and_stops_at_the_first_link() {
+        let exe = Path::new(r"C:\a\b\c.exe");
+        let seen = std::cell::RefCell::new(Vec::new());
+        // Enlace en `C:\a` y un error más abajo: sale el enlace sin haber mirado lo de debajo.
+        let link = |level: &Path| {
+            seen.borrow_mut().push(level.to_path_buf());
+            if level == Path::new(r"C:\a") {
+                Ok(true)
+            } else if level.starts_with(r"C:\a\b") {
+                Err(io::Error::from_raw_os_error(53))
+            } else {
+                Ok(false)
+            }
+        };
+        assert!(any_reparse(exe, link).expect("el enlace manda"));
+        assert_eq!(*seen.borrow(), [Path::new(r"C:\"), Path::new(r"C:\a")]);
+        seen.borrow_mut().clear();
+        let ok = walk_admin_only(
+            exe,
+            link,
+            |_| unreachable!("sin ACL tras un enlace"),
+            Path::new(""),
+            no_probe,
+        )
+        .expect("el enlace manda");
+        assert!(!ok);
+        assert_eq!(*seen.borrow(), [Path::new(r"C:\"), Path::new(r"C:\a")]);
     }
 
     /// Para los recorridos en los que la sonda no se tiene que llamar.

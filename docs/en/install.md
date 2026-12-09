@@ -72,7 +72,7 @@ gnome-extensions enable dayana@andresdvst.github.io
 On Linux the daemon does not download these by itself. Put them in place by hand (voice does not start without them):
 
 - **VAD (Silero):** the file `silero_vad.onnx` (v6.2.3, 2,327,524 bytes) in `~/.local/share/dayana/models/`. Dayana checks its SHA256 on load and rejects it if it does not match. The `libonnxruntime1.21` library is already in the packages above.
-- **Piper:** the executable at `~/.local/share/dayana/piper/piper`, owned by your user and not writable by group or others (`chmod go-w`). Voices are downloaded later from **Settings → Voice**.
+- **Piper:** the executable at `~/.local/share/dayana/piper/piper`, owned by your user and not writable by group or others (`chmod go-w`). Download: `piper_linux_x86_64.tar.gz` from release 2023.11.14-2 of `rhasspy/piper` (SHA256 `a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992`, per `docs/construccion/F3-U05.md`; the code only fixes the path, it does not download Piper on Linux). Voices are downloaded later from **Settings → Voice** and stored in `~/.local/share/dayana/models/` (`<voice>.onnx` and `<voice>.onnx.json`; the default is `es_AR-daniela-high`).
 
 > These commands have not been tested on a clean machine.
 
@@ -108,6 +108,7 @@ If you use local Whisper, download a quantized model (default: `ggml-small-q5_1.
 - The package is built from Linux with `scripts/build-windows.sh` (mingw-w64).
 - Run it from the package folder, in a non-elevated 64-bit PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
 - It asks for 3 providers and their models (suggests Vertex, NVIDIA and AI Studio, in that order), the Whisper option, the API keys (not shown) and auto-start at login.
+- If the Visual C++ Redistributable 2015-2022 (x64) that voice needs is missing, it asks permission, downloads it from Microsoft, checks its signature and installs it after the UAC prompt.
 - With a single UAC prompt it copies the program to `%ProgramFiles%\Dayana` and verifies its SHA256.
 - `-WhatIf` changes nothing; `-Uninstall` uninstalls.
 

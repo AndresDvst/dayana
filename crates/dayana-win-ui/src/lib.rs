@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::image::check_image_file;
 use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
 use dayana_common::ui_text::{
     Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest, sudo_card,
@@ -124,17 +125,79 @@ pub fn perform(
     op: ShellOp,
     recycle: impl FnOnce(&Path) -> io::Result<()>,
     open: impl FnOnce(&str) -> io::Result<()>,
+    wallpaper: impl FnOnce(&Path) -> io::Result<()>,
 ) -> u8 {
     let done = match op {
         ShellOp::Trash { path } => recycle(Path::new(&path)),
         ShellOp::Open { target } => open(&target),
+        // El hijo no se fía de la orden: solo una imagen local llega al shell.
+        ShellOp::Wallpaper { path } => {
+            let path = Path::new(&path);
+            check_image_file(path).and_then(|()| wallpaper(path))
+        }
     };
     match done {
         Ok(()) => EXIT_OK,
         Err(e) => {
-            crate::diag!("dayana-win-ui: la orden falló ({:?})", e.kind());
+            crate::diag!("{}", failure_line(&e));
             EXIT_FAILED
         }
+    }
+}
+
+/// La línea de registro de una orden fallida: el tipo y el código (un HRESULT o un error de Win32), con
+/// la etiqueta fija de la API si la dio `dayana-win32`; nunca el texto del error, que puede llevar rutas.
+fn failure_line(e: &io::Error) -> String {
+    #[cfg(windows)]
+    if let Some((api, code)) = dayana_win32::com_code_of(e) {
+        return format!(
+            "dayana-win-ui: la orden falló ({:?}, {api}, código {:#010x})",
+            e.kind(),
+            code.cast_unsigned()
+        );
+    }
+    match e.raw_os_error() {
+        Some(code) => format!(
+            "dayana-win-ui: la orden falló ({:?}, código {:#010x})",
+            e.kind(),
+            code.cast_unsigned()
+        ),
+        None => format!("dayana-win-ui: la orden falló ({:?})", e.kind()),
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    fn denied_hresult() -> i32 {
+        0x8007_0005_u32.cast_signed()
+    }
+
+    #[test]
+    fn the_failure_line_carries_the_hresult_and_never_the_text() {
+        let denied = io::Error::from_raw_os_error(denied_hresult());
+        assert_eq!(
+            failure_line(&denied),
+            format!(
+                "dayana-win-ui: la orden falló ({:?}, código 0x80070005)",
+                denied.kind()
+            )
+        );
+        #[cfg(windows)]
+        {
+            let labeled = dayana_win32::com_code_error("SetWallpaper", denied_hresult());
+            assert_eq!(
+                failure_line(&labeled),
+                "dayana-win-ui: la orden falló (Other, SetWallpaper, código 0x80070005)"
+            );
+        }
+        let with_path = io::Error::new(io::ErrorKind::NotFound, r"C:\Users\yo\secreto.png");
+        let line = failure_line(&with_path);
+        assert!(
+            !line.contains("secreto") && !line.contains("código"),
+            "{line}"
+        );
     }
 }
 
@@ -524,8 +587,8 @@ pub fn start(
 
 pub mod island;
 pub use island::{
-    IslandShape, IslandUpdate, IslandView, island_shape, island_view, open_main_window,
-    open_main_window_detached, place, run_events, tint, work_area_rect,
+    IslandShape, IslandUpdate, IslandView, is_vertical, island_shape, island_view,
+    open_main_window, open_main_window_detached, place, run_events, tint, work_area_rect,
 };
 
 pub mod approval_state;
@@ -545,6 +608,10 @@ pub use look::{IslandColors, Ring, SystemColors, SystemLook, island_colors, wind
 pub mod client;
 pub mod diag;
 pub mod pages;
+/// El botón «Grabar "Dayana"» de Ajustes sin Slint (#110): lanza `--record-wake` y cuenta cómo fue.
+pub mod record_wake;
+/// El hijo real de ese botón: `dayana.exe --record-wake` sin consola, con su texto leído en hilos.
+pub mod record_wake_proc;
 /// Los Ajustes de la ventana sin Slint (W-11b, RF-06.7): cargar, foto y guardar.
 pub mod settings;
 pub use client::{

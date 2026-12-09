@@ -48,11 +48,41 @@ pub(crate) fn hide_params(program: &str, params: &str) -> String {
 }
 
 /// Pasada previa (#107): tapa en las órdenes de Windows las palabras que son contraseña, y solo
-/// ellas. Lineal. Con `split`, el texto se parte en órdenes como en `cmd` (solo `"` entrecomilla y
-/// `^` escapa); sin él es un solo argv.
-// shortcut: quedan a la vista `cmdkey`, la orden que va tras `psexec`, `for`, `if` o `@`, `cmd /c"…"` pegado, un programa con espacios tras una sola comilla de `cmd /c "`, lo que sigue a un `;()` sin comillas dentro de una clave (en el resumen de un `sudo`, también a un `&|<>`), las opciones tras una redirección en medio de la orden y las líneas que siguen a una comilla sin cerrar; ampliar si aparece en actions
-fn hide_windows_passwords(text: &str, split: bool) -> String {
-    let ends = |c: char| c.is_whitespace() || (split && ORDER_SEPARATORS.contains(c));
+/// ellas. Lineal. Con `cmd`, el texto se parte en órdenes como en `cmd` (solo `"` entrecomilla y
+/// `^` escapa; `^` antes de un salto de línea lo une con la línea siguiente); sin él es un solo argv.
+/// Con `cmd` no se sabe si un `sudo` es la herramienta propia (un solo argv: `&` es parte de la clave)
+/// o texto de `run_command` (que `cmd` parte en `&`): se hacen las dos lecturas y se tapa la unión de
+/// los rangos, que es tapar de más y nunca de menos.
+// shortcut: quedan a la vista `cmdkey`, la orden que va tras `psexec`, `for`, `if` o `@`, `-File`/`-EncodedCommand` de PowerShell, la orden de PowerShell tras `Invoke-Expression`, `iex`, `Start-Process` o una variable (solo se ven `-c 'orden'` y `-c "& { orden }"`), `cmd /c"…"` pegado, un programa con espacios tras una sola comilla de `cmd /c "`, lo que sigue a un `;()` sin comillas dentro de una clave, las opciones tras una redirección en medio de la orden y las líneas que siguen a una comilla sin cerrar; ampliar si aparece en actions; tras un `sudo` se tapa de más: la unión de leerlo como un solo argv y como órdenes de `cmd` (`a & sudo net user x p & b` tapa también lo que sigue a `p`)
+fn hide_windows_passwords(text: &str, cmd: bool) -> String {
+    let mut hidden = scan(text, cmd, true);
+    if cmd {
+        hidden.extend(scan(text, cmd, false));
+    }
+    // Unión: ordenados y sin solapes, para que cada secreto salga con un solo `***`.
+    hidden.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(hidden.len());
+    for range in hidden {
+        match merged.last_mut() {
+            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for range in merged {
+        out.push_str(&text[from..range.start]);
+        out.push_str(HIDDEN);
+        from = range.end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// Los rangos de `text` que son contraseña. `sudo_argv`: tras `sudo`, el resto de la línea es un solo
+/// argv (la herramienta `sudo` no pasa por `cmd`); si no, los separadores de `cmd` siguen cortando.
+fn scan(text: &str, cmd: bool, sudo_argv: bool) -> Vec<Range<usize>> {
+    let ends = |c: char, split: bool| c.is_whitespace() || (split && ORDER_SEPARATORS.contains(c));
     let mut hidden = Vec::new();
     let mut order = Order::default();
     // `wrapped`: dentro de las comillas que envuelven la orden de `cmd /c` o `runas`, que no son
@@ -60,21 +90,34 @@ fn hide_windows_passwords(text: &str, split: bool) -> String {
     let (mut start, mut quoted, mut wrapped) = (None, false, false);
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
+        let split = cmd && order.argv == Argv::Split;
         if quoted {
             quoted = c != '"';
             continue;
         }
+        // `^` + salto de línea: la orden sigue en la línea siguiente, sin acabar la palabra.
+        if split
+            && c == '^'
+            && let Some(&(_, n)) = chars.peek()
+            && matches!(n, '\n' | '\r')
+        {
+            chars.next();
+            if n == '\r' {
+                chars.next_if(|&(_, n)| n == '\n');
+            }
+            continue;
+        }
         // `""C:\a b\x.exe" …"`: la segunda comilla ya es la del programa.
         let opens = c == '"' && start.is_none() && order.wraps() && !text[..i].ends_with('"');
-        let closes = c == '"' && wrapped && chars.peek().is_none_or(|&(_, n)| ends(n));
+        let closes = c == '"' && wrapped && chars.peek().is_none_or(|&(_, n)| ends(n, split));
         if opens {
             wrapped = true;
-        } else if closes || ends(c) {
+        } else if closes || ends(c, split) {
             if let Some(from) = start.take() {
-                order.word(text, from..i, &mut hidden);
+                order.word(text, from..i, &mut hidden, sudo_argv);
             }
             wrapped &= !closes;
-            if split && (ORDER_SEPARATORS.contains(c) || matches!(c, '\n' | '\r')) {
+            if (split && ORDER_SEPARATORS.contains(c)) || (cmd && matches!(c, '\n' | '\r')) {
                 std::mem::take(&mut order).close(&mut hidden);
                 wrapped &= !matches!(c, '\n' | '\r');
             }
@@ -87,22 +130,22 @@ fn hide_windows_passwords(text: &str, split: bool) -> String {
         }
     }
     if let Some(from) = start {
-        order.word(text, from..text.len(), &mut hidden);
+        order.word(text, from..text.len(), &mut hidden, sudo_argv);
     }
     order.close(&mut hidden);
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    for range in hidden {
-        out.push_str(&text[from..range.start]);
-        out.push_str(HIDDEN);
-        from = range.end;
-    }
-    out.push_str(&text[from..]);
-    out
+    hidden
+}
+
+/// Cómo se parte lo que sigue a `sudo`: como órdenes de `cmd` o como un solo argv.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Argv {
+    #[default]
+    Split,
+    One,
 }
 
 /// Lo que se sabe de la orden que se está leyendo: qué se espera de su siguiente palabra.
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Expect {
     #[default]
     Program,
@@ -120,6 +163,17 @@ enum Expect {
     Psexec,
     Reg,
     RegAdd,
+    /// `start` y `call`: la siguiente palabra que no es una opción es la orden. `title_pending`: aún
+    /// puede venir el título entre comillas de `start` (`start "t" orden`).
+    Launcher {
+        title_pending: bool,
+    },
+    /// El valor de una opción de `start` que lo lleva (`/d dir`): no es el título ni la orden.
+    LauncherValue {
+        title_pending: bool,
+    },
+    /// `powershell` y `pwsh`: la orden va tras `-c`/`-Command` o es la primera palabra que la sea.
+    Powershell,
     Nothing,
 }
 
@@ -132,6 +186,8 @@ struct Order {
     reg_option: Option<char>,
     reg_secret: bool,
     reg_data: Vec<Range<usize>>,
+    /// Tras `sudo` (si `sudo_argv`): el resto de la línea es un solo argv, sin separadores de `cmd`.
+    argv: Argv,
 }
 
 impl Order {
@@ -140,7 +196,13 @@ impl Order {
         !self.password_next && matches!(self.expect, Expect::Runas | Expect::CmdProgram)
     }
 
-    fn word(&mut self, text: &str, at: Range<usize>, hidden: &mut Vec<Range<usize>>) {
+    fn word(
+        &mut self,
+        text: &str,
+        at: Range<usize>,
+        hidden: &mut Vec<Range<usize>>,
+        sudo_argv: bool,
+    ) {
         let raw = &text[at.clone()];
         let word = raw.replace('"', "").to_ascii_lowercase();
         let option = word.starts_with('/');
@@ -151,11 +213,42 @@ impl Order {
             return;
         }
         match self.expect {
+            // `{` suelta (`& { net user a x }`): la orden viene después.
+            Expect::Program | Expect::CmdProgram if is_block_open(&word) => {}
             Expect::Program | Expect::CmdProgram => self.expect = program(&word),
             Expect::Sudo if option || word.starts_with('-') => {}
-            Expect::Sudo => self.expect = program(&word),
+            Expect::Sudo => {
+                self.expect = program(&word);
+                self.argv = if sudo_argv { Argv::One } else { Argv::Split };
+            }
             Expect::Runas if option => self.switch(&word, raw, at, hidden),
             Expect::Runas => self.expect = program(&word),
+            Expect::Launcher { title_pending } if option => {
+                if matches!(word.as_str(), "/d" | "/node" | "/affinity") {
+                    self.expect = Expect::LauncherValue { title_pending };
+                }
+            }
+            Expect::LauncherValue { title_pending } => {
+                self.expect = Expect::Launcher { title_pending };
+            }
+            // El título de `start "t" orden`: una palabra entre comillas que no es un programa conocido.
+            Expect::Launcher {
+                title_pending: true,
+            } if raw.starts_with('"') && matches!(program(&word), Expect::Nothing) => {
+                self.expect = Expect::Launcher {
+                    title_pending: false,
+                };
+            }
+            Expect::Launcher { .. } => self.expect = program(&word),
+            Expect::Powershell if is_command_switch(&word) => self.expect = Expect::CmdProgram,
+            Expect::Powershell if word.starts_with('-') => {}
+            // Un valor de otra opción (`-ExecutionPolicy Bypass`) no es la orden: se sigue buscando.
+            Expect::Powershell => {
+                let next = program(&word);
+                if !matches!(next, Expect::Nothing) {
+                    self.expect = next;
+                }
+            }
             Expect::Cmd if word == "/c" || word == "/k" => self.expect = Expect::CmdProgram,
             Expect::Cmd if option => {}
             Expect::Net if word == "user" || word == "users" => self.expect = Expect::NetUser(0),
@@ -224,6 +317,8 @@ impl Order {
 
 /// Qué esperar tras el programa `word` (en minúsculas y sin comillas), con o sin ruta y `.exe`.
 fn program(word: &str) -> Expect {
+    // `'net` y `{net` (PowerShell): las comillas simples y la llave no son parte del programa.
+    let word = word.trim_matches('\'').trim_start_matches('{');
     let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
     match name.strip_suffix(".exe").unwrap_or(name) {
         "sudo" | "gsudo" => Expect::Sudo,
@@ -233,8 +328,26 @@ fn program(word: &str) -> Expect {
         "schtasks" => Expect::Schtasks,
         "psexec" | "psexec64" => Expect::Psexec,
         "reg" => Expect::Reg,
+        "start" => Expect::Launcher {
+            title_pending: true,
+        },
+        "call" => Expect::Launcher {
+            title_pending: false,
+        },
+        "powershell" | "pwsh" => Expect::Powershell,
         _ => Expect::Nothing,
     }
+}
+
+/// Una palabra que solo abre un bloque o una cadena de PowerShell (`{`, `'`).
+fn is_block_open(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(|c| matches!(c, '{' | '\''))
+}
+
+/// `-c` o `-Command` de PowerShell (con `/` también, y abreviado: PowerShell acepta el prefijo).
+fn is_command_switch(word: &str) -> bool {
+    word.strip_prefix(['-', '/'])
+        .is_some_and(|name| !name.is_empty() && "command".starts_with(name))
 }
 
 fn hide_known(text: &str) -> String {
@@ -725,6 +838,233 @@ mod tests {
             ("runas /user:x /rp s3 cmd", "runas /user:x /rp *** cmd"),
             ("runas /user:x /pass:s3 cmd", "runas /user:x /pass:*** cmd"),
             ("The net user alice account", "The net user alice account"),
+        ]);
+    }
+
+    // #107: un `sudo` no pasa por `cmd`: toda la línea es un solo argv y `&`, `|` o `^` son de la clave.
+    #[test]
+    fn a_sudo_line_is_one_argv_so_the_separators_belong_to_the_password() {
+        check(&[
+            ("sudo net user ana P&ss", "sudo net user ana ***"),
+            ("sudo net user ana P|ss;(x)", "sudo net user ana ***"),
+            ("gsudo net user ana Pa^&ss", "gsudo net user ana ***"),
+            (
+                "sudo reg add K /v pwd /d a&b",
+                "sudo reg add K /v pwd /d ***",
+            ),
+        ]);
+    }
+
+    // #107 (ronda 1): `hide_secrets` también ve el texto de `run_command`, que `cmd` parte en `&`, `|`, `;`:
+    // se tapa la unión de las dos lecturas y ninguna segunda orden deja su clave a la vista.
+    #[test]
+    fn a_sudo_line_in_run_command_text_still_splits_on_cmd_separators() {
+        check(&[
+            (
+                "sudo net user ana X & net user bob Y",
+                "sudo net user ana *** & net user bob ***",
+            ),
+            (
+                "sudo net user ana X | net user bob Y",
+                "sudo net user ana *** | net user bob ***",
+            ),
+            (
+                "sudo net user ana X ; net user bob Y",
+                "sudo net user ana *** ; net user bob ***",
+            ),
+            (
+                "sudo net user ana X && net user bob Y",
+                "sudo net user ana *** && net user bob ***",
+            ),
+            (
+                "sudo cmd /c net user a x & net user b y",
+                "sudo cmd /c net user a *** & net user b ***",
+            ),
+            (
+                "sudo net user ana P & net user bob Q",
+                "sudo net user ana *** & net user bob ***",
+            ),
+            // La clave con `&` pegado sigue tapada entera.
+            ("sudo net user ana P&ss", "sudo net user ana ***"),
+        ]);
+    }
+
+    // #107 (ronda 1): PowerShell con la orden entre comillas simples o en un bloque `& { … }`.
+    #[test]
+    fn finds_the_order_in_powershell_single_quotes_and_blocks() {
+        check(&[
+            (
+                "powershell -c 'net user ana Clave'",
+                "powershell -c 'net user ana ***",
+            ),
+            (
+                r#"powershell -c "& { net user ana Clave }""#,
+                r#"powershell -c "& { net user ana *** }""#,
+            ),
+            (
+                "pwsh -Command 'reg add K /v pwd /d x'",
+                "pwsh -Command 'reg add K /v pwd /d ***",
+            ),
+            // Lo que no lleva una clave se deja.
+            ("powershell -c 'Get-Date'", "powershell -c 'Get-Date'"),
+            (
+                r#"powershell -c "& { Get-Date }""#,
+                r#"powershell -c "& { Get-Date }""#,
+            ),
+        ]);
+    }
+
+    // #107: `^` justo antes del salto de línea continúa la orden en la línea siguiente.
+    #[test]
+    fn a_caret_before_a_newline_continues_the_order() {
+        check(&[
+            ("net user ana ^\nClave", "net user ana ^\n***"),
+            ("net user ana ^\r\nClave", "net user ana ^\r\n***"),
+            ("net user ana Pa^\nss", "net user ana ***"),
+            ("net user ana Pa^\r\nss & ver", "net user ana *** & ver"),
+            ("net user ana\nClave", "net user ana\nClave"),
+        ]);
+    }
+
+    // #107: `start`, `call` y los intérpretes (`powershell`, `pwsh`) lanzan otra orden con su clave.
+    #[test]
+    fn finds_the_order_behind_start_call_and_powershell() {
+        check(&[
+            ("start net user ana Clave", "start net user ana ***"),
+            (
+                r#"start "t" /b net user ana Clave"#,
+                r#"start "t" /b net user ana ***"#,
+            ),
+            (
+                r#"start "" /wait net user ana Clave"#,
+                r#"start "" /wait net user ana ***"#,
+            ),
+            ("call net user ana Clave", "call net user ana ***"),
+            (
+                "cmd /c start /wait net user ana Clave",
+                "cmd /c start /wait net user ana ***",
+            ),
+            (
+                r#"powershell -c "net user ana Clave""#,
+                r#"powershell -c "net user ana ***""#,
+            ),
+            (
+                "powershell -NoProfile -Command net user ana Clave",
+                "powershell -NoProfile -Command net user ana ***",
+            ),
+            ("pwsh -c net user ana Clave", "pwsh -c net user ana ***"),
+            (
+                "powershell.exe net user ana Clave",
+                "powershell.exe net user ana ***",
+            ),
+            (
+                r#"powershell -c "reg add K /v pwd /d x""#,
+                r#"powershell -c "reg add K /v pwd /d ***""#,
+            ),
+            // Lo que no lleva una clave se deja.
+            ("start notepad a.txt", "start notepad a.txt"),
+            ("call :label net user", "call :label net user"),
+            ("powershell -c Get-Date", "powershell -c Get-Date"),
+        ]);
+    }
+
+    // #107 (BAJO de la G2): variantes de la opción de orden de PowerShell y valores de otras opciones.
+    #[test]
+    fn finds_the_order_behind_powershell_option_variants() {
+        check(&[
+            (
+                "powershell -ExecutionPolicy Bypass -c net user ana Clave",
+                "powershell -ExecutionPolicy Bypass -c net user ana ***",
+            ),
+            (
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command net user ana Clave",
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command net user ana ***",
+            ),
+            (
+                r#"powershell -co "net user ana Clave""#,
+                r#"powershell -co "net user ana ***""#,
+            ),
+            ("pwsh -com net user ana Clave", "pwsh -com net user ana ***"),
+            (
+                "powershell /c net user ana Clave",
+                "powershell /c net user ana ***",
+            ),
+            (
+                "powershell /Command net user ana Clave",
+                "powershell /Command net user ana ***",
+            ),
+            (
+                "powershell -COMMAND net user ana Clave",
+                "powershell -COMMAND net user ana ***",
+            ),
+            (
+                "POWERSHELL.EXE -C net user ana Clave",
+                "POWERSHELL.EXE -C net user ana ***",
+            ),
+            // Sin clave no se toca nada.
+            (
+                "powershell -ExecutionPolicy Bypass -c Get-Date",
+                "powershell -ExecutionPolicy Bypass -c Get-Date",
+            ),
+        ]);
+    }
+
+    // #107 (BAJO de la G2): `start` con opciones que llevan valor (`/d dir`).
+    #[test]
+    fn finds_the_order_behind_start_options_with_a_value() {
+        check(&[
+            (
+                r"start /d C:\x net user ana Clave",
+                r"start /d C:\x net user ana ***",
+            ),
+            (
+                r#"start /D "C:\a b" net user ana Clave"#,
+                r#"start /D "C:\a b" net user ana ***"#,
+            ),
+            (
+                r#"start "t" /d C:\x /wait net user ana Clave"#,
+                r#"start "t" /d C:\x /wait net user ana ***"#,
+            ),
+            (
+                r#"start /d C:\x "t" net user ana Clave"#,
+                r#"start /d C:\x "t" net user ana ***"#,
+            ),
+            (
+                r"start /node 1 /affinity 3 net user ana Clave",
+                r"start /node 1 /affinity 3 net user ana ***",
+            ),
+            (
+                r"start /d C:\x notepad a.txt",
+                r"start /d C:\x notepad a.txt",
+            ),
+        ]);
+    }
+
+    // #107 (BAJO de la G2): `^` + salto de línea dentro de comillas; se tapa de más, nunca de menos.
+    #[test]
+    fn a_caret_and_newline_inside_quotes_stay_hidden() {
+        check(&[
+            ("net user ana \"Pa^\nss\"", "net user ana ***"),
+            ("net user ana \"Pa^\r\nss\" & ver", "net user ana *** & ver"),
+            ("net user \"a^\nb\" Clave", "net user \"a^\nb\" ***"),
+            ("net user ana \"Pa^\nss\"\nver", "net user ana ***\nver"),
+        ]);
+    }
+
+    // #107: la tubería (`|`) acaba la orden como `&`.
+    #[test]
+    fn a_pipe_ends_the_windows_order() {
+        check(&[
+            (
+                "net user ana Clave | findstr ana",
+                "net user ana *** | findstr ana",
+            ),
+            ("echo x | net user ana Clave", "echo x | net user ana ***"),
+            (r#"net user ana "a|b" | more"#, "net user ana *** | more"),
+            (
+                r"reg add K /v pwd /d x | more",
+                r"reg add K /v pwd /d *** | more",
+            ),
         ]);
     }
 

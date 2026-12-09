@@ -25,6 +25,9 @@ const EXTERNAL_MAX: usize = 80;
 /// Avisos pendientes de decir en voz alta; los que no caben solo se ven (F5-U03b, §0.2 punto 6).
 pub const ANNOUNCE_CAP: usize = 4;
 
+/// El aviso de cada captura de pantalla (D-13).
+pub(crate) const SCREEN_TAKEN: &str = "Capturé la pantalla";
+
 /// Nivel de un aviso. Por D-Bus viaja como texto (`as_str`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -125,6 +128,17 @@ impl AlertStore {
     /// Info más viejo; si todos son Warn, sale el Warn más viejo para otro Warn, y un Info que
     /// llega se descarta (M-SF): un Info nunca echa a un Warn. Lo que sale deja un `warn!`.
     pub fn push(&self, level: Level, text: &str) {
+        self.try_push(level, text);
+    }
+
+    /// Si un aviso de `level` entraría ahora: con la lista llena de `Warn`, un `Info` se descarta.
+    pub fn accepts(&self, level: Level) -> bool {
+        let rows = self.rows.borrow();
+        level == Level::Warn || rows.len() < CAP || rows.iter().any(|a| a.level == Level::Info)
+    }
+
+    /// Como [`AlertStore::push`], y dice si el aviso quedó guardado.
+    pub fn try_push(&self, level: Level, text: &str) -> bool {
         let text = sanitize_line(text, TEXT_MAX);
         let stored = self.rows.send_if_modified(|rows| {
             if let Some(i) = rows.iter().position(|a| a.level == level && a.text == text) {
@@ -163,7 +177,7 @@ impl AlertStore {
             true
         });
         if !stored {
-            return;
+            return false;
         }
         #[cfg(test)]
         if let Some(hook) = &self.hook {
@@ -181,6 +195,7 @@ impl AlertStore {
         {
             tracing::debug!("aviso sin decir en voz alta: {e}");
         }
+        true
     }
 
     /// Quita el aviso `id`. `false` si no existía (y entonces no publica nada).
@@ -361,3 +376,59 @@ pub use pipelines::{
 pub use tick::{DiskSample, DiskWatch, disk_percent, from_statvfs, remind_due, run_tick};
 #[cfg(target_os = "linux")]
 pub use unread::{restore_unread, save_unread_for_reexec, take_unread, unread_file};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_of(level: Level) -> Arc<AlertStore> {
+        let store = AlertStore::new();
+        for i in 0..CAP {
+            store.push(level, &format!("aviso {i}"));
+        }
+        store
+    }
+
+    #[test]
+    fn accepts_a_warn_always_and_an_info_only_if_there_is_room_or_an_info_to_evict() {
+        let warns = full_of(Level::Warn);
+        assert!(!warns.accepts(Level::Info), "un Info no echa a un Warn");
+        assert!(warns.accepts(Level::Warn), "un Warn siempre entra");
+        warns.push(Level::Warn, "otro");
+        assert_eq!(warns.snapshot().len(), CAP);
+
+        let mixed = full_of(Level::Warn);
+        mixed.dismiss(1);
+        mixed.push(Level::Info, "uno");
+        assert!(
+            mixed.accepts(Level::Info),
+            "con un Info dentro, otro Info entra"
+        );
+
+        assert!(AlertStore::new().accepts(Level::Info), "con hueco entra");
+    }
+
+    #[test]
+    fn try_push_says_false_when_an_info_is_dropped_by_a_full_warn_list() {
+        let warns = full_of(Level::Warn);
+        assert!(!warns.try_push(Level::Info, "no cabe"));
+        assert!(warns.try_push(Level::Warn, "sí cabe"));
+    }
+
+    #[test]
+    fn the_screen_notice_survives_sanitizing_unchanged() {
+        let store = AlertStore::new();
+        assert!(store.try_push(Level::Info, SCREEN_TAKEN));
+        let rows = store.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, SCREEN_TAKEN);
+        assert_eq!(rows[0].level, Level::Info);
+    }
+
+    #[test]
+    fn try_push_sanitizes_the_text_before_storing_it() {
+        let store = AlertStore::new();
+        assert!(store.try_push(Level::Info, "a\nb\u{202e}c"));
+        assert_eq!(store.snapshot()[0].text, "a bc");
+    }
+}
