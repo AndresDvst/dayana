@@ -2011,6 +2011,11 @@ fn sin_memoria_para_el_whisper_la_voz_lo_dice_y_no_encola_nada() {
             cmds.contains(&C::Speak(NO_MEMORY.into())),
             "meet {meet}: {cmds:?}"
         );
+        // #139: la isla también lo enseña (la transcripción se borra al volver a reposo).
+        assert!(
+            cmds.contains(&C::PublishTranscript(NO_MEMORY.into())),
+            "meet {meet}: {cmds:?}"
+        );
         assert!(
             !cmds.contains(&C::Speak(STT_FAILED.into())),
             "meet {meet}: {cmds:?}"

@@ -172,8 +172,8 @@
   - **DACL (A1):**
 
     `D:P(D;;GA;;;<marcador>)(A;;0x00120083;;;<SID-usuario>)(A;;;;;OW)`
-    - el usuario solo tiene `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE` (`0x00120083`), **sin** `FILE_CREATE_PIPE_INSTANCE`;
-    - `OW` sin derechos quita los derechos implícitos del dueño (`READ_CONTROL` y `WRITE_DAC`);
+    - el usuario solo tiene `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE` (`0x00120083`), **sin** `FILE_WRITE_ATTRIBUTES` ni `FILE_CREATE_PIPE_INSTANCE`;
+    - `OW` sin derechos quita los derechos implícitos del dueño (`READ_CONTROL` y `WRITE_DAC`), así que `READ_CONTROL` del usuario va explícito (lo pide tokio al abrir y la comprobación de la DACL);
     - sin SYSTEM;
     - el marcador de ADR-67 tiene el acceso denegado.
 
@@ -377,6 +377,13 @@
       - los patrones `*.kdbx`, `*.pfx`, `*.p12`, `id_*` y `.env*`;
       - toda ruta UNC (`\\…`, fuga de NTLM).
     - **Escritura que pide confirmación:** las carpetas Startup (del usuario y comunes), `profile.ps1` (los perfiles de PowerShell), `%ProgramFiles%\Dayana`, `LocalAppData\Dayana-models`, `HKCU\…\Run` y `HKCU\Environment`.
+    - **Escritura protegida como en Linux (#129).** Además de lo anterior, escribir pide confirmación en:
+      - la lista de escritura de Linux (`CONFIRM_WRITE`) bajo `%USERPROFILE%` (`.gitconfig`, `.config\git`, `.cargo` con `config` y `config.toml`, `.bashrc` y demás perfiles de *shell*, `.local\bin`, `.claude`…);
+      - sus equivalentes de Windows: `.claude.json`, `Documents\PowerShell`, `Documents\WindowsPowerShell`, `_vimrc`, `vimfiles`, `%APPDATA%\` `.emacs`, `.emacs.d`, el menú Inicio (usuario y común) y `SendTo`, y `%LOCALAPPDATA%\` `Microsoft\WindowsApps` y `nvim`;
+      - lo que se ejecuta al abrir una consola, un editor o un cliente MCP: `%APPDATA%\` `npm` (los `.cmd` globales), `Claude\claude_desktop_config.json` y `Code\User`; `%LOCALAPPDATA%\` `Microsoft\Windows Terminal` y los paquetes `Packages\Microsoft.WindowsTerminal*`; y, con la carpeta Documentos real (`FOLDERID_Documents`, también redirigida a OneDrive), `PowerShell` y `WindowsPowerShell` (módulos y perfiles);
+      - en cualquier carpeta: `.git` entera, `.git\…\hooks`, `.git\…\config`, `.claude\…`, `.mcp.json` y `.vscode` entera;
+      - un **antepasado** de cualquier ruta protegida, cuando es lo que una acción crea, mueve, copia encima o borra (Linux solo cubre los antepasados con nombre y los de la configuración de Dayana). Mover un repositorio entero no pregunta, como en Linux;
+      - un **enlace colgante**: se clasifica el destino recorrido y nunca es libre.
     - **Lectura sobre rutas protegidas** con `type`, `dir /s`, `findstr /s` o `where /r`: se aplica la regla del antepasado de Linux (si el argumento es un antepasado de una ruta protegida y hay búsqueda recursiva, se pide confirmación).
   - **Normalización (M2):**
     - `\\?\` y `\\.\` se rechazan **en la entrada**;
@@ -480,6 +487,11 @@
   - `IFileOperation` (papelera), `ShellExecuteExW` e `IDesktopWallpaper` se ejecutan en un hijo bajo demanda (`dayana-win-ui --shell-op`), no en el demonio. Así las extensiones de shell de terceros no se cargan en el demonio ni le suman RAM;
   - **papelera:** si el volumen no tiene papelera, o si el destino o un antepasado es un punto de reanálisis, se rechaza. Borrar es mandar a la papelera.
   - **cómo recibe la orden (desvío de «con *nonce*», 2026-12-05, #38):** el demonio la escribe en una tubería anónima que solo hereda ese hijo; no hay *nonce* ni conexión de vuelta, y el resultado es el código de salida. Quien lance el exe a mano no gana nada que no pueda hacer ya como el mismo usuario.
+- **Claude Code sin `wt` (2026-12-05, #45; sustituye a `wt.exe` + `claude` de la tabla):**
+  - `claude.exe` se lanza directamente con `CreateProcessW` y `CREATE_NEW_CONSOLE`, con la carpeta como directorio de trabajo. Motivo: `wt` parte su línea de órdenes por `;`, y una carpeta puede llevarlo;
+  - solo la ruta exacta `<perfil>\.local\bin\claude.exe`, con el perfil de `SHGetKnownFolderPath`: nunca PATH, `.cmd` ni un alias. Se rechaza si él o un antepasado es un punto de reanálisis, y queda abierto sin compartir escritura ni borrado mientras se lanza. **Provisional hasta que el mantenedor lo ratifique;** la firma Authenticode es el #124;
+  - la terminal no entra en la barrera ni en ningún *job* de Dayana, no hereda *handles* y recibe una lista cerrada de variables (`dayana-win32/src/console.rs`), `USERPROFILE` y `NoDefaultCurrentDirectoryInExePath=1`;
+  - listar sesiones y buscar la carpeta por su nombre quedan para el #125.
 - **Cerrar procesos (M6):**
   - nunca se cierran `lsass`, `csrss`, `wininit`, `winlogon`, `services`, `smss`, `explorer`, `dwm`, `svchost`, `sihost`, `consent`, `MsMpEng`, `SecurityHealth*` ni `dayana*`;
   - se compara por la **ruta de la imagen**, no por el nombre;
@@ -500,7 +512,7 @@
 | isla, bloqueo y pausar la música | ADR-64, WTS y SMTC | 2 |
 | volumen, MPRIS, UPower | `IAudioEndpointVolume`, SMTC, `GetSystemPowerStatus` | 2 |
 | bloquear, suspender y apagar | `LockWorkStation`, `SetSuspendState`, `shutdown` (crítico) | 2 |
-| fondo, captura, `ps`/`kill`, terminal | `IDesktopWallpaper` (`--shell-op`), `Windows.Graphics.Capture`, Toolhelp y M6, `wt.exe` | 2 |
+| fondo, captura, `ps`/`kill`, terminal | `IDesktopWallpaper` (`--shell-op`), `Windows.Graphics.Capture`, Toolhelp y M6, `claude.exe` en una consola nueva | 2 |
 | Meet, Wi-Fi, Bluetooth y `pdftotext` | ADR-69, WLAN API, WinRT y `pdftotext.exe` (D-81, con barrera) | 3 |
 
 - **Descartado:** PowerShell como ejecutor general.

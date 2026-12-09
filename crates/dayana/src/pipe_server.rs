@@ -18,7 +18,7 @@ use dayana_common::config::{Config, ConfigError};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire};
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
-    Access, CallKind, MeetProp, NonceRole, Opening, Prop, ServerMsg, classify_pipe_client,
+    Access, CallKind, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening,
 };
 use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
@@ -62,7 +62,8 @@ pub fn next_backoff(prev: Duration) -> Duration {
 }
 
 /// #84: si el fallo número `failures` seguido de `connect` (1 el primero) se registra con `warn!`:
-/// el primero y después uno de cada diez, para no llenar el registro.
+/// el primero y después uno de cada diez, para no llenar el registro. Con 0 (sin fallos) da `true`, porque
+/// 0 es múltiplo de diez: quien llama cuenta desde 1.
 pub fn should_log_failure(failures: u32) -> bool {
     failures == 1 || failures.is_multiple_of(10)
 }
@@ -81,6 +82,115 @@ pub fn connect_failure_level(failures: u32) -> Option<tracing::Level> {
         Some(tracing::Level::ERROR)
     } else {
         Some(tracing::Level::WARN)
+    }
+}
+
+/// #84: lo que hace la instancia tras un intento de `connect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accept {
+    /// Hay un cliente conectado: se atiende.
+    Client,
+    /// `connect` falló, se desconectó y se esperó la pausa: se vuelve a esperar un cliente.
+    Retry,
+    /// Se apaga el demonio o la instancia no se pudo desconectar (se pierde): la tarea termina.
+    Stop,
+}
+
+/// #84: un intento de `connect` de una instancia (`connect` y `disconnect` se inyectan para probarlo sin
+/// tubería). Cuenta los fallos seguidos en `failures` y crece la pausa en `pause` (`next_backoff`); un
+/// éxito los vuelve a cero y deja en el registro cuántos fallos hubo. Nada del cliente va al registro.
+pub async fn accept_client(
+    connect: impl Future<Output = io::Result<()>>,
+    disconnect: impl FnOnce() -> io::Result<()>,
+    shutdown: &CancellationToken,
+    failures: &mut u32,
+    pause: &mut Duration,
+) -> Accept {
+    let connected = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Accept::Stop,
+        connected = connect => connected,
+    };
+    let Err(e) = connected else {
+        if *failures > 0 {
+            tracing::info!(
+                failures = *failures,
+                "tubería: connect se recuperó tras los fallos"
+            );
+        }
+        *failures = 0;
+        *pause = Duration::ZERO;
+        return Accept::Client;
+    };
+    *failures = failures.saturating_add(1);
+    *pause = next_backoff(*pause);
+    match connect_failure_level(*failures) {
+        None => {}
+        Some(tracing::Level::ERROR) => {
+            tracing::error!(error = %e, failures = *failures, "tubería: connect falla seguido; se reintenta");
+        }
+        Some(_) => {
+            tracing::warn!(error = %e, failures = *failures, "tubería: falló connect; se reintenta");
+        }
+    }
+    if let Err(e) = disconnect() {
+        tracing::error!(error = %e, "tubería: no se pudo desconectar la instancia; se pierde");
+        return Accept::Stop;
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Accept::Stop,
+        () = tokio::time::sleep(*pause) => Accept::Retry,
+    }
+}
+
+/// #84: espera a que las tareas de instancia salgan del bucle tras cancelar `shutdown`; si no, las aborta.
+pub async fn drain_instances(instances: &mut JoinSet<()>) {
+    const DRAIN: Duration = Duration::from_secs(2);
+    match tokio::time::timeout(DRAIN, async {
+        while let Some(joined) = instances.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!(error = %e, "tubería: instancia al apagar");
+            }
+        }
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(_) => {
+            tracing::warn!(
+                "tubería: apagado: algunas instancias no terminaron a tiempo; se abortan"
+            );
+            instances.abort_all();
+        }
+    }
+}
+
+/// Vigila las instancias de la tubería: `Ok` al cancelarse `shutdown` (tras `drain_instances`) y `Err`
+/// solo cuando ya no queda ninguna viva. `biased`: el apagado gana a una instancia que ya terminó.
+pub async fn supervise_instances(
+    mut instances: JoinSet<()>,
+    shutdown: &CancellationToken,
+) -> io::Result<()> {
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                drain_instances(&mut instances).await;
+                return Ok(());
+            }
+            done = instances.join_next() => match done {
+                Some(Err(e)) => {
+                    tracing::error!(error = %e, "tubería: una instancia terminó con pánico y se pierde");
+                }
+                Some(Ok(())) => {}
+                None => {
+                    return Err(io::Error::other(
+                        "ya no queda ninguna instancia de la tubería",
+                    ));
+                }
+            },
+        }
     }
 }
 
@@ -167,7 +277,15 @@ pub struct NonceTable {
     // shortcut: un nonce sin canjear se queda en la tabla hasta que se canjea; está atado al PID y la hora
     // de un hijo, así que nadie más puede usarlo; crece como mucho uno por ventana lanzada, revisar si se
     // lanzan hijos en bucle
-    live: Vec<([u8; 32], NonceRole, u32, u64)>,
+    live: Vec<Entry>,
+}
+
+/// Un *nonce* emitido, con el rol, el PID y la hora de creación del hijo al que se dio.
+struct Entry {
+    nonce: [u8; 32],
+    role: NonceRole,
+    pid: u32,
+    creation_time: u64,
 }
 
 impl NonceTable {
@@ -182,17 +300,77 @@ impl NonceTable {
     /// Emite un *nonce* para el hijo `pid` nacido en `creation_time`. Si el generador falla, no emite nada.
     pub fn issue(&mut self, role: NonceRole, pid: u32, creation_time: u64) -> io::Result<[u8; 32]> {
         let nonce = (self.rng)()?;
-        self.live.push((nonce, role, pid, creation_time));
+        self.live.push(Entry {
+            nonce,
+            role,
+            pid,
+            creation_time,
+        });
         Ok(nonce)
     }
 
-    /// De un solo uso. Si el PID o la hora no son los de `issue`, `None` y el *nonce* se quema igual:
-    /// quien lo presentó no era el hijo (falla cerrado).
-    pub fn redeem(&mut self, nonce: &[u8; 32], pid: u32, creation_time: u64) -> Option<NonceRole> {
-        let index = self.live.iter().position(|entry| ct_eq(&entry.0, nonce))?;
-        let (_, role, own_pid, born) = self.live.swap_remove(index);
-        (own_pid == pid && born == creation_time).then_some(role)
+    /// De un solo uso. Si el PID o la hora no son los de `issue`, `Err` con la causa y el *nonce* se
+    /// quema igual: quien lo presentó no era el hijo (falla cerrado).
+    pub fn redeem_checked(
+        &mut self,
+        nonce: &[u8; 32],
+        pid: u32,
+        creation_time: u64,
+    ) -> Result<NonceRole, Rejection> {
+        let index = self
+            .live
+            .iter()
+            .position(|entry| ct_eq(&entry.nonce, nonce))
+            .ok_or(Rejection::Nonce)?;
+        let entry = self.live.swap_remove(index);
+        if entry.pid != pid {
+            Err(Rejection::Pid)
+        } else if entry.creation_time != creation_time {
+            Err(Rejection::CreationTime)
+        } else {
+            Ok(entry.role)
+        }
     }
+
+    /// Como `redeem_checked`, sin la causa (las pruebas de la isla solo miran si hubo rol).
+    #[cfg(test)]
+    pub fn redeem(&mut self, nonce: &[u8; 32], pid: u32, creation_time: u64) -> Option<NonceRole> {
+        self.redeem_checked(nonce, pid, creation_time).ok()
+    }
+}
+
+/// Por qué se rechaza una conexión (RF-08.3): un texto FIJO por causa, para el registro. Nunca lleva datos
+/// del cliente (ni PID, ni exe, ni *nonce*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// El ejecutable no es el de Dayana o no se pudo comprobar.
+    Exe,
+    /// El *nonce* no existe o ya se usó.
+    Nonce,
+    /// El *nonce* es de otro proceso (PID distinto).
+    Pid,
+    /// El *nonce* es de otro proceso (misma PID, otra hora de creación: PID reutilizado).
+    CreationTime,
+    /// La clase del cliente no es la que toca a este mensaje.
+    Class,
+}
+
+impl Rejection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exe => "ejecutable no verificado",
+            Self::Nonce => "nonce desconocido o ya usado",
+            Self::Pid => "nonce de otro proceso: PID distinto",
+            Self::CreationTime => "nonce de otro proceso: hora de creación distinta",
+            Self::Class => "sin clase para este cliente",
+        }
+    }
+}
+
+/// Cierra con `Rejected` dejando UN `warn!` con el motivo fijo.
+fn reject(why: Rejection) -> Closed {
+    tracing::warn!(motivo = why.as_str(), "tubería: rechazo");
+    Closed::Rejected
 }
 
 /// D1: ¿el *digest* es el de lo que la ventana MUESTRA de esta aprobación? Un `sudo` solo lo contesta
@@ -392,7 +570,7 @@ pub async fn handle_connection<T: Transport>(
         creation_time: client_born,
     } = client
     else {
-        return Closed::Rejected;
+        return reject(Rejection::Exe);
     };
     // La cuenta empieza al aceptar: ocho conexiones mudas no pueden agotar las plazas.
     let mut deadline = Some(Instant::now() + IDLE_LIMIT);
@@ -405,8 +583,8 @@ pub async fn handle_connection<T: Transport>(
     let nonce = match parse_opening(&first) {
         Err(_) => return Closed::Protocol,
         Ok(Opening::OpenWindow) => {
-            if classify_pipe_client(true, None) != Access::OpenWindowOnly {
-                return Closed::Rejected;
+            if classify_pipe_client(None) != Access::OpenWindowOnly {
+                return reject(Rejection::Class);
             }
             if let Err(e) = (ctx.open_window)() {
                 tracing::warn!(error = %e, "no se pudo abrir la ventana");
@@ -415,14 +593,20 @@ pub async fn handle_connection<T: Transport>(
         }
         Ok(Opening::Hello { nonce }) => nonce,
     };
-    let role = lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem(
+    let role = match lock_recovering(ctx.nonces, "de los nonce de la tubería").redeem_checked(
         &nonce,
         client_pid,
         client_born,
-    );
-    let Access::Class(class) = classify_pipe_client(true, role) else {
-        return Closed::Rejected;
+    ) {
+        Ok(role) => role,
+        Err(why) => return reject(why),
     };
+    let Access::Class(class) = classify_pipe_client(Some(role)) else {
+        return reject(Rejection::Class);
+    };
+    // Por la tubería nadie es `Terminal`: si `classify_pipe_client` lo diera, la tabla común lo trataría
+    // como el usuario en su terminal.
+    debug_assert!(class != CallerClass::Terminal);
     // La ventana `sudo` tampoco: su aprobación dura lo que `IDLE_LIMIT`, y el demonio la cierra al
     // soltar su ranura.
     let keeps_open = matches!(
@@ -572,13 +756,13 @@ pub async fn handle_connection<T: Transport>(
             Event::Turn(reply) => {
                 let msg = match reply {
                     Ok((_, text)) => ServerMsg::Message {
-                        role: "assistant".to_owned(),
+                        role: Role::Assistant,
                         text,
                     },
                     // Lo pidió el usuario: no se le muestra como error.
                     Err(TurnError::Cancelled) => continue,
                     Err(e) => ServerMsg::Message {
-                        role: "error".to_owned(),
+                        role: Role::Error,
                         text: e.to_string(),
                     },
                 };

@@ -14,7 +14,9 @@
 //! usuario); instalar, actualizar y desinstalar van por UAC (`tools::sudo_windows`).
 
 use super::command::{CommandCtx, RunPlan, classify_line, program_name, run_plan};
-use super::paths::{KnownFolders, PathResolver, protection_via, takes_never, text_check};
+use super::paths::{
+    KnownFolders, PathResolver, protection_via, takes_never, takes_protected, text_check,
+};
 use crate::exec::{CmdEnv, CmdMode, CmdSpec};
 use crate::policy::blacklist::word_off;
 use crate::policy::paths::{Access, Protection};
@@ -114,13 +116,19 @@ pub fn path_risk(path: &str, access: Access, wp: Option<&WinPolicy>) -> Risk {
     }
 }
 
-/// Riesgo de mandar `path` a la papelera: el de escribir en ella y, además, `Deny` si con ella se iría
-/// algo que no se toca nunca (la configuración de Dayana, `secrets.bin` o `gcloud`). Sin política, `Deny`.
+/// Riesgo de crear, escribir, mover o mandar a la papelera `path`: el de escribir en ella; `Deny` si
+/// con ella se iría algo que no se toca nunca (la configuración de Dayana, `secrets.bin` o `gcloud`) y,
+/// si es antepasado de algo protegido, confirmación (#129). Sin política, `Deny`.
 pub fn trash_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
     if wp.is_some_and(|wp| takes_never(path, wp.kf(), wp.paths(), wp.resolver())) {
         return Risk::Deny("ruta prohibida");
     }
-    path_risk(path, Access::Write, wp)
+    let risk = path_risk(path, Access::Write, wp);
+    if wp.is_some_and(|wp| takes_protected(path, wp.kf(), wp.paths(), wp.resolver())) {
+        risk.worst(Risk::Confirm(Reason::ProtectedPath))
+    } else {
+        risk
+    }
 }
 
 /// El texto de la ruta de una acción, solo si se puede llegar a abrir: Unicode, sin caracteres de control
@@ -482,6 +490,64 @@ mod tests {
         let p = wp();
         assert_eq!(p.system_path_dirs(), system_path_dirs(&kf()).as_slice());
         assert_eq!(p.kf(), &kf());
+    }
+
+    // ---- el fondo de pantalla ----
+
+    /// El fondo se clasifica como cualquier ruta de acción que se lee (#115, `risk::classify`).
+    fn wallpaper_risk(path: &str, wp: Option<&WinPolicy>) -> Risk {
+        action_path_risk(std::path::Path::new(path), Access::Read, wp)
+    }
+
+    /// Una UNC se niega por el texto: ni se resuelve (abrirla filtraría NTLM).
+    #[test]
+    fn el_fondo_desde_una_unc_o_un_dispositivo_se_niega_sin_tocarlo() {
+        let seen = std::sync::Arc::new(FakeResolver::identity());
+        struct Shared(std::sync::Arc<FakeResolver>);
+        impl super::super::paths::PathResolver for Shared {
+            fn resolve(&self, input: &str) -> std::io::Result<super::super::paths::Resolved> {
+                self.0.resolve(input)
+            }
+        }
+        let wp = WinPolicy::new(kf(), paths(), Box::new(Shared(seen.clone())));
+        for bad in [
+            r"\\srv\x\a.png",
+            "//srv/x/a.png",
+            r"\/localhost\c$\a.png",
+            r"\\?\C:\a.png",
+            r"\??\UNC\srv\a.png",
+            "a.png",
+            r"C:\a.png:ads",
+            "C:\\a\n.png",
+        ] {
+            assert!(
+                matches!(wallpaper_risk(bad, Some(&wp)), Risk::Deny(_)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(seen.calls(), 0, "nada de esto llega al disco");
+    }
+
+    #[test]
+    fn el_fondo_sigue_las_rutas_protegidas() {
+        let wp = wp();
+        let risk = |p: &str| wallpaper_risk(p, Some(&wp));
+        assert_eq!(risk(r"C:\Users\x\Pictures\a.png"), Risk::Allow);
+        for protected in [r"C:\Users\x\.ssh\a.png", r"C:\Users\x\Pictures\.env.png"] {
+            assert_eq!(
+                risk(protected),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{protected}"
+            );
+        }
+        assert!(matches!(
+            risk(r"C:\Users\x\AppData\Local\Dayana\secrets.bin"),
+            Risk::Deny(_)
+        ));
+        assert_eq!(
+            wallpaper_risk(r"C:\Users\x\a.png", None),
+            Risk::Deny(NO_POLICY_PATH)
+        );
     }
 
     // ---- plan_for ----
@@ -996,6 +1062,77 @@ mod tests {
             trash_risk(r"C:\Users\x\a.txt", None),
             Risk::Deny(NO_POLICY_PATH)
         );
+    }
+
+    /// #129: crear, mover o copiar sobre un antepasado de lo protegido toca lo que cuelga; leerlo, no.
+    #[test]
+    fn writing_an_ancestor_of_what_is_protected_asks_and_reading_it_does_not() {
+        let junction = r"C:\Users\x\atajo";
+        let fresh = r"C:\Users\x\atajo2\Microsoft";
+        let wp = wp_with(
+            FakeResolver::identity()
+                .map(junction, r"C:\ProgramData\Microsoft", 1)
+                .missing(fresh)
+                .map(r"C:\Users\x\atajo2", r"C:\ProgramData", 1),
+        );
+        for path in [
+            r"C:\Users\x\AppData\Roaming\Microsoft\Windows",
+            r"C:\ProgramData",
+            r"c:\programdata\microsoft\windows",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+            r"C:\Windows",
+            r"C:\Users\x\Documents",
+            r"C:\Users\x\.config",
+            junction,
+            fresh,
+        ] {
+            let text = Path::new(path);
+            assert_eq!(
+                action_target_risk(text, Some(&wp)),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{path}"
+            );
+            assert_eq!(
+                path_risk(path, Access::Read, Some(&wp)),
+                Risk::Allow,
+                "{path} al leer"
+            );
+        }
+        for path in [r"C:\ProgramData2", r"C:\Program Files\Otra", r"D:\"] {
+            assert_eq!(trash_risk(path, Some(&wp)), Risk::Allow, "{path}");
+        }
+    }
+
+    /// #129: lo que se ejecuta al abrir una consola, un editor o Claude Desktop pide confirmación al
+    /// escribir, también con Documentos redirigida (OneDrive); leerlo no.
+    #[test]
+    fn writing_what_runs_on_its_own_asks_even_with_redirected_documents() {
+        let kf = kf()
+            .with_documents(r"D:\OneDrive\Documentos")
+            .expect("carpeta válida");
+        let wp = WinPolicy::new(kf, paths(), Box::new(FakeResolver::identity()));
+        for path in [
+            r"C:\Users\x\AppData\Roaming\npm\codex.cmd",
+            r"C:\Users\x\AppData\Roaming\Claude\claude_desktop_config.json",
+            r"C:\Users\x\AppData\Roaming\Code\User\tasks.json",
+            r"C:\Users\x\AppData\Local\Microsoft\Windows Terminal\settings.json",
+            r"C:\Users\x\AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
+            r"D:\proyecto\.vscode\tasks.json",
+            r"D:\OneDrive\Documentos\PowerShell\Modules\m\m.psm1",
+            r"D:\OneDrive\Documentos\WindowsPowerShell\Microsoft.PowerShell_profile.ps1",
+        ] {
+            assert_eq!(
+                path_risk(path, Access::Write, Some(&wp)),
+                Risk::Confirm(Reason::ProtectedPath),
+                "{path}"
+            );
+            assert_eq!(
+                path_risk(path, Access::Read, Some(&wp)),
+                Risk::Allow,
+                "{path} al leer"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! Seguridad (RF-05, CC-03.3) de lo que en Windows falla cerrado: procesos, herramientas del PC,
-//! archivos y adjuntos todavía no existen, y ninguno puede acabar en un éxito falso.
+//! archivos y subidas de Drive todavía no existen, y ninguno puede acabar en un éxito falso. Los
+//! adjuntos solo admiten PDF (`pdf_windows`) y sin política cargada se rechazan.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,8 +15,8 @@ use crate::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner}
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
 use crate::policy::risk::{PolicyEnv, Reason};
 use crate::policy::{Authorized, Clearance, Denied, authorize};
+use crate::tools::Action;
 use crate::tools::fs::{self, PrepareError};
-use crate::tools::{Action, claude_code};
 
 fn env() -> (tempfile::TempDir, PolicyEnv) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -108,10 +109,6 @@ async fn every_pc_tool_group_comes_back_not_executed_and_as_an_error() {
         ("desktop", json!({ "action": "clipboard_read" })),
         // Sin `with_os` (este `Executor` no lo lleva), hasta la batería queda sin ejecutar.
         ("system", json!({ "action": "battery" })),
-        (
-            "claude_code",
-            json!({ "action": "list_sessions", "folder": "~" }),
-        ),
     ];
     for (tool, args) in cases {
         let a = approved(parse(tool, args.clone(), &env), &env);
@@ -167,28 +164,14 @@ fn preparing_a_write_or_an_upload_is_refused_and_a_read_passes_unchanged() {
     assert_eq!(fs::prepare(read.clone(), &env), Ok(read));
 }
 
-#[test]
-fn claude_code_is_refused_before_it_is_classified_and_the_rest_passes() {
-    let (_dir, env) = env();
-    let claude = parse(
-        "claude_code",
-        json!({ "action": "list_sessions", "folder": "~" }),
-        &env,
-    );
-    assert!(matches!(
-        claude_code::resolve(claude, &env),
-        Err(PrepareError::Refused(_))
-    ));
-    let other = parse("fs", json!({ "action": "list", "path": "~" }), &env);
-    assert_eq!(claude_code::resolve(other.clone(), &env), Ok(other));
-}
-
 #[tokio::test]
 async fn attachments_and_drive_files_are_refused() {
     let (_dir, env) = env();
     let cancel = CancellationToken::new();
-    let read = fs::read_attachment(Path::new("C:\\Users\\x\\a.txt"), &env, &cancel);
-    assert!(read.is_err(), "un adjunto no se lee en Windows");
+    // Aquí nadie instala la política de Windows: el adjunto falla cerrado, con su propio motivo.
+    let read = fs::read_attachment(Path::new("C:\\Users\\x\\a.pdf"), &env, &cancel);
+    let why = read.err().expect("sin política no se adjunta nada");
+    assert!(why.message().contains("política"), "{}", why.message());
 
     let upload = approved(
         parse(
@@ -228,7 +211,7 @@ async fn screenshot_never_comes_back_as_an_image_with_the_windows_runner() {
     let out = Executor::new(RealRunner)
         .run_screenshot(a, &CancellationToken::new())
         .await
-        .expect_err("en Windows no hay capturas");
+        .expect_err("sin sistema conectado no hay capturas");
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert!(out.is_error());
     assert!(out.content.contains("no se ejecutó"), "{}", out.content);

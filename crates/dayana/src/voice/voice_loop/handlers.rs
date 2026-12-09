@@ -22,7 +22,10 @@ pub(super) fn on_heard(
         }
         Err(SttError::NoMemory) => {
             tracing::warn!("la orden de voz no se transcribió: sin memoria para el Whisper local");
-            return speak(lp, now, NO_MEMORY.to_string());
+            // El mismo texto va a la isla (ADR-73): quien no tenga la voz activa también se entera. Se borra solo al volver a reposo.
+            let mut cmds = speak(lp, now, NO_MEMORY.to_string());
+            cmds.push(Command::PublishTranscript(NO_MEMORY.to_string()));
+            return cmds;
         }
         Err(e) => {
             tracing::warn!(error = %e, "la voz no pudo transcribir");

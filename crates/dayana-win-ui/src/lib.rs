@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::image::check_image_file;
 use dayana_common::shell_op::{EXIT_FAILED, EXIT_OK, ShellOp};
 use dayana_common::ui_text::{
     Card, CardKind, RUN_DELAY, approval_card, run_enabled, shown_digest, sudo_card,
@@ -124,10 +125,16 @@ pub fn perform(
     op: ShellOp,
     recycle: impl FnOnce(&Path) -> io::Result<()>,
     open: impl FnOnce(&str) -> io::Result<()>,
+    wallpaper: impl FnOnce(&Path) -> io::Result<()>,
 ) -> u8 {
     let done = match op {
         ShellOp::Trash { path } => recycle(Path::new(&path)),
         ShellOp::Open { target } => open(&target),
+        // El hijo no se fía de la orden: solo una imagen local llega al shell.
+        ShellOp::Wallpaper { path } => {
+            let path = Path::new(&path);
+            check_image_file(path).and_then(|()| wallpaper(path))
+        }
     };
     match done {
         Ok(()) => EXIT_OK,

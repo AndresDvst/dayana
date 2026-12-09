@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use zbus::export::futures_core::Stream;
 use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::alerts::{AlertStore, Level, clip};
+use crate::alerts::{AlertStore, Level, SCREEN_TAKEN, clip};
 use crate::exec::ToolOutput;
 use crate::tools::done;
 use crate::tools::fs::REOPEN;
@@ -59,8 +59,6 @@ const CAPTURE_FAILED: &str = "no se pudo leer la captura; no se adjuntó nada";
 const NOT_TAKEN: &str = "cancelado; no se adjuntó ninguna captura";
 /// Ya hay una captura en vuelo, contando su limpieza tardía (M9 de la G2).
 const BUSY: &str = "todavía estoy esperando la captura anterior; no se hizo otra";
-/// El aviso de D-13: sale en cuanto el portal entrega la captura, se adjunte o no.
-const TAKEN_ALERT: &str = "Capturé la pantalla";
 
 /// Por qué no se hizo la captura.
 #[derive(Debug, thiserror::Error)]
@@ -373,7 +371,7 @@ pub(crate) async fn capture(
     };
     // D-13: la pantalla ya se capturó, aunque luego no se adjunte.
     match alerts {
-        Some(alerts) => alerts.push(Level::Info, TAKEN_ALERT),
+        Some(alerts) => alerts.push(Level::Info, SCREEN_TAKEN),
         None => tracing::debug!("captura: sin almacén de avisos"),
     }
     let path = portal_path(&uri).map_err(|why| {
