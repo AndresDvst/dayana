@@ -404,16 +404,6 @@ pub(crate) fn d95_reason(e: &std::io::Error) -> String {
     }
 }
 
-/// Windows: el motivo de un fallo de volumen local (`check_local_volume`).
-#[cfg(windows)]
-fn remote_volume_reason(e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::PermissionDenied {
-        "está en un volumen remoto".to_owned()
-    } else {
-        format!("no se pudo comprobar su volumen: {e}")
-    }
-}
-
 /// Verifica `pinned` y, SOLO si pasa, llama a `launch` con el [`Verified`] vivo. Es el patrón que
 /// usan el lanzador de hijos y la carga del modelo: nunca se ejecuta nada sin haber verificado antes.
 ///
@@ -489,7 +479,7 @@ fn open_read_only(path: &Path, name: &str) -> Result<File, VerifyError> {
     }
     dayana_win32::check_local_volume(&file).map_err(|e| VerifyError::NotRegular {
         name: name.to_owned(),
-        reason: remote_volume_reason(&e),
+        reason: dayana_common::fsutil::remote_volume_reason(&e),
     })?;
     // D-95 sobre el descriptor: nadie de fuera del usuario puede escribirlo. El motivo no lleva el SID.
     dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| {
@@ -1069,17 +1059,40 @@ mod tests {
         std::fs::rename(&path, dir.path().join("otro.bin")).expect("soltarlo lo libera");
     }
 
-    // Texto de producción hasta el primer `#[cfg(test)]`; la cadena buscada va partida con `concat!`
-    // para que esta prueba no se encuentre a sí misma.
+    // Texto de producción hasta el primer `#[cfg(test)]`, acotado a `open_read_only` de Windows (la
+    // última, tras la de Unix); las cadenas buscadas van partidas con `concat!` para que esta prueba
+    // no se encuentre a sí misma. El error del volumen tiene que propagarse (`map_err` + `?`), y la
+    // llamada abre su línea: ni un comentario ni un `let _ =` pasan.
     #[test]
     fn open_read_only_de_windows_comprueba_el_volumen_local() {
         let src = include_str!("verified.rs");
         let prod = &src[..src
             .find(concat!("#[cfg(", "test)]"))
             .expect("fin del código de producción")];
+        let from = prod
+            .rfind(concat!("fn open_read_", "only(path: &Path"))
+            .expect("open_read_only de Windows");
+        let rest = &prod[from..];
+        let body = &rest[..rest.find("\n}\n").expect("fin de la función")];
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let call = concat!("dayana_win32::check_", "local_volume(&file)");
+        let start = code
+            .find(call)
+            .expect("open_read_only no llama a check_local_volume");
+        let line_start = code[..start].rfind('\n').map_or(0, |n| n + 1);
         assert!(
-            prod.contains(concat!("dayana_win32::check_", "local_volume(&file)")),
-            "open_read_only no llama a check_local_volume"
+            code[line_start..start].trim().is_empty(),
+            "la llamada no abre su línea (¿`let _ =`?)"
+        );
+        let stmt = &code[start..];
+        let stmt = &stmt[..stmt.find(';').expect("fin de la instrucción")];
+        assert!(
+            stmt.contains(".map_err(") && stmt.trim_end().ends_with('?'),
+            "open_read_only no propaga el error de check_local_volume"
         );
     }
 }
