@@ -15,7 +15,7 @@ use crate::tools::done;
 use crate::tools::validate::clean_field;
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
-use dayana_win32::RadioKind;
+use dayana_win32::{HARDWARE_OFF, RadioKind};
 use tokio_util::sync::CancellationToken;
 
 const MAX_NETWORKS: usize = 20;
@@ -27,19 +27,18 @@ const CONFIRM_EVERY: Duration = Duration::from_secs(1);
 const NO_NETWORKS: &str = "no se ve ninguna red Wi-Fi";
 const RADIO_UNKNOWN: &str = "no se ve ninguna red Wi-Fi (no se pudo comprobar si está encendido)";
 const WIFI_DISABLED: &str = "el Wi-Fi está apagado";
-const NO_ADAPTER: &str = "no hay adaptador Bluetooth";
+// Windows no lista un adaptador desactivado: «no hay» y «apagado en el Administrador» se ven igual.
+const NO_ADAPTER: &str = "no hay adaptador Bluetooth o está desactivado";
 const BT_DISABLED: &str = "el Bluetooth está apagado";
 const NO_DEVICES: &str = "no hay dispositivos Bluetooth emparejados";
 const INVALID_NAME: &str = "nombre no válido; no se ejecutó";
 const NOT_SAVED: &str = "no hay ninguna red guardada con ese nombre; no se conectó";
-const NO_WIFI_ADAPTER: &str = "no hay adaptador Wi-Fi; no se conectó";
+const NO_WIFI_ADAPTER: &str = "no hay adaptador Wi-Fi o está desactivado; no se conectó";
 const NO_WIFI_RADIO: &str = "no hay radio Wi-Fi; no se cambió nada";
 const BT_BY_NAME: &str =
     "Windows no permite conectar ni desconectar por nombre; hazlo desde Configuración";
 /// Una lectura cancelada no deja nada hecho, al contrario que una orden.
 const READ_CANCELLED: &str = "cancelado; no se cambió nada";
-/// El texto con que `dayana-win32` describe una radio que no obedece; aquí se da fijo, no el del sistema.
-const HARDWARE_OFF: &str = "desactivada por hardware (el interruptor o el modo avión)";
 const WIFI_OFF: &str =
     "Wi-Fi apagado; si no hay otra conexión, Dayana no podrá hablar con el modelo hasta encenderlo";
 
@@ -65,6 +64,8 @@ pub(crate) async fn run(
         SystemAction::BtDisconnect { name } => {
             bt_order(os, cancel, name, |os, n| os.bt_disconnect(n)).await
         }
+        // shortcut: una variante de red nueva no da error de compilación aquí (solo la llama `system.rs`);
+        // pasar a una función por acción si `run` tiene otro llamador.
         _ => {
             tracing::error!("net: esta acción no se lanza por aquí");
             done(
@@ -184,6 +185,8 @@ async fn wifi_connect(os: &Arc<dyn Os>, cancel: &CancellationToken, name: &str) 
         Err(out) => return out,
     }
     let label = clean_field(name);
+    // Un fallo pasajero de la lectura no corta la confirmación; el segundo seguido, sí.
+    let mut read_failed = false;
     for _ in 0..CONFIRM_READS {
         // La orden ya salió: cancelar aquí es `MAY_LAND`, igual que durante ella.
         tokio::select! {
@@ -201,11 +204,16 @@ async fn wifi_connect(os: &Arc<dyn Os>, cancel: &CancellationToken, name: &str) 
         .await;
         match read {
             Ok(Ok(networks)) => {
+                read_failed = false;
                 if networks.iter().any(|n| n.connected && n.ssid == name) {
                     return done(Outcome::Ok, format!("conectado a {label}"));
                 }
             }
-            // Cancelada: ya es `MAY_LAND`. Un fallo de la tarea, igual que un error, deja la conexión sin comprobar.
+            Ok(Err(e)) if !read_failed => {
+                read_failed = true;
+                failed_by(&e, "comprobar la conexión Wi-Fi");
+            }
+            // Cancelada: ya es `MAY_LAND`. Un fallo de la tarea, o un segundo error seguido, deja la conexión sin comprobar.
             Err(out) if out.outcome == Outcome::Cancelled => return out,
             other => {
                 if let Ok(Err(e)) = &other {
@@ -284,6 +292,7 @@ async fn bt_list(os: &Arc<dyn Os>, cancel: &CancellationToken) -> ToolOutput {
                 .join("\n"),
         ),
         Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            tracing::info!("net: bt_devices sin radio: {}", clean_field(&e.to_string()));
             let state = raw(
                 os,
                 cancel,
@@ -294,7 +303,15 @@ async fn bt_list(os: &Arc<dyn Os>, cancel: &CancellationToken) -> ToolOutput {
             .await;
             match state {
                 Ok(Ok(false)) => done(Outcome::Error, BT_DISABLED),
-                Ok(_) => done(Outcome::Error, NO_ADAPTER),
+                Ok(Err(se)) if se.kind() == io::ErrorKind::NotFound => {
+                    done(Outcome::Error, NO_ADAPTER)
+                }
+                // Radio encendida (o ilegible) y sin dispositivos legibles: «no hay adaptador» sería falso.
+                Ok(Ok(true)) => failed_by(&e, WHAT),
+                Ok(Err(se)) => {
+                    failed_by(&se, "ver si el Bluetooth está encendido");
+                    failed_by(&e, WHAT)
+                }
                 Err(out) => out,
             }
         }
