@@ -77,7 +77,8 @@ pub(crate) fn check_library(path: &Path, owner: Owner) -> Result<(), VadError> {
 /// El dueño no se compara con un SID: lo que se exige es D-95, así que `_owner` no se usa. Los mensajes
 /// llevan el nombre del archivo, no la ruta (puede llevar el nombre del usuario).
 // shortcut: se comprueba por ruta y `ort::init_from` vuelve a abrir por ruta (TOCTOU); solo se mira la
-// carpeta inmediata; la protege %ProgramFiles% (ADR-68); ancestros y unidades de red en #79.
+// carpeta inmediata; la protege %ProgramFiles% (ADR-68); carpetas superiores y uniones intermedias:
+// riesgo aceptado (decisión c de #79), mejorar solo si cambia el modelo de amenaza.
 // D-95 deja que el dueño de la DLL sea el usuario: es el mismo criterio que con la carpeta del exe en
 // W-04c, y quien ya es ese usuario podría cambiar el exe.
 #[cfg(windows)]
@@ -96,13 +97,8 @@ pub(crate) fn check_library(path: &Path, _owner: Owner) -> Result<(), VadError> 
     check_opened(meta.file_attributes(), meta.is_file(), 0, u64::MAX, &name).map_err(lib)?;
     let volume_file =
         std::fs::File::open(path).map_err(|e| lib(format!("no se pudo abrir «{name}»: {e}")))?;
-    dayana_win32::check_local_volume(&volume_file).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            lib(format!("«{name}» está en un volumen remoto"))
-        } else {
-            lib(format!("«{name}»: no se pudo comprobar su volumen: {e}"))
-        }
-    })?;
+    dayana_win32::check_local_volume(&volume_file)
+        .map_err(|e| lib(format!("«{name}»: {}", remote_volume_reason(&e))))?;
     dayana_win32::check_not_writable_by_others(path)
         .map_err(|e| lib(format!("«{name}»: {}", d95_reason(&e))))?;
     let parent = path
@@ -1009,5 +1005,46 @@ mod windows_tests {
             "{msg}"
         );
         assert!(!msg.contains("S-1-"), "el SID no va en el mensaje: {msg}");
+    }
+}
+
+// La comprobación de volumen remoto (#79) vive en código solo de Windows: esta prueba de texto corre
+// en todos los SO y falla si una de las dos rutas deja de llamarla. Las cadenas buscadas van partidas
+// con `concat!` para que este módulo no las contenga.
+#[cfg(test)]
+#[allow(clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod volume_call_sites {
+    /// El texto de producción entre dos marcadores.
+    fn between(from: &str, to: &str) -> &'static str {
+        let src = include_str!("files.rs");
+        let start = src.find(from).expect("marcador de inicio");
+        let rest = &src[start..];
+        &rest[..rest.find(to).expect("marcador de fin")]
+    }
+
+    const CALL: &str = concat!("dayana_win32::check_", "local_volume(&");
+
+    #[test]
+    fn check_library_de_windows_comprueba_el_volumen_local() {
+        let body = between(
+            concat!("fn check_library(path: &Path, ", "_owner: Owner)"),
+            concat!("fn file_", "name(path"),
+        );
+        assert!(
+            body.contains(CALL),
+            "check_library no llama a check_local_volume"
+        );
+    }
+
+    #[test]
+    fn open_checked_de_windows_comprueba_el_volumen_local() {
+        let body = between(
+            concat!("fn open_checked(", "path: &Path, owner: Owner"),
+            concat!("pub(crate) fn read_", "owned("),
+        );
+        assert!(
+            body.contains(CALL),
+            "open_checked no llama a check_local_volume"
+        );
     }
 }
