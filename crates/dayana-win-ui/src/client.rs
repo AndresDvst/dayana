@@ -2,11 +2,11 @@
 //! decide algo (el *nonce*, el reintento, el orden del saludo, qué se acepta del servidor) vive aquí
 //! y se prueba en Linux con un [`Transport`] doble; `named_pipe` solo pone la tubería real debajo.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::pipe::{
@@ -20,6 +20,9 @@ use crate::{Connector, Event, Launch, Link, LinkError, MessageRole, Nonce};
 pub const NONCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Como mucho se espera esto a la primera `Prop` tras el `Hello` (D8).
 pub const FIRST_PROP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Como mucho se espera esto al `Reply` de una llamada de respuesta inmediata (`approve`, `reject`,
+/// `send_text`, `reload_ui`): un demonio vivo pero colgado no deja la ventana «viva» sin aviso.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Como mucho se reintenta esto en total ante `ERROR_PIPE_BUSY` (D8).
 pub const BUSY_BUDGET: Duration = Duration::from_secs(5);
 /// Pausa entre reintentos ante `ERROR_PIPE_BUSY`.
@@ -48,7 +51,10 @@ pub fn read_nonce<R: Read + Send + 'static>(
         .map_err(|_| LinkError::NonceUnavailable)?;
     let bytes = match rx.recv_timeout(within) {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) | Err(_) => return Err(LinkError::NonceUnavailable),
+        Err(RecvTimeoutError::Timeout) => return Err(LinkError::Timeout),
+        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+            return Err(LinkError::NonceUnavailable);
+        }
     };
     <[u8; 32]>::try_from(bytes)
         .map(Nonce::new)
@@ -136,13 +142,13 @@ pub trait Transport {
     /// implementa no acumula más del tope.
     fn read_line(&mut self, timeout: Option<Duration>) -> io::Result<Option<Vec<u8>>>;
     /// Otro extremo sobre la misma tubería, para esperar líneas en otro hilo mientras este escribe
-    /// ([`Link::reader`]). Por defecto no se puede.
+    /// ([`Link::reader`]). `None` si el transporte no admite dos hilos.
     fn try_clone(&self) -> Option<Self>
     where
-        Self: Sized,
-    {
-        None
-    }
+        Self: Sized;
+    /// Suelta la cola de escritura de todos los extremos: nada más sale y el demonio ve la
+    /// desconexión. Se llama al fallar el enlace.
+    fn close(&self);
     /// Cede al servidor el permiso de poner una ventana en primer plano. Por defecto no hace nada; el
     /// transporte real lo implementa con `AllowSetForegroundWindow`.
     fn allow_foreground(&self) -> io::Result<()> {
@@ -160,6 +166,7 @@ pub trait Opener {
 pub struct PipeConnector<O> {
     opener: O,
     busy_budget: Duration,
+    reply_timeout: Duration,
 }
 
 impl<O: Opener> PipeConnector<O> {
@@ -167,6 +174,16 @@ impl<O: Opener> PipeConnector<O> {
         Self {
             opener,
             busy_budget: BUSY_BUDGET,
+            reply_timeout: REPLY_TIMEOUT,
+        }
+    }
+
+    /// Cambia el plazo del `Reply` de las llamadas (las pruebas lo acortan).
+    #[must_use]
+    pub fn with_reply_timeout(self, timeout: Duration) -> Self {
+        Self {
+            reply_timeout: timeout,
+            ..self
         }
     }
 
@@ -190,7 +207,7 @@ impl<O: Opener> PipeConnector<O> {
 }
 
 /// Una línea del servidor, o por qué no hay: el cierre es `Closed`, el plazo `Timeout` y una línea que
-/// no cabe, `Protocol`.
+/// no cabe, `Protocol`. Otro fallo de E/S también es `Closed`, pero su tipo queda en el registro.
 fn line_or_error(read: io::Result<Option<Vec<u8>>>) -> Result<Vec<u8>, LinkError> {
     match read {
         Ok(Some(line)) => Ok(line),
@@ -198,7 +215,11 @@ fn line_or_error(read: io::Result<Option<Vec<u8>>>) -> Result<Vec<u8>, LinkError
         Err(e) => Err(match e.kind() {
             io::ErrorKind::TimedOut => LinkError::Timeout,
             io::ErrorKind::InvalidData => LinkError::Protocol,
-            _ => LinkError::Closed,
+            kind => {
+                // Solo el tipo: la causa no lleva el *nonce* ni lo recibido.
+                crate::diag!("dayana-win-ui: fallo al leer de la tubería ({kind:?})");
+                LinkError::Closed
+            }
         }),
     }
 }
@@ -232,6 +253,7 @@ impl<O: Opener> Connector for PipeConnector<O> {
             transport,
             state: Arc::default(),
             initial,
+            reply_timeout: self.reply_timeout,
         }))
     }
 
@@ -255,15 +277,34 @@ impl<O: Opener> Connector for PipeConnector<O> {
 #[derive(Default)]
 struct State {
     next_id: u64,
-    /// Las llamadas sin contestar: un `Reply` de otro `id` no es del protocolo.
-    pending: HashSet<u64>,
+    /// Las llamadas sin contestar y hasta cuándo se espera (`None`: sin plazo, como Meet, que tarda lo
+    /// que tarda). Un `Reply` de otro `id` no es del protocolo.
+    pending: HashMap<u64, Option<Instant>>,
+    /// Las que vencieron: su `Reply` tardío se ignora, no cierra el enlace.
+    expired: HashSet<u64>,
     closed: bool,
+}
+
+/// Qué toca hacer en [`PipeLink::next_event`] antes de leer.
+enum Wait {
+    /// Venció el plazo de esta llamada.
+    Expired(u64),
+    /// Nada venció: se lee como mucho esto.
+    Until(Duration),
+}
+
+/// Quita de un texto del servidor lo que no debe pintarse (control y bidi, p. ej. U+202E), salvo `\n`.
+fn clean(text: String) -> String {
+    text.chars()
+        .filter(|&c| c == '\n' || !dayana_common::is_control_or_bidi(c))
+        .collect()
 }
 
 struct PipeLink<T> {
     transport: T,
     state: Arc<Mutex<State>>,
     initial: Option<ApprovalWire>,
+    reply_timeout: Duration,
 }
 
 impl<T: Transport + Send + 'static> PipeLink<T> {
@@ -272,13 +313,44 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Cierra el enlace (tras un fallo, nada más sale) y devuelve el error.
+    /// Cierra el enlace (tras un fallo, nada más sale) y devuelve el error. Suelta también la cola de
+    /// escritura, para que el demonio vea la desconexión.
     fn fail(&self, error: LinkError) -> LinkError {
         self.state().closed = true;
+        self.transport.close();
         error
     }
 
-    fn call(&mut self, call: impl FnOnce() -> CallKind) -> Result<u64, LinkError> {
+    /// Mira los plazos: o venció uno (y se da por contestado) o dice cuánto se puede esperar. Con
+    /// nada pendiente se espera `reply_timeout`: así una llamada hecha mientras el lector duerme se
+    /// vigila como mucho tras ese tiempo.
+    fn check_deadlines(&self) -> Wait {
+        let now = Instant::now();
+        let mut state = self.state();
+        let mut wait = self.reply_timeout;
+        let mut late = None;
+        for (&id, deadline) in &state.pending {
+            let Some(deadline) = deadline else { continue };
+            match deadline.checked_duration_since(now) {
+                Some(left) if !left.is_zero() => wait = wait.min(left),
+                _ => {
+                    late = Some(id);
+                    break;
+                }
+            }
+        }
+        match late {
+            Some(id) => {
+                state.pending.remove(&id);
+                state.expired.insert(id);
+                Wait::Expired(id)
+            }
+            None => Wait::Until(wait),
+        }
+    }
+
+    /// `timed`: la llamada se contesta enseguida, así que su `Reply` tiene plazo.
+    fn call(&mut self, timed: bool, call: impl FnOnce() -> CallKind) -> Result<u64, LinkError> {
         let id = {
             let mut state = self.state();
             if state.closed {
@@ -286,7 +358,8 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
             }
             state.next_id += 1;
             let id = state.next_id;
-            state.pending.insert(id);
+            let deadline = timed.then(|| Instant::now() + self.reply_timeout);
+            state.pending.insert(id, deadline);
             id
         };
         let sent = encode_line(&Call { id, call: call() })
@@ -316,10 +389,23 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
                 "error" => Ok(MessageRole::Error),
                 _ => Err(LinkError::Protocol),
             }
-            .map(|role| Some(Event::Message { role, text })),
+            .map(|role| {
+                Some(Event::Message {
+                    role,
+                    text: clean(text),
+                })
+            }),
             ServerMsg::Reply { id, ok, error } => {
-                if self.state().pending.remove(&id) {
-                    Ok(Some(Event::Reply { id, ok, error }))
+                let mut state = self.state();
+                if state.pending.remove(&id).is_some() {
+                    Ok(Some(Event::Reply {
+                        id,
+                        ok,
+                        error: error.map(clean),
+                    }))
+                } else if state.expired.remove(&id) {
+                    // Tardía: la ventana ya mostró el aviso de plazo.
+                    Ok(None)
                 } else {
                     Err(LinkError::Protocol)
                 }
@@ -330,32 +416,32 @@ impl<T: Transport + Send + 'static> PipeLink<T> {
 
 impl<T: Transport + Send + 'static> Link for PipeLink<T> {
     fn approve(&mut self, id: u64, digest: [u8; 32]) -> Result<u64, LinkError> {
-        self.call(|| CallKind::Approve {
+        self.call(true, || CallKind::Approve {
             approval: id,
             digest,
         })
     }
 
     fn reject(&mut self, id: u64) -> Result<u64, LinkError> {
-        self.call(|| CallKind::Reject { approval: id })
+        self.call(true, || CallKind::Reject { approval: id })
     }
 
     fn send_text(&mut self, text: &str) -> Result<u64, LinkError> {
-        self.call(|| CallKind::SendText {
+        self.call(true, || CallKind::SendText {
             text: text.to_owned(),
         })
     }
 
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
-        self.call(|| CallKind::ReloadUi)
+        self.call(true, || CallKind::ReloadUi)
     }
 
     fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError> {
-        self.call(|| CallKind::StartMeet { pid })
+        self.call(false, || CallKind::StartMeet { pid })
     }
 
     fn stop_meet(&mut self) -> Result<u64, LinkError> {
-        self.call(|| CallKind::StopMeet)
+        self.call(false, || CallKind::StopMeet)
     }
 
     fn next_event(&mut self) -> Result<Event, LinkError> {
@@ -363,8 +449,24 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
             return Err(LinkError::Closed);
         }
         loop {
-            // Sin plazo: el servidor puede callar un rato. No se mantiene ningún candado mientras se espera.
-            let line = line_or_error(self.transport.read_line(None)).map_err(|e| self.fail(e))?;
+            let wait = match self.check_deadlines() {
+                Wait::Expired(id) => {
+                    return Ok(Event::Reply {
+                        id,
+                        ok: false,
+                        error: Some(LinkError::Timeout.to_string()),
+                    });
+                }
+                Wait::Until(wait) => wait,
+            };
+            // El servidor puede callar un rato: se vuelve a mirar los plazos cada `wait`. No se mantiene
+            // ningún candado mientras se espera.
+            // shortcut: con una llamada hecha durante la espera, el plazo se vigila tras `reply_timeout`
+            // como mucho (hasta el doble); mejorar si hace falta despertar al lector en cada llamada.
+            let line = match line_or_error(self.transport.read_line(Some(wait))) {
+                Err(LinkError::Timeout) => continue,
+                line => line.map_err(|e| self.fail(e))?,
+            };
             let event = parse_server_msg(&line)
                 .map_err(|_| LinkError::Protocol)
                 .and_then(|msg| self.event_of(msg))
@@ -385,6 +487,7 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
             transport,
             state: Arc::clone(&self.state),
             initial: None,
+            reply_timeout: self.reply_timeout,
         }))
     }
 }
