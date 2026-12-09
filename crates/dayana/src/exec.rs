@@ -751,7 +751,7 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::OpenPath { .. }
                 | DesktopAction::OpenUrl { .. },
             ) => shell_windows::run(self.shell_op.clone(), &a, cancel).await,
-            // Solo `list` y `read`; lo demás de archivos lo para el propio módulo.
+            // Todo `fs` menos la papelera; el propio módulo para lo que no deba ejecutarse.
             #[cfg(windows)]
             Action::Fs(_) => fs::run(&a, cancel).await,
             // Todo esto lanza procesos o toca el escritorio, y en Windows todavía no se puede.
