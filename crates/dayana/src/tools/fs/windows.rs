@@ -4,6 +4,7 @@
 //! su madre, no sigue ningún enlace y salta todo lo que no sea libre, como en Linux. `mkdir`, `move`,
 //! `copy` y `write` todavía no se ejecutan.
 
+use super::PrepareError;
 use super::search::{Search, Stop};
 use super::text::{CHANGED, Listing, NOT_TEXT, TextError, bytes, clean, io_fail, read_text};
 use crate::exec::{ToolOutput, unavailable};
@@ -11,7 +12,7 @@ use crate::policy::paths::{Access, Protection};
 use crate::policy::windows::paths::{Resolved, norm, protection_windows, text_check};
 use crate::policy::windows::wiring::{self, WinPolicy, openable};
 use crate::policy::{Authorized, Clearance};
-use crate::tools::{Action, CANCELLED, FsAction, Halted, blocking, done};
+use crate::tools::{Action, CANCELLED, FsAction, Halted, WritePlan, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_win32::DirEntry;
 use std::fs::File;
@@ -70,6 +71,19 @@ fn work(
         Ok(content) => done(Outcome::Ok, content),
         Err(out) => out,
     }
+}
+
+/// Prepara un `write` antes de pedir aprobación: lee el original por su *handle*, calcula el diff
+/// (mismos topes y texto que Linux: 256 KiB, sin bytes nulos, lo prohibido ni se lee) y lo sella para
+/// detectar que cambió entre la aprobación y la escritura (R-19). Sin política, falla cerrado.
+// RED #131 tanda 3: esqueleto; `unsupported::prepare` la llamará en la GREEN.
+#[allow(dead_code)]
+pub(super) fn plan_write(
+    _path: &Path,
+    _content: &str,
+    _wp: Option<&WinPolicy>,
+) -> Result<WritePlan, PrepareError> {
+    Err(PrepareError::Failed("sin implementar (RED)".to_owned()))
 }
 
 /// La política; sin ella, nada se abre (fallo cerrado).
@@ -484,30 +498,6 @@ mod tests {
                 denied(&f.go(action, true));
             }
         }
-    }
-
-    #[test]
-    fn what_writes_still_does_not_run() {
-        let f = fx_with(|_| Box::new(Forbidden));
-        let a = f.root.join("a");
-        let b = f.root.join("b");
-        for action in [
-            FsAction::Mkdir { path: a.clone() },
-            FsAction::Move {
-                path: a.clone(),
-                dest: b.clone(),
-            },
-            FsAction::Copy {
-                path: a.clone(),
-                dest: b.clone(),
-            },
-            FsAction::write(a.clone(), "x"),
-            FsAction::Trash { path: a.clone() },
-        ] {
-            let out = f.go(action, true);
-            is(&out, Outcome::NotExecuted, "no se ejecutó");
-        }
-        assert!(!a.exists() && !b.exists());
     }
 
     // ---- rutas protegidas ----
@@ -1098,6 +1088,570 @@ mod tests {
         assert_eq!(
             (out.outcome, out.content.as_str()),
             (Outcome::Cancelled, CANCELLED)
+        );
+    }
+
+    // ---- escritura (#131, tanda 3) ----
+
+    fn mkdir(path: &Path) -> FsAction {
+        FsAction::Mkdir {
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn move_to(path: &Path, dest: &Path) -> FsAction {
+        FsAction::Move {
+            path: path.to_path_buf(),
+            dest: dest.to_path_buf(),
+        }
+    }
+
+    fn copy_to(path: &Path, dest: &Path) -> FsAction {
+        FsAction::Copy {
+            path: path.to_path_buf(),
+            dest: dest.to_path_buf(),
+        }
+    }
+
+    /// Un `write` ya preparado, como llega a `run` tras la aprobación.
+    fn prepared(f: &Fx, path: &Path, content: &str) -> FsAction {
+        let plan = plan_write(path, content, Some(&f.wp)).expect("plan");
+        FsAction::Write {
+            path: path.to_path_buf(),
+            content: content.to_owned(),
+            plan: Some(plan),
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        std::fs::read_to_string(path).expect("leer")
+    }
+
+    /// Las cuatro escrituras sobre `a` y `b` (que no existen), cada una con su nombre para el mensaje.
+    fn writes(f: &Fx, a: &Path, b: &Path) -> Vec<(&'static str, FsAction)> {
+        vec![
+            ("mkdir", mkdir(a)),
+            ("move", move_to(a, b)),
+            ("copy", copy_to(a, b)),
+            ("write", prepared(f, a, "x")),
+        ]
+    }
+
+    // -- fallo cerrado, ruta no admitida y cancelación --
+
+    #[test]
+    fn writes_without_a_policy_do_nothing_and_say_why() {
+        let f = fx();
+        let (a, b) = (f.root.join("home").join("a"), f.root.join("home").join("b"));
+        std::fs::create_dir_all(f.root.join("home")).expect("home");
+        for (name, action) in writes(&f, &a, &b) {
+            for approved in [false, true] {
+                let out = work(&action, None, approved, &CancellationToken::new());
+                is(&out, Outcome::NotExecuted, NO_POLICY);
+                assert!(!a.exists() && !b.exists(), "{name}");
+            }
+        }
+    }
+
+    /// Abrir una UNC conecta por SMB y filtra NTLM: ni aprobada llega al resolutor, ni en origen ni en destino.
+    #[test]
+    fn a_rejected_text_never_reaches_the_resolver_in_a_write_even_if_approved() {
+        let f = fx_with(|_| Box::new(Forbidden));
+        let ok = f.root.join("home").join("ok");
+        for bad in [
+            PathBuf::from(r"\\srv\share\a"),
+            PathBuf::from("//srv/share/a"),
+            PathBuf::from(r"\\?\C:\a"),
+            PathBuf::from(r"C:\x\a:flujo"),
+            PathBuf::from("a"),
+            PathBuf::from(r"C:\x\CON"),
+            PathBuf::from("C:\\x\\a\n"),
+        ] {
+            let actions = [
+                mkdir(&bad),
+                move_to(&bad, &ok),
+                move_to(&ok, &bad),
+                copy_to(&bad, &ok),
+                copy_to(&ok, &bad),
+            ];
+            for action in actions {
+                let out = f.go(action, true);
+                is(&out, Outcome::NotExecuted, "ruta no admitida");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_write_does_nothing() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let (a, b) = (docs.join("a"), docs.join("b"));
+        std::fs::write(&a, "x").expect("a");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let actions = [
+            mkdir(&docs.join("nueva")),
+            move_to(&a, &b),
+            copy_to(&a, &b),
+            prepared(&f, &docs.join("c.txt"), "x"),
+        ];
+        for action in actions {
+            let out = work(&action, Some(&f.wp), true, &cancel);
+            assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+        }
+        assert!(a.exists() && !b.exists() && !docs.join("nueva").exists());
+        assert!(!docs.join("c.txt").exists());
+    }
+
+    #[test]
+    fn trash_does_not_go_through_here() {
+        let f = fx();
+        let file = f.put(&["a.txt"], b"x");
+        let out = f.go(FsAction::Trash { path: file.clone() }, true);
+        is(&out, Outcome::NotExecuted, "la papelera no va por aquí");
+        assert!(file.exists());
+    }
+
+    // -- mkdir --
+
+    #[test]
+    fn mkdir_creates_the_folder_and_the_missing_parents() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let deep = docs.join("a").join("b año ñ").join("c");
+        is(&f.go(mkdir(&deep), false), Outcome::Ok, "carpeta creada");
+        assert!(deep.is_dir());
+        // Otra vez: ya existía y no pasa nada.
+        is(&f.go(mkdir(&deep), false), Outcome::Ok, "ya existía");
+    }
+
+    #[test]
+    fn mkdir_over_a_file_is_an_error_and_changes_nothing() {
+        let f = fx();
+        let file = f.put(&["docs", "a.txt"], b"x");
+        let under = file.join("dentro");
+        for path in [&file, &under] {
+            assert_eq!(f.go(mkdir(path), false).outcome, Outcome::Error);
+        }
+        assert_eq!(text(&file), "x");
+        assert!(!under.exists());
+    }
+
+    // -- move --
+
+    #[test]
+    fn move_renames_a_file_and_carries_a_whole_folder() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let file = f.put(&["docs", "a.txt"], b"contenido");
+        let sub = f.put(&["docs", "carpeta", "sub", "b.txt"], b"hondo");
+        let outside = f.dir("otra");
+        is(
+            &f.go(move_to(&file, &docs.join("año.txt")), false),
+            Outcome::Ok,
+            "movido",
+        );
+        is(
+            &f.go(move_to(&docs.join("carpeta"), &outside.join("c")), false),
+            Outcome::Ok,
+            "movido",
+        );
+        assert!(!file.exists() && !sub.exists());
+        assert_eq!(text(&docs.join("año.txt")), "contenido");
+        assert_eq!(text(&outside.join("c").join("sub").join("b.txt")), "hondo");
+    }
+
+    #[test]
+    fn move_onto_an_existing_destination_is_an_error_and_changes_nothing() {
+        let f = fx();
+        let a = f.put(&["docs", "a.txt"], b"origen");
+        let b = f.put(&["docs", "b.txt"], b"destino");
+        let dir = f.dir("carpeta");
+        for dest in [&b, &dir, &f.root.join("home").join("DOCS").join("B.TXT")] {
+            is(&f.go(move_to(&a, dest), false), Outcome::Error, "ya existe");
+        }
+        assert_eq!(text(&a), "origen");
+        assert_eq!(text(&b), "destino");
+    }
+
+    #[test]
+    fn move_of_something_missing_is_an_error() {
+        let f = fx();
+        let docs = f.dir("docs");
+        is(
+            &f.go(move_to(&docs.join("no-esta"), &docs.join("b")), false),
+            Outcome::Error,
+            "no existe",
+        );
+        assert!(!docs.join("b").exists());
+    }
+
+    // -- copy --
+
+    #[test]
+    fn copy_keeps_the_content_of_a_file_and_of_a_whole_folder() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let file = f.put(&["docs", "a.txt"], b"contenido");
+        f.put(&["docs", "carpeta", "x.txt"], b"uno");
+        f.put(&["docs", "carpeta", "sub", "y.txt"], b"dos");
+        is(
+            &f.go(copy_to(&file, &docs.join("copia.txt")), false),
+            Outcome::Ok,
+            "copiado",
+        );
+        is(
+            &f.go(copy_to(&docs.join("carpeta"), &docs.join("copia")), false),
+            Outcome::Ok,
+            "",
+        );
+        assert_eq!(text(&file), "contenido");
+        assert_eq!(text(&docs.join("copia.txt")), "contenido");
+        assert_eq!(text(&docs.join("copia").join("x.txt")), "uno");
+        assert_eq!(text(&docs.join("copia").join("sub").join("y.txt")), "dos");
+        assert_eq!(text(&docs.join("carpeta").join("sub").join("y.txt")), "dos");
+    }
+
+    #[test]
+    fn copy_onto_an_existing_destination_is_an_error_and_changes_nothing() {
+        let f = fx();
+        let a = f.put(&["docs", "a.txt"], b"origen");
+        let b = f.put(&["docs", "b.txt"], b"destino");
+        let dir = f.dir("carpeta");
+        for dest in [&b, &dir] {
+            is(&f.go(copy_to(&a, dest), false), Outcome::Error, "ya existe");
+        }
+        assert_eq!(text(&b), "destino");
+        assert!(std::fs::read_dir(&dir).expect("dir").next().is_none());
+    }
+
+    #[test]
+    fn copy_of_a_folder_into_itself_is_an_error_before_copying_anything() {
+        let f = fx();
+        let dir = f.dir("docs");
+        f.put(&["docs", "a.txt"], b"x");
+        let out = f.go(copy_to(&dir, &dir.join("dentro")), false);
+        is(&out, Outcome::Error, "dentro de sí misma");
+        assert!(!dir.join("dentro").exists());
+    }
+
+    // -- write --
+
+    #[test]
+    fn write_creates_a_new_file_and_replaces_an_existing_one() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let new = docs.join("nuevo año.txt");
+        is(
+            &f.go(prepared(&f, &new, "uno\ndos\n"), true),
+            Outcome::Ok,
+            "archivo escrito",
+        );
+        assert_eq!(text(&new), "uno\ndos\n");
+        let old = f.put(&["docs", "viejo.txt"], b"a\nb\nc\n");
+        // Un texto más corto no deja restos del anterior.
+        is(
+            &f.go(prepared(&f, &old, "a\nX\n"), true),
+            Outcome::Ok,
+            "archivo escrito",
+        );
+        assert_eq!(text(&old), "a\nX\n");
+        assert!(!docs.join("viejo.txt.tmp").exists());
+    }
+
+    /// Se escribe sobre el mismo archivo y no se sustituye por otro: sus enlaces duros siguen siéndolo.
+    #[test]
+    fn write_over_a_file_keeps_its_hard_link() {
+        let f = fx();
+        let a = f.put(&["docs", "a.txt"], b"viejo\n");
+        let b = f.root.join("home").join("docs").join("b.txt");
+        std::fs::hard_link(&a, &b).expect("enlace duro");
+        // Con enlaces, la política pide aprobación: aquí viene aprobada.
+        is(
+            &f.go(prepared(&f, &a, "nuevo\n"), true),
+            Outcome::Ok,
+            "archivo escrito",
+        );
+        assert_eq!(text(&b), "nuevo\n");
+    }
+
+    #[test]
+    fn write_refuses_what_was_not_prepared_or_was_prepared_for_another_file() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let (a, b) = (docs.join("a.txt"), docs.join("b.txt"));
+        is(
+            &f.go(FsAction::write(a.clone(), "x"), true),
+            Outcome::NotExecuted,
+            "no preparado",
+        );
+        let other = prepared(&f, &b, "x");
+        let FsAction::Write { plan, .. } = other else {
+            panic!("no es un write")
+        };
+        let wrong = FsAction::Write {
+            path: a.clone(),
+            content: "x".to_owned(),
+            plan,
+        };
+        is(
+            &f.go(wrong, true),
+            Outcome::NotExecuted,
+            "el plan no corresponde",
+        );
+        assert!(!a.exists() && !b.exists());
+    }
+
+    /// R-19: lo que el usuario aprobó fue el diff contra el original que había, no contra otro.
+    #[test]
+    fn write_never_overwrites_a_file_that_changed_after_it_was_prepared() {
+        let f = fx();
+        let file = f.put(&["docs", "a.txt"], b"original\n");
+        let action = prepared(&f, &file, "nuevo\n");
+        std::fs::write(&file, b"cambiado por otro\n").expect("cambio");
+        is(
+            &f.go(action, true),
+            Outcome::Error,
+            "cambió desde que lo aprobaste",
+        );
+        assert_eq!(text(&file), "cambiado por otro\n");
+    }
+
+    #[test]
+    fn write_into_a_missing_folder_or_over_a_folder_is_an_error() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let missing = docs.join("no-esta").join("a.txt");
+        assert_eq!(
+            f.go(prepared(&f, &missing, "x"), true).outcome,
+            Outcome::Error
+        );
+        assert!(!docs.join("no-esta").exists());
+        let dir = f.dir("carpeta");
+        assert_eq!(f.go(prepared(&f, &dir, "x"), true).outcome, Outcome::Error);
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn the_write_plan_counts_lines_and_applies_the_same_caps_as_linux() {
+        let f = fx();
+        let file = f.put(&["docs", "a.txt"], b"a\nb\nc\n");
+        let plan = plan_write(&file, "a\nX\nc\n", Some(&f.wp)).expect("plan");
+        assert_eq!((plan.added(), plan.removed()), (1, 1));
+        assert!(
+            plan.diff().contains("-b") && plan.diff().contains("+X"),
+            "{}",
+            plan.diff()
+        );
+        assert!(plan.is_for(&file, "a\nX\nc\n") && !plan.is_for(&file, "otro"));
+        // Un archivo que no existe se prepara con todo añadido.
+        let new = plan_write(
+            &f.root.join("home").join("docs").join("n.txt"),
+            "x\ny\n",
+            Some(&f.wp),
+        )
+        .expect("plan");
+        assert_eq!((new.added(), new.removed()), (2, 0));
+        let big = "x".repeat(256 * 1024 + 1);
+        for content in [big.as_str(), "con\0nulo"] {
+            let err = plan_write(&file, content, Some(&f.wp)).expect_err("rechazado");
+            assert!(matches!(err, PrepareError::Refused(_)), "{err:?}");
+        }
+        assert_eq!(text(&file), "a\nb\nc\n");
+    }
+
+    // -- rutas protegidas (ADR-68) --
+
+    /// `.ssh` pide aprobación también para escribir en ella o sacar de ella; `secrets.bin`, nunca.
+    #[test]
+    fn writing_into_or_out_of_a_protected_path_needs_approval_and_never_for_secrets() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let mine = f.put(&["docs", "a.txt"], b"mio");
+        let key = f.put(&[".ssh", "config"], b"SECRETO");
+        let ssh = f.root.join("home").join(".ssh");
+        let gitconfig = f.root.join("home").join(".gitconfig");
+        let denied_without = |action: FsAction| {
+            let out = f.go(action, false);
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+        };
+        denied_without(mkdir(&ssh.join("nueva")));
+        denied_without(move_to(&mine, &ssh.join("a.txt")));
+        denied_without(copy_to(&mine, &ssh.join("a.txt")));
+        denied_without(move_to(&key, &docs.join("clave")));
+        denied_without(copy_to(&key, &docs.join("clave")));
+        denied_without(prepared(&f, &gitconfig, "[user]\n"));
+        assert!(!ssh.join("nueva").exists() && !ssh.join("a.txt").exists());
+        assert!(!docs.join("clave").exists() && !gitconfig.exists());
+        assert_eq!(text(&key), "SECRETO");
+        // Aprobadas, sí.
+        is(
+            &f.go(copy_to(&mine, &ssh.join("a.txt")), true),
+            Outcome::Ok,
+            "copiado",
+        );
+        is(
+            &f.go(prepared(&f, &gitconfig, "[user]\n"), true),
+            Outcome::Ok,
+            "archivo escrito",
+        );
+        // Lo de «nunca» no se escribe ni aprobado, y ni se prepara.
+        let secrets = f.dir("AppData/Local/Dayana").join("secrets.bin");
+        let plan = plan_write(&secrets, "x", Some(&f.wp));
+        assert!(matches!(plan, Err(PrepareError::Forbidden(_))), "{plan:?}");
+        for action in [
+            copy_to(&mine, &secrets),
+            move_to(&mine, &secrets),
+            FsAction::write(secrets.clone(), "x"),
+        ] {
+            for approved in [false, true] {
+                denied(&f.go(action.clone(), approved));
+            }
+        }
+        assert!(!secrets.exists() && mine.exists());
+    }
+
+    /// Lo aprobado vale para la ruta que vio el usuario, no para otra a la que lleve un enlace.
+    #[test]
+    fn an_approved_write_whose_real_destination_differs_is_denied() {
+        let tmp = TempDir::new().expect("TempDir");
+        let root = dayana_win32::final_path(tmp.path()).expect("final_path");
+        let mine = put(&root, &["docs", "a.txt"], b"mio");
+        let given = root.join("home").join("otra");
+        std::fs::create_dir_all(&given).expect("otra");
+        // Se pide `.ssh`, pero el resolutor entrega `otra`.
+        let ssh = root.join("home").join(".ssh");
+        std::fs::create_dir_all(&ssh).expect(".ssh");
+        let wp = policy(
+            &root,
+            Box::new(Swap {
+                open: given.clone(),
+                keep: false,
+            }),
+        );
+        let out = work(
+            &copy_to(&mine, &ssh.join("a.txt")),
+            Some(&wp),
+            true,
+            &CancellationToken::new(),
+        );
+        is(&out, Outcome::NotExecuted, CHANGED);
+        assert!(!given.join("a.txt").exists() && !ssh.join("a.txt").exists());
+    }
+
+    // ---- PC real: escritura ----
+
+    /// Una unión que apunta a una carpeta que ya no existe: crear en ella con `FILE_CREATE` sin la marca de
+    /// reanálisis crea en el destino (sonda del #131).
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn no_write_follows_a_dangling_junction_as_its_destination() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let hole = f.root.join("home").join("hueco");
+        std::fs::create_dir(&hole).expect("hueco");
+        let union = docs.join("union");
+        junction(&union, &hole);
+        std::fs::remove_dir(&hole).expect("quitar el destino");
+        let src = f.put(&["docs", "a.txt"], b"x");
+        let writes = [
+            mkdir(&union),
+            move_to(&src, &union),
+            copy_to(&src, &union),
+            FsAction::write(union.clone(), "x"),
+        ];
+        for action in writes {
+            for _ in 0..3 {
+                let out = f.go(action.clone(), true);
+                assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+                assert!(!hole.exists(), "se creó en el destino de la unión");
+            }
+        }
+        let plan = plan_write(&union, "x", Some(&f.wp));
+        if let Ok(plan) = plan {
+            let action = FsAction::Write {
+                path: union.clone(),
+                content: "x".to_owned(),
+                plan: Some(plan),
+            };
+            assert_eq!(f.go(action, true).outcome, Outcome::Error);
+        }
+        assert!(!hole.exists() && src.exists());
+    }
+
+    /// Una unión como carpeta madre del destino lleva a otro sitio: se clasifica ese, no el pedido.
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn a_write_through_a_junction_to_ssh_is_denied_even_if_approved() {
+        let f = fx();
+        let docs = f.dir("docs");
+        f.put(&[".ssh", "config"], b"SECRETO");
+        let ssh = f.root.join("home").join(".ssh");
+        junction(&docs.join("union"), &ssh);
+        let mine = f.put(&["docs", "a.txt"], b"mio");
+        for approved in [false, true] {
+            denied(&f.go(mkdir(&docs.join("union").join("nueva")), approved));
+            denied(&f.go(copy_to(&mine, &docs.join("union").join("a.txt")), approved));
+            denied(&f.go(move_to(&mine, &docs.join("union").join("a.txt")), approved));
+        }
+        assert!(!ssh.join("nueva").exists() && !ssh.join("a.txt").exists() && mine.exists());
+    }
+
+    /// Mover un enlace mueve el enlace y nunca lo que hay al otro lado (como en Linux).
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn move_of_a_junction_moves_the_junction_not_its_target() {
+        let f = fx();
+        let docs = f.dir("docs");
+        let real = f.put(&["docs", "real", "dato.txt"], b"x");
+        junction(&docs.join("union"), real.parent().expect("padre"));
+        is(
+            &f.go(move_to(&docs.join("union"), &docs.join("union2")), false),
+            Outcome::Ok,
+            "movido",
+        );
+        assert!(real.exists() && docs.join("union2").join("dato.txt").exists());
+        assert!(!docs.join("union").exists());
+    }
+
+    /// La copia de un archivo descargado sigue marcada como descargada (si no, SmartScreen deja de avisar).
+    #[test]
+    #[ignore = "PC real: flujo alternativo de NTFS"]
+    fn copy_keeps_the_zone_identifier() {
+        let f = fx();
+        let file = f.put(&["docs", "a.exe"], b"MZ");
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        std::fs::write(format!("{}:Zone.Identifier", file.display()), zone).expect("flujo");
+        let copy = f.root.join("home").join("docs").join("copia.exe");
+        is(&f.go(copy_to(&file, &copy), false), Outcome::Ok, "copiado");
+        assert_eq!(
+            text(Path::new(&format!("{}:Zone.Identifier", copy.display()))),
+            zone
+        );
+    }
+
+    /// Escribir sobre un archivo conserva su flujo `Zone.Identifier` y sus enlaces duros (sonda del #131).
+    #[test]
+    #[ignore = "PC real: enlace duro y flujo alternativo de NTFS"]
+    fn write_keeps_the_zone_identifier_and_the_hard_links_repeatedly() {
+        let f = fx();
+        let a = f.put(&["docs", "a.txt"], b"viejo\n");
+        let alias = f.root.join("home").join("docs").join("alias.txt");
+        std::fs::hard_link(&a, &alias).expect("enlace duro");
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        std::fs::write(format!("{}:Zone.Identifier", a.display()), zone).expect("flujo");
+        for round in 0..10 {
+            let content = format!("ronda {round}\n");
+            is(
+                &f.go(prepared(&f, &a, &content), true),
+                Outcome::Ok,
+                "archivo escrito",
+            );
+            assert_eq!(text(&alias), content);
+        }
+        assert_eq!(
+            text(Path::new(&format!("{}:Zone.Identifier", a.display()))),
+            zone
         );
     }
 

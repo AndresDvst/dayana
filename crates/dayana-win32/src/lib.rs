@@ -1889,6 +1889,64 @@ pub fn open_child_dir(parent: &File, name: &OsStr) -> io::Result<(File, PathBuf)
     Ok((File::from(child), real))
 }
 
+/// Reabre, por `ReOpenFile` y sin pasar por ninguna ruta, el MISMO objeto de `file` con permiso para
+/// añadir archivos y carpetas, borrar y escribir. Los *handles* que da `open_final` y el resolutor de
+/// la política son de solo lectura, y [`create_in`] y [`rename_in`] necesitan este (TOCTOU: lo que se
+/// clasificó es lo que se modifica).
+// RED #131 tanda 3: esqueleto.
+pub fn reopen_for_write(_file: &File) -> io::Result<File> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Qué crea [`create_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewKind {
+    Dir,
+    File,
+}
+
+/// Crea `name` dentro de la carpeta abierta en `dir`, RELATIVO a ese *handle* (nunca por ruta), y
+/// devuelve el *handle* abierto para escribir y su ruta final. Nunca abre ni pisa lo que ya existe:
+/// `FILE_CREATE` con `FILE_OPEN_REPARSE_POINT` (sin la marca, sobre una unión colgante crea en su
+/// destino; con ella da 183, sonda del #131). Ya existe, también como enlace: `AlreadyExists`.
+/// `dir` viene de [`reopen_for_write`]. `name` es un solo componente, con las reglas de
+/// [`open_child_dir`] (`InvalidInput`).
+// RED #131 tanda 3: esqueleto; lo implementa `gan-generator` con `NtCreateFile`.
+pub fn create_in(_dir: &File, _name: &OsStr, _kind: NewKind) -> io::Result<(File, PathBuf)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Mueve `src_name` de `src_dir` a `dest_name` de `dest_dir` (ambos *handles* de carpeta), por
+/// `NtSetInformationFile(FileRenameInformation)` sobre el *handle* de `src_name`, abierto relativo a
+/// `src_dir` y sin seguir enlaces (se mueve el enlace, no su destino). `src_dir` y `dest_dir` vienen de
+/// [`reopen_for_write`]. Nunca pisa: destino ocupado,
+/// también por un enlace, da `AlreadyExists`. Nombres con las reglas de [`open_child_dir`].
+// RED #131 tanda 3: esqueleto.
+pub fn rename_in(
+    _src_dir: &File,
+    _src_name: &OsStr,
+    _dest_dir: &File,
+    _dest_name: &OsStr,
+) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Abre para escribir el archivo existente `name` de `dir`, relativo al *handle* y sin seguir enlaces:
+/// quien llama trunca y escribe sobre ese mismo *handle*, que conserva la DACL, los atributos,
+/// `Zone.Identifier`, el FileId y los enlaces duros. Falta: `NotFound` (no se crea); una carpeta:
+/// `IsADirectory`; un enlace o una unión (aunque esté colgante): error, no se sigue ni se crea nada.
+// RED #131 tanda 3: esqueleto.
+pub fn open_child_for_write(_dir: &File, _name: &OsStr) -> io::Result<(File, PathBuf)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Copia el flujo `:Zone.Identifier` de `src` en `dest` (ambos *handles* de archivo, el flujo se abre
+/// relativo a cada uno). `src` sin flujo: `Ok(())` y `dest` queda igual.
+// RED #131 tanda 3: esqueleto.
+pub fn copy_zone_identifier(_src: &File, _dest: &File) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// `%SystemRoot%\System32\cmd.exe` por `GetSystemDirectoryW`: nunca `%COMSPEC%` ni el PATH. Fallo cerrado
 /// si la API falla, el búfer no basta o la ruta no es absoluta.
 pub fn system_cmd_exe() -> io::Result<PathBuf> {
@@ -4190,6 +4248,320 @@ mod tests {
                 });
             }
         });
+    }
+
+    // --- escritura relativa al handle (#131, tanda 3) ---
+
+    /// La carpeta `path` abierta para escribir en ella, como la dejará el resolutor + `reopen_for_write`.
+    fn writable_dir(path: &Path) -> File {
+        let (read_only, _, _) = open_final(path).expect("open_final");
+        reopen_for_write(&read_only).expect("reopen_for_write")
+    }
+
+    fn read_all(path: &Path) -> String {
+        std::fs::read_to_string(path).expect("leer")
+    }
+
+    /// Es el mismo objeto, no otro abierto por la ruta: la carpeta que se mueve se lleva lo creado.
+    #[test]
+    fn reopen_for_write_gives_the_same_folder_with_permission_to_add() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (read_only, _, _) = open_final(dir.path()).expect("open_final");
+        let writable = reopen_for_write(&read_only).expect("reopen_for_write");
+        create_in(&writable, OsStr::new("dentro.txt"), NewKind::File).expect("create_in");
+        assert!(dir.path().join("dentro.txt").exists());
+    }
+
+    #[test]
+    fn create_in_makes_a_file_that_can_be_written_and_reports_its_final_path() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = writable_dir(dir.path());
+        for name in ["año ñ.txt", "b.txt"] {
+            let (mut file, real) =
+                create_in(&parent, OsStr::new(name), NewKind::File).expect("crear");
+            file.write_all(b"hola").expect("escribir");
+            drop(file);
+            assert_eq!(
+                real,
+                final_path(&dir.path().join(name)).expect("final_path")
+            );
+            assert_eq!(read_all(&dir.path().join(name)), "hola");
+        }
+    }
+
+    #[test]
+    fn create_in_makes_a_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = writable_dir(dir.path());
+        let (_, real) = create_in(&parent, OsStr::new("nueva"), NewKind::Dir).expect("crear");
+        assert!(dir.path().join("nueva").is_dir());
+        assert_eq!(
+            real,
+            final_path(&dir.path().join("nueva")).expect("final_path")
+        );
+    }
+
+    /// `FILE_CREATE`: lo que ya existe no se pisa ni se reabre, sea del tipo que sea.
+    #[test]
+    fn create_in_never_overwrites_what_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"original").expect("write");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        std::fs::write(dir.path().join("carpeta").join("dentro"), b"x").expect("write");
+        let parent = writable_dir(dir.path());
+        for name in ["a.txt", "carpeta", "A.TXT"] {
+            for kind in [NewKind::File, NewKind::Dir] {
+                let err = create_in(&parent, OsStr::new(name), kind).expect_err(name);
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists,
+                    "{name} {kind:?}: {err}"
+                );
+            }
+        }
+        assert_eq!(read_all(&dir.path().join("a.txt")), "original");
+        assert!(dir.path().join("carpeta").join("dentro").exists());
+    }
+
+    #[test]
+    fn create_in_takes_one_component_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("a")).expect("mkdir");
+        let parent = writable_dir(dir.path());
+        let long = "n".repeat(40_000);
+        for name in [
+            "",
+            ".",
+            "..",
+            r"a\b",
+            "a/b",
+            r"..\x",
+            r"\x",
+            "x:s",
+            "x::$DATA",
+            "C:",
+            "x\0",
+            long.as_str(),
+        ] {
+            for kind in [NewKind::File, NewKind::Dir] {
+                let err = create_in(&parent, OsStr::new(name), kind).expect_err(name);
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}: {err}");
+            }
+        }
+        // Nada se creó, ni dentro de `a` ni fuera.
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("a"))
+                .expect("dir")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn rename_in_moves_a_file_and_a_folder_between_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (dir.path().join("origen"), dir.path().join("destino"));
+        std::fs::create_dir_all(from.join("carpeta").join("sub")).expect("mkdir");
+        std::fs::create_dir(&to).expect("mkdir");
+        std::fs::write(from.join("a.txt"), b"contenido").expect("write");
+        std::fs::write(from.join("carpeta").join("sub").join("b"), b"hondo").expect("write");
+        let (src, dest) = (writable_dir(&from), writable_dir(&to));
+        rename_in(&src, OsStr::new("a.txt"), &dest, OsStr::new("año.txt")).expect("mover archivo");
+        rename_in(&src, OsStr::new("carpeta"), &dest, OsStr::new("c")).expect("mover carpeta");
+        assert!(!from.join("a.txt").exists() && !from.join("carpeta").exists());
+        assert_eq!(read_all(&to.join("año.txt")), "contenido");
+        assert_eq!(read_all(&to.join("c").join("sub").join("b")), "hondo");
+        // También dentro de la misma carpeta: un cambio de nombre.
+        rename_in(&dest, OsStr::new("año.txt"), &dest, OsStr::new("otro.txt")).expect("renombrar");
+        assert_eq!(read_all(&to.join("otro.txt")), "contenido");
+    }
+
+    /// El destino ocupado da 183 y no se pisa (sonda del #131).
+    #[test]
+    fn rename_in_never_overwrites_an_occupied_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"origen").expect("write");
+        std::fs::write(dir.path().join("ocupado.txt"), b"destino").expect("write");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let d = writable_dir(dir.path());
+        for target in ["ocupado.txt", "OCUPADO.TXT", "carpeta"] {
+            let err = rename_in(&d, OsStr::new("a.txt"), &d, OsStr::new(target)).expect_err(target);
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{target}: {err}");
+        }
+        assert_eq!(read_all(&dir.path().join("a.txt")), "origen");
+        assert_eq!(read_all(&dir.path().join("ocupado.txt")), "destino");
+    }
+
+    #[test]
+    fn rename_in_takes_one_component_in_each_name_and_tells_a_missing_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"x").expect("write");
+        let d = writable_dir(dir.path());
+        for bad in ["", ".", "..", r"a\b", "a/b", "a:s", "a\0"] {
+            for (s, t) in [("a.txt", bad), (bad, "b.txt")] {
+                let err = rename_in(&d, OsStr::new(s), &d, OsStr::new(t)).expect_err(bad);
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "{s:?} -> {t:?}: {err}"
+                );
+            }
+        }
+        let err = rename_in(&d, OsStr::new("no-esta"), &d, OsStr::new("b.txt")).expect_err("falta");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(dir.path().join("a.txt").exists() && !dir.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn open_child_for_write_truncates_and_writes_on_the_same_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"contenido largo anterior").expect("write");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        let (mut file, real) = open_child_for_write(&parent, OsStr::new("a.txt")).expect("abrir");
+        assert_eq!(
+            real,
+            final_path(&dir.path().join("a.txt")).expect("final_path")
+        );
+        file.set_len(0).expect("truncar");
+        file.write_all(b"nuevo").expect("escribir");
+        drop(file);
+        assert_eq!(read_all(&dir.path().join("a.txt")), "nuevo");
+    }
+
+    #[test]
+    fn open_child_for_write_never_creates_and_refuses_a_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        let missing = open_child_for_write(&parent, OsStr::new("no-esta")).expect_err("falta");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+        let folder = open_child_for_write(&parent, OsStr::new("carpeta")).expect_err("carpeta");
+        assert_eq!(folder.kind(), io::ErrorKind::IsADirectory, "{folder}");
+        for bad in ["", "..", r"a\b", "a:s"] {
+            let err = open_child_for_write(&parent, OsStr::new(bad)).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+        assert!(!dir.path().join("no-esta").exists());
+    }
+
+    // --- PC: solo sobre carpetas temporales propias ---
+
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba
+    fn junction_to(at: &Path, to: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(at)
+            .arg(to)
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J falló");
+    }
+
+    /// Sin `FILE_OPEN_REPARSE_POINT`, `FILE_CREATE` sobre una unión colgante la sigue y crea en su destino.
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn create_in_does_not_follow_a_dangling_junction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hole = dir.path().join("hueco");
+        std::fs::create_dir(&hole).expect("mkdir");
+        junction_to(&dir.path().join("union"), &hole);
+        std::fs::remove_dir(&hole).expect("quitar el destino: la unión queda colgante");
+        let parent = writable_dir(dir.path());
+        for kind in [NewKind::Dir, NewKind::File] {
+            for _ in 0..3 {
+                let err = create_in(&parent, OsStr::new("union"), kind).expect_err("unión");
+                assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{kind:?}: {err}");
+                assert!(!hole.exists(), "se creó en el destino de la unión");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn rename_in_does_not_follow_a_junction_at_the_destination_and_moves_a_source_junction_itself()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::fs::write(real.join("dato"), b"x").expect("write");
+        std::fs::write(dir.path().join("a.txt"), b"origen").expect("write");
+        junction_to(&dir.path().join("union"), &real);
+        let d = writable_dir(dir.path());
+        let err = rename_in(&d, OsStr::new("a.txt"), &d, OsStr::new("union")).expect_err("ocupado");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!real.join("a.txt").exists());
+        // Mover la unión mueve la unión: lo que cuelga de su destino no se toca.
+        rename_in(&d, OsStr::new("union"), &d, OsStr::new("union2")).expect("mover la unión");
+        assert!(dir.path().join("union2").join("dato").exists() && real.join("dato").exists());
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn open_child_for_write_refuses_a_junction_even_when_dangling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hole = dir.path().join("hueco");
+        std::fs::create_dir(&hole).expect("mkdir");
+        junction_to(&dir.path().join("union"), &hole);
+        std::fs::remove_dir(&hole).expect("quitar el destino");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        for _ in 0..3 {
+            open_child_for_write(&parent, OsStr::new("union")).expect_err("unión");
+            assert!(!hole.exists());
+        }
+    }
+
+    /// Sonda del #131: truncar y escribir sobre el mismo *handle* conserva enlaces duros y flujos.
+    #[test]
+    #[ignore = "PC real: enlace duro y flujo alternativo de NTFS"]
+    fn open_child_for_write_keeps_hard_links_and_the_zone_stream() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, b"viejo").expect("write");
+        std::fs::hard_link(&a, dir.path().join("enlace.txt")).expect("enlace duro");
+        let stream = format!("{}:Zone.Identifier", a.display());
+        std::fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("flujo");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        for round in 0..3 {
+            let (mut file, _) = open_child_for_write(&parent, OsStr::new("a.txt")).expect("abrir");
+            file.set_len(0).expect("truncar");
+            file.write_all(format!("nuevo {round}").as_bytes())
+                .expect("escribir");
+        }
+        assert_eq!(read_all(&dir.path().join("enlace.txt")), "nuevo 2");
+        assert!(read_all(Path::new(&stream)).contains("ZoneId=3"));
+    }
+
+    #[test]
+    #[ignore = "PC real: flujo alternativo de NTFS"]
+    fn copy_zone_identifier_copies_the_stream_and_tolerates_a_source_without_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (with, without, copy) = (
+            dir.path().join("con.txt"),
+            dir.path().join("sin.txt"),
+            dir.path().join("copia.txt"),
+        );
+        std::fs::write(&with, b"x").expect("write");
+        std::fs::write(&without, b"x").expect("write");
+        std::fs::write(&copy, b"x").expect("write");
+        std::fs::write(
+            format!("{}:Zone.Identifier", with.display()),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .expect("flujo");
+        let open = |p: &Path| open_final(p).expect("open_final").0;
+        copy_zone_identifier(&open(&without), &open(&copy)).expect("sin flujo");
+        assert!(std::fs::read(format!("{}:Zone.Identifier", copy.display())).is_err());
+        for _ in 0..3 {
+            copy_zone_identifier(&open(&with), &open(&copy)).expect("con flujo");
+            assert_eq!(
+                read_all(Path::new(&format!("{}:Zone.Identifier", copy.display()))),
+                "[ZoneTransfer]\r\nZoneId=3\r\n"
+            );
+        }
     }
 
     // --- open_final ---

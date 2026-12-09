@@ -1996,11 +1996,49 @@ mod tests {
         }
     }
 
+    /// Claude Desktop carga extensiones y servidores MCP de su carpeta: escribir en ella es ejecutar (#129).
+    #[test]
+    fn la_carpeta_de_claude_desktop_entera_se_protege_solo_al_escribir() {
+        let msix = format!(r"{LOCAL}\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude");
+        let mut all = Vec::new();
+        for base in [format!(r"{ROAM}\Claude"), msix] {
+            for rel in [
+                "",
+                r"\otro.json",
+                r"\claude_desktop_config.json",
+                r"\Claude Extensions\x\manifest.json",
+                r"\CLAUDE EXTENSIONS",
+                r"\a\b\c.js",
+            ] {
+                all.push(format!("{base}{rel}"));
+            }
+        }
+        for p in all {
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+    }
+
+    #[test]
+    fn lo_que_se_parece_a_la_carpeta_de_claude_desktop_es_libre() {
+        for p in [
+            format!(r"{ROAM}\Claude2\a.json"),
+            format!(r"{ROAM}\a\Claude\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalState\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalCache\Roaming\Otra\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalCache\Roaming\Claude2\a.json"),
+            format!(r"{LOCAL}\Packages\Otra_x\LocalCache\Roaming\Claude\a.json"),
+            format!(r"{LOCAL}\Packages\Claude2\LocalCache\Roaming\Claude\a.json"),
+        ] {
+            assert_eq!(prot(&p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
     #[test]
     fn lo_que_se_parece_a_los_destinos_nuevos_es_libre() {
         for p in [
             format!(r"{ROAM}\npm2\a.cmd"),
-            format!(r"{ROAM}\Claude\otro.json"),
+            format!(r"{ROAM}\Claude2\otro.json"),
             format!(r"{ROAM}\Code\Cache\a"),
             format!(r"{ROAM}\Code\User2\settings.json"),
             format!(r"{LOCAL}\Packages\Otra.App_x\LocalState\settings.json"),
