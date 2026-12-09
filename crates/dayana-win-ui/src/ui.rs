@@ -22,6 +22,7 @@ use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecMod
 
 pub(crate) use crate::card_host::hwnd_of;
 use crate::card_host::{CardHost, impl_card_window};
+use crate::pages::Resume;
 use crate::ui_settings::SettingsView;
 use crate::{
     Activation, ApprovalAction, ApprovalState, ApprovalView, Event, Link, LinkError, MessageRole,
@@ -67,6 +68,11 @@ mod view {
             in property <string> card-note;
             // Solo visual: «Aprobar» se ve habilitado cuando Rust lo permite; la decisión es de Rust.
             in property <bool> approve-enabled;
+            // Por qué la X no cierra mientras hay tarjeta (#113): sale bajo el aviso de la tarjeta y se borra con ella.
+            in-out property <string> close-note;
+            changed card-visible => {
+                if (!root.card-visible) { root.close-note = ""; }
+            }
             // Desplazamiento del texto de la tarjeta, para `ui_text::seen_all` (la regla vive en Rust).
             in-out property <length> scroll-value;
             in-out property <length> scroll-page;
@@ -93,7 +99,10 @@ mod view {
             in property <string> reading-notice;
             in property <string> reading-more;
             in property <[TurnRow]> reading-turns;
+            in property <bool> can-resume;
             callback history-picked(int);
+            // «Retomar» (T8, #117): Rust mira qué sesión está elegida y salta a la conversación.
+            callback resume-requested();
 
             in property <[ListRow]> note-rows;
             in property <string> notes-notice;
@@ -203,7 +212,9 @@ mod view {
                             reading-notice: root.reading-notice;
                             reading-more: root.reading-more;
                             turns: root.reading-turns;
+                            can-resume: root.can-resume;
                             picked(index) => { root.history-picked(index); }
+                            resume => { root.resume-requested(); }
                         }
                     }
 
@@ -264,7 +275,7 @@ mod view {
                 card-title: root.card-title;
                 card-text: root.card-text;
                 card-serial: root.card-serial;
-                card-note: root.card-note;
+                card-note: root.close-note == "" ? root.card-note : root.card-note == "" ? root.close-note : root.card-note + "\n" + root.close-note;
                 approve-enabled: root.approve-enabled;
                 scroll-value <=> root.scroll-value;
                 scroll-page <=> root.scroll-page;
@@ -322,6 +333,8 @@ pub struct DayanaWindow {
     window: MainWindow,
     messages: Rc<VecModel<Message>>,
     card: Rc<CardHost<MainWindow>>,
+    /// La sesión que dejó «Retomar» y a la que irá lo próximo que se escriba (T8, #117).
+    resume: Rc<RefCell<Resume>>,
 }
 
 impl DayanaWindow {
@@ -336,6 +349,7 @@ impl DayanaWindow {
             window,
             messages,
             card,
+            resume: Rc::default(),
         })
     }
 
@@ -372,18 +386,27 @@ impl DayanaWindow {
         });
     }
 
-    /// Muestra la tarjeta de una aprobación normal; una nueva sustituye a la anterior. `false` si no
+    /// Muestra la tarjeta de una aprobación normal; una nueva sustituye a la anterior. Cierra antes un
+    /// menú nativo abierto (campos de texto, desplegable) para que no quede encima (#113, #120). `false` si no
     /// tiene vista (no es `Normal` o no trae id): no se muestra nada y quien llama decide.
     #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
     pub fn show_approval(&self, wire: &ApprovalWire) -> bool {
-        self.card.show_approval(wire)
+        let shown = self.card.show_approval(wire);
+        if shown {
+            window_style::end_menu();
+        }
+        shown
     }
 
     /// Vuelve a mostrar una tarjeta que el servidor no aceptó al aprobar (D9): el retardo de «Aprobar»
     /// empieza otra vez y el error se ve bajo el texto.
     #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
     pub fn show_approval_again(&self, wire: &ApprovalWire, error: &str) -> bool {
-        self.card.show_approval_again(wire, error)
+        let shown = self.card.show_approval_again(wire, error);
+        if shown {
+            window_style::end_menu();
+        }
+        shown
     }
 
     pub fn hide_card(&self) {
@@ -394,7 +417,7 @@ impl DayanaWindow {
     /// archivos de `paths`, y la pregunta al cerrar con algo sin guardar (W-11a, W-11b). Da la de
     /// Ajustes.
     fn attach_pages(&self, db_path: Option<PathBuf>, paths: Option<Paths>) -> Rc<SettingsView> {
-        crate::ui_pages::attach(&self.window, db_path, paths)
+        crate::ui_pages::attach(&self.window, db_path, paths, self.resume.clone())
     }
 
     /// Pinta el acento de `[ui]` con lo que dice Windows (W-11b, RF-06.9). La tarjeta de aprobación
@@ -528,9 +551,16 @@ impl Session {
                     MessageRole::Assistant => Sender::Dayana,
                     MessageRole::Error => Sender::Error,
                 };
+                // El resultado del turno dice si «Retomar» prosperó (`Refused` llega como error).
+                self.window
+                    .resume
+                    .borrow_mut()
+                    .on_turn_result(matches!(role, MessageRole::Error));
                 self.window.push_message(sender, &text);
             }
             Event::Reply { id, ok, error } => {
+                // Un rechazo de `resume_session` deja la sesión pendiente (el error sale abajo).
+                self.window.resume.borrow_mut().on_reply(id, ok);
                 if self
                     .settings
                     .reload_answered(&self.window.window, id, ok, error.as_deref())
@@ -602,7 +632,12 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     let s = session.clone();
     session.window.on_send_text(move |text| {
         s.window.push_message(Sender::User, &text);
-        if let Err(e) = s.link.borrow_mut().send_text(&text) {
+        let sent = s
+            .window
+            .resume
+            .borrow_mut()
+            .send(&mut **s.link.borrow_mut(), &text);
+        if let Err(e) = sent {
             s.error(&e.to_string());
         }
     });
@@ -702,6 +737,7 @@ mod tests {
 
     use super::{AccentRing, DayanaWindow, MainWindow, Session};
     use crate::{ApprovalState, Event, Link, LinkError};
+    use dayana_common::dbus_api::ApprovalWire;
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -723,6 +759,9 @@ mod tests {
         fn send_text(&mut self, _text: &str) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
+        fn resume_session(&mut self, _id: i64, _text: &str) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
         fn reload_ui(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
@@ -734,6 +773,12 @@ mod tests {
         }
         fn next_event(&mut self) -> Result<Event, LinkError> {
             Err(LinkError::Closed)
+        }
+        fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+            None
+        }
+        fn reader(&self) -> Option<Box<dyn Link + Send>> {
+            None
         }
     }
 

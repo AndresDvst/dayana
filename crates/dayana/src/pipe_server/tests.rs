@@ -1033,6 +1033,7 @@ async fn an_island_cannot_send_text_but_can_cancel() {
             1,
             CallKind::SendText {
                 text: "hola".into(),
+                resume: None,
             },
         ));
         assert_refused(&peer.recv().await, 1);
@@ -1071,6 +1072,7 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
             3,
             CallKind::SendText {
                 text: "hola".into(),
+                resume: None,
             },
         ));
         assert_refused(&peer.recv().await, 3);
@@ -1090,6 +1092,10 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
     ));
 }
 
+// -- SendText con `resume` (T8, #117) --
+
+mod resume;
+
 // -- SendText y Cancel --
 
 #[tokio::test(start_paused = true)]
@@ -1103,6 +1109,7 @@ async fn send_text_reaches_the_queue_and_the_answer_comes_back_as_a_message() {
             7,
             CallKind::SendText {
                 text: "hola 😀".into(),
+                resume: None,
             },
         ));
         assert_eq!(peer.recv().await, ok_reply(7));
@@ -1142,6 +1149,7 @@ async fn a_failed_turn_arrives_as_an_error_message_without_the_clients_text() {
             7,
             CallKind::SendText {
                 text: "TEXTO-SECRETO-DEL-CLIENTE".into(),
+                resume: None,
             },
         ));
         assert_eq!(peer.recv().await, ok_reply(7));
@@ -1176,6 +1184,7 @@ async fn a_cancelled_turn_sends_nothing() {
             7,
             CallKind::SendText {
                 text: "hola".into(),
+                resume: None,
             },
         ));
         assert_eq!(peer.recv().await, ok_reply(7));
@@ -1202,7 +1211,7 @@ async fn a_text_that_cannot_be_queued_is_reported_and_queues_nothing() {
             (2, "   ".to_owned()),
             (3, "a".repeat(40 * 1024)),
         ] {
-            peer.send(&call(call_id, CallKind::SendText { text }));
+            peer.send(&call(call_id, CallKind::SendText { text, resume: None }));
             assert_refused(&peer.recv().await, call_id);
         }
         assert!(env.queued().is_none());

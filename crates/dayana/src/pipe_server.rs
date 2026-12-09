@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{TurnChannel, TurnError};
+use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::meet_win::WHOLE_SYSTEM_TEXT;
@@ -916,15 +916,27 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
         return Err("no permitido");
     }
     match call {
-        CallKind::SendText { text } => {
-            daemon::enqueue(ctx.requests, ctx.shutdown, text, false, TurnChannel::Text)
-                .map(|(rx, _turn)| Later::Turn(rx))
-                .map_err(|e| match e {
-                    daemon::EnqueueError::Empty => "el mensaje está vacío",
-                    daemon::EnqueueError::TooLong => "el mensaje es demasiado largo",
-                    daemon::EnqueueError::Busy => "Dayana está ocupada",
-                    daemon::EnqueueError::Closed => "Dayana se está cerrando",
-                })
+        CallKind::SendText { text, resume } => {
+            // Como `Send` por D-Bus: un id de sesión es siempre positivo (T8, #117).
+            if resume.is_some_and(|id| id <= 0) {
+                return Err("la sesión no es válida");
+            }
+            let resume = resume.map(SessionId);
+            daemon::enqueue_with(
+                ctx.requests,
+                ctx.shutdown,
+                text,
+                false,
+                TurnChannel::Text,
+                resume,
+            )
+            .map(|(rx, _turn)| Later::Turn(rx))
+            .map_err(|e| match e {
+                daemon::EnqueueError::Empty => "el mensaje está vacío",
+                daemon::EnqueueError::TooLong => "el mensaje es demasiado largo",
+                daemon::EnqueueError::Busy => "Dayana está ocupada",
+                daemon::EnqueueError::Closed => "Dayana se está cerrando",
+            })
         }
         CallKind::Cancel => {
             // Como por D-Bus: también corta lo que la voz diga o escuche.
