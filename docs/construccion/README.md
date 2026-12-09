@@ -383,3 +383,17 @@
 | W2-T3 | 2026-12-09 | Botón «Grabar "Dayana"» en Ajustes (W2) [RF-02] ([W2-T3](W2-T3.md), #110) |
 | PI-T5 | 2026-12-09 | `scripts/g1.sh` con mínimos de pruebas y tope por paso (P4) [CC-03] ([PI-T5](PI-T5.md), #152) |
 | PI-T8 | 2026-12-09 | Publicación: fuera las URL del repositorio viejo (P4) [CC-04] ([PI-T8](PI-T8.md), #96) |
+| D2-T12 | 2026-12-09 | El `.md` de Meet se puede leer mientras dura la reunión (decisión de Andrés); PC 1 + 1 (D2) [RF-11] ([D2-T12](D2-T12.md), #140) |
+| D2-T9 | 2026-12-09 | Frontera del PID de Meet en Windows; la prueba con altavoz, en la G3 con Andrés (D2) [RF-11] ([D2-T9](D2-T9.md), #101) |
+| D4-T14 | 2026-12-09 | `icon-ico.sh` y `setup_cli.rs` más robustos (D4) [CC-05] ([D4-T14](D4-T14.md), #93) |
+| PW-T5b | 2026-12-09 | Funciones puras de las sesiones de Claude Code en un módulo común (P3) [RF-07] ([PW-T5b](PW-T5b.md), #125) |
+| W1-T10 | 2026-12-09 | El 404 no manda a guardar la clave y el aviso nombra al proveedor (W1) [RF-01] ([W1-T10](W1-T10.md), #149) |
+| I131 | 2026-12-09 | `fs.list`, `fs.read` y `fs.search` en Windows, tandas 1 y 2 [RF-05] ([I131](I131.md), #131) |
+| W2-T6 | 2026-12-09 | La lectura sensible de Windows iguala a la de Linux; con W2-T7, escritura relativa al *handle* sin `ReOpenFile` y `%TEMP%` 8.3, PC verde tras 5 rondas (W2) [RF-05] ([W2-T6](W2-T6.md), #137, #131) |
+| PW-T2 | 2026-12-09 | Listar y abrir las apps del menú Inicio en Windows; PC 1/1 (P2) [RF-07.9] ([PW-T2](PW-T2.md), #123) |
+| PI-T4 | 2026-12-09 | `get.ps1`, instalación de un comando con sha256 fijado (P4) [RF-08] ([PI-T4](PI-T4.md), #99) |
+| PI-T7 | 2026-12-09 | Guías de las pruebas `it` y verificación del ejecutable único (P4) [CC-03] ([PI-T7](PI-T7.md), #152) |
+| D2-T5 | 2026-12-09 | Whisper y Piper con la barrera, plazos y stderr; PC: Piper ✅, Whisper ❌ por plazo (arreglo en D2-T5b) (D2) [RF-05] ([D2-T5](D2-T5.md), #112) |
+| D2-T13 | 2026-12-09 | No decir «música pausada» si no se pausó nada (D2) [RF-02] ([D2-T13](D2-T13.md), #149) |
+| W2-T8 | 2026-12-09 | «Retomar» una conversación desde el Historial; el botón real, en la G3 (W2) [RF-05] ([W2-T8](W2-T8.md), #117) |
+| D3-T5 | 2026-12-09 | Errores visibles de la ventana de Windows, menú de la bandeja al llegar una aprobación y Ajustes sin voces inexistentes (D3) [RF-06] ([D3-T5](D3-T5.md), #157) |

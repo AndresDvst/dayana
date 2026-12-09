@@ -15,8 +15,8 @@ use dayana_common::ui_settings::{ACCENTS, ISLAND_POSITIONS};
 use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 use dayana_win_ui::LinkError;
 use dayana_win_ui::settings::{
-    APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, ReloadKind, SaveReport, Screen, SettingsModel,
-    Shown, WINDOWS_APPS, accent_labels, accent_to_index, closed_note, row_config,
+    APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, NOT_APPLIED_NOTE, ReloadKind, SaveReport, Screen,
+    SettingsModel, Shown, WINDOWS_APPS, accent_labels, accent_to_index, closed_note, row_config,
 };
 use tempfile::TempDir;
 
@@ -422,18 +422,30 @@ fn a_missing_model_or_a_bad_repo_saves_nothing() {
     );
 }
 
+/// #120: Piper en Windows solo carga la voz fijada; las demás instaladas no se ofrecen (no sonarían).
 #[test]
-fn installed_voices_are_listed_and_the_configured_one_is_never_lost() {
+fn only_the_pinned_voice_is_offered_and_the_configured_one_is_never_lost() {
     let h = home(Some(FULL));
     for name in ["es_ES-otra-low.onnx", "es_ES-otra-low.onnx.json"] {
         std::fs::write(h.paths.models_dir.join(name), b"x").expect("voz");
     }
+    let (_, shown, _) = loaded(&h);
+    assert_eq!(shown.voices, ["es_AR-daniela-high"]);
+    assert_eq!(shown.voice_labels[0], "es_AR-daniela-high (no instalada)");
+}
+
+/// Una voz configurada que Windows no carga no se pierde al guardar, pero se rotula.
+#[test]
+fn a_configured_voice_that_windows_cannot_load_is_kept_and_labelled() {
+    let text = FULL.replace("es_AR-daniela-high", "es_ES-otra-low");
+    let h = home(Some(&text));
     let (mut model, shown, _) = loaded(&h);
-    assert_eq!(shown.voices, ["es_ES-otra-low", "es_AR-daniela-high"]);
-    assert_eq!(shown.voice_labels[1], "es_AR-daniela-high (no instalada)");
-    let mut now = shown.screen.clone();
-    now.piper_voice = shown.voices[0].clone();
-    model.save(&now, &no_keys(&shown));
+    assert_eq!(shown.voices, ["es_ES-otra-low"]);
+    assert_eq!(
+        shown.voice_labels[0],
+        "es_ES-otra-low (no disponible en Windows)"
+    );
+    model.save(&shown.screen.clone(), &no_keys(&shown));
     assert_eq!(config(&h).voice().piper_voice(), "es_ES-otra-low");
 }
 
@@ -554,9 +566,10 @@ fn a_save_of_only_ui_is_applied_without_asking_for_a_restart() {
         assert!(done.starts_with(APPLIED_NOTE), "{done}");
         assert!(!done.contains("reiniciar"), "{done}");
         let failed = pending.finished(Err("la tubería se cerró"));
-        assert!(failed.starts_with("Guardado"), "{failed}");
+        // #120: no promete «reiniciar» lo que no se pudo aplicar (sin nada más pendiente).
+        assert!(failed.starts_with(NOT_APPLIED_NOTE), "{failed}");
         assert!(!failed.contains(OLD_RESTART_NOTE), "{failed}");
-        assert!(failed.contains("No se pudo aplicar"), "{failed}");
+        assert!(!failed.contains("reiniciar"), "{failed}");
         assert!(failed.contains("la tubería se cerró"), "{failed}");
         assert!(!failed.contains("aplicaron"), "{failed}");
         // Guardar otra vez sin tocar nada ya no pide recargar.
@@ -582,8 +595,13 @@ fn ui_plus_anything_else_asks_for_a_config_reload() {
         }
         let report = model.save(&now, &keys);
         assert_asks_for_a_restart(&report);
-        let done = report.reload.expect("hay que recargar").finished(Ok(()));
+        let pending = report.reload.expect("hay que recargar");
+        let done = pending.finished(Ok(()));
         assert!(!done.contains("SECRETA"), "{done}");
+        // Si no se pudo reiniciar, se dice de eso (no del acento ni de la posición, que ya van con él).
+        let failed = pending.finished(Err("la tubería se cerró"));
+        assert!(failed.contains("No se pudo reiniciar"), "{failed}");
+        assert!(!failed.contains("SECRETA"), "{failed}");
     }
 }
 

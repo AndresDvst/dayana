@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Piden confirmación para cualquier acceso, también leer, relativas a la carpeta personal (§10.3,
 /// CC-09.5, G2 de U02: SEC M3, M5 y M6, y G2 de F2: SEC M2).
-const CONFIRM_READ: [&str; 45] = [
+pub(crate) const CONFIRM_READ: [&str; 45] = [
     ".ssh",
     ".gnupg",
     ".local/share/keyrings",
@@ -108,7 +108,7 @@ pub(crate) const CONFIRM_WRITE: [&str; 40] = [
 ];
 
 /// No se leen ni se escriben nunca (§10.3). Además, el `secrets.toml` de `PolicyEnv::config_dir`.
-const NEVER: [&str; 2] = [".config/dayana/secrets.toml", ".config/gcloud"];
+pub(crate) const NEVER: [&str; 2] = [".config/dayana/secrets.toml", ".config/gcloud"];
 
 /// Enlaces que se siguen como mucho al resolver una ruta, igual que `MAXSYMLINKS` de Linux.
 const MAX_LINKS: u32 = 40;

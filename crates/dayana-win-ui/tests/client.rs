@@ -19,6 +19,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -479,7 +480,7 @@ impl Rig {
 fn launch(server_pid: u32) -> Launch {
     Launch {
         nonce: Nonce::new(NONCE),
-        server_pid,
+        server_pid: NonZeroU32::new(server_pid).expect("pid de prueba distinto de cero"),
     }
 }
 

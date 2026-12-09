@@ -15,6 +15,10 @@
 //! - Una ruta final rara (vacía, sin unidad, `\\?\C:\…`, UNC) no se da por buena: se normaliza o se pregunta.
 //! - Una ruta que aún no existe (el resolutor da `NotFound`) se clasifica por su carpeta padre resuelta;
 //!   si es porque un enlace lleva a algo que no existe, por ese destino, y nunca es `Free` (#129).
+//! - Al leer piden confirmación TODAS las rutas de lectura sensible de Linux (`CONFIRM_READ`, y `NEVER`
+//!   es `Never`) bajo el perfil (`.claude.json`, `.vault-token`, `.cargo\credentials.toml`, los
+//!   historiales de shell…), más sus equivalentes propios de Windows (`WIN_CONFIRM_READ`). Decidido por
+//!   el mantenedor el 2026-12-09 (#137).
 //! - Al escribir también piden confirmación lo que Linux protege (`CONFIRM_WRITE`, hooks de git y
 //!   configuraciones de agentes) y, en lo que una acción cambia, los antepasados ([`takes_protected`]).
 //! - Si una raíz de `Paths` no tiene unidad, todo pide confirmación (fallo cerrado).
@@ -22,7 +26,9 @@
 //!   alguno lleva a la red o fuera de un disco con letra, es `Never` (#115).
 
 use super::components;
-use crate::policy::paths::{Access, CONFIRM_WRITE, Protection, in_agent_config, in_git_hooks};
+use crate::policy::paths::{
+    Access, CONFIRM_READ, CONFIRM_WRITE, NEVER, Protection, in_agent_config, in_git_hooks,
+};
 use dayana_common::paths::Paths;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -162,22 +168,14 @@ pub const WIN_NEVER: &[(Base, &str)] = &[
     (Base::Roaming, "gcloud"),
 ];
 
-/// Piden confirmación para cualquier acceso, también leer (lista de ADR-68). `Dayana-tmp` no está: sale
+/// Piden confirmación para cualquier acceso, también leer (lista de ADR-68): lo propio de Windows. La lista
+/// de Linux (`CONFIRM_READ`) se suma bajo el perfil con [`linux_under_profile`]. `Dayana-tmp` no está: sale
 /// de `Paths::tmp_dir`, que puede no existir.
 pub const WIN_CONFIRM_READ: &[(Base, &str)] = &[
-    (Base::Profile, ".ssh"),
-    (Base::Profile, ".gnupg"),
-    (Base::Profile, ".aws"),
-    (Base::Profile, ".azure"),
-    (Base::Profile, ".kube"),
     (Base::Profile, ".docker"),
-    (Base::Profile, ".git-credentials"),
+    // Linux solo protege partes de `.claude`; en Windows entera.
     (Base::Profile, ".claude"),
-    (Base::Profile, ".npmrc"),
-    (Base::Profile, ".pypirc"),
     (Base::Profile, "_netrc"),
-    (Base::Profile, ".netrc"),
-    (Base::Profile, r".config\gh"),
     (Base::Profile, "NTUSER.DAT"),
     (Base::Roaming, "Dayana"),
     (Base::Roaming, "GitHub CLI"),
@@ -197,6 +195,12 @@ pub const WIN_CONFIRM_READ: &[(Base, &str)] = &[
     (Base::Roaming, r"Microsoft\Teams"),
     (Base::Roaming, r"Mozilla\Firefox\Profiles"),
     (Base::Roaming, "Opera Software"),
+    (Base::Roaming, "Thunderbird"),
+    // Equivalentes de `.config/rclone`, `.terraformrc` y `.config/Code` (en Windows, `Code\User` guarda
+    // los ajustes y las sesiones).
+    (Base::Roaming, "rclone"),
+    (Base::Roaming, "terraform.rc"),
+    (Base::Roaming, r"Code\User"),
     (Base::Local, "Dayana"),
     (Base::Local, r"Microsoft\Credentials"),
     (Base::Local, r"Microsoft\Vault"),
@@ -206,6 +210,8 @@ pub const WIN_CONFIRM_READ: &[(Base, &str)] = &[
     (Base::Local, r"Vivaldi\User Data"),
     (Base::Local, r"Chromium\User Data"),
     (Base::ProgramData, r"Microsoft\Crypto"),
+    // Perfiles Wi-Fi guardados, como `.config/NetworkManager`.
+    (Base::ProgramData, r"Microsoft\Wlansvc"),
     (Base::System32, "config"),
 ];
 
@@ -237,9 +243,11 @@ pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[
     (Base::Documents, "PowerShell"),
     (Base::Documents, "WindowsPowerShell"),
     // Lo que se ejecuta al abrir una consola, el editor o un cliente MCP (paridad con `.local/bin` y
-    // `.config/Code`): los `.cmd` globales de npm, Claude Desktop, Windows Terminal y VS Code.
+    // `.config/Code`): los `.cmd` globales de npm, Claude Desktop, Windows Terminal y VS Code. De Claude
+    // Desktop, la carpeta entera: carga extensiones y servidores MCP de ella. Su versión MSIX
+    // (`Packages\Claude_*`) va aparte, en `in_claude_package`.
     (Base::Roaming, "npm"),
-    (Base::Roaming, r"Claude\claude_desktop_config.json"),
+    (Base::Roaming, "Claude"),
     (Base::Roaming, r"Code\User"),
     (Base::Local, r"Microsoft\Windows Terminal"),
     (Base::Profile, ".claude.json"),
@@ -272,6 +280,20 @@ const TERMINAL_PACKAGE: &[&str] = &["microsoft.windowsterminal*"];
 /// Los perfiles de PowerShell se ejecutan al abrir una consola: piden confirmación solo al escribir.
 const WRITE_NAME_PATTERNS: &[&str] = &["profile.ps1", "*_profile.ps1"];
 
+/// Una tabla de Linux (`CONFIRM_READ`, `NEVER`) bajo el perfil, con `\`: sin copiar la lista, para que
+/// las dos plataformas no vuelvan a divergir (#137). Lo que no existe en Windows (`.var/app`) no
+/// protege nada, pero tampoco molesta.
+// shortcut: la papelera de Windows (`C:\$Recycle.Bin\<SID>`, una por unidad) no tiene equivalente de
+// `.local/share/Trash`; añadirla si `fs.read` llega a poder listar la raíz de una unidad.
+fn linux_under_profile<'a>(
+    table: &'a [&'a str],
+    kf: &'a KnownFolders,
+) -> impl Iterator<Item = String> + 'a {
+    table
+        .iter()
+        .map(|rel| format!(r"{}\{}", kf.profile, rel.replace('/', "\\")))
+}
+
 /// La carpeta de una [`Base`].
 fn base_dir(base: Base, kf: &KnownFolders) -> &str {
     match base {
@@ -299,6 +321,8 @@ pub fn protected_roots_windows(paths: &Paths, kf: &KnownFolders) -> Vec<String> 
         .chain(WIN_CONFIRM_READ)
         .chain(WIN_CONFIRM_WRITE)
         .map(|(base, rel)| format!(r"{}\{rel}", base_dir(*base, kf)))
+        .chain(linux_under_profile(&CONFIRM_READ, kf))
+        .chain(linux_under_profile(&NEVER, kf))
         .chain(
             [
                 &paths.config_dir,
@@ -320,6 +344,7 @@ pub(super) fn never_roots_windows(paths: &Paths, kf: &KnownFolders, write: bool)
         .iter()
         .map(|(base, rel)| format!(r"{}\{rel}", base_dir(*base, kf)))
         .collect();
+    roots.extend(linux_under_profile(&NEVER, kf));
     roots.push(backslashed(&paths.secrets_file));
     if write {
         roots.extend([&paths.config_dir, &paths.config_file].map(|p| backslashed(p)));
@@ -451,8 +476,10 @@ impl Roots {
         };
         let dir = |p: &Path| norm(&backslashed(p));
         let mut never = table(WIN_NEVER);
+        never.extend(linux_under_profile(&NEVER, kf).map(|r| norm(&r)));
         never.push(dir(&paths.secrets_file));
         let mut read = table(WIN_CONFIRM_READ);
+        read.extend(linux_under_profile(&CONFIRM_READ, kf).map(|r| norm(&r)));
         read.extend([&paths.config_dir, &paths.data_dir].map(|p| dir(p)));
         read.extend(paths.tmp_dir.as_deref().map(dir));
         let mut write = table(WIN_CONFIRM_WRITE);
@@ -506,6 +533,18 @@ fn in_terminal_package(comps: &[String], packages: &[String]) -> bool {
             .is_some_and(|c| name_matches(c, TERMINAL_PACKAGE))
 }
 
+/// Dentro de la carpeta de datos de Claude Desktop empaquetado:
+/// `Local\Packages\Claude_<id>\LocalCache\Roaming\Claude` (la copia de `%APPDATA%\Claude` del MSIX).
+fn in_claude_package(comps: &[String], packages: &[String]) -> bool {
+    comps.starts_with(packages)
+        && comps
+            .get(packages.len())
+            .is_some_and(|c| name_matches(c, &["claude_*"]))
+        && comps
+            .get(packages.len() + 1..packages.len() + 4)
+            .is_some_and(|rest| rest == ["localcache", "roaming", "claude"])
+}
+
 /// La protección de UNA ruta ya final, sin mirar su texto de entrada.
 fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection {
     let comps = norm(path);
@@ -525,6 +564,7 @@ fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection
                     || name_matches(name, WRITE_NAME_PATTERNS)
                     || runs_on_its_own(&comps)
                     || in_terminal_package(&comps, &roots.packages)
+                    || in_claude_package(&comps, &roots.packages)
             }
             // Recorrer un antepasado acaba leyendo lo protegido que cuelga de él.
             Access::Search => {
@@ -994,6 +1034,107 @@ mod tests {
                     assert_eq!(prot(&p, access), want, "{p} ({access:?})");
                 }
             }
+        }
+    }
+
+    // ---- La lectura sensible de Linux, también en Windows (#137, ADR-68) ----
+
+    #[test]
+    fn cada_entrada_de_lectura_de_linux_pide_confirmacion_bajo_el_perfil() {
+        for rel in crate::policy::paths::CONFIRM_READ {
+            let root = format!(r"{U}\{}", rel.replace('/', "\\"));
+            for p in variants(&root) {
+                for access in [Access::Read, Access::Write, Access::Search] {
+                    assert_eq!(prot(&p, access), Protection::Confirm, "{p} ({access:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cada_entrada_never_de_linux_es_never_bajo_el_perfil() {
+        for rel in crate::policy::paths::NEVER {
+            let root = format!(r"{U}\{}", rel.replace('/', "\\"));
+            for p in variants(&root) {
+                for access in [Access::Read, Access::Write] {
+                    assert_eq!(prot(&p, access), Protection::Never, "{p} ({access:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn los_secretos_y_historiales_de_la_lista_de_linux_piden_confirmacion_al_leer() {
+        let mut all: Vec<String> = [
+            r".claude.json",
+            r".cargo\credentials.toml",
+            r".config\git\credentials",
+            r".vault-token",
+            r".password-store\a.gpg",
+            r".terraformrc",
+            r".gem\credentials",
+            r".config\rclone\rclone.conf",
+            r".bash_history",
+            r".zsh_history",
+            r".psql_history",
+            r".python_history",
+            r".mysql_history",
+            r".sqlite_history",
+            r".node_repl_history",
+            r".claude\history.jsonl",
+            r".config\Code\User\settings.json",
+        ]
+        .map(|rel| format!(r"{U}\{rel}"))
+        .to_vec();
+        // Los equivalentes que Windows guarda en otro sitio.
+        all.extend(
+            [
+                r"rclone\rclone.conf",
+                r"terraform.rc",
+                r"Thunderbird\Profiles\a\logins.json",
+                r"Code\User\settings.json",
+                r"Code\User\globalStorage\state.vscdb",
+                r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt",
+            ]
+            .map(|rel| format!(r"{ROAM}\{rel}")),
+        );
+        all.push(r"C:\ProgramData\Microsoft\Wlansvc\Profiles\a.xml".to_string());
+        for p in all {
+            for access in [Access::Read, Access::Write] {
+                assert_eq!(prot(&p, access), Protection::Confirm, "{p} ({access:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn lo_que_se_parece_a_la_lectura_sensible_de_linux_es_libre() {
+        for p in [
+            format!(r"{U}\.claude.jsonx"),
+            format!(r"{U}\.terraformrc2"),
+            format!(r"{U}\.vault-token2"),
+            format!(r"{U}\.gem\credentials2"),
+            format!(r"{U}\.bash_history2"),
+            format!(r"{U}\.cargo\credentials.toml.bak"),
+            format!(r"{U}\.config\git\config"),
+            format!(r"{U}\.password-store2\a"),
+            format!(r"{ROAM}\rclone2\a"),
+            format!(r"{ROAM}\terraform.rc2"),
+            format!(r"{ROAM}\Code\Cache\a"),
+            r"C:\ProgramData\Microsoft\Wlansvc2\a".to_string(),
+        ] {
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p}");
+        }
+    }
+
+    #[test]
+    fn las_raices_protegidas_incluyen_la_lectura_y_el_never_de_linux() {
+        let roots = protected_roots_windows(&paths(), &kf());
+        for rel in crate::policy::paths::CONFIRM_READ
+            .iter()
+            .chain(&crate::policy::paths::NEVER)
+        {
+            let root = format!(r"{U}\{}", rel.replace('/', "\\"));
+            assert!(roots.contains(&root), "falta {root}");
         }
     }
 
@@ -1467,7 +1608,6 @@ mod tests {
             assert!(!r.contains('%'), "variable de entorno sin resolver: {r}");
             assert!(!r.contains('/'), "barra de Linux: {r}");
             assert!(r.contains(':'), "ruta absoluta con unidad: {r}");
-            assert!(!r.contains(".config") || r.contains(r"\.config\gh"), "{r}");
         }
     }
 
@@ -1924,7 +2064,6 @@ mod tests {
                 r".cargo\config.toml",
                 r".config\git\config",
                 r".bashrc",
-                r".claude.json",
                 r"_vimrc",
                 r"vimfiles\plugin\a.vim",
                 r"Documents\PowerShell\Modules\m\m.psm1",
@@ -1960,8 +2099,6 @@ mod tests {
                 r"npm\a.bat",
                 r"npm\a.exe",
                 r"Claude\claude_desktop_config.json",
-                r"Code\User\settings.json",
-                r"Code\User\tasks.json",
             ]
             .map(|rel| format!(r"{ROAM}\{rel}")),
         );
@@ -1996,11 +2133,49 @@ mod tests {
         }
     }
 
+    /// Claude Desktop carga extensiones y servidores MCP de su carpeta: escribir en ella es ejecutar (#129).
+    #[test]
+    fn la_carpeta_de_claude_desktop_entera_se_protege_solo_al_escribir() {
+        let msix = format!(r"{LOCAL}\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude");
+        let mut all = Vec::new();
+        for base in [format!(r"{ROAM}\Claude"), msix] {
+            for rel in [
+                "",
+                r"\otro.json",
+                r"\claude_desktop_config.json",
+                r"\Claude Extensions\x\manifest.json",
+                r"\CLAUDE EXTENSIONS",
+                r"\a\b\c.js",
+            ] {
+                all.push(format!("{base}{rel}"));
+            }
+        }
+        for p in all {
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+    }
+
+    #[test]
+    fn lo_que_se_parece_a_la_carpeta_de_claude_desktop_es_libre() {
+        for p in [
+            format!(r"{ROAM}\Claude2\a.json"),
+            format!(r"{ROAM}\a\Claude\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalState\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalCache\Roaming\Otra\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalCache\Roaming\Claude2\a.json"),
+            format!(r"{LOCAL}\Packages\Otra_x\LocalCache\Roaming\Claude\a.json"),
+            format!(r"{LOCAL}\Packages\Claude2\LocalCache\Roaming\Claude\a.json"),
+        ] {
+            assert_eq!(prot(&p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
     #[test]
     fn lo_que_se_parece_a_los_destinos_nuevos_es_libre() {
         for p in [
             format!(r"{ROAM}\npm2\a.cmd"),
-            format!(r"{ROAM}\Claude\otro.json"),
+            format!(r"{ROAM}\Claude2\otro.json"),
             format!(r"{ROAM}\Code\Cache\a"),
             format!(r"{ROAM}\Code\User2\settings.json"),
             format!(r"{LOCAL}\Packages\Otra.App_x\LocalState\settings.json"),

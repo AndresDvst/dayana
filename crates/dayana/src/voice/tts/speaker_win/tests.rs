@@ -17,6 +17,7 @@ use super::super::{
     CUE_PLAY_TIMEOUT, LINE_TIMEOUT, MAX_SENTENCE_CHARS, PLAY_TIMEOUT, WRITE_TIMEOUT, cue_wav,
 };
 use super::*;
+use crate::voice::helper::test_log::capture_log;
 use crate::voice::helper::{HelperChild, Request};
 use crate::voice::verified::{PINNED, close_to_others, open_to_others, verify};
 
@@ -307,6 +308,8 @@ struct PipeState {
 struct Proc {
     /// No lee su stdin: escribirle bloquea.
     deaf: bool,
+    /// `kill` falla y no libera nada.
+    kill_fails: bool,
     state: Mutex<PipeState>,
     changed: Condvar,
 }
@@ -425,6 +428,9 @@ impl HelperChild for FakeChild {
     }
 
     fn kill(&self) -> io::Result<()> {
+        if self.0.kill_fails {
+            return Err(io::Error::other("TerminateJobObject falló"));
+        }
         self.0.update(|s| s.killed = true);
         Ok(())
     }
@@ -459,6 +465,10 @@ enum Barrier {
     Works,
     Fails,
     DeafChild,
+    /// Sordo y con un `kill` que falla.
+    StuckChild,
+    /// El lanzamiento no vuelve hasta `STUCK` y entonces falla.
+    HangLaunch,
 }
 
 struct FakeLauncher {
@@ -474,8 +484,13 @@ impl Launcher for FakeLauncher {
         if self.barrier == Barrier::Fails {
             return Err(io::Error::other("CreateRestrictedToken falló"));
         }
+        if self.barrier == Barrier::HangLaunch {
+            std::thread::sleep(STUCK);
+            return Err(io::Error::other("el lanzamiento se colgó"));
+        }
         let proc = Arc::new(Proc {
-            deaf: self.barrier == Barrier::DeafChild,
+            deaf: matches!(self.barrier, Barrier::DeafChild | Barrier::StuckChild),
+            kill_fails: self.barrier == Barrier::StuckChild,
             ..Proc::default()
         });
         self.log.children.lock().unwrap().push(Arc::clone(&proc));
@@ -493,6 +508,8 @@ enum Sound {
     Held,
     /// La salida de audio falla.
     Broken,
+    /// Suena hasta `finish` e ignora `stop` (hasta `STUCK`).
+    IgnoresStop,
 }
 
 #[derive(Default)]
@@ -594,8 +611,10 @@ impl Playback for FakePlayback {
                 let state = audio.state.lock().unwrap();
                 let (state, wait) = audio
                     .changed
-                    .wait_timeout_while(state, STUCK, |s| {
-                        sound == Sound::Held && !s.finished && !s.stopped
+                    .wait_timeout_while(state, STUCK, |s| match sound {
+                        Sound::Held => !s.finished && !s.stopped,
+                        Sound::IgnoresStop => !s.finished,
+                        _ => false,
                     })
                     .unwrap();
                 if wait.timed_out() {
@@ -1021,6 +1040,119 @@ async fn una_reproduccion_colgada_se_corta_a_su_plazo_y_es_failed() {
     tokio::time::advance(PLAY_TIMEOUT + Duration::from_secs(1)).await;
     assert_eq!(event(&mut events).await, SpeakEvent::Failed);
     assert!(rig.speakers.audio(0).stopped());
+}
+
+// ---- #112: lo que faltaba ----
+
+/// Cuánto puede tardar en volver algo que no debe esperar a nada del hijo (lejos de `STUCK`).
+const PROMPT: Duration = Duration::from_millis(2_000);
+
+/// #112: una salida de audio que ignora `stop` no retiene la voz: `stop` vuelve en un plazo corto.
+/// Falla hoy porque `play` espera a la tarea bloqueante sin plazo tras `playback.stop()` (`STUCK`).
+#[tokio::test]
+async fn una_salida_que_ignora_stop_no_retiene_la_voz() {
+    let rig = Rig::new();
+    rig.speakers.plan(&[Sound::IgnoresStop]);
+    let (mut voice, mut events) = rig.speaker();
+    voice.speak(words(&["Uno."])).await.expect("speak");
+    rig.log.child(0).emit(&wav(1));
+    assert_eq!(event(&mut events).await, SpeakEvent::SentenceStarted(0));
+    until("suena", || {
+        rig.speakers.count() == 1 && rig.speakers.audio(0).playing()
+    })
+    .await;
+    let stopped = tokio::time::timeout(PROMPT, voice.stop()).await;
+    assert!(stopped.is_ok(), "stop esperó a una salida que lo ignora");
+    assert!(rig.speakers.audio(0).stopped());
+}
+
+/// #112: si Piper muere entre tandas, la causa del relanzamiento queda en el registro.
+/// Falla hoy porque `speak_inner` relanza sin registrar nada.
+#[tokio::test]
+async fn el_relanzamiento_de_piper_registra_su_causa() {
+    let (log, _guard) = capture_log();
+    let rig = Rig::new();
+    let (mut voice, mut events) = rig.speaker();
+    voice.speak(words(&["Uno."])).await.expect("primera");
+    rig.log.child(0).emit(&wav(1));
+    assert_eq!(event(&mut events).await, SpeakEvent::SentenceStarted(0));
+    assert_eq!(event(&mut events).await, SpeakEvent::Done);
+    rig.log.child(0).die();
+    voice.speak(words(&["Dos."])).await.expect("segunda");
+    assert_eq!(rig.log.attempts(), 2);
+    let text = log.text();
+    assert!(
+        text.contains("WARN") && text.contains("relanz") && text.contains("piper"),
+        "{text}"
+    );
+}
+
+/// #112: un lanzamiento (o verificación) que no vuelve vence con un plazo, no cuelga `speak`.
+/// Falla hoy porque el `spawn_blocking` de `launch` se espera sin plazo (`STUCK` reales).
+#[tokio::test(start_paused = true)]
+async fn un_lanzamiento_colgado_vence_con_un_plazo() {
+    let rig = Rig::new();
+    let (mut voice, _events) = rig.build(Barrier::HangLaunch, VoiceConfig::default());
+    let start = Instant::now();
+    helper_message(voice.speak(words(&["Uno."])).await);
+    assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
+}
+
+/// #112: con un `kill` que falla, un Piper sordo no cuelga `speak` ni `stop`.
+/// (El registro del fallo es de otro hilo y `capture_log` es del hilo: no se comprueba aquí.)
+#[tokio::test(start_paused = true)]
+async fn un_kill_fallido_no_cuelga_speak_ni_stop() {
+    let rig = Rig::new();
+    let (mut voice, _events) = rig.build(Barrier::StuckChild, VoiceConfig::default());
+    let mut work = voice.speak(words(&["Uno."]));
+    drive(
+        &mut work,
+        until("se escribe a piper", || {
+            let children = rig.log.children.lock().unwrap();
+            children
+                .first()
+                .is_some_and(|c| c.state.lock().unwrap().writing)
+        }),
+    )
+    .await;
+    drive(&mut work, settle()).await;
+    tokio::time::advance(WRITE_TIMEOUT + Duration::from_secs(1)).await;
+    let start = Instant::now();
+    helper_message(work.await);
+    assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
+    assert!(
+        tokio::time::timeout(PROMPT, voice.stop()).await.is_ok(),
+        "stop se colgó"
+    );
+}
+
+/// #112: un `\r` y su `\n` separados por más de `PAIR_WAIT` (un hijo parado un instante) no dan un
+/// WAV corrompido en silencio: o se lee el WAV original o es un error.
+/// Falla hoy porque tras 500 ms el `\r` se toma por dato y el WAV sale con un 0x0D en lugar del
+/// 0x0A final (`Ok` con el audio cambiado).
+#[test]
+fn un_cr_y_su_lf_separados_mas_de_500_ms_no_corrompen_el_audio() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Los datos acaban en 0x0A: en modo texto salen como `\r\n`, y el corte cae entre los dos.
+    let wav = wav_with_newlines(0x0A);
+    let sent = text_mode(&wav);
+    tx.send(sent[..sent.len() - 1].to_vec()).expect("enviar");
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(PAIR_WAIT + Duration::from_millis(300));
+        // El receptor puede haberse soltado ya si la lectura falló cerrada.
+        if tx.send(b"\n".to_vec()).is_err() {
+            return;
+        }
+        // Mantiene la tubería abierta un instante para que el decodificador no vea un EOF.
+        std::thread::sleep(Duration::from_millis(100));
+    });
+    let mut r = TextModeStdout::new(Box::new(OpenPipe(rx, VecDeque::new())));
+    let got = read_wav(&mut r);
+    late.join().expect("hilo");
+    assert!(
+        got.is_err() || got.as_ref().is_ok_and(|w| *w == Some(audio_of(&wav, RATE))),
+        "audio corrompido en silencio: {got:?}"
+    );
 }
 
 // ---- parar y soltar ----

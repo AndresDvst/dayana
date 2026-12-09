@@ -451,7 +451,7 @@ impl fmt::Debug for Nonce {
 #[derive(Debug)]
 pub struct Launch {
     pub nonce: Nonce,
-    pub server_pid: u32,
+    pub server_pid: NonZeroU32,
 }
 
 /// Por qué falla la tubería con el demonio (ADR-63). Ninguna variante lleva datos: ni el *nonce* ni lo
@@ -543,16 +543,12 @@ pub trait Link {
 
     /// La aprobación que traía la primera `Prop` del saludo (la que había al abrir la ventana). Se da
     /// una sola vez; los `Link` que no la guardan dan `None`.
-    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
-        None
-    }
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire>;
 
     /// Un asa que puede ir a otro hilo para esperar eventos (`next_event`) mientras este enlace llama
     /// (`approve`, `send_text`): la E/S es dúplex y la interfaz nunca espera a la tubería (D1). Comparte
     /// el estado con este enlace. `None` si el enlace no admite dos hilos.
-    fn reader(&self) -> Option<Box<dyn Link + Send>> {
-        None
-    }
+    fn reader(&self) -> Option<Box<dyn Link + Send>>;
 }
 
 /// Abre la tubería con el demonio.

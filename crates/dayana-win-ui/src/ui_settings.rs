@@ -503,8 +503,8 @@ mod tests {
     };
 
     use crate::settings::{
-        ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, REPOS_IDLE_NOTE,
-        ReloadKind, SAVED_NOTE, WINDOWS_APPS,
+        ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, NOT_APPLIED_NOTE,
+        REPOS_IDLE_NOTE, ReloadKind, SAVED_NOTE, WINDOWS_APPS,
     };
     use crate::ui::{MainWindow, SettingsForm};
 
@@ -797,7 +797,7 @@ accent = "#112233"
         save_position(2);
         assert!(view.reload_answered(&window, 42, false, Some("no permitido")));
         assert!(form.get_message().contains("no permitido"));
-        assert!(form.get_message().starts_with(SAVED_NOTE));
+        assert!(form.get_message().starts_with(NOT_APPLIED_NOTE));
         save_position(3);
         view.link_closed(&window, &LinkError::Closed);
         assert!(form.get_message().contains("se cerró"));

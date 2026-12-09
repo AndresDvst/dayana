@@ -57,23 +57,32 @@ fn providers_view_has_the_exact_text_for_every_slot_state() {
         reason,
         remaining: Duration::from_secs(30 * 60),
     };
-    let retry = "(se reintenta en 30 min; si cambiaste la clave, guárdala en Ajustes)";
+    let retry = |hint: &str| format!("(se reintenta en 30 min; {hint})");
     let cases = [
         (SlotState::Ready, "ok".to_owned()),
         (
             disabled(DisableReason::Auth),
-            format!("clave inválida o sin permiso {retry}"),
+            format!(
+                "clave inválida o sin permiso {}",
+                retry("si cambiaste la clave, guárdala en Ajustes")
+            ),
         ),
         (
             disabled(DisableReason::Payment),
-            format!("sin saldo {retry}"),
+            format!("sin saldo {}", retry("revisa el saldo del proveedor")),
         ),
         (
             disabled(DisableReason::ModelNotFound),
-            format!("modelo no encontrado {retry}"),
+            format!(
+                "modelo no encontrado {}",
+                retry("revisa el modelo en Ajustes")
+            ),
         ),
         (SlotState::MissingKey, "sin clave".to_owned()),
-        (SlotState::Failed, "fallo interno".to_owned()),
+        (
+            SlotState::Failed,
+            "fallo interno; revisa el registro".to_owned(),
+        ),
     ];
     for (state, text) in cases {
         let (name, model, shown) = view_of(state.clone());

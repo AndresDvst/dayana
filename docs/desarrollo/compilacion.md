@@ -32,6 +32,14 @@ cargo deny check
 cargo test -p dayana-voice --features bench
 ```
 
+Las pruebas de integración de `dayana` están juntas en un solo ejecutable, `it`. Para correr un módulo:
+
+```bash
+cargo test -p dayana --test it -- installer_contract::
+```
+
+El filtro es por subcadena (`sudo::` también casa con `win_sudo::`). En el PC de Windows, las pruebas `#[ignore]` se ejecutan con un filtro de módulo exacto y `--include-ignored`; las que abren el micrófono, la cámara o el altavoz, solo con alguien delante.
+
 ### Pruebas de la isla (GJS)
 
 ```bash

@@ -11,6 +11,7 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 use dayana_common::db::{Channel, Db};
+use dayana_common::dbus_api::ApprovalWire;
 use dayana_win_ui::pages::{History, Resume, send_or_resume};
 use dayana_win_ui::{Event, Link, LinkError};
 
@@ -106,6 +107,12 @@ impl Link for Recorder {
     }
     fn next_event(&mut self) -> Result<Event, LinkError> {
         Err(LinkError::Closed)
+    }
+    fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+        None
+    }
+    fn reader(&self) -> Option<Box<dyn Link + Send>> {
+        None
     }
 }
 
