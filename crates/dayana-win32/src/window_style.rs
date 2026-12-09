@@ -19,11 +19,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, SystemParametersInfoW,
+    AllowSetForegroundWindow, EndMenu, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SET_WINDOW_POS_FLAGS, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+    SystemParametersInfoW,
 };
 /// Los bits de [`window_ex_style`] que mira la isla.
 pub use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -421,6 +422,13 @@ pub fn animations_enabled() -> io::Result<bool> {
     Ok(enabled != 0)
 }
 
+/// Cierra el menú nativo (contextual o desplegable) abierto en este hilo, si lo hay (`EndMenu`, #113).
+/// Sin menú abierto no hace nada. El resultado no dice nada útil: si no había menú, falla sin error.
+pub fn end_menu() {
+    // SAFETY: `EndMenu` no recibe punteros ni tiene precondiciones.
+    unsafe { EndMenu() };
+}
+
 /// Mueve la esquina superior izquierda de la ventana a `(x, y)` (pantalla) sin cambiar su tamaño, su
 /// orden ni el foco (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`). Un HWND inválido da `Err`.
 pub fn move_window(hwnd: NonZeroIsize, x: i32, y: i32) -> io::Result<()> {
@@ -457,6 +465,12 @@ mod tests {
 
     // Un HWND inventado: las dos funciones fallan sin pánico.
     const FAKE: NonZeroIsize = NonZeroIsize::new(0x7777_7770).unwrap();
+
+    /// Sin ningún menú abierto, `EndMenu` no tumba nada.
+    #[test]
+    fn end_menu_without_an_open_menu_is_harmless() {
+        end_menu();
+    }
 
     #[test]
     fn set_backdrop_with_invalid_hwnd_is_err() {

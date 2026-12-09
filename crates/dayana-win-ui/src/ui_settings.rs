@@ -486,8 +486,8 @@ mod tests {
     };
 
     use crate::settings::{
-        ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, REPOS_IDLE_NOTE,
-        SAVED_NOTE,
+        ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, NOT_APPLIED_NOTE,
+        REPOS_IDLE_NOTE, SAVED_NOTE,
     };
     use crate::ui::{MainWindow, SettingsForm};
 
@@ -748,8 +748,7 @@ accent = "#112233"
         assert_eq!(config.voice().stt.name(), "groq");
         // W-11b: sin conexión con Dayana no se finge que la posición ya está aplicada.
         let message = form.get_message();
-        assert!(message.starts_with(SAVED_NOTE), "{message}");
-        assert!(message.contains("No se pudo aplicar"), "{message}");
+        assert!(message.starts_with(NOT_APPLIED_NOTE), "{message}");
         // Con conexión: se pide, se espera y solo la respuesta a ESA llamada cierra el mensaje.
         let asked = Rc::new(std::cell::Cell::new(0_u64));
         let count = asked.clone();
@@ -776,7 +775,7 @@ accent = "#112233"
         save_position(2);
         assert!(view.reload_answered(&window, 42, false, Some("no permitido")));
         assert!(form.get_message().contains("no permitido"));
-        assert!(form.get_message().starts_with(SAVED_NOTE));
+        assert!(form.get_message().starts_with(NOT_APPLIED_NOTE));
         save_position(3);
         view.link_closed(&window, "la tubería con Dayana se cerró");
         assert!(form.get_message().contains("se cerró"));

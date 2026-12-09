@@ -1374,6 +1374,12 @@ mod tests {
         fn next_event(&mut self) -> Result<Event, LinkError> {
             Err(LinkError::Closed)
         }
+        fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+            None
+        }
+        fn reader(&self) -> Option<Box<dyn Link + Send>> {
+            None
+        }
     }
 
     struct NoConnector;

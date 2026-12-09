@@ -68,6 +68,11 @@ mod view {
             in property <string> card-note;
             // Solo visual: «Aprobar» se ve habilitado cuando Rust lo permite; la decisión es de Rust.
             in property <bool> approve-enabled;
+            // Por qué la X no cierra mientras hay tarjeta (#113): sale bajo el aviso de la tarjeta y se borra con ella.
+            in-out property <string> close-note;
+            changed card-visible => {
+                if (!root.card-visible) { root.close-note = ""; }
+            }
             // Desplazamiento del texto de la tarjeta, para `ui_text::seen_all` (la regla vive en Rust).
             in-out property <length> scroll-value;
             in-out property <length> scroll-page;
@@ -270,7 +275,7 @@ mod view {
                 card-title: root.card-title;
                 card-text: root.card-text;
                 card-serial: root.card-serial;
-                card-note: root.card-note;
+                card-note: root.close-note == "" ? root.card-note : root.card-note == "" ? root.close-note : root.card-note + "\n" + root.close-note;
                 approve-enabled: root.approve-enabled;
                 scroll-value <=> root.scroll-value;
                 scroll-page <=> root.scroll-page;
@@ -381,18 +386,27 @@ impl DayanaWindow {
         });
     }
 
-    /// Muestra la tarjeta de una aprobación normal; una nueva sustituye a la anterior. `false` si no
+    /// Muestra la tarjeta de una aprobación normal; una nueva sustituye a la anterior. Cierra antes un
+    /// menú nativo abierto (campos de texto, desplegable) para que no quede encima (#113, #120). `false` si no
     /// tiene vista (no es `Normal` o no trae id): no se muestra nada y quien llama decide.
     #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
     pub fn show_approval(&self, wire: &ApprovalWire) -> bool {
-        self.card.show_approval(wire)
+        let shown = self.card.show_approval(wire);
+        if shown {
+            window_style::end_menu();
+        }
+        shown
     }
 
     /// Vuelve a mostrar una tarjeta que el servidor no aceptó al aprobar (D9): el retardo de «Aprobar»
     /// empieza otra vez y el error se ve bajo el texto.
     #[must_use = "con `false` no se mostró nada y quien llama debe decidir qué hacer"]
     pub fn show_approval_again(&self, wire: &ApprovalWire, error: &str) -> bool {
-        self.card.show_approval_again(wire, error)
+        let shown = self.card.show_approval_again(wire, error);
+        if shown {
+            window_style::end_menu();
+        }
+        shown
     }
 
     pub fn hide_card(&self) {
@@ -723,6 +737,7 @@ mod tests {
 
     use super::{AccentRing, DayanaWindow, MainWindow, Session};
     use crate::{ApprovalState, Event, Link, LinkError};
+    use dayana_common::dbus_api::ApprovalWire;
 
     struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -758,6 +773,12 @@ mod tests {
         }
         fn next_event(&mut self) -> Result<Event, LinkError> {
             Err(LinkError::Closed)
+        }
+        fn take_initial_approval(&mut self) -> Option<ApprovalWire> {
+            None
+        }
+        fn reader(&self) -> Option<Box<dyn Link + Send>> {
+            None
         }
     }
 
