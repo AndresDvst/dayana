@@ -2,6 +2,7 @@
 //! siempre con aviso, y el PNG (8 MiB como mucho) solo en memoria.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -21,6 +22,12 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Lo que espera el turno. `dayana_win32::capture` tiene además su plazo en cada espera, pero una
 /// llamada suelta a Windows podría no volver.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// El turno ya dejó de esperar a la captura en vuelo (venció o se canceló) y su hilo sigue con el
+/// permiso: si Windows no la devuelve nunca, todas las siguientes salen «ocupada» y hay que verlo.
+// shortcut: una sola marca para todo el proceso (hay una captura en vuelo como mucho por ejecutor y
+// uno por demonio); solo cambia el nivel del registro.
+static STALE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 const NO_NOTICE: &str = "no puedo avisarte de la captura; no se hizo";
 const NOT_ANNOUNCED: &str = "no pude avisarte de la captura; no se adjuntó nada";
@@ -49,7 +56,11 @@ pub(crate) async fn capture(
         return Err(done(Outcome::Cancelled, NOT_TAKEN));
     }
     let Ok(busy) = Arc::clone(in_flight).try_acquire_owned() else {
-        tracing::info!("captura: ya hay otra en vuelo");
+        if STALE_IN_FLIGHT.load(Ordering::SeqCst) {
+            tracing::warn!("captura: la anterior venció y su hilo sigue sin devolver el permiso");
+        } else {
+            tracing::info!("captura: ya hay otra en vuelo");
+        }
         return Err(done(Outcome::NotExecuted, BUSY));
     };
     if !alerts.accepts(Level::Info) {
@@ -65,6 +76,8 @@ pub(crate) async fn capture(
         .name("dayana-captura".to_owned())
         .spawn(move || {
             let out = take(&*os, &alerts, &stopped);
+            // Antes de soltar el permiso: quien lo coja después no debe ver una marca vieja.
+            STALE_IN_FLIGHT.store(false, Ordering::SeqCst);
             drop(busy);
             if tx.send(out).is_err() {
                 tracing::info!("captura: llegó tarde y se descarta");
@@ -76,7 +89,10 @@ pub(crate) async fn capture(
     }
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(done(Outcome::Cancelled, NOT_TAKEN)),
+        () = cancel.cancelled() => {
+            STALE_IN_FLIGHT.store(true, Ordering::SeqCst);
+            Err(done(Outcome::Cancelled, NOT_TAKEN))
+        }
         got = tokio::time::timeout(CAPTURE_TIMEOUT, rx) => match got {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
@@ -84,6 +100,7 @@ pub(crate) async fn capture(
                 Err(done(Outcome::Error, FAILED))
             }
             Err(_) => {
+                STALE_IN_FLIGHT.store(true, Ordering::SeqCst);
                 stop.cancel();
                 tracing::warn!("captura: Windows no contestó a tiempo");
                 Err(done(Outcome::Error, SLOW))

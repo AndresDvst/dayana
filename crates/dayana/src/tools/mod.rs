@@ -13,6 +13,7 @@ mod specs;
 mod tests;
 pub(crate) mod validate;
 
+pub mod claude_sessions;
 pub mod command;
 mod command_windows;
 pub mod drive;

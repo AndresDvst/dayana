@@ -916,11 +916,12 @@ fn file_names(stem: &str) -> impl Iterator<Item = String> {
 }
 
 /// `AAAA-MM-DD_HHMM.md` nuevo dentro de `dir`; si existe, `_2` … `_99`. Con DACL privada al crear
-/// (`create_private_file_named`), aunque la carpeta `Reuniones` ya existiera con permisos amplios.
+/// (`create_private_file_shared_read`: se puede leer en caliente, no escribir ni borrar), aunque la
+/// carpeta `Reuniones` ya existiera con permisos amplios.
 #[cfg(windows)]
 fn create_file(dir: &Path, stamp: &str) -> Result<(NewFile, PathBuf, File), MeetError> {
     for name in file_names(&file_stem(stamp)?) {
-        match dayana_win32::create_private_file_named(dir, &name) {
+        match dayana_win32::create_private_file_shared_read(dir, &name) {
             Ok((file, path)) => {
                 let new = NewFile {
                     path: path.clone(),
@@ -981,4 +982,144 @@ fn create_file(dir: &Path, stamp: &str) -> Result<(NewFile, PathBuf, File), Meet
         }
     }
     Err(MeetError::TooManyFiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAMP: &str = "2026-11-15 09:05";
+
+    /// Una carpeta `Reuniones` privada dentro de un tempdir (el tempdir solo no garantiza el modo).
+    fn meetings_dir(base: &tempfile::TempDir) -> PathBuf {
+        let dir = base.path().join("Reuniones");
+        make_dir(&dir).expect("crear la carpeta");
+        dir
+    }
+
+    #[test]
+    fn the_names_go_from_stem_to_stem_99_and_no_further() {
+        let names: Vec<String> = file_names("2026-11-15_0905").collect();
+        assert_eq!(names.len(), MAX_NAMES as usize);
+        assert_eq!(names[0], "2026-11-15_0905.md");
+        assert_eq!(names[1], "2026-11-15_0905_2.md");
+        assert_eq!(names[98], "2026-11-15_0905_99.md");
+    }
+
+    #[test]
+    fn a_stamp_that_could_leave_the_folder_is_refused() {
+        assert_eq!(file_stem(STAMP).expect("hora válida"), "2026-11-15_0905");
+        for bad in ["", "../x", "2026-11-15 09:05/../x", "a b"] {
+            assert!(file_stem(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_existing_md_makes_the_next_one_jump_to_2_and_then_3() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = meetings_dir(&base);
+        let first = dir.join("2026-11-15_0905.md");
+        std::fs::write(&first, b"ajeno").expect("preexistente");
+        let (new2, path2, file2) = create_file(&dir, STAMP).expect("segundo nombre");
+        assert_eq!(path2, dir.join("2026-11-15_0905_2.md"));
+        let (new3, path3, file3) = create_file(&dir, STAMP).expect("tercer nombre");
+        assert_eq!(path3, dir.join("2026-11-15_0905_3.md"));
+        // Nunca se toca el que ya existía.
+        assert_eq!(std::fs::read(&first).expect("sigue"), b"ajeno");
+        drop((file2, file3, new2, new3));
+    }
+
+    #[test]
+    fn with_the_99_names_taken_it_says_too_many_files() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = meetings_dir(&base);
+        for name in file_names("2026-11-15_0905") {
+            std::fs::write(dir.join(name), b"x").expect("preexistente");
+        }
+        assert!(matches!(
+            create_file(&dir, STAMP),
+            Err(MeetError::TooManyFiles)
+        ));
+    }
+
+    #[test]
+    fn a_new_md_is_deleted_on_drop_unless_the_session_keeps_it() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = meetings_dir(&base);
+        // Como `discard`: primero se cierra el handle (el `Book`), después cae el `NewFile`.
+        let (new, path, file) = create_file(&dir, STAMP).expect("crear");
+        assert!(path.exists());
+        drop(file);
+        drop(new);
+        assert!(!path.exists(), "un arranque que falla no deja huérfanos");
+
+        let (mut new, path, file) = create_file(&dir, STAMP).expect("crear");
+        new.keep = true; // lo que hace `start` al darlo por bueno
+        drop(file);
+        drop(new);
+        assert!(path.exists(), "una reunión en marcha conserva su .md");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_linux_the_md_is_0600_and_a_wide_open_folder_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = meetings_dir(&base);
+        let (new, path, file) = create_file(&dir, STAMP).expect("crear");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop((file, new));
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(matches!(
+            create_file(&dir, STAMP),
+            Err(MeetError::Create(_))
+        ));
+    }
+
+    /// D-95 y ADR-37 en el PC real: la carpeta nace con DACL privada, y el `.md` se puede leer pero no
+    /// escribir, borrar ni renombrar mientras la sesión lo tiene abierto; `discard` (soltar el handle y
+    /// el `NewFile`) sí lo borra.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: DACL y modos de compartición de NTFS"]
+    fn on_windows_the_folder_dacl_is_private_and_the_md_is_locked_until_discard() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("Reuniones");
+        make_dir(&dir).expect("crear la carpeta");
+        make_dir(&dir).expect("una segunda llamada la acepta");
+        let sddl = dayana_win32::file_dacl_sddl(&dir).expect("leer la DACL");
+        // Sin entradas para Todos, Usuarios ni Usuarios autenticados.
+        for broad in [";;;WD)", ";;;BU)", ";;;AU)"] {
+            assert!(!sddl.contains(broad), "{broad}: {sddl}");
+        }
+
+        let (new, path, file) = create_file(&dir, STAMP).expect("crear");
+        // Con la sesión viva, ni borrar ni renombrar.
+        assert!(std::fs::remove_file(&path).is_err(), "no debe borrarse");
+        assert!(
+            std::fs::rename(&path, dir.join("otro.md")).is_err(),
+            "no debe renombrarse"
+        );
+        // Leer en caliente sí (FILE_SHARE_READ, #140); escribir, borrar o renombrar, no.
+        assert!(
+            std::fs::read(&path).is_ok(),
+            "debe poder leerse en caliente"
+        );
+        let w = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect_err("no debe abrirse para escribir");
+        assert_eq!(w.raw_os_error(), Some(32), "{w}");
+        assert!(path.exists());
+
+        // `discard`: se suelta el handle y cae el `NewFile` con `keep == false`.
+        drop(file);
+        drop(new);
+        assert!(!path.exists(), "discard borra el .md");
+
+        // Protegida (sin herencia). Al final porque Wine no devuelve la marca `P`: solo Windows real.
+        assert!(sddl.starts_with("D:P"), "{sddl}");
+    }
 }

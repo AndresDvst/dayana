@@ -490,6 +490,7 @@ mod tests {
             [
                 REG,
                 r"C:\Windows\System32\sc.exe",
+                r"C:\Windows\System32\msiexec.exe",
                 r"C:\Users\x\bin\tool.exe",
             ]
             .iter()
@@ -708,23 +709,48 @@ mod tests {
             "sudo reg query HKLM /m=x",
             "sudo reg query HKLM -m=x --manifest",
             "sudo sc query -m",
+            // Con valor aparte: sigue siendo un argumento normal fuera de winget.
+            "sudo reg query HKLM -m x",
+            "sudo reg query HKLM --manifest x",
+            "sudo sc query /m x",
         ] {
             request(&el, line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
         }
         assert!(el.runs().is_empty());
     }
 
-    /// #107: el texto de `BAD_WORD` dice todo lo que rechaza, también RTL y uso privado.
+    /// #107: la forma directa `winget install|upgrade|uninstall` rechaza el manifiesto con su valor.
     #[test]
-    fn el_texto_de_bad_word_es_el_exacto() {
-        let text = "un sudo no puede llevar comillas, %, caracteres de control, espacios que no se \
-             vean ni letras de derecha a izquierda o de uso privado";
-        assert_eq!(BAD_WORD, text);
+    fn winget_con_manifiesto_y_valor_se_rechaza_en_los_tres_verbos() {
         let el = Fake::new();
-        assert_eq!(
-            rejected(&el, "sudo reg query \u{05d0}"),
-            format!("{text}; no se ejecutó")
-        );
+        for verb in ["install", "upgrade", "uninstall"] {
+            for opt in ["-m x", "--manifest x", "/m x", "-M x", "--MANIFEST x"] {
+                let line = format!("winget {verb} {opt}");
+                assert!(rejected(&el, &line).contains(NO_MANIFEST), "{line:?}");
+            }
+            // La pareja: el mismo verbo sin manifiesto pasa.
+            request(&el, &format!("winget {verb} Git.Git")).expect("válida");
+        }
+        assert!(el.runs().is_empty());
+    }
+
+    /// #107: el texto de `BAD_WORD` nombra cada clase que `parse` rechaza, y cada una sale con él.
+    #[test]
+    fn bad_word_nombra_cada_clase_que_rechaza() {
+        let el = Fake::new();
+        // (lo que rechaza `parse`, la palabra que el mensaje tiene que nombrar)
+        for (bad, named) in [
+            ("\"", "comillas"),
+            ("%", "%"),
+            ("\u{7}", "control"),
+            ("\u{00a0}", "espacios"),
+            ("\u{05d0}", "derecha a izquierda"),
+            ("\u{e000}", "uso privado"),
+        ] {
+            assert!(BAD_WORD.contains(named), "{named}");
+            let got = rejected(&el, &format!("sudo reg query x{bad}"));
+            assert_eq!(got, format!("{BAD_WORD}; no se ejecutó"), "{bad:?}");
+        }
     }
 
     /// #107: los ocho rangos RTL y de uso privado, en sus dos extremos y justo fuera.
@@ -952,16 +978,55 @@ mod tests {
         assert_eq!(report(Ok(0), "reg").outcome, Outcome::Ok);
     }
 
-    /// #107: el programa que llega a `report` es el que se lanzó (aquí `reg`: 3010 es un error).
+    /// #107: el programa que llega a `report` es el que se lanzó: 3010 y 1641 son un éxito con
+    /// `msiexec` y `winget` (también con `sudo winget`) y un error con `reg`.
     #[tokio::test]
     async fn run_pasa_el_programa_lanzado_a_report() {
-        let el = Fake::new();
-        let shown = request(&el, LINE).expect("válida");
-        el.set(|s| s.ends = Ends::Code(3010));
-        let (out, record) = launch(&el, &by_window(LINE), &shown).await;
-        assert_eq!(out.outcome, Outcome::Error, "{out:?}");
-        assert!(!out.content.contains("reiniciar"), "{out:?}");
-        assert!(record.is_some());
+        // (línea, código, resultado esperado, texto del éxito)
+        for (line, code, outcome, tail) in [
+            (LINE, 3010, Outcome::Error, ""),
+            (
+                "sudo msiexec /i x.msi",
+                3010,
+                Outcome::Ok,
+                "falta reiniciar",
+            ),
+            (
+                "sudo msiexec /i x.msi",
+                1641,
+                Outcome::Ok,
+                "inició un reinicio",
+            ),
+            ("sudo msiexec /i x.msi", 1603, Outcome::Error, ""),
+            (
+                "winget install Git.Git",
+                3010,
+                Outcome::Ok,
+                "falta reiniciar",
+            ),
+            (
+                "winget upgrade Git.Git",
+                1641,
+                Outcome::Ok,
+                "inició un reinicio",
+            ),
+            ("winget install Git.Git", 1, Outcome::Error, ""),
+        ] {
+            let el = Fake::new();
+            let shown = request(&el, line).expect("válida");
+            el.set(|s| s.ends = Ends::Code(code));
+            let (out, record) = launch(&el, &by_window(line), &shown).await;
+            assert_eq!(out.outcome, outcome, "{line:?} {code}: {out:?}");
+            assert_eq!(out.exit_code, Some(code.cast_signed()), "{line:?} {code}");
+            assert_eq!(
+                out.content.contains("reinici"),
+                !tail.is_empty(),
+                "{line:?} {code}: {out:?}"
+            );
+            assert!(out.content.contains(tail), "{line:?} {code}: {out:?}");
+            assert!(record.is_some(), "{line:?}");
+            assert_eq!(el.runs().len(), 1, "{line:?}");
+        }
     }
 
     #[tokio::test]

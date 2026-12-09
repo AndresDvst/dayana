@@ -466,6 +466,48 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
+    fn mapped(data: &mut [u8], pitch: u32) -> D3D11_MAPPED_SUBRESOURCE {
+        D3D11_MAPPED_SUBRESOURCE {
+            pData: data.as_mut_ptr().cast(),
+            RowPitch: pitch,
+            DepthPitch: 0,
+        }
+    }
+
+    /// Con relleno al final de cada fila (`RowPitch > width * 4`) se copian solo los píxeles, en BGR y
+    /// sin el alfa, y el relleno (aquí 0xEE) no llega a la salida.
+    #[test]
+    fn copy_rows_skips_the_row_padding_and_drops_the_alpha() {
+        // 2x2 píxeles; cada fila: 2 píxeles BGRA (8 bytes) + 4 de relleno.
+        let mut data = vec![
+            1, 2, 3, 255, 4, 5, 6, 255, 0xEE, 0xEE, 0xEE, 0xEE, //
+            7, 8, 9, 255, 10, 11, 12, 255, 0xEE, 0xEE, 0xEE, 0xEE,
+        ];
+        let bgr = copy_rows(&mapped(&mut data, 12), 2, 2).expect("copia");
+        assert_eq!(bgr, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn copy_rows_with_no_padding_copies_every_pixel() {
+        let mut data = vec![1, 2, 3, 0, 4, 5, 6, 0];
+        let bgr = copy_rows(&mapped(&mut data, 8), 2, 1).expect("copia");
+        assert_eq!(bgr, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn copy_rows_rejects_a_null_pointer_and_a_pitch_shorter_than_a_row() {
+        let null = D3D11_MAPPED_SUBRESOURCE {
+            pData: ptr::null_mut(),
+            RowPitch: 8,
+            DepthPitch: 0,
+        };
+        let mut data = vec![0; 16];
+        for (mapped, why) in [(null, "pData nulo"), (mapped(&mut data, 7), "pitch corto")] {
+            let err = copy_rows(&mapped, 2, 1).expect_err(why);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{why}");
+        }
+    }
+
     fn resident() -> u64 {
         Process::open(std::process::id())
             .and_then(|p| p.working_set())

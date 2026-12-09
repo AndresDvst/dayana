@@ -87,6 +87,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use super::RejectLimiter;
 use super::{
     Accept, BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
     MAX_CONNECTIONS, MeetControl, NonceTable, Rejection, SudoNonceSpawner, SudoUiChild,
@@ -363,7 +364,7 @@ impl Peer {
 
     /// El siguiente mensaje, sea cual sea.
     async fn recv_raw(&mut self) -> ServerMsg {
-        let bytes = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
+        let bytes = tokio::time::timeout(Duration::from_secs(11), self.rx.recv())
             .await
             .expect("el servidor tenía que contestar")
             .expect("el servidor cerró sin contestar");
@@ -1735,18 +1736,18 @@ pub(in crate::pipe_server) fn capture_log() -> (Log, tracing::subscriber::Defaul
     (log, tracing::subscriber::set_default(sub))
 }
 
-/// El cierre de la conexión: `Rejected` y `Protocol` (cliente hostil o fallo) con `warn!`; el resto
-/// (atendida, cierre limpio, inactividad) solo con `debug!`. Nunca se registra lo recibido.
+/// El cierre de la conexión se anota siempre con `debug!`: el `warn!` de `Rejected` y `Protocol` lo deja
+/// `handle_connection`, limitado (W1-T9). Nunca se registra lo recibido.
 #[test]
-fn rejected_and_protocol_closes_are_warned_and_the_rest_are_debug() {
+fn every_close_is_debug_and_never_warns_by_itself() {
     let (log, _guard) = capture_log();
     for closed in [Closed::Rejected, Closed::Protocol] {
         log.0.lock().expect("candado").clear();
         log_closed(closed);
         let text = log.text();
         assert!(
-            text.contains("WARN"),
-            "{closed:?} debía ser warn, salió:\n{text}"
+            text.contains("DEBUG") && !text.contains("WARN"),
+            "{closed:?} debía ser solo debug, salió:\n{text}"
         );
     }
     for closed in [Closed::Done, Closed::Eof, Closed::Idle] {
@@ -1754,12 +1755,8 @@ fn rejected_and_protocol_closes_are_warned_and_the_rest_are_debug() {
         log_closed(closed);
         let text = log.text();
         assert!(
-            text.contains("DEBUG"),
-            "{closed:?} debía ser debug, salió:\n{text}"
-        );
-        assert!(
-            !text.contains("WARN"),
-            "{closed:?} no debía ser warn:\n{text}"
+            text.contains("DEBUG") && !text.contains("WARN"),
+            "{closed:?} debía ser solo debug, salió:\n{text}"
         );
     }
 }
@@ -1767,10 +1764,12 @@ fn rejected_and_protocol_closes_are_warned_and_the_rest_are_debug() {
 // -- #84: plazo de escritura --
 
 /// Un cliente que manda su `Hello` y después no lee: cada escritura del servidor tarda `write_delay`
-/// (`None`: no termina nunca). `writes_done` cuenta las que sí terminaron.
+/// (`None`: no termina nunca). `writes_done` cuenta las que sí terminaron. Las primeras `ok_writes`
+/// escrituras terminan al instante (un cliente que lee un rato y luego se cuelga).
 struct SlowReader {
     hello: Option<Vec<u8>>,
     write_delay: Option<Duration>,
+    ok_writes: usize,
     writes_done: Arc<AtomicUsize>,
 }
 
@@ -1783,6 +1782,11 @@ impl Transport for SlowReader {
     }
 
     async fn write_line(&mut self, _line: &[u8]) -> io::Result<()> {
+        if self.ok_writes > 0 {
+            self.ok_writes -= 1;
+            self.writes_done.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
         match self.write_delay {
             Some(delay) => tokio::time::sleep(delay).await,
             None => std::future::pending().await,
@@ -1821,6 +1825,7 @@ fn slow_reader(env: &Env, write_delay: Option<Duration>) -> (SlowReader, Arc<Ato
     let conn = SlowReader {
         hello: Some(hello),
         write_delay,
+        ok_writes: 0,
         writes_done: Arc::clone(&writes_done),
     };
     (conn, writes_done)
@@ -1947,6 +1952,178 @@ fn connect_failure_level_for_each_attempt_up_to_forty() {
     for (failures, level) in expected {
         assert_eq!(connect_failure_level(failures), level, "fallo {failures}");
     }
+}
+
+/// W1-T9 (#110): un motivo repetido escribe el 1.º y uno de cada diez, con cuántos se saltaron; los demás
+/// motivos cuentan aparte, y aceptar a un cliente lo reinicia.
+#[test]
+fn repeated_rejections_are_throttled_per_reason_and_reset_on_accept() {
+    let mut limiter = RejectLimiter::default();
+    let a = Rejection::Nonce.as_str();
+    let b = Rejection::Pid.as_str();
+    let logged: Vec<(u32, Option<u32>)> = (1..=21)
+        .filter_map(|n| limiter.hit(a).map(|omitted| (n, Some(omitted))))
+        .collect();
+    assert_eq!(logged, [(1, Some(0)), (10, Some(8)), (20, Some(9))]);
+    assert_eq!(limiter.hit(b), Some(0), "otro motivo empieza su cuenta");
+    limiter.reset();
+    assert_eq!(limiter.hit(a), Some(0), "tras aceptar vuelve a escribir");
+    assert_eq!(limiter.hit(a), None);
+}
+
+/// W1-T9 (#110) de punta a punta: doce conexiones rechazadas seguidas dejan dos `warn!` (la 1.ª y la
+/// 10.ª, con `omitidos = 8`), y un cliente aceptado reinicia la cuenta. Sin nada del cliente.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_loop_does_not_flood_the_log_and_an_accepted_client_resets_it() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..12 {
+        let closed = env
+            .run_as(client(), async |p| p.send(&hello([0xEE; 32])))
+            .await;
+        assert_eq!(closed, Closed::Rejected);
+    }
+    let text = log.text();
+    let warns: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(warns.len(), 2, "solo la 1.ª y la 10.ª:\n{text}");
+    assert!(warns[0].contains("omitidos=0"), "{}", warns[0]);
+    assert!(warns[1].contains("omitidos=8"), "{}", warns[1]);
+
+    let nonce = env.issue(NonceRole::Window);
+    env.run_as(client(), async |p| {
+        p.send(&hello(nonce));
+        p.close();
+    })
+    .await;
+    log.0.lock().expect("candado").clear();
+    let closed = env
+        .run_as(client(), async |p| p.send(&hello([0xEE; 32])))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+    assert!(
+        log.text().contains("omitidos=0"),
+        "tras aceptar escribe otra vez:\n{}",
+        log.text()
+    );
+}
+
+/// Las líneas `WARN` del registro capturado.
+fn warns(log: &Log) -> Vec<String> {
+    log.text()
+        .lines()
+        .filter(|l| l.contains("WARN"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Una conexión cuya primera línea no se entiende (`Closed::Protocol`), con un marcador reconocible.
+async fn protocol_close(env: &Env, junk: &[u8]) {
+    let closed = env.run(async |p| p.send_raw(junk)).await;
+    assert_eq!(closed, Closed::Protocol);
+}
+
+/// Una conexión con un *nonce* que no existe (`Rejection::Nonce`).
+async fn nonce_rejection(env: &Env) {
+    let closed = env
+        .run_as(client(), async |p| p.send(&hello([0xEE; 32])))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+}
+
+/// W1-T9 (#110): los cierres por protocolo también se limitan (1.º y uno de cada diez) y el registro
+/// no lleva ni un byte de lo que mandó el cliente.
+#[tokio::test(start_paused = true)]
+async fn a_protocol_loop_is_throttled_and_never_logs_what_the_client_sent() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let junk = b"MARCA-RARA-QZXJW-no-es-json-0xEE";
+    for _ in 0..12 {
+        protocol_close(&env, junk).await;
+    }
+    let lines = warns(&log);
+    assert_eq!(lines.len(), 2, "solo la 1.ª y la 10.ª:\n{}", log.text());
+    assert!(lines[0].contains("omitidos=0"), "{}", lines[0]);
+    assert!(lines[1].contains("omitidos=8"), "{}", lines[1]);
+    assert!(
+        lines.iter().all(|l| l.contains(super::PROTOCOL_REASON)),
+        "{lines:?}"
+    );
+    assert!(
+        !log.text().contains("MARCA-RARA"),
+        "el registro lleva lo que mandó el cliente:\n{}",
+        log.text()
+    );
+}
+
+/// W1-T9 (#110): cada motivo lleva su propia cuenta; el primero de cada uno escribe con `omitidos = 0`
+/// aunque otro motivo ya acumule rechazos.
+#[tokio::test(start_paused = true)]
+async fn each_reason_logs_its_own_first_occurrence_with_zero_omitted() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..3 {
+        nonce_rejection(&env).await;
+    }
+    protocol_close(&env, b"basura").await;
+    protocol_close(&env, b"basura").await;
+    let wrong_pid = env.issue_for(NonceRole::Window, PID + 1, BORN);
+    let closed = env.run(async |p| p.send(&hello(wrong_pid))).await;
+    assert_eq!(closed, Closed::Rejected);
+    nonce_rejection(&env).await;
+
+    let lines = warns(&log);
+    assert_eq!(lines.len(), 3, "uno por motivo:\n{}", log.text());
+    for (line, reason) in lines.iter().zip([
+        Rejection::Nonce.as_str(),
+        super::PROTOCOL_REASON,
+        Rejection::Pid.as_str(),
+    ]) {
+        assert!(line.contains(reason), "{line}");
+        assert!(line.contains("omitidos=0"), "{line}");
+    }
+}
+
+/// W1-T9 (#110): atender `OpenWindow` (un cliente que no pasó por el *nonce*) no reinicia la cuenta de
+/// rechazos: solo lo hace un cliente aceptado.
+#[tokio::test(start_paused = true)]
+async fn an_open_window_does_not_reset_the_rejection_count() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..2 {
+        nonce_rejection(&env).await;
+    }
+    let closed = env.run(async |p| p.send(&Opening::OpenWindow)).await;
+    assert_eq!(closed, Closed::Done);
+    log.0.lock().expect("candado").clear();
+    nonce_rejection(&env).await;
+    assert!(
+        warns(&log).is_empty(),
+        "el 3.º rechazo no es múltiplo de diez y no debía escribir:\n{}",
+        log.text()
+    );
+}
+
+/// W1-T9 (#110): un *nonce* válido presentado por otro proceso (PID u hora de creación distintos) se
+/// rechaza y no reinicia la cuenta de los demás rechazos.
+#[tokio::test(start_paused = true)]
+async fn a_failed_redeem_does_not_reset_the_rejection_count() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    for _ in 0..2 {
+        nonce_rejection(&env).await;
+    }
+    for (pid, born) in [(PID + 1, BORN), (PID, BORN + 1)] {
+        let nonce = env.issue_for(NonceRole::Window, pid, born);
+        let closed = env.run(async |p| p.send(&hello(nonce))).await;
+        assert_eq!(closed, Closed::Rejected);
+    }
+    log.0.lock().expect("candado").clear();
+    nonce_rejection(&env).await;
+    assert!(
+        warns(&log).is_empty(),
+        "el 3.º rechazo por nonce no debía escribir:\n{}",
+        log.text()
+    );
 }
 
 #[test]
@@ -2371,43 +2548,45 @@ async fn without_a_shutdown_it_fails_when_no_instance_is_left() {
     assert!(log.text().contains("terminó con pánico"), "{}", log.text());
 }
 
-/// #16 de D1-T5: el corte por `WRITE_LIMIT` de un cliente que no lee NO anula la aprobación pendiente:
-/// sigue pendiente hasta que caduca por su plazo (y después ya no se puede contestar).
-// decisión pendiente del mantenedor (#84): ¿debe anularse al cortar al cliente?
+/// #84, D1-T11 (decisión del mantenedor): cortar al cliente que no lee ANULA la aprobación pendiente
+/// en ese momento, sin esperar a los 120 s: lo que pedía no se ejecuta y queda `cancelada`.
 #[tokio::test(start_paused = true)]
-async fn cutting_a_slow_client_leaves_the_approval_pending_until_it_expires() {
+async fn cutting_a_slow_client_voids_the_pending_approval_at_once() {
     let env = Env::new();
     let (task, view) = env.pend().await;
     let (mut conn, _) = slow_reader(&env, None);
+    let started = tokio::time::Instant::now();
     let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
     assert_eq!(closed.ok(), Some(Closed::Eof));
-    env.assert_pending(&task).await;
-    // Nadie contesta: caduca, no se aprueba.
-    assert_eq!(task.await.expect("la tarea"), Decision::Expired);
+    // Resuelta ya, sin avanzar el reloj hasta la caducidad.
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "la aprobación seguía pendiente");
+    assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(120));
     assert!(env.approvals.watch().borrow().is_none());
     assert!(
         !env.approvals.answer(view.id, ApprovedBy::Window, true),
-        "tras caducar ya no es aprobable"
+        "anulada: ya no es aprobable"
     );
 }
 
-/// Tras cortar al cliente lento, una conexión de la ventana recién abierta recibe la aprobación
-/// pendiente y la contesta (aprobar o rechazar): la decisión llega a quien la espera.
+/// Tras anularla, una ventana recién abierta no recibe la tarjeta y no puede contestarla con la id
+/// vieja, ni aprobando ni rechazando.
 #[tokio::test(start_paused = true)]
-async fn after_cutting_a_slow_client_a_new_window_gets_the_pending_approval_and_can_answer_it() {
+async fn after_voiding_a_cut_clients_approval_a_new_window_does_not_get_it() {
     for approving in [true, false] {
         let env = Env::new();
         let (task, view) = env.pend().await;
         let (mut conn, _) = slow_reader(&env, None);
         let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
         assert_eq!(closed.ok(), Some(Closed::Eof));
-        env.assert_pending(&task).await;
+        assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
 
         let nonce = env.issue(NonceRole::Window);
         let closed = env
             .run(async |peer| {
                 peer.send(&hello(nonce));
-                assert_eq!(peer.recv().await, approval_prop(&view));
+                assert_eq!(peer.recv().await, no_approval());
                 if approving {
                     peer.send(&approve(1, view.id.get(), digest_of(&view)));
                 } else {
@@ -2418,22 +2597,94 @@ async fn after_cutting_a_slow_client_a_new_window_gets_the_pending_approval_and_
                         },
                     ));
                 }
-                let got = [peer.recv().await, peer.recv().await];
-                assert!(got.contains(&ok_reply(1)), "{got:?}");
-                assert!(got.contains(&no_approval()), "{got:?}");
+                let reply = loop {
+                    let msg = peer.recv().await;
+                    if matches!(msg, ServerMsg::Reply { .. }) {
+                        break msg;
+                    }
+                };
+                assert_eq!(
+                    reply,
+                    ServerMsg::Reply {
+                        id: 1,
+                        ok: false,
+                        error: Some("no está pendiente".to_owned()),
+                    },
+                    "aprobando={approving}"
+                );
                 peer.close();
             })
             .await;
         assert_eq!(closed, Closed::Eof);
-        match (approving, task.await.expect("la tarea")) {
-            (true, Decision::Approved(granted)) => {
-                assert_eq!(granted.by(), ApprovedBy::Window);
-                assert_eq!(granted.id(), view.id);
-            }
-            (false, Decision::Rejected) => {}
-            (_, other) => panic!("aprobando={approving}: salió {other:?}"),
-        }
     }
+}
+
+/// El corte por CUALQUIER envío (aquí el del estado, no el de la tarjeta) anula la aprobación que
+/// esa conexión había visto.
+#[tokio::test(start_paused = true)]
+async fn cutting_a_client_on_a_non_approval_send_also_voids_what_it_had_seen() {
+    let env = Env::new();
+    let (task, _view) = env.pend().await;
+    let (mut conn, writes_done) = slow_reader(&env, None);
+    // Lee la tarjeta, el estado, el acento y la posición (4 envíos) y se cuelga en el siguiente.
+    conn.ok_writes = 4;
+    let driver = async {
+        while writes_done.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+        env.set_state(TurnState::Thinking, VoiceState::Idle);
+    };
+    let (closed, ()) = tokio::join!(
+        serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)),
+        driver
+    );
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "la aprobación seguía pendiente");
+    assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
+}
+
+/// Un cliente que nunca vio una tarjeta no anula nada al cortarlo: la que aparece después sigue
+/// pendiente para otra ventana.
+#[tokio::test(start_paused = true)]
+async fn cutting_a_client_that_never_saw_a_card_voids_nothing() {
+    let env = Env::new();
+    let (mut conn, _) = slow_reader(&env, None);
+    let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    // La aprobación llega después del corte.
+    let (task, _view) = env.pend().await;
+    env.assert_pending(&task).await;
+}
+
+/// Se anula para TODOS (decisión del mantenedor): aunque otra ventana también la viera, el corte del
+/// cliente lento la quita; la otra ve `None` y la acción no se ejecuta.
+#[tokio::test(start_paused = true)]
+async fn the_void_after_a_cut_is_for_everyone_not_only_for_the_slow_client() {
+    let env = Env::new();
+    let (task, _view) = env.pend().await;
+    let (mut slow, _) = slow_reader(&env, None);
+    let nonce = env.issue(NonceRole::Window);
+    let other = env.run(async |peer| {
+        peer.send(&hello(nonce));
+        // La ve, y después, cuando se corta al lento, la ve retirada.
+        let first = peer.recv().await;
+        assert!(
+            matches!(first, ServerMsg::Prop(Prop::Approval(Some(_)))),
+            "{first:?}"
+        );
+        loop {
+            if peer.recv().await == no_approval() {
+                break;
+            }
+        }
+        peer.close();
+    });
+    let cut = serve_window(&env, &mut slow, WRITE_LIMIT + Duration::from_secs(5));
+    let (closed, cut) = tokio::join!(other, cut);
+    assert_eq!(closed, Closed::Eof);
+    assert_eq!(cut.ok(), Some(Closed::Eof));
+    assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
 }
 
 #[test]

@@ -1351,6 +1351,86 @@ mod tests {
         );
     }
 
+    /// El loopback por app captura SOLO esa app (D2-T9, #101): con un hijo vivo y callado de por medio
+    /// y el proceso propio sonando por la salida por defecto, del hijo no debe llegar señal.
+    /// Sin micrófono: solo el altavoz, 2 s.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "PC real: abre el altavoz (tono de 2 s) y el loopback de una sola app"]
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba: el hijo se mata al final
+    fn app_loopback_of_a_silent_child_ignores_our_own_tone() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::Arc;
+
+        use super::super::player::WasapiPlayer;
+
+        // `ping` aguanta 8 s sin sonar y sin pedir una consola; `timeout` falla con la entrada
+        // redirigida, que es como corren las pruebas.
+        // Mata y espera al hijo también si la prueba entra en pánico.
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                // Limpieza de la prueba: el hijo puede haber terminado ya.
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+        let mut child = KillOnDrop(
+            Command::new("cmd")
+                .args(["/c", "ping", "-n", "8", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let rate = 22_050u32;
+        let pcm: Vec<u8> = (0..rate as usize * 2)
+            .flat_map(|n| {
+                let t = n as f32 / rate as f32;
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.3;
+                ((v * f32::from(i16::MAX)) as i16).to_le_bytes()
+            })
+            .collect();
+        let opened = WasapiSource::open_app_loopback(child.0.id());
+        let opened_ok = opened.is_ok();
+        let mut peak = 0f32;
+        let mut bytes_read = 0usize;
+        if let Ok(mut s) = opened {
+            let player = Arc::new(WasapiPlayer::new(pcm, rate));
+            let p = Arc::clone(&player);
+            let playing = thread::spawn(move || p.play());
+            let mut buf = [0u8; 4096];
+            let mut tail = None;
+            while tail.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(300)) {
+                if playing.is_finished() && tail.is_none() {
+                    tail = Some(Instant::now());
+                }
+                if s.wait_readable(Duration::from_millis(100)).unwrap() {
+                    let n = s.read(&mut buf).unwrap();
+                    bytes_read += n;
+                    for c in buf[..n].as_chunks::<SAMPLE_BYTES>().0 {
+                        peak = peak.max(f32::from_le_bytes(*c).abs());
+                    }
+                }
+            }
+            playing.join().unwrap().unwrap();
+        }
+        let still_running = child.0.try_wait().unwrap().is_none();
+        assert!(opened_ok, "el loopback del hijo no se abrió");
+        assert!(
+            still_running,
+            "el hijo debía seguir vivo durante la captura"
+        );
+        // Sin paquetes leídos, `peak < 0.001` pasaría en vacío.
+        assert!(
+            bytes_read > 0,
+            "el loopback del hijo no entregó ningún paquete"
+        );
+        assert!(peak < 0.001, "llegó señal del proceso propio: pico {peak}");
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "PC real: pide el loopback de un PID que no existe, 3 veces"]
