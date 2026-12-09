@@ -130,7 +130,7 @@ Las clases de quién llama ya existen (`dayana-common/src/callers.rs:75-83`, `:1
   - `console.rs` (`verify_signer` tras `_held`);
   - `claude_code.rs` (el texto de `report`).
 - **Hecho cuando:**
-  - un `claude.exe` sin firma, con firma no válida o de otro firmante no se lanza, y queda en el registro;
+  - un `claude.exe` sin firma, con firma no válida o de otro firmante **pide aprobación** (tarjeta con el motivo) y solo se lanza si se aprueba; queda en el registro (decisión de Andrés, 2026-12-09);
   - se valida con `WinVerifyTrust` sobre el *handle* retenido.
 - **Sondas en el PC:** el firmante, y `WTD_REVOKE_NONE`.
 - **Pruebas:**
@@ -234,3 +234,12 @@ Va en serie: todas las unidades tocan `pipe.rs`, `pipe_server.rs`, `callers.rs` 
 - Esperar a que la app termine de cerrarse.
 - Comprobar que una sesión existe antes de `--resume`.
 - Comprobar la firma de `claude` en Linux.
+
+## Decidido por Andrés (2026-12-09)
+
+- D1: solo los `.lnk` del menú Inicio.
+- D2: `WM_CLOSE`, como la X.
+- D3: **pedir aprobación** (no la recomendación). La revocación por red, sin decidir: se propone no comprobarla.
+- D4: T8 y T9 antes de cerrar Windows; T10-T12 después (subtareas en el #117).
+- D5: aceptado, el 4.º cierre en 60 s pregunta también en Linux.
+- Falta el visto bueno para empezar a implementar.

@@ -169,3 +169,11 @@ Sin código de producción.
 - Usar `-ojf` como señal de «hubo voz».
 - Mezclar las referencias del usuario con las de serie, o ajustar el umbral en caliente.
 - Grabar desde el instalador.
+
+## Decidido por Andrés (2026-12-09)
+
+- D1: **sí**, referencias de serie con Piper.
+- D3: las grabaciones del usuario **sustituyen** a las de serie.
+- D4: **sí**, «solo clic» y «Apruébalo en la isla».
+- D2 se decide con la tabla de T0. D5 va con T1 (REQUERIMIENTOS v0.44 ya lo recoge).
+- Falta el visto bueno para empezar a implementar.

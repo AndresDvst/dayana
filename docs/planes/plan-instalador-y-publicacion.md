@@ -201,3 +201,12 @@ Con la fase 6, `install.sh` (#57) copiará el mismo flujo. Solo se le añade una
 - Quitar los 5 ejecutables vacíos en Windows.
 - Rehacer `fase-6.md`.
 - Menús con flechas.
+
+## Decidido por Andrés (2026-12-09)
+
+- D1: Vertex sin proyecto queda fuera y se avisa.
+- D2: *release* de GitHub y `get.ps1` (I-T4 entra).
+- D3: solo modelos con herramientas.
+- D4: «corregir» pide de nuevo las claves.
+- D5: el #96 y el #99 se cierran sin esperar a la consulta legal.
+- Falta el visto bueno para empezar a implementar.

@@ -231,3 +231,9 @@
 | D3 | ¿Qué equipo con Linux, y cuándo? | Arranque dual o un disco aparte; una VM no sirve ni para el micrófono ni para Meet |
 | D4 | ¿Se aplica el `.conf` de PipeWire en su `~/.config` (#13)? | Sí, en L4, con copia del original |
 | D5 | ¿Se prueba S9 (con UAC desactivado)? | No: se anota como «no aplica» en el #105 |
+
+## Decidido por Andrés (2026-12-09)
+
+- D1 y D2: decididos (ver la tabla).
+- D3: el equipo de Linux se decide después de cerrar Windows.
+- D4 y D5: sin decidir todavía.
