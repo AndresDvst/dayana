@@ -472,6 +472,8 @@
 | Borrar | `del`, `erase`, `rd`, `rmdir`, `format`, `Remove-Item`; git destructivo como en Linux | `Confirm(Delete)` |
 | Energía | `shutdown`, `logoff` | `Confirm(Power)` |
 
+- **`reg query` también pide confirmación (a propósito, #149.10):** la clase «Ajustes del sistema y persistencia» se decide por el programa, no por la subcomando, y el registro puede contener secretos y rutas sensibles. Un `reg query` de solo lectura sin tarjeta sería una excepción nueva; hoy no la hay. Si el mantenedor la quiere, iría junto a `dir` y `findstr`, con una lista blanca de `query` y sin `add`, `delete`, `import`, `export`, `save`, `load`, `restore` ni `copy`.
+
 - **Ejecución:**
   - los programas externos van por `CreateProcessW` directo, **solo `.exe`**, con la ruta absoluta resuelta en el PATH del sistema, **no a través de `cmd`**;
   - las órdenes internas (`dir`, `type`, `echo`, `where`) usan `cmd.exe /d /c` con la ruta de `GetSystemDirectoryW`, nunca `%COMSPEC%` ni el PATH. Antes, los metacaracteres ya habrán dado «no analizable».
