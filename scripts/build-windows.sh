@@ -52,7 +52,8 @@ cargo build --release --target "$target" --target-dir target/win -p dayana -p da
 
 mkdir -p -- "$dist"
 # Solo se borran los 5 archivos del paquete, nunca la carpeta entera.
-rm -f -- "$dist/dayana.exe" "$dist/dayana-win-ui.exe" "$dist/dayana.ico" "$dist/install.ps1" "$dist/SHA256SUMS" "$zip" "$zip.sha256"
+rm -f -- "$dist/dayana.exe" "$dist/dayana-win-ui.exe" "$dist/dayana.ico" "$dist/install.ps1" "$dist/SHA256SUMS"
+rm -f -- "$zip" "$zip.sha256"
 package_assembled=1
 
 for exe in "${exes[@]}"; do
