@@ -991,6 +991,17 @@ function Test-ThirdParty {
         $name, $sha = $line -split ' '
         if (-not (Test-FileSha (Join-Path $dir $name) $sha)) { return $false }
     }
+    # Un instalador viejo dejó el zip entero (p. ej. llama.dll) y la voz rechaza lo que no está fijado: con sobrantes
+    # cuenta como no instalada y la fase 2 cambia la carpeta entera. Piper extrae todo el zip: solo vigila DLL sueltas.
+    if ($Pkg.Dir) {
+        $entries = [System.IO.Directory]::GetFileSystemEntries($dir)
+        $known = @($source.Files | ForEach-Object { ($_ -split ' ')[0] })
+        foreach ($entry in $entries) {
+            $leaf = [System.IO.Path]::GetFileName($entry)
+            if ($known -contains $leaf) { continue }
+            if (-not $source.Need -or $leaf -like '*.dll') { return $false }
+        }
+    }
     return $true
 }
 
