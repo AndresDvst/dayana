@@ -63,7 +63,7 @@ fn a_valid_pid_opens_the_app_and_never_the_system() {
 /// si alguien salta `notify` o lo pone después de abrir, esta prueba falla.
 #[test]
 fn the_whole_system_is_only_opened_after_its_notice_was_emitted() {
-    for pid in [Some(4242), None, Some(0)] {
+    for pid in [Some(4242), None] {
         let steps = RefCell::new(Vec::new());
         let opened = open_others(
             pid,
@@ -87,7 +87,7 @@ fn the_whole_system_is_only_opened_after_its_notice_was_emitted() {
         let want: &[&str] = if pid == Some(4242) {
             &["app", "aviso", "sistema"]
         } else {
-            // Sin PID o con el 0 no hay app que intentar.
+            // Sin PID no hay app que intentar.
             &["aviso", "sistema"]
         };
         assert_eq!(steps.into_inner(), want, "{pid:?}");
@@ -136,6 +136,13 @@ fn onedrive_is_detected_by_the_prefix_of_a_component() {
         ("/home/u/ONEDRIVE/Reuniones", true),
         ("/home/u/OneDriveBackup/x", false),
         ("Reuniones", false),
+        // D2-T9 (#101): ruta vacía y relativa, mayúsculas y «OneDriveX» (no es OneDrive).
+        ("", false),
+        ("OneDrive/Reuniones", true),
+        ("OneDrive", true),
+        ("OneDrive-Empresa/Reuniones", true),
+        ("/home/u/OneDriveX/Reuniones", false),
+        ("/home/u/OneDrive2/Reuniones", false),
     ] {
         assert_eq!(under_onedrive(Path::new(path)), expected, "{path}");
     }
@@ -270,7 +277,9 @@ impl Transcriber for NoStt {
 /// El escritorio de mentira: anota lo que se pidió, en orden, y qué había avisado entonces.
 struct Desk {
     alive: Arc<AtomicBool>,
-    visible: Vec<u32>,
+    visible: Mutex<Vec<u32>>,
+    /// El id del dispositivo de salida por defecto.
+    output: Mutex<String>,
     app_fails: bool,
     /// La app se cierra justo cuando falla su loopback.
     dies_on_open: bool,
@@ -292,6 +301,10 @@ impl Desk {
         self.opened.lock().expect("mutex").clone()
     }
 
+    fn set_output(&self, id: &str) {
+        *self.output.lock().expect("mutex") = id.to_owned();
+    }
+
     fn said(&self, text: &str) -> usize {
         self.alerts
             .snapshot()
@@ -309,7 +322,10 @@ impl Desktop for Desk {
         Ok(Arc::new(move || Ok(alive.load(Ordering::SeqCst))))
     }
     fn visible_pids(&self) -> io::Result<Vec<u32>> {
-        Ok(self.visible.clone())
+        Ok(self.visible.lock().expect("mutex").clone())
+    }
+    fn default_output_id(&self) -> io::Result<String> {
+        Ok(self.output.lock().expect("mutex").clone())
     }
     fn is_shell(&self, pid: u32) -> io::Result<bool> {
         if self.shell_unknown {
@@ -366,7 +382,8 @@ impl Rig {
     fn desk(&self, app_fails: bool) -> Desk {
         Desk {
             alive: Arc::new(AtomicBool::new(true)),
-            visible: vec![7, APP],
+            visible: Mutex::new(vec![7, APP]),
+            output: Mutex::new("altavoces".to_owned()),
             app_fails,
             dies_on_open: false,
             shell: None,
@@ -517,6 +534,178 @@ async fn a_dead_app_opens_nothing_and_is_announced_once() {
         assert_eq!(deps.presence.find(&cancel).await.expect("muerta"), None);
     }
     assert_eq!(desk.said(APP_GONE_TEXT), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// D2-T9 (#101): la frontera del PID y la salud de «Otros»
+// ---------------------------------------------------------------------------------------------
+
+/// Un registro de `tracing` en memoria, solo para este hilo (mismo patrón que `daemon.rs`).
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log")).into_owned()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+/// Sin un segundo despachador vivo, `tracing-core` cachea el interés del primer `tracing::…!` según
+/// el hilo que lo toca: la prueba que registra no lo vería (mismo motivo que `alerts.rs`).
+fn pin_dispatchers() {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+}
+
+fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+    pin_dispatchers();
+    let log = Log::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    (log, tracing::subscriber::set_default(sub))
+}
+
+/// RF-05, fallo cerrado: el PID 0 es un error, nunca «todo el sistema» sin que nadie lo pidiera.
+#[test]
+fn pid_zero_is_an_error_and_never_the_whole_system() {
+    let err = open_others::<Fake>(
+        Some(0),
+        |_| panic!("el PID 0 no se abre"),
+        || panic!("el PID 0 no pide permiso para caer al sistema"),
+        |_| panic!("el PID 0 no avisa de que graba todo el sistema"),
+        || panic!("el PID 0 no abre el sistema"),
+    )
+    .err()
+    .expect("el 0 tiene que fallar");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// La lista de ventanas se lee en cada reunión, no se guarda de una anterior: un PID que cierra su
+/// ventana (o se reutiliza) deja de valer.
+#[test]
+fn the_visible_windows_are_read_fresh_for_every_meeting() {
+    let rig = Rig::new();
+    let desk = Arc::new(rig.desk(false));
+    let factory = rig.factory(&desk);
+    factory.deps(wires(Some(APP))).expect("con ventana");
+    *desk.visible.lock().expect("mutex") = vec![7];
+    assert!(matches!(
+        factory.deps(wires(Some(APP))),
+        Err(MeetError::BadApp)
+    ));
+}
+
+/// RF-07.13: con todo el sistema, un cambio de la salida por defecto relanza «Otros» (otro serial
+/// para la sesión); con la app sola, no: su loopback no depende del dispositivo.
+#[tokio::test]
+async fn a_change_of_the_default_output_relaunches_the_whole_system_capture() {
+    let rig = Rig::new();
+    let desk = Arc::new(rig.desk(true));
+    let factory = rig.factory(&desk);
+    let mut deps = factory.deps(wires(Some(APP))).expect("deps");
+    (deps.launch_others)(u64::from(APP)).expect("sistema");
+    assert!(*factory.whole_system.borrow());
+    let cancel = CancellationToken::new();
+    let first = deps.presence.find(&cancel).await.expect("1").expect("viva");
+    assert_eq!(
+        deps.presence.find(&cancel).await.expect("2"),
+        Some(first),
+        "sin cambios, el mismo serial"
+    );
+    desk.set_output("auriculares");
+    let after = deps.presence.find(&cancel).await.expect("3").expect("viva");
+    assert_ne!(
+        after, first,
+        "la salida cambió: la sesión tiene que relanzar"
+    );
+    assert_eq!(deps.presence.find(&cancel).await.expect("4"), Some(after));
+}
+
+#[tokio::test]
+async fn a_change_of_the_default_output_does_not_touch_an_app_only_capture() {
+    let rig = Rig::new();
+    let desk = Arc::new(rig.desk(false));
+    let factory = rig.factory(&desk);
+    let mut deps = factory.deps(wires(Some(APP))).expect("deps");
+    (deps.launch_others)(u64::from(APP)).expect("app");
+    let cancel = CancellationToken::new();
+    let first = deps.presence.find(&cancel).await.expect("1");
+    desk.set_output("auriculares");
+    assert_eq!(deps.presence.find(&cancel).await.expect("2"), first);
+}
+
+/// El aviso de que la app no se pudo capturar sale como `WARN` y sin el PID (frontera de confianza:
+/// el número lo manda otro proceso).
+#[test]
+fn the_failed_app_capture_logs_a_warning_without_the_pid() {
+    let (log, guard) = capture_log();
+    open_others(
+        Some(48_611),
+        |_| Err(io::Error::other("sin loopback por proceso")),
+        || Ok(()),
+        |_| {},
+        || Ok(Fake::System),
+    )
+    .expect("cae al sistema con aviso");
+    drop(guard);
+    let text = log.text();
+    assert!(text.contains("WARN"), "{text}");
+    assert!(text.contains("no se pudo capturar solo la app"), "{text}");
+    assert!(!text.contains("48611"), "el PID no va al registro: {text}");
+}
+
+/// Un marcador que no se puede crear en una carpeta sin permiso de escritura es un error de
+/// `write_atomic` (en Windows, `a_marker_that_cannot_be_created…` cubre el otro camino).
+#[cfg(unix)]
+#[test]
+fn a_marker_in_a_read_only_directory_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("solo-lectura");
+    std::fs::create_dir(&dir).expect("carpeta");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    // Como root, el permiso no frena nada: se salta la prueba en vez de dar un falso verde.
+    let root_can_write = std::fs::File::create(dir.join("prueba-root")).is_ok();
+    if root_can_write {
+        eprintln!("a_marker_in_a_read_only_directory_is_an_error: se salta, el usuario es root");
+    }
+    let marker = dir.join("onedrive-avisado");
+    let result = if root_can_write {
+        None
+    } else {
+        Some(show_onedrive_notice(
+            &marker,
+            Path::new(ONEDRIVE_DIR),
+            |_| {},
+        ))
+    };
+    // La carpeta tiene que poder borrarse al soltar `tmp`.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let Some(result) = result else { return };
+    assert!(result.is_err(), "no debe dar Ok sin marcador");
+    assert!(!marker.exists());
 }
 
 /// Una reunión entera con la fábrica de Windows y la rama común: arranca con el PID elegido, crea el
