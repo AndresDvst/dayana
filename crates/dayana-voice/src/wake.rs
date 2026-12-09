@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use crate::mfcc::{HOP, Mfcc, MfccVec, N_MFCC, WINDOW, mfcc_all};
-use crate::vad::{current_owner, read_owned};
+use crate::vad::{SpeechDetector, current_owner, read_owned};
 
 /// Frecuencia de muestreo de la tubería de voz, en Hz (audio mono f32).
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -37,6 +37,13 @@ pub trait WakeDetector: Send {
     fn last_score(&self) -> Option<f32> {
         None
     }
+
+    /// ¿El veredicto de la última trama salió de una evaluación nueva? Los detectores que repiten
+    /// el veredicto en las tramas que no evalúan (`DtwDetector`) devuelven `false` en ellas, para
+    /// que `WakeGate` cuente evaluaciones y no tramas. Por defecto, todas lo son.
+    fn evaluated(&self) -> bool {
+        true
+    }
 }
 
 /// Tope de referencias WAV en la carpeta del detector.
@@ -66,9 +73,15 @@ const EVAL_EVERY: u32 = 2;
 /// `dayana_common::config::WAKE_THRESHOLD_RANGE` (este crate no depende de ninguno interno);
 /// `crates/dayana/tests/voice.rs` comprueba que son iguales.
 pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
+/// Evaluaciones seguidas con detección y voz que exige `WakeGate` (#147): una sola puntuación alta
+/// aislada (música, ruido) no activa.
+pub const CONFIRM_HITS: u32 = 2;
+
 /// Umbral por defecto de `wake_threshold`: decisión de Andrés del 2026-11-17 en el PC (sus
 /// puntuaciones reales van de 0,60 a 0,65 con el micrófono limpio; con 0,70 casi no oía). Depende
 /// del recorte: si cambian `TRIM_DB` o `NOISE_MARGIN_DB`, hay que recalibrarlo con el banco (R-55).
+// #147: subirlo a 0,62 queda para cuando se mida con WAV; mientras tanto la compuerta `VoiceGated`
+// (voz + 2 aciertos seguidos) frena las falsas activaciones.
 pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.55;
 
 /// Fallo al cargar las referencias. Los mensajes llevan el nombre del archivo, nunca la ruta.
@@ -206,6 +219,11 @@ impl WakeDetector for DtwDetector {
     /// `None` también tras `reset`. Sirve para calibrar el umbral.
     fn last_score(&self) -> Option<f32> {
         self.last
+    }
+
+    /// Sin puntuación (ventana corta) toda trama se evalúa; si no, solo la que acaba de evaluar.
+    fn evaluated(&self) -> bool {
+        self.last.is_none() || self.since_eval == 0
     }
 }
 
@@ -488,6 +506,86 @@ impl Refractory {
     /// Olvida la última aceptada; para cuando el contador de muestras vuelve a empezar.
     pub fn reset(&mut self) {
         self.last_accepted = None;
+    }
+}
+
+/// Compuerta de la activación (#147): acepta tras `hits_needed` observaciones seguidas con detección
+/// Y voz. Cualquier observación sin una de las dos reinicia la cuenta. Pura: no lee el reloj.
+#[derive(Debug, Clone)]
+pub struct WakeGate {
+    needed: u32,
+    run: u32,
+}
+
+impl WakeGate {
+    #[must_use]
+    pub fn new(hits_needed: u32) -> Self {
+        Self {
+            needed: hits_needed,
+            run: 0,
+        }
+    }
+
+    /// `true` si esta observación completa los aciertos seguidos que se piden.
+    pub fn observe(&mut self, detected: bool, voice: bool) -> bool {
+        if !(detected && voice) {
+            self.run = 0;
+            return false;
+        }
+        self.run = self.run.saturating_add(1);
+        if self.run < self.needed {
+            return false;
+        }
+        self.run = 0;
+        true
+    }
+
+    /// Olvida la cuenta (flujo nuevo).
+    pub fn reset(&mut self) {
+        self.run = 0;
+    }
+}
+
+/// Detector de «Dayana» con compuerta (#147): el de dentro solo vale si, además, el VAD oye voz en
+/// la misma trama y ocurre `CONFIRM_HITS` veces seguidas. Evita las activaciones con música.
+pub struct VoiceGated {
+    inner: Box<dyn WakeDetector>,
+    vad: Box<dyn SpeechDetector>,
+    gate: WakeGate,
+}
+
+impl VoiceGated {
+    #[must_use]
+    pub fn new(inner: Box<dyn WakeDetector>, vad: Box<dyn SpeechDetector>) -> Self {
+        Self {
+            inner,
+            vad,
+            gate: WakeGate::new(CONFIRM_HITS),
+        }
+    }
+}
+
+impl WakeDetector for VoiceGated {
+    fn feed(&mut self, frame: &[f32]) -> bool {
+        let detected = self.inner.feed(frame);
+        // El VAD ve todas las tramas (lleva estado). Un fallo cuenta como sin voz: falla cerrado;
+        // quien lo carga ya deja el motivo en el registro.
+        let voice = self.vad.is_speech(frame).unwrap_or(false);
+        // Una trama sin evaluación nueva repite el veredicto anterior: no suma ni reinicia.
+        if !self.inner.evaluated() {
+            return false;
+        }
+        self.gate.observe(detected, voice)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.vad.reset();
+        self.gate.reset();
+    }
+
+    fn last_score(&self) -> Option<f32> {
+        self.inner.last_score()
     }
 }
 
@@ -1492,5 +1590,185 @@ mod tests {
         det.reset();
         let solo_ruido = binary_noise(48_000, NOISE_AMP, 14);
         assert!(hits(&mut det, &solo_ruido).is_empty());
+    }
+    // ---- #147: «Dayana» solo si Silero oye voz en la misma ventana y a la segunda seguida ----
+
+    use crate::vad::{SpeechDetector, VadError};
+    use std::sync::{Arc, Mutex};
+
+    /// Detector en bruto de las pruebas: `true` en las llamadas a `feed` cuyo número está en `hits`.
+    struct ScriptedWake {
+        hits: Vec<usize>,
+        calls: usize,
+        resets: Arc<Mutex<usize>>,
+    }
+
+    impl WakeDetector for ScriptedWake {
+        fn feed(&mut self, _: &[f32]) -> bool {
+            self.calls += 1;
+            self.hits.contains(&(self.calls - 1))
+        }
+        fn reset(&mut self) {
+            self.calls = 0;
+            *self.resets.lock().expect("mutex") += 1;
+        }
+        fn last_score(&self) -> Option<f32> {
+            Some(0.7)
+        }
+    }
+
+    /// VAD de las pruebas: voz en las llamadas cuyo número está en `voiced`; `Err` en `failing`.
+    struct ScriptedVad {
+        voiced: Vec<usize>,
+        failing: Vec<usize>,
+        calls: usize,
+        resets: Arc<Mutex<usize>>,
+    }
+
+    impl SpeechDetector for ScriptedVad {
+        fn is_speech(&mut self, _: &[f32]) -> Result<bool, VadError> {
+            self.calls += 1;
+            let n = self.calls - 1;
+            if self.failing.contains(&n) {
+                return Err(VadError::Inference("fallo de prueba".into()));
+            }
+            Ok(self.voiced.contains(&n))
+        }
+        fn reset(&mut self) {
+            self.calls = 0;
+            *self.resets.lock().expect("mutex") += 1;
+        }
+    }
+
+    /// Detector con compuerta y los contadores de `reset` de sus dos piezas.
+    fn gated(
+        hits: &[usize],
+        voiced: &[usize],
+        failing: &[usize],
+    ) -> (VoiceGated, Arc<Mutex<usize>>, Arc<Mutex<usize>>) {
+        let (wake_resets, vad_resets) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let det = VoiceGated::new(
+            Box::new(ScriptedWake {
+                hits: hits.to_vec(),
+                calls: 0,
+                resets: wake_resets.clone(),
+            }),
+            Box::new(ScriptedVad {
+                voiced: voiced.to_vec(),
+                failing: failing.to_vec(),
+                calls: 0,
+                resets: vad_resets.clone(),
+            }),
+        );
+        (det, wake_resets, vad_resets)
+    }
+
+    /// Las tramas (de las `n` primeras) en que la compuerta acepta.
+    fn accepted(det: &mut VoiceGated, n: usize) -> Vec<usize> {
+        let frame = vec![0.0_f32; FRAME_SAMPLES];
+        (0..n).filter(|_| det.feed(&frame)).collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn la_compuerta_pide_2_aciertos_seguidos() {
+        assert_eq!(CONFIRM_HITS, 2);
+    }
+
+    #[test]
+    fn sin_voz_en_la_ventana_nunca_acepta_aunque_detecte_muchas_tramas() {
+        let mut g = WakeGate::new(CONFIRM_HITS);
+        assert!((0..50).all(|_| !g.observe(true, false)));
+    }
+
+    #[test]
+    fn un_solo_acierto_con_voz_no_acepta() {
+        let mut g = WakeGate::new(CONFIRM_HITS);
+        assert!(!g.observe(true, true));
+        assert!(!g.observe(false, true));
+        assert!(!g.observe(false, false));
+    }
+
+    #[test]
+    fn dos_aciertos_seguidos_con_voz_aceptan() {
+        let mut g = WakeGate::new(CONFIRM_HITS);
+        assert!(!g.observe(true, true));
+        assert!(g.observe(true, true));
+    }
+
+    #[test]
+    fn un_fallo_en_medio_reinicia_la_cuenta() {
+        let mut g = WakeGate::new(CONFIRM_HITS);
+        assert!(!g.observe(true, true));
+        assert!(!g.observe(false, true), "el detector no detectó");
+        assert!(!g.observe(true, true), "empieza otra vez desde 1");
+        assert!(g.observe(true, true), "el 2.º seguido sí acepta");
+        let mut g = WakeGate::new(CONFIRM_HITS);
+        assert!(!g.observe(true, true));
+        assert!(!g.observe(true, false), "detectó pero sin voz: reinicia");
+        assert!(!g.observe(true, true), "vuelve a ser el 1.º");
+        assert!(g.observe(true, true));
+    }
+
+    #[test]
+    fn reset_de_la_compuerta_borra_la_cuenta() {
+        let mut g = WakeGate::new(CONFIRM_HITS);
+        assert!(!g.observe(true, true));
+        g.reset();
+        assert!(!g.observe(true, true), "tras `reset` es el 1.º");
+    }
+
+    #[test]
+    fn el_detector_con_compuerta_acepta_en_la_2_trama_seguida_con_voz() {
+        let (mut det, _, _) = gated(&[5, 6], &[5, 6], &[]);
+        assert_eq!(accepted(&mut det, 12), vec![6]);
+    }
+
+    #[test]
+    fn el_detector_con_compuerta_no_acepta_si_silero_no_oye_voz() {
+        // Música: el DTW dispara en seguidas, pero Silero no marca voz en esas tramas.
+        let (mut det, _, _) = gated(&[5, 6, 7, 8], &[], &[]);
+        assert_eq!(accepted(&mut det, 12), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn la_voz_tiene_que_estar_en_las_mismas_tramas_que_la_deteccion() {
+        // Voz antes y después, pero no en las tramas del acierto.
+        let (mut det, _, _) = gated(&[5, 6], &[3, 4, 7, 8], &[]);
+        assert_eq!(accepted(&mut det, 12), Vec::<usize>::new());
+        // Voz solo en la 1.ª del par: tampoco.
+        let (mut det, _, _) = gated(&[5, 6], &[5], &[]);
+        assert_eq!(accepted(&mut det, 12), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn dos_aciertos_separados_no_suman() {
+        let (mut det, _, _) = gated(&[5, 7], &[5, 6, 7], &[]);
+        assert_eq!(accepted(&mut det, 12), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn si_el_vad_falla_el_detector_no_acepta() {
+        // Falla cerrado (CC-03): una trama sin veredicto no cuenta como voz.
+        let (mut det, _, _) = gated(&[5, 6], &[5, 6], &[6]);
+        assert_eq!(accepted(&mut det, 12), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn reset_reinicia_el_detector_el_vad_y_la_cuenta() {
+        let (mut det, wake_resets, vad_resets) = gated(&[0, 1], &[0, 1], &[]);
+        let frame = vec![0.0_f32; FRAME_SAMPLES];
+        assert!(!det.feed(&frame), "1.º acierto");
+        det.reset();
+        assert_eq!(*wake_resets.lock().expect("mutex"), 1);
+        assert_eq!(*vad_resets.lock().expect("mutex"), 1);
+        // Tras el `reset` los dobles vuelven a contar desde 0: el acierto de la llamada 0 es el 1.º.
+        assert!(!det.feed(&frame));
+        assert!(det.feed(&frame), "y el de la 1 es el 2.º");
+    }
+
+    #[test]
+    fn la_puntuacion_es_la_del_detector_de_dentro() {
+        let (det, _, _) = gated(&[], &[], &[]);
+        assert_eq!(det.last_score(), Some(0.7));
     }
 }
