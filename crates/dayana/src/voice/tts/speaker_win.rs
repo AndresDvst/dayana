@@ -23,7 +23,9 @@ use super::{
     WRITE_TIMEOUT, cue_wav, sanitized_lines, send, voice_args,
 };
 use crate::daemon::VoiceSample;
-use crate::voice::helper::{HelperChild, KillGuard, Launcher, Request, drain};
+use crate::voice::helper::{
+    HelperChild, KillGuard, Launcher, Request, drain, settle, spawn_detached,
+};
 use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, check_bin_dir, verify};
 
 /// El ejecutable de Piper.
@@ -37,6 +39,10 @@ pub const MAX_WAV_BYTES: u32 = 8 << 20;
 const WAVS_AHEAD: usize = 16;
 /// Plazo para el `\n` de una pareja `\r\n` partida entre dos lecturas.
 const PAIR_WAIT: Duration = Duration::from_millis(500);
+/// Plazo para que la salida de audio vuelva tras `stop`.
+const STOP_GRACE: Duration = Duration::from_millis(500);
+/// Plazo de verificar y lanzar Piper (hashes de las DLL y de la voz en un equipo lento).
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// El audio de una frase: PCM i16 little-endian mono.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,8 +109,9 @@ pub fn read_wav(reader: &mut dyn Read) -> io::Result<Option<Wav>> {
 /// El stdout de `piper.exe` sin la traducción del modo texto: la 2023.11.14-2 escribe el WAV de
 /// `--output_file -` por `std::cout`, y en Windows cada 0x0A sale como 0x0D 0x0A. Quita ese 0x0D; un
 /// 0x0A sin él es `InvalidData`. Un 0x0D al final de lo recibido solo se distingue por el byte
-/// siguiente, así que se lee en un hilo aparte: si no llega en [`PAIR_WAIT`], era un dato (el final de
-/// un WAV) y no se espera a la frase siguiente. Un `\n` aún más tardío queda suelto: falla cerrado.
+/// siguiente, así que se lee en un hilo aparte: si no llega en tres [`PAIR_WAIT`], era un dato (el
+/// final de un WAV) y no se espera a la frase siguiente. Un `\n` aún más tardío queda suelto: falla
+/// cerrado.
 struct TextModeStdout {
     chunks: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     raw: VecDeque<u8>,
@@ -148,7 +155,7 @@ impl Read for TextModeStdout {
                         "salida de piper corrupta: un salto de línea sin retorno de carro",
                     ));
                 }
-                (Some(b'\r'), None) => match self.chunks.recv_timeout(PAIR_WAIT) {
+                (Some(b'\r'), None) => match self.chunks.recv_timeout(PAIR_WAIT * 3) {
                     Ok(chunk) => {
                         self.raw.extend(chunk?);
                         continue;
@@ -363,11 +370,12 @@ async fn play<P: Playback>(playback: P, limit: Duration, cancel: &CancellationTo
         () = tokio::time::sleep(limit) => true,
     };
     playback.stop();
-    // shortcut: sin plazo tras `stop`; una salida de audio que lo ignore retiene la voz. Ponerlo si se ve.
-    match task.await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!("voz: la salida de audio falló al cortarla: {e}"),
-        Err(e) => tracing::error!("voz: la reproducción cayó: {e}"),
+    // Una salida que ignora `stop` no retiene la voz: se suelta la tarea tras el plazo.
+    match tokio::time::timeout(STOP_GRACE, task).await {
+        Ok(Ok(Ok(_))) => {}
+        Ok(Ok(Err(e))) => tracing::warn!("voz: la salida de audio falló al cortarla: {e}"),
+        Ok(Err(e)) => tracing::error!("voz: la reproducción cayó: {e}"),
+        Err(_) => tracing::warn!("voz: la salida de audio ignoró el corte; se suelta"),
     }
     if late {
         Played::Failed(format!("el audio no acabó en {limit:?}"))
@@ -531,7 +539,7 @@ impl<L: Launcher, O: AudioOutput> WinSpeaker<L, O> {
         let files = self.files.clone();
         let launcher = Arc::clone(&self.launcher);
         // Verificar y lanzar bloquean. Si este futuro se suelta, el hijo muere al soltarse.
-        let (mut child, held) = tokio::task::spawn_blocking(move || {
+        let mut launching = spawn_detached(move || {
             check_bin_dir(&files.bin_dir).map_err(helper)?;
             let held = files
                 .binaries
@@ -543,8 +551,20 @@ impl<L: Launcher, O: AudioOutput> WinSpeaker<L, O> {
             let child = launcher.launch(&request).map_err(helper)?;
             Ok::<_, TtsError>((child, held))
         })
-        .await
-        .map_err(|e| helper(format!("el lanzador no terminó: {e}")))??;
+        .map_err(helper)?;
+        // shortcut: si vence, el hilo sigue y su hijo (si llega a lanzarse) se suelta al acabar sin
+        // guardia; mejorarlo con un lanzador cancelable.
+        let timed_out = || {
+            helper(format!(
+                "el lanzamiento no acabó en {}s",
+                LAUNCH_TIMEOUT.as_secs()
+            ))
+        };
+        let launched = match tokio::time::timeout(LAUNCH_TIMEOUT, &mut launching).await {
+            Ok(done) => done.map_err(|_| helper("el lanzador no terminó"))?,
+            Err(_) => settle(&mut launching).ok_or_else(timed_out)?,
+        };
+        let (mut child, held) = launched?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
@@ -553,7 +573,12 @@ impl<L: Launcher, O: AudioOutput> WinSpeaker<L, O> {
         let guard = KillGuard(Arc::new(child));
         let (tx, wavs) = mpsc::channel(WAVS_AHEAD);
         // Los dos acaban con la muerte del hijo.
-        tokio::task::spawn_blocking(move || drain(stderr));
+        tokio::task::spawn_blocking(move || {
+            let tail = drain(stderr);
+            if !tail.is_empty() {
+                tracing::debug!("voz: stderr de piper: {:?}", String::from_utf8_lossy(&tail));
+            }
+        });
         tokio::task::spawn_blocking(move || read_wavs(stdout, tx));
         let piper = Piper {
             guard,
@@ -588,6 +613,16 @@ impl<L: Launcher, O: AudioOutput> WinSpeaker<L, O> {
             matches!(p.guard.0.wait(Duration::ZERO), Err(e) if e.kind() == io::ErrorKind::TimedOut)
         });
         if self.job.is_none() && (ready.is_none() || !alive) {
+            if self.piper.is_some() {
+                tracing::warn!(
+                    "voz: se relanza piper ({})",
+                    if alive {
+                        "sin salida de la tanda anterior"
+                    } else {
+                        "el proceso terminó"
+                    }
+                );
+            }
             self.piper = None;
             let (piper, wavs) = self.launch().await?;
             self.piper = Some(piper);
