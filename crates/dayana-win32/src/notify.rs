@@ -113,10 +113,11 @@ fn run_loop(id_tx: &mpsc::Sender<u32>, setup: impl FnOnce()) -> io::Result<()> {
             // `WM_QUIT`.
             0 => return Ok(()),
             -1 => {
-                return Err(io::Error::other(format!(
-                    "GetMessageW: {}",
-                    io::Error::last_os_error()
-                )));
+                let e = io::Error::other(format!("GetMessageW: {}", io::Error::last_os_error()));
+                // El error solo llega a quien llame a `stop`; mientras, el hilo (bandeja o vigilante) ya
+                // está muerto y nadie lo sabría (#116).
+                tracing::error!(error = %e, "el bucle de mensajes se paró: la bandeja o el vigilante ya no responden");
+                return Err(e);
             }
             _ => {
                 // SAFETY: `msg` lo acaba de rellenar `GetMessageW`. Lo que devuelve es solo informativo.
