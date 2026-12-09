@@ -296,7 +296,12 @@ pub struct NonceTable {
 pub struct RejectLimiter {
     /// Por motivo: rechazos seguidos y cuántos llevaba el último que se escribió.
     seen: HashMap<&'static str, (u32, u32)>,
+    /// Último rechazo de un cliente sin verificar que se escribió, y los que se saltaron desde entonces.
+    unverified: Option<(tokio::time::Instant, u32)>,
 }
+
+/// Separación mínima entre dos líneas de rechazo de clientes sin verificar (#148, H3).
+const UNVERIFIED_GAP: Duration = Duration::from_secs(1);
 
 impl RejectLimiter {
     /// Anota un rechazo más por `reason`. `Some(omitidos)` si toca escribirlo, con cuántos se saltaron desde
@@ -312,9 +317,28 @@ impl RejectLimiter {
         Some(omitted)
     }
 
+    /// Como [`Self::hit`], pero para un cliente sin verificar (`Rejection::Exe`): se escribe por TIEMPO (uno
+    /// por segundo), no por cuenta. Un `--window` que sale antes de verificarse no puede quedar oculto
+    /// entre los saltados de un bucle de rechazos (#148, H3).
+    // shortcut: un solo plazo para todos los clientes sin verificar; separar por origen si hace falta.
+    pub fn hit_unverified(&mut self, now: tokio::time::Instant) -> Option<u32> {
+        match self.unverified.as_mut() {
+            Some((last, skipped)) if now.duration_since(*last) < UNVERIFIED_GAP => {
+                *skipped = skipped.saturating_add(1);
+                None
+            }
+            slot => {
+                let omitted = slot.map_or(0, |(_, skipped)| *skipped);
+                self.unverified = Some((now, 0));
+                Some(omitted)
+            }
+        }
+    }
+
     /// Un cliente se aceptó: los rechazos vuelven a contar desde cero.
     pub fn reset(&mut self) {
         self.seen.clear();
+        self.unverified = None;
     }
 }
 
@@ -342,6 +366,11 @@ impl NonceTable {
     /// Ver [`RejectLimiter::hit`].
     pub fn limit_rejection(&mut self, reason: &'static str) -> Option<u32> {
         self.rejects.hit(reason)
+    }
+
+    /// Ver [`RejectLimiter::hit_unverified`].
+    pub fn limit_unverified(&mut self) -> Option<u32> {
+        self.rejects.hit_unverified(tokio::time::Instant::now())
     }
 
     /// Emite un *nonce* para el hijo `pid` nacido en `creation_time`. Si el generador falla, no emite nada.
@@ -418,8 +447,13 @@ impl Rejection {
 /// Cierra con `Rejected` dejando, como mucho, UN `warn!` con el motivo fijo (W1-T9: el limitador
 /// salta los repetidos y dice cuántos).
 fn reject(nonces: &Mutex<NonceTable>, why: Rejection) -> Closed {
-    let logged =
-        lock_recovering(nonces, "de los nonce de la tubería").limit_rejection(why.as_str());
+    let mut table = lock_recovering(nonces, "de los nonce de la tubería");
+    let logged = if why == Rejection::Exe {
+        table.limit_unverified()
+    } else {
+        table.limit_rejection(why.as_str())
+    };
+    drop(table);
     if let Some(omitidos) = logged {
         tracing::warn!(motivo = why.as_str(), omitidos, "tubería: rechazo");
     }

@@ -2811,3 +2811,49 @@ async fn each_rejection_logs_its_own_fixed_reason_without_client_data() {
         }
     }
 }
+
+/// Una conexión de un cliente sin verificar (`Rejection::Exe`: salió antes de comprobarlo o no es la
+/// interfaz), con una línea cualquiera.
+async fn unverified_rejection(env: &Env) {
+    let closed = env
+        .run_as(ClientInfo::Unverified, async |p| p.send(&hello([0xEE; 32])))
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+}
+
+/// #148 (H3): un cliente sin verificar no se esconde en la cuenta de «1.º y uno de cada diez»: separados
+/// por más de un segundo, cada rechazo deja su `warn!` con el motivo; en el mismo instante, solo el
+/// primero (con los saltados en el siguiente), para no inundar el registro.
+#[tokio::test(start_paused = true)]
+async fn each_unverified_client_leaves_a_warn_line_but_a_flood_is_throttled_by_time() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let reason = Rejection::Exe.as_str();
+    for _ in 0..4 {
+        unverified_rejection(&env).await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+    }
+    let lines = warns(&log);
+    assert_eq!(
+        lines.len(),
+        4,
+        "cada rechazo separado debía dejar su línea:\n{}",
+        log.text()
+    );
+    assert!(lines.iter().all(|l| l.contains(reason)), "{lines:?}");
+
+    log.0.lock().expect("candado").clear();
+    for _ in 0..30 {
+        unverified_rejection(&env).await;
+    }
+    assert_eq!(warns(&log).len(), 1, "una ráfaga escribe una sola línea");
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    unverified_rejection(&env).await;
+    let lines = warns(&log);
+    assert_eq!(lines.len(), 2, "{}", log.text());
+    assert!(
+        lines[1].contains("omitidos=29"),
+        "dice cuántos saltó: {}",
+        lines[1]
+    );
+}

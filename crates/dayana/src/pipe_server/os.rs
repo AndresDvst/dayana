@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_common::shell_op::ShellOp;
@@ -100,6 +100,10 @@ fn client_info(pipe: &NamedPipeServer, ui_exe: &Path) -> ClientInfo {
     let checked = (|| -> io::Result<ClientInfo> {
         let (process, exe) = pipe_client_exe(pipe)?;
         if !same_image(&exe, ui_exe) {
+            // `Unverified` no lleva el PID: aquí es donde se conoce (#148, H3).
+            if let Ok(pid) = process_id(&process) {
+                tracing::debug!(pid, "tubería: el cliente no es la imagen de la interfaz");
+            }
             return Ok(ClientInfo::Unverified);
         }
         Ok(ClientInfo::Verified {
@@ -203,13 +207,22 @@ impl ShellOpRunner for ShellOpSpawner {
 pub struct WindowLauncher {
     ui_exe: PathBuf,
     child: Mutex<Option<Child>>,
+    /// Instantes de los últimos relanzados forzados (se mató a un hijo vivo), para el tope por minuto.
+    forced: Mutex<Vec<Instant>>,
     /// Lo que se espera a que un hijo vivo muestre su ventana antes de darlo por atascado (#148).
     grace: Duration,
+    /// Trae al frente la ventana del hijo (RF-06.2). Gancho de prueba: en producción, siempre
+    /// [`bring_window_to_front`].
+    to_front: fn(u32) -> io::Result<bool>,
 }
 
 /// Plazo para que la interfaz recién lanzada muestre su ventana. Pasado, un hijo vivo sin ventana se
 /// olvida y se relanza; antes, relanzar duplicaría ventanas.
 const WINDOW_GRACE: Duration = Duration::from_secs(10);
+
+/// Como mucho `MAX_FORCED_RELAUNCHES` relanzados forzados en `FORCED_RELAUNCH_WINDOW` (#148).
+const MAX_FORCED_RELAUNCHES: usize = 3;
+const FORCED_RELAUNCH_WINDOW: Duration = Duration::from_secs(60);
 
 /// Segundos entre 1601 (origen de FILETIME) y 1970 (origen de Unix).
 const FILETIME_UNIX_SECS: u64 = 11_644_473_600;
@@ -233,7 +246,9 @@ impl WindowLauncher {
         Self {
             ui_exe,
             child: Mutex::new(None),
+            forced: Mutex::new(Vec::new()),
             grace: WINDOW_GRACE,
+            to_front: bring_window_to_front,
         }
     }
 
@@ -252,21 +267,65 @@ impl WindowLauncher {
             match child.wait(Duration::ZERO) {
                 // El hijo sigue vivo: si su ventana ya existe, se trae al frente (RF-06.2).
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    if bring_window_to_front(child.pid())?
-                        || age_of(child.creation_time()) < self.grace
-                    {
+                    let pid = child.pid();
+                    let age_ms = age_of(child.creation_time()).as_millis();
+                    // #148: cada rama deja su línea con el PID y la edad del hijo; antes un `Ok` sin lanzar
+                    // no decía nada y la 4.ª ventana de la G3 no dejó rastro.
+                    match (self.to_front)(pid) {
+                        Ok(true) => {
+                            tracing::info!(pid, age_ms, "ventana: ya abierta; se trae al frente");
+                            return Ok(());
+                        }
+                        Ok(false) if age_ms < self.grace.as_millis() => {
+                            tracing::info!(
+                                pid,
+                                age_ms,
+                                "ventana: la interfaz aún arranca; se espera"
+                            );
+                            return Ok(());
+                        }
+                        // Vivo pero sin ventana pasado el plazo (#148): se termina y se relanza.
+                        Ok(false) => tracing::warn!(
+                            pid,
+                            age_ms,
+                            "ventana: la interfaz sigue viva sin ventana; se termina y se relanza"
+                        ),
+                        // Traerla al frente falla a menudo con una ventana SANA (bloqueo de primer plano de
+                        // Windows): matarla perdería lo escrito y dejaría que un `OpenWindow` repetido la
+                        // relance en bucle. Se da por existente y se deja la ranura como está (H2).
+                        Err(front) => {
+                            tracing::warn!(
+                                pid,
+                                age_ms,
+                                error = %front,
+                                "ventana: no se pudo traer al frente; se deja la interfaz como está"
+                            );
+                            return Ok(());
+                        }
+                    }
+                    // Lo lanzamos nosotros, con su handle: se termina para no dejar procesos huérfanos, se
+                    // suelta la ranura y se lanza otra interfaz. Con tope por minuto: un proceso local que
+                    // repita `OpenWindow` no puede matar y relanzar la ventana en bucle.
+                    let now = Instant::now();
+                    let mut forced = lock_recovering(&self.forced, "de los relanzados forzados");
+                    // shortcut: tope fijo de 3 por minuto; hacerlo configurable si una máquina lenta lo roza.
+                    forced.retain(|t| now.duration_since(*t) < FORCED_RELAUNCH_WINDOW);
+                    if forced.len() >= MAX_FORCED_RELAUNCHES {
+                        tracing::warn!(
+                            pid,
+                            age_ms,
+                            "ventana: tope de relanzados forzados por minuto; se deja la interfaz como está"
+                        );
                         return Ok(());
                     }
-                    // #148: vivo pero sin ventana pasado el plazo. Se termina ese hijo (lo lanzamos
-                    // nosotros, con su handle) para no dejar procesos huérfanos, se suelta la ranura y se
-                    // lanza otra interfaz; antes se daba `Ok` sin hacer nada, para siempre.
-                    tracing::warn!(
-                        pid = child.pid(),
-                        "ventana: la interfaz sigue viva sin ventana; se termina y se relanza"
-                    );
+                    // Si no se puede terminar, la ranura se conserva (se reintenta en la siguiente llamada):
+                    // vaciarla dejaría un huérfano y abriría una 2.ª ventana.
                     if let Err(e) = child.terminate() {
-                        tracing::warn!(pid = child.pid(), error = %e, "ventana: no se pudo terminar la interfaz atascada");
+                        tracing::warn!(pid, age_ms, error = %e, "ventana: no se pudo terminar la interfaz atascada");
+                        return Ok(());
                     }
+                    forced.push(now);
+                    drop(forced);
                     // shortcut: el nonce del hijo terminado queda en la tabla hasta que caduque (atado a su
                     // PID y hora, nadie más lo canjea); añadir un retiro en NonceTable si crece.
                     *slot = None;
@@ -277,9 +336,22 @@ impl WindowLauncher {
                     return Err(e);
                 }
                 Ok(code) => {
-                    // La ventana anterior terminó: si salió con error, queda constancia del código.
-                    if code != 0 {
-                        tracing::warn!(code, "ventana: la interfaz anterior terminó con error");
+                    // La ventana anterior terminó (con la X o con error): queda su PID, su edad y el código.
+                    let (pid, age_ms) = (child.pid(), age_of(child.creation_time()).as_millis());
+                    if code == 0 {
+                        tracing::info!(
+                            pid,
+                            age_ms,
+                            code,
+                            "ventana: la interfaz anterior terminó; se lanza otra"
+                        );
+                    } else {
+                        tracing::warn!(
+                            pid,
+                            age_ms,
+                            code,
+                            "ventana: la interfaz anterior terminó con error"
+                        );
                     }
                     *slot = None;
                 }
@@ -287,6 +359,7 @@ impl WindowLauncher {
         }
         let (child, mut write) = spawn_ui(&self.ui_exe, ChildMode::Window)?;
         let (pid, born) = (child.pid(), child.creation_time());
+        tracing::info!(pid, age_ms = 0, "ventana: interfaz lanzada");
         *slot = Some(child);
         let nonce = lock_recovering(nonces, "de los nonce de la tubería").issue(
             NonceRole::Window,
@@ -678,6 +751,19 @@ mod tests {
         shutdown: &CancellationToken,
         reload: ReloadControl,
     ) -> (Arc<Shared>, watch::Sender<State>) {
+        shared_with_launcher(
+            shutdown,
+            reload,
+            WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
+        )
+    }
+
+    /// Lo mismo con el lanzador que se le dé (#148).
+    fn shared_with_launcher(
+        shutdown: &CancellationToken,
+        reload: ReloadControl,
+        launcher: WindowLauncher,
+    ) -> (Arc<Shared>, watch::Sender<State>) {
         let (requests, _rx) = mpsc::channel(1);
         let (state_tx, state) = watch::channel(State::Idle);
         let shared = Arc::new(Shared {
@@ -689,7 +775,7 @@ mod tests {
             shutdown: shutdown.clone(),
             slot: Arc::new(TurnSlot::default()),
             voice: VoiceLink::new(),
-            launcher: WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe")),
+            launcher,
             state,
             ui: UiSource::new(
                 PathBuf::from(r"C:\no\existe\config.toml"),
@@ -1386,20 +1472,178 @@ mod tests {
         assert_eq!(slot, Some(pid), "se relanzó dentro del plazo de gracia");
     }
 
-    /// Un lanzador con un exe inexistente y un hijo vivo sin ventana en la ranura. `ping` mantiene el
-    /// proceso vivo sin abrir ninguna ventana y no necesita escritorio (corre en Wine).
-    fn launcher_with_windowless_child() -> (WindowLauncher, u32) {
+    /// Un hijo vivo sin ventana: `ping` mantiene el proceso sin abrir ninguna ventana y no necesita
+    /// escritorio (corre en Wine).
+    fn windowless_child() -> Child {
         let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
-        let child = spawn_child(
+        spawn_child(
             cmd,
             &[OsString::from("/c"), OsString::from("ping -n 20 127.0.0.1")],
             &[],
         )
-        .expect("lanzar cmd");
+        .expect("lanzar cmd")
+    }
+
+    /// Un lanzador con un exe inexistente y un hijo vivo sin ventana en la ranura.
+    fn launcher_with_windowless_child() -> (WindowLauncher, u32) {
+        let child = windowless_child();
         let pid = child.pid();
         let launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
         *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(child);
         (launcher, pid)
+    }
+
+    /// Cambia el hijo de la ranura por uno nuevo vivo y sin ventana (termina el anterior, sin huérfanos).
+    fn put_windowless_child(launcher: &WindowLauncher) -> u32 {
+        let child = windowless_child();
+        let pid = child.pid();
+        let old = lock_recovering(&launcher.child, "de la ventana lanzada").replace(child);
+        if let Some(old) = old
+            && old.wait(Duration::ZERO).is_err()
+            && let Err(e) = old.terminate()
+        {
+            eprintln!("no se pudo matar el hijo anterior (PID {}): {e}", old.pid());
+        }
+        pid
+    }
+
+    fn slot_pid(launcher: &WindowLauncher) -> Option<u32> {
+        lock_recovering(&launcher.child, "de la ventana lanzada")
+            .as_ref()
+            .map(|c| c.pid())
+    }
+
+    /// #148 (rastro): la línea del registro con `pid=<pid>` existe, es INFO o más y lleva la edad del
+    /// hijo (`age_ms=`). `branch` dice qué rama de `open` se probaba.
+    fn assert_pid_and_age_logged(text: &str, pid: u32, branch: &str) {
+        let tag = format!("pid={pid} ");
+        let line = text.lines().find(|l| l.contains(&tag));
+        let Some(line) = line else {
+            panic!("{branch}: ninguna línea del registro lleva `{tag}` (#148):\n{text}");
+        };
+        assert!(
+            line.contains("age_ms="),
+            "{branch}: la línea no lleva la edad del hijo (`age_ms=`): {line}"
+        );
+        assert!(
+            ["INFO", "WARN", "ERROR"].iter().any(|l| line.contains(l)),
+            "{branch}: la línea debe ser INFO o más (con el nivel por defecto se vería): {line}"
+        );
+    }
+
+    /// #148: cada rama de `open` deja una línea con el pid del hijo y su edad, al menos en INFO.
+    #[test]
+    fn open_logs_the_childs_pid_and_age_in_every_branch() {
+        let (log, _guard) = super::super::tests::capture_log();
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        // (rama, gancho de primer plano, plazo de gracia, el hijo ya terminó)
+        type Front = fn(u32) -> io::Result<bool>;
+        let cases: [(&str, Front, Duration, bool); 4] = [
+            ("ventana ya existente", |_| Ok(true), WINDOW_GRACE, false),
+            ("hijo joven sin ventana", |_| Ok(false), WINDOW_GRACE, false),
+            ("hijo atascado", |_| Ok(false), Duration::ZERO, false),
+            ("hijo ya terminado", |_| Ok(false), WINDOW_GRACE, true),
+        ];
+        for (branch, front, grace, ended) in cases {
+            let (mut launcher, pid) = launcher_with_windowless_child();
+            launcher.to_front = front;
+            launcher.grace = grace;
+            let _kill = KillChild(&launcher);
+            if ended {
+                let slot = lock_recovering(&launcher.child, "de la ventana lanzada");
+                let child = slot.as_ref().expect("hijo en la ranura");
+                child.terminate().expect("terminar el hijo");
+                child.wait(Duration::from_secs(5)).expect("el hijo termina");
+            }
+            let seen = log.text().len();
+            // El resultado no importa aquí (el exe no existe); importa el rastro.
+            if let Err(e) = launcher.open(&nonces) {
+                eprintln!("{branch}: open dio Err ({e}), esperado si relanza");
+            }
+            assert_pid_and_age_logged(&log.text().split_off(seen), pid, branch);
+        }
+    }
+
+    /// #148 (H2): si traer la ventana al frente falla (p. ej. bloqueo de primer plano con una ventana SANA),
+    /// `open` NO mata al hijo ni vacía la ranura, sea joven o viejo: da `Ok`, deja la causa en el registro y
+    /// repetir la llamada tampoco lo mata (un `OpenWindow` repetido no puede relanzar la ventana en bucle).
+    #[test]
+    fn a_failing_bring_to_front_keeps_the_child_alive_young_or_old() {
+        const CAUSE: &str = "doble: primer plano denegado";
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        for (case, grace) in [("hijo joven", WINDOW_GRACE), ("hijo viejo", Duration::ZERO)] {
+            let (log, _guard) = super::super::tests::capture_log();
+            let (mut launcher, pid) = launcher_with_windowless_child();
+            launcher.to_front = |_| Err(io::Error::other(CAUSE));
+            launcher.grace = grace;
+            let _kill = KillChild(&launcher);
+            let probe = {
+                let slot = lock_recovering(&launcher.child, "de la ventana lanzada");
+                slot.as_ref()
+                    .expect("hijo en la ranura")
+                    .try_clone()
+                    .expect("duplicar el handle")
+            };
+            for call in 1..=5 {
+                assert!(
+                    launcher.open(&nonces).is_ok(),
+                    "{case}, llamada {call}: open debía dar Ok"
+                );
+            }
+            assert_eq!(
+                slot_pid(&launcher),
+                Some(pid),
+                "{case}: la ranura perdió al hijo"
+            );
+            assert!(
+                probe.wait(Duration::ZERO).is_err(),
+                "{case}: el hijo sano se mató por un fallo de primer plano (#148)"
+            );
+            let text = log.text();
+            assert!(text.contains(CAUSE), "{case}: sin la causa:\n{text}");
+            assert_pid_and_age_logged(&text, pid, case);
+        }
+    }
+
+    /// #148: tope de relanzados forzados. Con el hijo atascado (viva sin ventana, plazo de gracia 0), las
+    /// 3 primeras llamadas lo matan; la 4.ª, dentro del mismo minuto, lo deja vivo, da `Ok` y lo registra.
+    #[test]
+    fn the_fourth_forced_relaunch_within_a_minute_does_not_kill() {
+        let (log, _guard) = super::super::tests::capture_log();
+        let mut launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
+        launcher.to_front = |_| Ok(false);
+        launcher.grace = Duration::ZERO;
+        let _kill = KillChild(&launcher);
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        for n in 1..=MAX_FORCED_RELAUNCHES {
+            let pid = put_windowless_child(&launcher);
+            // El exe no existe: el relanzado falla, pero el hijo atascado se mató y la ranura quedó vacía.
+            assert!(launcher.open(&nonces).is_err(), "relanzado {n}");
+            assert_ne!(
+                slot_pid(&launcher),
+                Some(pid),
+                "relanzado {n}: sigue el hijo"
+            );
+        }
+        let pid = put_windowless_child(&launcher);
+        let probe = {
+            let slot = lock_recovering(&launcher.child, "de la ventana lanzada");
+            slot.as_ref()
+                .expect("hijo en la ranura")
+                .try_clone()
+                .expect("duplicar el handle")
+        };
+        assert!(launcher.open(&nonces).is_ok(), "la 4.ª no debe relanzar");
+        assert_eq!(slot_pid(&launcher), Some(pid), "la 4.ª vació la ranura");
+        assert!(
+            probe.wait(Duration::ZERO).is_err(),
+            "la 4.ª relanzada forzada mató al hijo (#148)"
+        );
+        assert!(
+            log.text().contains("tope de relanzados"),
+            "falta la línea del tope:\n{}",
+            log.text()
+        );
     }
 
     /// #148, PC real: tras lanzar `dayana-win-ui.exe --sudo 1` (sin *nonce*) tres veces, un hijo vivo sin
@@ -1457,6 +1701,129 @@ mod tests {
         {
             eprintln!("no se pudo matar PowerShell (PID {stuck_pid}): {e}");
         }
+    }
+
+    /// #148, PC real: la ventana real, abierta y cerrada con la X (`WM_CLOSE`) 8 veces con un servidor real
+    /// de la tubería. Tras cada `open` debe haber exactamente una ventana visible de las interfaces que
+    /// lanzó la prueba, y ser de un hijo nuevo. No abre micrófono, cámara ni altavoz ni captura la
+    /// pantalla. Necesita DAYANA_WIN_UI_EXE y que Dayana esté CERRADA (usa el nombre real de la
+    /// tubería, creado con `FILE_FLAG_FIRST_PIPE_INSTANCE`: con el demonio vivo, falla con el error 5).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "PC real: abre y cierra la ventana"]
+    async fn the_window_opens_again_after_every_close_with_the_x() {
+        let exe = std::env::var_os("DAYANA_WIN_UI_EXE").map(PathBuf::from);
+        let exe = exe.expect("falta DAYANA_WIN_UI_EXE");
+        let exe = dayana_win32::final_path(&exe).expect("ruta final del exe");
+        let sid = dayana_win32::current_user_sid().expect("SID del usuario");
+        let name = dayana_common::pipe::pipe_name(&sid);
+        let pool = create_pipe_pool(&name, 2).expect("tubería real (¿Dayana está abierta?)");
+        let shutdown = CancellationToken::new();
+        let reload = ReloadControl {
+            paths: dayana_common::paths::Paths::resolve_windows(
+                Path::new(r"C:\no\existe"),
+                Path::new(r"C:\no\existe\Roaming"),
+                Path::new(r"C:\no\existe\Local"),
+            ),
+            tx: mpsc::channel(1).0,
+            reloading: std::sync::atomic::AtomicBool::new(false),
+            replied: Arc::default(),
+        };
+        // El emisor del estado debe seguir vivo (si no, la ventana se cierra sola con `Eof`).
+        let (shared, _state_tx) = shared_with_launcher(&shutdown, reload, WindowLauncher::new(exe));
+        let serving = tokio::spawn(serve_pipe(pool, Arc::clone(&shared)));
+        let _kill = KillChild(&shared.launcher);
+        // Si un `assert` falla, el servidor se apaga igual y la tubería real queda libre.
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _cancel = CancelOnDrop(shutdown.clone());
+
+        let visible_of = |pids: &[u32]| -> Vec<window_list::WindowInfo> {
+            window_list::visible_windows()
+                .expect("enumerar ventanas")
+                .into_iter()
+                .filter(|w| pids.contains(&w.pid))
+                .collect()
+        };
+        let mut launched: Vec<u32> = Vec::new();
+        let mut previous: Option<u32> = None;
+        for cycle in 1..=8 {
+            // Sin esperar a que muera el hijo anterior: la X y volver a abrir, como en la G3.
+            shared
+                .launcher
+                .open(&shared.nonces)
+                .unwrap_or_else(|e| panic!("ciclo {cycle}: open falló: {e}"));
+            let pid = slot_pid(&shared.launcher).expect("hijo en la ranura");
+            assert_ne!(
+                Some(pid),
+                previous,
+                "ciclo {cycle}: `open` no lanzó una ventana nueva (#148)"
+            );
+            launched.push(pid);
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let windows = loop {
+                let windows = visible_of(&launched);
+                if !windows.is_empty() {
+                    break windows;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "ciclo {cycle}: la ventana nueva (PID {pid}) no apareció en 20 s (#148)"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(
+                windows.len(),
+                1,
+                "ciclo {cycle}: debía haber exactamente una ventana visible"
+            );
+            assert_eq!(
+                windows[0].pid, pid,
+                "ciclo {cycle}: la ventana es de otro hijo"
+            );
+            // Con la ventana abierta, `open` la trae al frente y NO relanza (mismo PID).
+            shared
+                .launcher
+                .open(&shared.nonces)
+                .unwrap_or_else(|e| panic!("ciclo {cycle}: open con la ventana abierta: {e}"));
+            assert_eq!(
+                slot_pid(&shared.launcher),
+                Some(pid),
+                "ciclo {cycle}: `open` con la ventana abierta relanzó o mató al hijo (#148)"
+            );
+            // La X.
+            window_list::post_close(pid, windows[0].hwnd).expect("cerrar con la X");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !visible_of(&launched).is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "ciclo {cycle}: la X no cerró la ventana en 10 s"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // Diagnóstico: ¿el proceso del hijo termina tras la X? Si no, queda vivo sin ventana.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let ended = lock_recovering(&shared.launcher.child, "de la ventana lanzada")
+                    .as_ref()
+                    .is_none_or(|c| c.wait(Duration::ZERO).is_ok());
+                if ended {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("ciclo {cycle}: el PID {pid} NO terminó 10 s después de la X");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            previous = Some(pid);
+        }
+        shutdown.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(3), serving).await;
+        assert!(done.is_ok(), "serve_pipe no terminó al apagar");
     }
 
     /// `age_of` (#148): un FILETIME de «hace 5 s» da unos 5 s; uno futuro, 0 (no se relanza de más).
