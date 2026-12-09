@@ -75,7 +75,12 @@ impl PausedSet {
                 paused += 1;
             }
         }
-        tracing::info!(pausados = paused, "media: música pausada al oír «Dayana»");
+        if paused > 0 {
+            tracing::info!(pausados = paused, "media: música pausada al oír «Dayana»");
+        } else {
+            // Sin nada que pausar no se dice que se pausó música (#149.9).
+            tracing::debug!("media: ningún reproductor sonando que pausar");
+        }
     }
 
     /// Reanuda solo los pausados por Dayana que siguen en `Paused`, y olvida la lista.
@@ -371,6 +376,24 @@ mod tests {
         .await;
         assert_eq!(fake.sent().len(), 2, "se pausó y se reanudó");
         assert!(!text.contains("TITULO-SECRETO-123"), "{text}");
+    }
+
+    /// #149.9: «música pausada» solo se registra si de verdad se pausó algo.
+    #[tokio::test]
+    async fn the_log_only_says_paused_when_something_was_paused() {
+        let nothing = Fake::with(vec![snap(VLC, PlaybackStatus::Paused, "b")]);
+        let text = capture(async {
+            PausedSet::default().pause_playing(&nothing, false).await;
+        })
+        .await;
+        assert!(!text.contains("música pausada"), "{text}");
+
+        let playing = Fake::with(vec![snap(SPOTIFY, PlaybackStatus::Playing, "a")]);
+        let text = capture(async {
+            PausedSet::default().pause_playing(&playing, false).await;
+        })
+        .await;
+        assert!(text.contains("música pausada"), "{text}");
     }
 
     struct LogWriter(std::sync::Arc<Mutex<Vec<u8>>>);
