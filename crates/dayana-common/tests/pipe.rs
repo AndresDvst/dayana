@@ -264,6 +264,10 @@ fn every_call_roundtrips_including_awkward_text() {
         id: 11,
         call: CallKind::ReloadUi,
     });
+    assert_roundtrip_call(&Call {
+        id: 12,
+        call: CallKind::ReloadConfig,
+    });
 }
 
 /// T8 (#117): `resume` es opcional en el cable. Un cliente viejo (sin él) sigue valiendo, y un cliente
@@ -463,6 +467,14 @@ fn the_wire_format_is_the_documented_one() {
             call: CallKind::ReloadUi
         }
     );
+    // #117 T9: como `reload_ui`, sin argumentos; el demonio relee sus propios archivos.
+    assert_eq!(
+        parse_call(br#"{"id":12,"call":"reload_config"}"#).expect("reload_config"),
+        Call {
+            id: 12,
+            call: CallKind::ReloadConfig
+        }
+    );
     assert_eq!(
         parse_server_msg(br#"{"reply":{"id":7,"ok":true}}"#).expect("reply"),
         ServerMsg::Reply {
@@ -645,6 +657,9 @@ fn an_unknown_call_or_a_malformed_call_is_an_error() {
         // `reload_ui` no admite argumentos: nadie le pasa una ruta ni un valor.
         r#"{"id":1,"call":{"reload_ui":{"path":"x"}}}"#,
         r#"{"id":1,"call":{"reload_ui":"top"}}"#,
+        // Ni `reload_config`: nadie le pasa una ruta ni un valor.
+        r#"{"id":1,"call":{"reload_config":{"path":"x"}}}"#,
+        r#"{"id":1,"call":{"reload_config":"top"}}"#,
         // Sin dígest, una aprobación no es válida (M10).
         r#"{"id":1,"call":{"approve":{"approval":3}}}"#,
     ] {

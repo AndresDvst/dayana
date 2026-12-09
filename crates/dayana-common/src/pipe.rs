@@ -145,6 +145,10 @@ pub enum CallKind {
     /// Tras un Guardar de Ajustes: el demonio relee SOLO `[ui]` de su `config.toml` y manda el acento y
     /// la posición nuevos (W-11b). Sin argumentos. Solo la clase `Window`.
     ReloadUi,
+    /// Tras un Guardar de Ajustes que cambió algo más que `[ui]`: el demonio valida `config.toml` y
+    /// los secretos, comprueba que no está ocupado y se reinicia (#117, T9; paridad con `ReloadConfig`
+    /// de D-Bus). Sin argumentos. Solo la clase `Window`.
+    ReloadConfig,
     /// Empieza a transcribir la reunión de la app del proceso `pid` (RF-06.5, RF-07.13). Solo la isla.
     /// El demonio no se fía del PID: lo comprueba contra las ventanas visibles en ese momento.
     StartMeet {

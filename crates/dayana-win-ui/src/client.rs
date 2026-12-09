@@ -444,6 +444,10 @@ impl<T: Transport + Send + 'static> Link for PipeLink<T> {
         self.call(true, || CallKind::ReloadUi)
     }
 
+    fn reload_config(&mut self) -> Result<u64, LinkError> {
+        self.call(true, || CallKind::ReloadConfig)
+    }
+
     fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError> {
         self.call(false, || CallKind::StartMeet { pid })
     }

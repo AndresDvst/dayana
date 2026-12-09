@@ -23,13 +23,14 @@ use dayana_common::ui_settings::{
     speech_to_save, stt_provider, stt_warning, threshold_to_save, with_notes,
 };
 use dayana_common::ui_text::{one_line, provider_label, strip_unsafe};
+use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 
 use crate::Focus;
 use crate::pages::Confirm;
 
-/// Lo primero que se dice tras un Guardar de algo que solo se aplica al reiniciar: en Windows, todo
-/// salvo el acento y la posición de la isla.
-pub const SAVED_NOTE: &str = "Guardado; se aplicará al reiniciar Dayana";
+/// Lo primero que se dice tras un Guardar que no cambió nada que aplicar, o cuando no se pudo pedir
+/// a Dayana que aplicara lo guardado.
+pub const SAVED_NOTE: &str = "Guardado";
 
 /// Lo primero que se dice si Dayana no pudo aplicar ya el acento ni la posición: lo guardado no promete
 /// nada de ellos, porque quizá ni al reiniciar se apliquen (p. ej. si `config.toml` no se lee).
@@ -38,6 +39,8 @@ pub const NOT_APPLIED_NOTE: &str =
 
 /// Lo que se dice mientras Dayana aplica el acento y la posición.
 pub const APPLYING_NOTE: &str = "Guardado; aplicando el acento y la posición de la isla…";
+/// Lo que se dice mientras Dayana decide si se reinicia para aplicar lo guardado (#117, T9).
+pub const ASKING_RESTART_NOTE: &str = "Guardado; pidiendo a Dayana que se reinicie…";
 /// Lo que se dice cuando Dayana confirma que los aplicó.
 pub const APPLIED_NOTE: &str = "Guardado; el acento y la posición de la isla ya se aplicaron";
 
@@ -65,10 +68,20 @@ fn changes_without_effect(loaded: &SettingsSnapshot, now: &SettingsSnapshot) -> 
     effective != *now
 }
 
-/// Un Guardar que cambió el acento o la posición y espera que Dayana los aplique.
+/// Qué le pide un Guardar a Dayana (#117, T9): relee solo `[ui]` y lo aplica en caliente, o valida
+/// todo y se reinicia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadKind {
+    /// Solo cambió `[ui]`: `Link::reload_ui`.
+    Ui,
+    /// Cambió algo más (o una clave): `Link::reload_config`.
+    Config,
+}
+
+/// Un Guardar que cambió algo y espera que Dayana lo aplique.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingUi {
-    /// Además cambió algo que solo se aplica al reiniciar.
+    /// Además cambió algo que no es de `[ui]`: hace falta reiniciar, no solo releer `[ui]`.
     restart_too: bool,
     notes: Vec<String>,
 }
@@ -81,31 +94,55 @@ impl PendingUi {
         self
     }
 
+    /// Qué llamada hace falta: el reinicio ya aplica también el acento y la posición.
+    #[must_use]
+    pub fn kind(&self) -> ReloadKind {
+        if self.restart_too {
+            ReloadKind::Config
+        } else {
+            ReloadKind::Ui
+        }
+    }
+
     /// Lo que se dice mientras no llega la respuesta.
     fn waiting(&self) -> String {
-        with_notes(APPLYING_NOTE, &self.notes)
+        let head = match self.kind() {
+            ReloadKind::Ui => APPLYING_NOTE,
+            ReloadKind::Config => ASKING_RESTART_NOTE,
+        };
+        with_notes(head, &self.notes)
+    }
+
+    /// Si Dayana aceptó reiniciarse: desde ahí, la tubería se va a cerrar a propósito.
+    #[must_use]
+    pub fn restarts(&self, result: Result<(), &str>) -> bool {
+        self.kind() == ReloadKind::Config && result.is_ok()
     }
 
     /// El mensaje según lo que contestó Dayana (o por qué no se le pudo pedir).
     #[must_use]
     pub fn finished(&self, result: Result<(), &str>) -> String {
-        let head = match result {
-            Ok(()) if self.restart_too => {
-                format!("{APPLIED_NOTE}; lo demás se aplicará al reiniciar Dayana.")
-            }
-            Ok(()) => format!("{APPLIED_NOTE}."),
-            // No se promete reiniciar lo que no se aplicó: quizá `config.toml` ni se lee. Solo «lo demás».
-            Err(why) => format!(
-                "{NOT_APPLIED_NOTE}: {}.{}",
-                clean(&why),
-                if self.restart_too {
-                    " Lo demás se aplicará al reiniciar Dayana."
-                } else {
-                    ""
-                }
+        let head = match (self.kind(), result) {
+            (ReloadKind::Config, Ok(())) => RESTARTING_NOTE.to_owned(),
+            (ReloadKind::Ui, Ok(())) => format!("{APPLIED_NOTE}."),
+            (ReloadKind::Config, Err(why)) => format!(
+                "{SAVED_NOTE}. No se pudo reiniciar Dayana para aplicarlo: {}.",
+                clean(&why)
             ),
+            (ReloadKind::Ui, Err(why)) => format!("{NOT_APPLIED_NOTE}: {}.", clean(&why)),
         };
         with_notes(&head, &self.notes)
+    }
+}
+
+/// Lo que dice la ventana cuando la tubería se cierra: durante un reinicio pedido no es un error, y como
+/// esta ventana no puede reconectar con el demonio nuevo (ADR-65), se avisa al momento y sin reintentos.
+#[must_use]
+pub fn closed_note(restarting: bool, error: &crate::LinkError) -> String {
+    if restarting {
+        RESTARTED_NOTE.to_owned()
+    } else {
+        error.to_string()
     }
 }
 
@@ -606,7 +643,7 @@ impl SettingsModel {
         self.mark_loaded(&shown.screen);
         self.load_keys();
         notes.extend(self.keys_note());
-        let (message, reload) = if ui_changed {
+        let (message, reload) = if ui_changed || restart_too {
             let pending = PendingUi { restart_too, notes };
             (pending.waiting(), Some(pending))
         } else {

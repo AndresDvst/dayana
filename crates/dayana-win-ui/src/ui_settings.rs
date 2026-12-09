@@ -5,7 +5,7 @@
 //! aquí hace efecto. La clave tecleada solo pasa de su campo a `save`: no se copia a ningún modelo
 //! ni se registra.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -25,9 +25,9 @@ use crate::LinkError;
 use crate::record_wake::{WAKE_BUTTON_LABEL, WAKE_BUTTON_NAME, WakeRecordUi};
 use crate::record_wake_proc::DayanaLauncher;
 use crate::settings::{
-    ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, STT_OPTIONS, Screen, SettingsModel, Shown,
-    WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, kind_from_index, kind_index,
-    row_config,
+    ALERTS_IDLE_NOTE, PendingUi, REPOS_IDLE_NOTE, ReloadKind, STT_OPTIONS, Screen, SettingsModel,
+    Shown, WINDOWS_APPS, accent_labels, accent_to_index, blank_provider, closed_note,
+    kind_from_index, kind_index, row_config,
 };
 use crate::ui::{AppRow, MainWindow, ProviderFields, Range, SettingsForm};
 use crate::ui_pages::without_card;
@@ -38,15 +38,18 @@ const WAKE_POLL: Duration = Duration::from_millis(250);
 /// Una fila de proveedor: sus campos y la clave tecleada.
 type Row = (ProviderFields, SharedString);
 
-/// Pide a Dayana que relea `[ui]` ([`crate::Link::reload_ui`]); da el `id` de la llamada.
-type Reload = Box<dyn Fn() -> Result<u64, LinkError>>;
+/// Pide a Dayana que relea `[ui]` ([`crate::Link::reload_ui`]) o que valide y se reinicie
+/// ([`crate::Link::reload_config`]), según [`ReloadKind`]; da el `id` de la llamada.
+type Reload = Box<dyn Fn(ReloadKind) -> Result<u64, LinkError>>;
 
 pub(crate) struct SettingsView {
     model: RefCell<SettingsModel>,
     /// `None` sin conexión con Dayana.
     reload: RefCell<Option<Reload>>,
-    /// El `ReloadUi` sin contestar: su `id` y lo que se dirá.
+    /// El `ReloadUi` o `ReloadConfig` sin contestar: su `id` y lo que se dirá.
     pending: RefCell<Option<(u64, PendingUi)>>,
+    /// Dayana aceptó reiniciarse: lo que se cierre a partir de ahí no es un fallo (#117, T9b).
+    restarting: Cell<bool>,
     apps: Rc<VecModel<AppRow>>,
     repos: Rc<VecModel<SharedString>>,
     /// «Grabar "Dayana"» (#110). Al soltar la vista se suelta el hijo y se corta.
@@ -80,6 +83,7 @@ pub(crate) fn attach(window: &MainWindow, paths: Option<Paths>) -> Rc<SettingsVi
         model: RefCell::new(SettingsModel::new(paths)),
         reload: RefCell::default(),
         pending: RefCell::default(),
+        restarting: Cell::new(false),
         apps: Rc::default(),
         repos: Rc::default(),
         wake: Rc::new(RefCell::new(WakeRecordUi::new(Box::new(DayanaLauncher)))),
@@ -322,14 +326,17 @@ impl SettingsView {
             });
     }
 
-    /// Por dónde se pide a Dayana que aplique el acento y la posición.
-    pub(crate) fn on_reload_ui(&self, reload: impl Fn() -> Result<u64, LinkError> + 'static) {
+    /// Por dónde se pide a Dayana que aplique lo guardado.
+    pub(crate) fn on_reload(
+        &self,
+        reload: impl Fn(ReloadKind) -> Result<u64, LinkError> + 'static,
+    ) {
         *self.reload.borrow_mut() = Some(Box::new(reload));
     }
 
     fn apply(&self, window: &MainWindow, pending: PendingUi) {
         let sent = match self.reload.borrow().as_ref() {
-            Some(reload) => reload().map_err(|e| e.to_string()),
+            Some(reload) => reload(pending.kind()).map_err(|e| e.to_string()),
             None => Err("no hay conexión con Dayana".to_owned()),
         };
         match sent {
@@ -338,7 +345,7 @@ impl SettingsView {
         }
     }
 
-    /// La respuesta a la llamada `id`; `false` si no era el `ReloadUi` que se esperaba.
+    /// La respuesta a la llamada `id`; `false` si no era el reinicio o el `ReloadUi` que se esperaba.
     pub(crate) fn reload_answered(
         &self,
         window: &MainWindow,
@@ -355,15 +362,25 @@ impl SettingsView {
         } else {
             Err(error.unwrap_or("Dayana no lo aceptó"))
         };
+        if pending.restarts(result) {
+            self.restarting.set(true);
+        }
         say(window, &pending.finished(result));
         true
     }
 
-    /// La tubería se cerró: lo que se esperaba no va a llegar.
-    pub(crate) fn link_closed(&self, window: &MainWindow, why: &str) {
-        if let Some((_, pending)) = self.pending.borrow_mut().take() {
-            say(window, &pending.finished(Err(why)));
+    /// La tubería se cerró: lo que se esperaba no va a llegar. Devuelve lo que se dice (tras un
+    /// reinicio aceptado, que se reinició y no un error).
+    pub(crate) fn link_closed(&self, window: &MainWindow, error: &LinkError) -> String {
+        // `replace`: solo el primer cierre tras el reinicio dice «se reinició»; los siguientes son normales.
+        let restarting = self.restarting.replace(false);
+        let note = closed_note(restarting, error);
+        if restarting {
+            say(window, &note);
+        } else if let Some((_, pending)) = self.pending.borrow_mut().take() {
+            say(window, &pending.finished(Err(&note)));
         }
+        note
     }
 }
 
@@ -474,6 +491,8 @@ fn write_rows(form: &SettingsForm<'_>, rows: Vec<Row>) {
 mod tests {
     use std::rc::Rc;
 
+    use crate::LinkError;
+
     use dayana_common::config::{App, Config, ProviderKind};
     use dayana_common::island::IslandPosition;
     use dayana_common::paths::Paths;
@@ -485,9 +504,11 @@ mod tests {
         SharedString,
     };
 
+    use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
+
     use crate::settings::{
         ALERTS_IDLE_NOTE, APPLIED_NOTE, APPLYING_NOTE, DISCARD_QUESTION, NOT_APPLIED_NOTE,
-        REPOS_IDLE_NOTE, SAVED_NOTE,
+        REPOS_IDLE_NOTE, ReloadKind, SAVED_NOTE, WINDOWS_APPS,
     };
     use crate::ui::{MainWindow, SettingsForm};
 
@@ -608,7 +629,7 @@ accent = "#112233"
         assert_eq!(form.get_count(), 2);
         assert_eq!(form.get_row0().model, "llama");
         assert_eq!(form.get_row1().project, "mi-proyecto");
-        assert_eq!(form.get_apps().row_count(), 5);
+        assert_eq!(form.get_apps().row_count(), WINDOWS_APPS.len());
         assert!(form.get_key0().is_empty() && form.get_key1().is_empty());
         assert_eq!(form.get_accent(), 6, "el personalizado, en su fila");
         // Cargar y pintar no cuenta como cambio (ningún control retoca lo leído): cerrar no pregunta.
@@ -748,11 +769,16 @@ accent = "#112233"
         assert_eq!(config.voice().stt.name(), "groq");
         // W-11b: sin conexión con Dayana no se finge que la posición ya está aplicada.
         let message = form.get_message();
-        assert!(message.starts_with(NOT_APPLIED_NOTE), "{message}");
+        assert!(message.starts_with(SAVED_NOTE), "{message}");
+        // Cambió más que `[ui]`: lo que se pide es el reinicio, y sin conexión se dice.
+        assert!(message.contains("No se pudo reiniciar"), "{message}");
+        assert!(!message.contains("se aplicará al reiniciar"), "{message}");
         // Con conexión: se pide, se espera y solo la respuesta a ESA llamada cierra el mensaje.
         let asked = Rc::new(std::cell::Cell::new(0_u64));
         let count = asked.clone();
-        view.on_reload_ui(move || {
+        view.on_reload(move |kind| {
+            // Solo cambia la posición: se relee `[ui]`, no se reinicia.
+            assert_eq!(kind, ReloadKind::Ui);
             count.set(count.get() + 1);
             Ok(40 + count.get())
         });
@@ -777,12 +803,34 @@ accent = "#112233"
         assert!(form.get_message().contains("no permitido"));
         assert!(form.get_message().starts_with(NOT_APPLIED_NOTE));
         save_position(3);
-        view.link_closed(&window, "la tubería con Dayana se cerró");
+        view.link_closed(&window, &LinkError::Closed);
         assert!(form.get_message().contains("se cerró"));
         // Sin cambios no se pide nada.
         form.invoke_save();
         assert_eq!(asked.get(), 3);
         assert!(form.get_message().starts_with(SAVED_NOTE));
+
+        // #117 T9: un reinicio aceptado hace que el PRIMER cierre de la tubería diga que Dayana se
+        // reinició; un cierre posterior ya es un cierre normal (la bandera se consume).
+        let restarts = Rc::new(std::cell::Cell::new(0_u64));
+        let count = restarts.clone();
+        view.on_reload(move |kind| {
+            assert_eq!(kind, ReloadKind::Config, "cambió algo más que [ui]");
+            count.set(count.get() + 1);
+            Ok(100 + count.get())
+        });
+        let mut row = form.get_row0();
+        row.model = "reiniciar".into();
+        form.set_row0(row);
+        form.invoke_save();
+        assert_eq!(restarts.get(), 1, "{}", form.get_message());
+        assert!(view.reload_answered(&window, 101, true, None));
+        assert!(form.get_message().starts_with(RESTARTING_NOTE));
+        let closed = view.link_closed(&window, &LinkError::Closed);
+        assert_eq!(closed, RESTARTED_NOTE, "el primer cierre: se reinició");
+        let closed = view.link_closed(&window, &LinkError::Closed);
+        assert_eq!(closed, LinkError::Closed.to_string(), "el segundo: normal");
+        assert_ne!(closed, RESTARTED_NOTE);
 
         // Al volver a entrar sin cambios se relee el archivo.
         std::fs::write(&paths.config_file, CONFIG)?;

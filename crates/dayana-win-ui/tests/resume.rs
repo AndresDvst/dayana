@@ -96,6 +96,9 @@ impl Link for Recorder {
     fn reload_ui(&mut self) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }
+    fn reload_config(&mut self) -> Result<u64, LinkError> {
+        Err(LinkError::Closed)
+    }
     fn start_meet(&mut self, _pid: u32) -> Result<u64, LinkError> {
         Err(LinkError::Closed)
     }

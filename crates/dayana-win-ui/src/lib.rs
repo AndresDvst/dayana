@@ -532,6 +532,9 @@ pub trait Link {
     fn resume_session(&mut self, id: i64, text: &str) -> Result<u64, LinkError>;
     /// Pide al demonio que relea `[ui]` y aplique el acento y la posición (W-11b). Solo la ventana.
     fn reload_ui(&mut self) -> Result<u64, LinkError>;
+    /// Pide al demonio que valide la configuración y se reinicie para aplicarla (#117, T9). Solo la
+    /// ventana. `Ok` solo dice que el reinicio quedó pedido.
+    fn reload_config(&mut self) -> Result<u64, LinkError>;
     /// Pide transcribir la reunión de la app del proceso `pid` (RF-06.5). Solo la isla.
     fn start_meet(&mut self, pid: u32) -> Result<u64, LinkError>;
     /// Pide terminar la reunión. Solo la isla.

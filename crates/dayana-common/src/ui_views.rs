@@ -94,6 +94,13 @@ pub const HISTORY_PICK: &str = "Elige una conversación para leerla.";
 pub const HISTORY_NO_TURNS: &str = "Esta conversación no tiene turnos que mostrar.";
 pub const RESUME_LABEL: &str = "Retomar esta conversación";
 pub const RESUME_TOOLTIP: &str = "Lo que escribas continúa esta conversación";
+/// Lo que dice Ajustes cuando Dayana aceptó reiniciarse para aplicar lo guardado (#117, T9). Es el
+/// mismo texto que en Linux.
+pub const RESTARTING_NOTE: &str = "Reiniciando Dayana…";
+/// Lo que dice la ventana cuando, tras aceptar el reinicio, se cierra la tubería: el demonio nuevo tiene
+/// otro *nonce* y otro PID (ADR-65), así que esta ventana no puede reconectar (#117, T9b).
+pub const RESTARTED_NOTE: &str = "Dayana se reinició; abre la ventana otra vez desde la bandeja";
+
 /// La fila de una sesión sin vista previa.
 pub const NO_PREVIEW: &str = "(sin texto)";
 /// La sesión que continúa otra que no está en la lista.

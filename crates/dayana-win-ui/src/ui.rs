@@ -23,6 +23,7 @@ use slint::{ComponentHandle, ModelRc, PlatformError, SharedString, Timer, VecMod
 pub(crate) use crate::card_host::hwnd_of;
 use crate::card_host::{CardHost, impl_card_window};
 use crate::pages::Resume;
+use crate::settings::ReloadKind;
 use crate::ui_settings::SettingsView;
 use crate::{
     Activation, ApprovalAction, ApprovalState, ApprovalView, Event, Link, LinkError, MessageRole,
@@ -592,11 +593,10 @@ impl Session {
     }
 
     fn on_closed(&self, error: &LinkError) {
-        self.settings
-            .link_closed(&self.window.window, &error.to_string());
+        let note = self.settings.link_closed(&self.window.window, error);
         self.window.hide_card();
         self.approvals.borrow_mut().clear();
-        self.error(&error.to_string());
+        self.error(&note);
     }
 }
 
@@ -620,10 +620,15 @@ pub fn run_session(mut link: Box<dyn Link>) -> Result<(), UiError> {
     });
     // Débil: la sesión es dueña de la vista que guarda este aviso.
     let weak = Rc::downgrade(&session);
-    session.settings.on_reload_ui(move || match weak.upgrade() {
-        Some(session) => session.link.borrow_mut().reload_ui(),
-        None => Err(LinkError::Closed),
-    });
+    session
+        .settings
+        .on_reload(move |kind| match weak.upgrade() {
+            Some(session) => match kind {
+                ReloadKind::Ui => session.link.borrow_mut().reload_ui(),
+                ReloadKind::Config => session.link.borrow_mut().reload_config(),
+            },
+            None => Err(LinkError::Closed),
+        });
     session.repaint();
     if let Some(wire) = initial {
         session.on_event(Event::Approval(Some(wire)));
@@ -763,6 +768,9 @@ mod tests {
             Err(LinkError::Closed)
         }
         fn reload_ui(&mut self) -> Result<u64, LinkError> {
+            Err(LinkError::Closed)
+        }
+        fn reload_config(&mut self) -> Result<u64, LinkError> {
             Err(LinkError::Closed)
         }
         fn start_meet(&mut self, _pid: u32) -> Result<u64, LinkError> {

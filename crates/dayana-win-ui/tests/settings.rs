@@ -12,9 +12,11 @@ use dayana_common::island::IslandPosition;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_common::ui_settings::{ACCENTS, ISLAND_POSITIONS};
+use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
+use dayana_win_ui::LinkError;
 use dayana_win_ui::settings::{
-    APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, NOT_APPLIED_NOTE, SAVED_NOTE, Screen,
-    SettingsModel, Shown, WINDOWS_APPS, accent_labels, accent_to_index, row_config,
+    APPLIED_NOTE, APPLYING_NOTE, IDLE_SAVED_NOTE, NOT_APPLIED_NOTE, ReloadKind, SaveReport, Screen,
+    SettingsModel, Shown, WINDOWS_APPS, accent_labels, accent_to_index, closed_note, row_config,
 };
 use tempfile::TempDir;
 
@@ -85,6 +87,31 @@ fn beside(h: &Home, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// #117 (T9): lo que se decía antes de poder reiniciar Dayana desde la ventana. YA NO aparece.
+const OLD_RESTART_NOTE: &str = "se aplicará al reiniciar Dayana";
+
+/// Un Guardar que cambió algo más que `[ui]` (o una clave): pide a Dayana que valide y se reinicie, y
+/// si lo acepta, dice «Reiniciando Dayana…» y no «se aplicará al reiniciar».
+fn assert_asks_for_a_restart(report: &SaveReport) {
+    assert!(
+        !report.message.contains(OLD_RESTART_NOTE),
+        "{}",
+        report.message
+    );
+    let pending = report.reload.as_ref().expect("hay que pedir el reinicio");
+    assert_eq!(pending.kind(), ReloadKind::Config);
+    let done = pending.finished(Ok(()));
+    assert!(done.starts_with(RESTARTING_NOTE), "{done}");
+    assert!(!done.contains(OLD_RESTART_NOTE), "{done}");
+}
+
+/// Un Guardar que no cambió nada: no hay nada que aplicar ni que reiniciar.
+fn assert_nothing_to_apply(report: &SaveReport) {
+    assert!(report.reload.is_none(), "{:?}", report.reload);
+    assert!(report.message.starts_with("Guardado"), "{}", report.message);
+    assert!(!report.message.contains("reinici"), "{}", report.message);
+}
+
 fn no_keys(shown: &Shown) -> Vec<&'static str> {
     vec![""; shown.screen.providers.len()]
 }
@@ -110,7 +137,7 @@ fn saving_untouched_keeps_everything_that_is_not_shown() {
     assert_eq!(shown.screen.providers, before.providers());
     assert!(!model.has_unsaved(&shown.screen, false));
     let report = model.save(&shown.screen, &no_keys(&shown));
-    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    assert_nothing_to_apply(&report);
     assert!(report.saved_keys.is_empty());
     assert_eq!(config(&h), before);
     assert!(
@@ -146,7 +173,7 @@ fn what_is_changed_is_written_and_hidden_apps_stay_off() {
     now.watch_repos.push("gitlab:g/p".to_owned());
     assert!(model.has_unsaved(&now, false));
     let report = model.save(&now, &no_keys(&shown));
-    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    assert_asks_for_a_restart(&report);
     let c = config(&h);
     for off in [App::Meet, App::Calendar, App::Drive] {
         assert!(c.apps_off().is_off(off), "{off:?}");
@@ -228,7 +255,7 @@ fn a_typed_key_goes_only_to_the_private_secrets_file() {
     );
     assert!(model.has_unsaved(&shown.screen, true));
     let report = model.save(&shown.screen, &[KEY, ""]);
-    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    assert_asks_for_a_restart(&report);
     assert_eq!(report.saved_keys, [0]);
     let secrets = Secrets::load(&h.paths.secrets_file).expect("secretos");
     assert_eq!(
@@ -343,7 +370,7 @@ fn an_unreadable_config_is_copied_aside_and_apps_stay_off() {
     now.providers = vec![row_config(ProviderKind::Groq, "llama", false, "", "")];
     now.apps_off = model.apps_off(&[true; 16]);
     let report = model.save(&now, &[""]);
-    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    assert_asks_for_a_restart(&report);
     assert!(
         report.message.contains("config.toml.ilegible"),
         "{}",
@@ -478,20 +505,38 @@ fn without_folders_nothing_is_written() {
 
 // ---- W-11b: aplicar en caliente el acento y la posición ----
 
-/// Sin cambios, o con cambios que no son de `[ui]`: no se pide recargar y se dice que hace falta
-/// reiniciar.
+/// Sin cambios no se pide nada. Con cambios que no son de `[ui]`, se pide `reload_config` (valida y
+/// reinicia, #117 T9), no `reload_ui`, y ya no se dice «se aplicará al reiniciar».
 #[test]
-fn a_save_that_does_not_touch_ui_asks_for_a_restart_only() {
+fn a_save_that_does_not_touch_ui_asks_for_a_config_reload() {
     let h = home(Some(FULL));
     let (mut model, shown, _) = loaded(&h);
     let report = model.save(&shown.screen, &no_keys(&shown));
-    assert!(report.reload.is_none());
-    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    assert_nothing_to_apply(&report);
     let mut now = shown.screen.clone();
     now.alerts.disk = false;
     let report = model.save(&now, &no_keys(&shown));
-    assert!(report.reload.is_none());
-    assert!(report.message.starts_with(SAVED_NOTE), "{}", report.message);
+    assert_asks_for_a_restart(&report);
+}
+
+/// Si Dayana rechaza el reinicio (ocupada, archivos que no valen…), lo guardado sigue guardado: se dice
+/// por qué, sin la promesa vieja, y el texto del demonio llega entero (es fijo, sin secretos).
+#[test]
+fn a_restart_that_dayana_refuses_says_why_and_the_save_stays() {
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    let mut now = shown.screen.clone();
+    now.alerts.disk = false;
+    let report = model.save(&now, &no_keys(&shown));
+    let pending = report.reload.expect("hay que pedir el reinicio");
+    for why in ["Dayana está ocupada", "ya hay un reinicio en marcha"] {
+        let failed = pending.finished(Err(why));
+        assert!(failed.starts_with("Guardado"), "{failed}");
+        assert!(failed.contains(why), "{failed}");
+        assert!(!failed.contains(OLD_RESTART_NOTE), "{failed}");
+        assert!(!failed.contains("aplicaron"), "{failed}");
+    }
+    assert!(!config(&h).alerts().disk, "lo guardado sigue guardado");
 }
 
 /// Solo el acento o solo la posición: se pide recargar, no se finge que ya está y, si sale bien, no se
@@ -515,12 +560,15 @@ fn a_save_of_only_ui_is_applied_without_asking_for_a_restart() {
         );
         assert!(!report.message.contains("aplicaron"), "{}", report.message);
         let pending = report.reload.expect("hay que recargar");
+        // Solo `[ui]`: se aplica en caliente, con `reload_ui`.
+        assert_eq!(pending.kind(), ReloadKind::Ui);
         let done = pending.finished(Ok(()));
         assert!(done.starts_with(APPLIED_NOTE), "{done}");
         assert!(!done.contains("reiniciar"), "{done}");
         let failed = pending.finished(Err("la tubería se cerró"));
         // #120: no promete «reiniciar» lo que no se pudo aplicar (sin nada más pendiente).
         assert!(failed.starts_with(NOT_APPLIED_NOTE), "{failed}");
+        assert!(!failed.contains(OLD_RESTART_NOTE), "{failed}");
         assert!(!failed.contains("reiniciar"), "{failed}");
         assert!(failed.contains("la tubería se cerró"), "{failed}");
         assert!(!failed.contains("aplicaron"), "{failed}");
@@ -530,9 +578,10 @@ fn a_save_of_only_ui_is_applied_without_asking_for_a_restart() {
     }
 }
 
-/// Junto con otra cosa (o con una clave), lo demás sigue pidiendo reiniciar.
+/// Junto con otra cosa (o con una clave), se pide `reload_config`: el reinicio ya aplica también el
+/// acento y la posición, y no queda nada «para el reinicio».
 #[test]
-fn ui_plus_anything_else_still_asks_for_a_restart_for_the_rest() {
+fn ui_plus_anything_else_asks_for_a_config_reload() {
     for with_key in [false, true] {
         let h = home(Some(FULL));
         let (mut model, shown, _) = loaded(&h);
@@ -545,27 +594,20 @@ fn ui_plus_anything_else_still_asks_for_a_restart_for_the_rest() {
             now.alerts.disk = false;
         }
         let report = model.save(&now, &keys);
+        assert_asks_for_a_restart(&report);
         let pending = report.reload.expect("hay que recargar");
         let done = pending.finished(Ok(()));
-        assert!(done.starts_with(APPLIED_NOTE), "{done}");
-        assert!(
-            done.contains("lo demás se aplicará al reiniciar Dayana"),
-            "{done}"
-        );
         assert!(!done.contains("SECRETA"), "{done}");
-        // Si no se pudo aplicar, lo demás sí se aplicará al reiniciar, y se dice solo de eso.
+        // Si no se pudo reiniciar, se dice de eso (no del acento ni de la posición, que ya van con él).
         let failed = pending.finished(Err("la tubería se cerró"));
-        assert!(failed.starts_with(NOT_APPLIED_NOTE), "{failed}");
-        assert!(
-            failed.contains("Lo demás se aplicará al reiniciar Dayana"),
-            "{failed}"
-        );
+        assert!(failed.contains("No se pudo reiniciar"), "{failed}");
         assert!(!failed.contains("SECRETA"), "{failed}");
     }
 }
 
 /// Con un `config.toml` ilegible el Guardar lo sustituye entero: aunque en la pantalla solo cambie la
-/// posición, lo demás pide reiniciar. Y un segundo Guardar antes de la respuesta no lo olvida.
+/// posición, no es solo `[ui]` y pide `reload_config`. Y un segundo Guardar (solo `[ui]`) antes de la
+/// respuesta no lo olvida: la llamada sigue siendo la del reinicio.
 #[test]
 fn a_replaced_or_still_pending_config_still_asks_for_a_restart() {
     let h = home(Some(FULL));
@@ -575,7 +617,7 @@ fn a_replaced_or_still_pending_config_still_asks_for_a_restart() {
     now.island_position = IslandPosition::Bottom;
     let report = model.save(&now, &no_keys(&shown));
     let first = report.reload.expect("hay que recargar");
-    assert!(first.finished(Ok(())).contains("lo demás"), "{first:?}");
+    assert_eq!(first.kind(), ReloadKind::Config);
     let after = report.shown.expect("se vuelve a pintar");
     let mut next = after.screen.clone();
     next.island_position = IslandPosition::Right;
@@ -583,13 +625,10 @@ fn a_replaced_or_still_pending_config_still_asks_for_a_restart() {
         .save(&next, &no_keys(&after))
         .reload
         .expect("hay que recargar");
-    assert!(!second.finished(Ok(())).contains("lo demás"), "{second:?}");
-    assert!(
-        second
-            .after(Some(first))
-            .finished(Ok(()))
-            .contains("lo demás")
-    );
+    assert_eq!(second.kind(), ReloadKind::Ui);
+    let both = second.after(Some(first));
+    assert_eq!(both.kind(), ReloadKind::Config);
+    assert!(both.finished(Ok(())).starts_with(RESTARTING_NOTE));
 }
 
 /// Un Guardar que no escribe nada no pide recargar.
@@ -677,5 +716,41 @@ fn the_daemon_of_windows_still_ignores_what_the_notes_say() {
         production.matches("loaded.alerts()").count(),
         1,
         "main_windows.rs lee más de [alerts]: revisa las notas *_IDLE_* de dayana-win-ui/src/settings.rs"
+    );
+}
+
+/// #117 T9b: solo cuando Dayana aceptó reiniciarse la tubería va a cerrarse a propósito. Un Guardar de
+/// solo `[ui]`, o un reinicio rechazado, no.
+#[test]
+fn only_an_accepted_restart_expects_the_pipe_to_close() {
+    let h = home(Some(FULL));
+    let (mut model, shown, _) = loaded(&h);
+    let restart = model
+        .save(&shown.screen, &[KEY, ""])
+        .reload
+        .expect("hay que pedir el reinicio");
+    assert_eq!(restart.kind(), ReloadKind::Config);
+    assert!(restart.restarts(Ok(())));
+    assert!(!restart.restarts(Err("config.toml o los secretos no son válidos")));
+    let (_, shown, _) = loaded(&h);
+    let mut next = shown.screen.clone();
+    next.island_position = IslandPosition::Right;
+    let live = model
+        .save(&next, &no_keys(&shown))
+        .reload
+        .expect("hay que recargar");
+    assert_eq!(live.kind(), ReloadKind::Ui);
+    assert!(!live.restarts(Ok(())));
+}
+
+/// #117 T9b: durante el reinicio, el cierre de la tubería se dice como reinicio y no como un error.
+#[test]
+fn a_closed_pipe_during_a_restart_is_not_shown_as_an_error() {
+    let during = closed_note(true, &LinkError::Closed);
+    assert_eq!(during, RESTARTED_NOTE);
+    assert!(!during.contains("tubería"), "{during}");
+    assert_eq!(
+        closed_note(false, &LinkError::Closed),
+        "la tubería con Dayana se cerró"
     );
 }

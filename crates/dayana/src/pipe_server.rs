@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,18 +19,22 @@ use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
 use dayana_common::config::{Config, ConfigError};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire};
 use dayana_common::island::IslandPosition;
+use dayana_common::paths::Paths;
 use dayana_common::pipe::{
     Access, CallKind, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening,
 };
+use dayana_common::secrets::SecretsError;
 use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{SessionId, TurnChannel, TurnError};
-use crate::daemon::{self, Reply, Request, State, TurnSlot, VoiceLink, lock_recovering, state_str};
+use crate::daemon::{
+    self, Reply, Request, StartError, State, TurnSlot, VoiceLink, lock_recovering, state_str,
+};
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::meet_win::WHOLE_SYSTEM_TEXT;
 use crate::policy::approval::{ApprovalKind, ApprovalView, Approvals, ApprovedBy};
@@ -474,6 +479,81 @@ impl UiSource {
     }
 }
 
+/// Los textos con los que `ReloadConfig` rechaza (#117, T9), fijos: nunca llevan lo que dice un archivo.
+pub const RELOAD_ALREADY: &str = "ya hay un reinicio en marcha";
+pub const RELOAD_INVALID: &str = "config.toml o los secretos no son válidos";
+pub const RELOAD_BUSY: &str = "Dayana está ocupada";
+
+/// Lo que `ReloadConfig` pide al bucle principal: reiniciar el demonio (#117, T9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadRequest;
+
+/// Lo que necesita `CallKind::ReloadConfig`: de dónde validar la configuración, por dónde pedir el
+/// reinicio y la bandera que impide pedirlo dos veces (paridad con `ReloadConfig` de D-Bus).
+pub struct ReloadControl {
+    pub paths: Paths,
+    pub tx: mpsc::Sender<ReloadRequest>,
+    pub reloading: AtomicBool,
+    /// Avisa de que la respuesta `Ok` de `ReloadConfig` ya salió por la tubería: hasta entonces el
+    /// demonio no la suelta, o la ventana vería «la tubería se cerró» en vez del aviso de reinicio.
+    pub replied: Arc<Notify>,
+}
+
+/// `ReloadConfig` (#117, T9), en el orden de `reload_config` de D-Bus: ya pedido → archivos → ocupado →
+/// bandera → petición. Solo textos fijos: nada de lo que dicen los archivos llega al cliente.
+fn request_reload(ctx: &Ctx<'_>) -> Result<(), &'static str> {
+    let reload = ctx.reload;
+    if reload.reloading.load(Ordering::SeqCst) {
+        return Err(RELOAD_ALREADY);
+    }
+    if !reload_files_valid(&reload.paths) {
+        return Err(RELOAD_INVALID);
+    }
+    if !daemon::may_reload(*ctx.state.borrow()) || ctx.meet.link.is_on() {
+        return Err(RELOAD_BUSY);
+    }
+    // `swap` y no solo el `load` de arriba: dos llamadas a la vez no pasan las dos.
+    if reload.reloading.swap(true, Ordering::SeqCst) {
+        return Err(RELOAD_ALREADY);
+    }
+    // `try_send`: nunca bloquea. Con la bandera, `Full` no debería darse.
+    reload.tx.try_send(ReloadRequest).map_err(|e| match e {
+        mpsc::error::TrySendError::Full(_) => RELOAD_ALREADY,
+        mpsc::error::TrySendError::Closed(_) => {
+            // Nadie reiniciará: la bandera no se queda puesta ni el motivo sin registrar.
+            reload.reloading.store(false, Ordering::SeqCst);
+            tracing::warn!("ReloadConfig: el demonio ya se está cerrando; no se reinicia");
+            "Dayana se está cerrando"
+        }
+    })?;
+    tracing::info!("ReloadConfig: Dayana se reinicia");
+    Ok(())
+}
+
+/// Lo que el demonio nuevo cargaría sin quejarse: `config.toml` válido y secretos válidos. Sin
+/// `secrets.bin` también vale: un usuario que nunca guardó una clave no lo tiene, y el arranque
+/// degradado (ADR-36) lo acepta. Un archivo que existe y no se lee sí falla.
+fn reload_files_valid(paths: &Paths) -> bool {
+    match daemon::load_files(paths) {
+        // `drop` al momento: las claves no se quedan en la memoria de este demonio.
+        Ok(loaded) => {
+            drop(loaded);
+            true
+        }
+        // `load_files` lee `config.toml` primero: un `NotFound` de los secretos implica que el config valió.
+        Err(StartError::Secrets(SecretsError::Io { source, .. }))
+            if source.kind() == io::ErrorKind::NotFound =>
+        {
+            true
+        }
+        // El `Display` del error nunca lleva valores (solo ruta y línea).
+        Err(e) => {
+            tracing::warn!(error = %e, "ReloadConfig: la configuración guardada no vale");
+            false
+        }
+    }
+}
+
 /// Meet para la tubería (W-12a). Solo la isla pide y ve reuniones (RF-06.5, RF-07.13).
 pub struct MeetControl {
     pub link: MeetLink,
@@ -515,6 +595,8 @@ pub struct Ctx<'a> {
     /// `ReloadUi` lo relee (W-11b).
     pub ui: &'a UiSource,
     pub meet: &'a MeetControl,
+    /// El reinicio que pide `ReloadConfig` (#117, T9).
+    pub reload: &'a ReloadControl,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -873,8 +955,13 @@ async fn serve_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &
                     }
                     Err(why) => Err(why),
                 };
+                // Un `ReloadConfig` aceptado: el demonio espera este aviso para soltar la tubería.
+                let restarting = result.is_ok() && matches!(call.call, CallKind::ReloadConfig);
                 if let Err(e) = send(conn, &reply_to(call.id, result)).await {
                     return cut(&e, &shown, ctx);
+                }
+                if restarting {
+                    ctx.reload.replied.notify_one();
                 }
             }
         }
@@ -908,7 +995,7 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
         CallKind::Reject { .. } => Method::Reject,
         CallKind::Cancel => Method::Cancel,
         // El mismo permiso que `ReloadConfig` en D-Bus: solo la ventana, que es quien guarda Ajustes.
-        CallKind::ReloadUi => Method::ReloadConfig,
+        CallKind::ReloadUi | CallKind::ReloadConfig => Method::ReloadConfig,
         CallKind::StartMeet { .. } => Method::StartMeet,
         CallKind::StopMeet => Method::StopMeet,
     };
@@ -982,6 +1069,7 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
             tracing::warn!(error = %e, "no se pudo releer [ui]; se mantiene lo anterior");
             "no se pudo leer config.toml"
         }),
+        CallKind::ReloadConfig => request_reload(ctx).map(|()| Later::Done),
         CallKind::Reject { approval } => {
             let (id, by, _view) = pending_for(*approval, class, ctx)?;
             answer(ctx, id, by, false)

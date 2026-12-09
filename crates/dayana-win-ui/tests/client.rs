@@ -30,6 +30,7 @@ use dayana_common::pipe::{
     parse_opening,
 };
 use dayana_common::ui_text::shown_digest;
+use dayana_common::ui_views::{RESTARTED_NOTE, RESTARTING_NOTE};
 use dayana_win_ui::{
     ApprovalView, BUSY_BUDGET, Connector, ERROR_PIPE_BUSY, Event, FIRST_PROP_TIMEOUT, Launch, Link,
     LinkError, MessageRole, NONCE_TIMEOUT, Nonce, Opener, PipeConnector, REPLY_TIMEOUT,
@@ -1197,6 +1198,26 @@ fn reload_ui_has_the_wire_format_and_a_new_id() {
     );
 }
 
+/// #117 (T9): `reload_config` tampoco lleva argumentos, sale con un `id` nuevo y su contestación (un
+/// rechazo del demonio incluido) vuelve con ese mismo `id`.
+#[test]
+fn reload_config_has_the_wire_format_and_a_new_id() {
+    let rig = rig(SERVER_PID);
+    let mut link = rig.connected();
+    let a = link.reject(1).expect("reject");
+    let b = link.reload_config().expect("reload_config");
+    assert!(a < b, "ids crecientes: {a} {b}");
+    let writes = rig.writes();
+    let sent = writes.last().expect("la llamada");
+    assert_eq!(
+        call_of(sent),
+        Call {
+            id: b,
+            call: CallKind::ReloadConfig
+        }
+    );
+}
+
 #[test]
 fn approve_sends_the_digest_of_the_card_that_was_shown_unicode_included() {
     let view = ApprovalView::new(&wire(), Instant::now()).expect("una tarjeta normal");
@@ -1402,4 +1423,16 @@ fn the_binary_hands_the_real_apis_to_perform_in_order() {
         "recycle,dayana_win32::elevate::shell_open,dayana_win32::wallpaper::set_wallpaper"
     );
     assert!(production.contains(wired), "falta: {wired}");
+}
+
+// ---- #117 T9b: los textos del reinicio ----
+
+/// Los textos que ve el usuario, exactos.
+#[test]
+fn the_restart_notes_are_the_agreed_texts() {
+    assert_eq!(
+        RESTARTED_NOTE,
+        "Dayana se reinició; abre la ventana otra vez desde la bandeja"
+    );
+    assert_eq!(RESTARTING_NOTE, "Reiniciando Dayana…");
 }

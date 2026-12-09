@@ -18,7 +18,7 @@ use dayana::daemon::{State, TurnSlot, TurnState, VoiceLink};
 use dayana::exec::Executor;
 use dayana::meet;
 use dayana::pipe_server::{
-    ClientInfo, Closed, Ctx, MeetControl, NonceTable, SudoNonceSpawner, SudoUiChild,
+    ClientInfo, Closed, Ctx, MeetControl, NonceTable, ReloadControl, SudoNonceSpawner, SudoUiChild,
     SudoUiLauncher, Transport, UiPrefs, UiSource, handle_connection,
 };
 use dayana::platform::windows::elevator::RealElevator;
@@ -32,6 +32,7 @@ use dayana_common::config::{AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::IslandPosition;
+use dayana_common::paths::Paths;
 use dayana_common::pipe::{
     Call, CallKind, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
 };
@@ -355,6 +356,17 @@ impl Rig {
             whole_system: watch::channel(false).1,
             off: false,
         };
+        // Nadie lo pide: `ReloadConfig` no es de la ventana `sudo`.
+        let reload = ReloadControl {
+            paths: Paths::resolve_windows(
+                std::path::Path::new("C:\\"),
+                std::path::Path::new("C:\\"),
+                std::path::Path::new("C:\\"),
+            ),
+            tx: tokio::sync::mpsc::channel(1).0,
+            reloading: AtomicBool::new(false),
+            replied: Arc::default(),
+        };
         let ctx = Ctx {
             nonces: &self.nonces,
             approvals: &self.approvals,
@@ -365,6 +377,7 @@ impl Rig {
             state: &state,
             ui: &ui,
             meet: &meet,
+            reload: &reload,
             open_window: &open_window,
         };
         let info = ClientInfo::Verified {
