@@ -28,11 +28,31 @@ vertex_location=global\n\
 stt=local\n\
 ram_total_mb=16000\n";
 
+/// El exe a lanzar. `CARGO_BIN_EXE_dayana` se fija al compilar (en la VPS); en el PC se pasa `DAYANA_EXE`
+/// con el exe de allí, y se valida para que un valor malo no acabe en un «No such file» sin nombre.
+fn exe_path() -> std::ffi::OsString {
+    let exe = pick_exe(std::env::var_os("DAYANA_EXE"), env!("CARGO_BIN_EXE_dayana"));
+    exe.unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn pick_exe(var: Option<std::ffi::OsString>, built: &str) -> Result<std::ffi::OsString, String> {
+    let Some(exe) = var else {
+        return Ok(built.into());
+    };
+    let path = std::path::Path::new(&exe);
+    if !(path.is_absolute() && path.is_file()) {
+        return Err(format!(
+            "DAYANA_EXE debe ser la ruta absoluta de un dayana existente (vale {exe:?}); quítala para usar el exe compilado"
+        ));
+    }
+    // Con la variable definida en la VPS, las pruebas usarían un exe viejo sin avisar.
+    eprintln!("setup_cli: usando DAYANA_EXE = {exe:?}");
+    Ok(exe)
+}
+
 /// El binario con el entorno vacío más lo que pida la prueba y `stdin` como entrada.
 fn run(args: &[&str], stdin: &[u8], envs: &[(&str, &std::path::Path)]) -> Output {
-    // `CARGO_BIN_EXE_dayana` se fija al compilar (en la VPS); en el PC se pasa `DAYANA_EXE` con el exe de allí.
-    let exe = std::env::var_os("DAYANA_EXE")
-        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_dayana")));
+    let exe = exe_path();
     let mut child = Command::new(exe)
         .args(args)
         .env_clear()
@@ -61,6 +81,35 @@ fn assert_silent_about(out: &Output, secret: &str) {
         !text(&out.stderr).contains(secret),
         "stderr lleva el secreto"
     );
+}
+
+mod exe_env {
+    use super::*;
+
+    #[test]
+    fn dayana_exe_must_be_an_absolute_existing_file_naming_the_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("dayana-falso");
+        std::fs::write(&file, b"").expect("escribir");
+        let bad = [
+            std::ffi::OsString::new(),
+            "dayana-falso".into(),
+            dir.path().join("no-existe").into_os_string(),
+            dir.path().as_os_str().to_owned(),
+        ];
+        for value in bad {
+            let err = pick_exe(Some(value.clone()), "x").expect_err("debe rechazarla");
+            assert!(
+                err.contains("DAYANA_EXE") && err.contains("absoluta"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            pick_exe(Some(file.clone().into_os_string()), "x"),
+            Ok(file.into_os_string())
+        );
+        assert_eq!(pick_exe(None, "construido"), Ok("construido".into()));
+    }
 }
 
 /// Pasa solo en Linux y en Windows: los argumentos mal formados no llegan a ninguna ruta.
@@ -110,13 +159,18 @@ mod usage {
         let dir = tempfile::tempdir().expect("tempdir");
         let out = run(&["--set-key", "vertex"], b"", &[("HOME", dir.path())]);
         let err = text(&out.stderr);
-        assert!(matches!(out.status.code(), Some(2 | 4)), "{err}");
         assert!(err.starts_with("dayana: "), "{err}");
+        // Cada código con su mensaje: 4 es entrada vacía; 2, un token elevado (en Windows, por SSH de administrador).
+        let code = out.status.code();
         assert!(
-            ["token elevado", "la entrada está vacía", "no se pudo"]
-                .iter()
-                .any(|m| err.contains(m)),
-            "{err}"
+            matches!(
+                (
+                    code,
+                    ["la entrada está vacía", "token elevado"].map(|m| err.contains(m))
+                ),
+                (Some(4), [true, false]) | (Some(2), [false, true])
+            ),
+            "{code:?}: {err}"
         );
         assert!(
             !err.contains("uso:"),
@@ -319,9 +373,18 @@ mod linux {
 mod windows {
     use super::*;
 
+    /// Sin `DAYANA_EXE` se lanzaría el exe de la VPS (`CARGO_BIN_EXE_dayana`), que en el PC no existe.
+    fn require_exe_env() {
+        assert!(
+            std::env::var_os("DAYANA_EXE").is_some(),
+            "define DAYANA_EXE con la ruta absoluta de dayana.exe del PC"
+        );
+    }
+
     #[test]
-    #[ignore = "PC, sesión SIN elevar; necesita DAYANA_EXE (ruta absoluta de dayana.exe); filtro exacto: setup_cli::windows::set_key_with_bad_stdin_exits_4_without_echoing_it"]
+    #[ignore = "PC, sesión SIN elevar; la entrada mala se rechaza antes de tocar disco; necesita DAYANA_EXE (ruta absoluta de dayana.exe); filtro exacto: setup_cli::windows::set_key_with_bad_stdin_exits_4_without_echoing_it"]
     fn set_key_with_bad_stdin_exits_4_without_echoing_it() {
+        require_exe_env();
         for input in ["", "bad key 123\n", "una\ndos\n"] {
             let out = run(&["--set-key", "vertex"], input.as_bytes(), &[]);
             assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
@@ -335,6 +398,7 @@ mod windows {
     #[test]
     #[ignore = "PC, sesión ELEVADA (no se puede con la anterior); necesita DAYANA_EXE (ruta absoluta de dayana.exe); filtro exacto: setup_cli::windows::an_elevated_token_is_refused_by_both_commands"]
     fn an_elevated_token_is_refused_by_both_commands() {
+        require_exe_env();
         assert!(
             dayana_win32::is_elevated().expect("saber si el token va elevado"),
             "esta prueba exige una sesión elevada: sin ella las órdenes escribirían de verdad"
