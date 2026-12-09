@@ -349,13 +349,14 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
-    /// Anota un cierre o un `lock`/`suspend` que salió con `Ok`; lo demás no cuenta.
+    /// Anota un cierre (de proceso o de app) o un `lock`/`suspend` que salió con `Ok`; lo demás no cuenta.
     fn note_recent(&self, action: &Action, out: &ToolOutput) {
         if out.outcome != Outcome::Ok {
             return;
         }
         let kill = match action {
-            Action::System(SystemAction::ProcessKill { .. }) => true,
+            Action::System(SystemAction::ProcessKill { .. })
+            | Action::Desktop(DesktopAction::CloseApp { .. }) => true,
             Action::System(SystemAction::Lock | SystemAction::Suspend) => false,
             _ => return,
         };

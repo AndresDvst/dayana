@@ -107,7 +107,7 @@ pub const POWER_REPEAT: Duration = Duration::from_secs(10 * 60);
 /// Lo reciente que cuenta para la política (CC-12.4); lo calcula `Executor::recent`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Recent {
-    /// Cierres de procesos con `Ok` en `KILL_WINDOW`.
+    /// Cierres de procesos y de apps con `Ok` en `KILL_WINDOW`.
     pub kills_last_minute: u8,
     /// Hubo un `lock` o `suspend` con `Ok` en `POWER_REPEAT`.
     pub power_recently: bool,
@@ -230,13 +230,17 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
                     on_path(path, Access::Read, env).worst(opens)
                 }
             }
+            // Cerrar una app cuenta en la misma ráfaga que cerrar un proceso (CC-12.4).
+            DesktopAction::CloseApp { .. } if env.recent.kills_last_minute >= KILL_BURST => {
+                Risk::Confirm(Reason::External)
+            }
+            DesktopAction::CloseApp { .. } => Risk::Allow,
             DesktopAction::MediaPlay
             | DesktopAction::MediaPause
             | DesktopAction::MediaNext
             | DesktopAction::MediaPrev
             | DesktopAction::MediaStatus
             | DesktopAction::OpenApp { .. }
-            | DesktopAction::CloseApp { .. }
             | DesktopAction::ListApps
             | DesktopAction::ClipboardRead
             | DesktopAction::Screenshot => Risk::Allow,

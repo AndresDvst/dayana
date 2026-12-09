@@ -668,6 +668,7 @@ async fn closing_apps_and_processes_share_one_burst_counter() {
         close_answered(&exec, &client, &mut stream, ASKED).await;
     }
     // un `sleep` hijo cerrado por `ProcessKill` suma al mismo contador
+    #[allow(clippy::disallowed_methods)] // sin `reaper`; la prueba lo recoge con `wait`
     let mut child = tokio::process::Command::new("sleep")
         .arg("1000")
         .spawn()
