@@ -1,8 +1,27 @@
 //! Parte común de las sesiones de Claude Code: funciones puras, sin tocar el disco (RF-07.8).
 //!
 //! Las usan la herramienta de Linux y la de Windows; el acceso al disco vive en cada plataforma.
+//! También los textos y el formato de la lista, para que las dos digan lo mismo.
 
-use crate::tools::validate::is_session_id;
+/// Sesiones que lista `list_sessions`.
+pub(crate) const MAX_SESSIONS: usize = 10;
+/// Bytes que se leen de cada `.jsonl`.
+pub(crate) const MAX_READ: usize = 64 * 1024;
+/// Entradas de la carpeta de sesiones que se miran como mucho (D7).
+pub(crate) const MAX_ENTRIES: usize = 1_000;
+/// Para una sesión sin ningún mensaje de usuario que mostrar.
+pub(crate) const NO_TITLE: &str = "(sin título)";
+pub(crate) const NO_SESSIONS: &str = "no hay sesiones de Claude Code en esa carpeta";
+pub(crate) const SESSIONS_FAILED: &str = "no se pudieron leer las sesiones de Claude Code";
+pub(crate) const SESSIONS_NOT_DIR: &str =
+    "la carpeta de sesiones de Claude Code es un enlace o no es una carpeta; no se leyó";
+const CAPPED_NONE: &str = "no se vio ninguna sesión entre las primeras 1000 entradas de la carpeta \
+     de sesiones; puede haber más";
+const CAPPED_LINE: &str =
+    "(solo se miraron las primeras 1000 entradas de la carpeta de sesiones; puede faltar alguna)";
+const UNREADABLE_TITLE: &str = "(no se pudo leer)";
+
+use crate::tools::validate::{clean_title, is_session_id};
 use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -89,10 +108,53 @@ pub fn elapsed(now: SystemTime, mtime: i64) -> Duration {
     Duration::from_secs(u64::try_from(mtime).map_or(now, |m| now.saturating_sub(m)))
 }
 
+/// Una línea `<id> · <antigüedad> · <título>`. `head` es el comienzo del `.jsonl`, o `None` si no se
+/// pudo leer.
+pub(crate) fn session_line(now: SystemTime, id: &str, mtime: i64, head: Option<&[u8]>) -> String {
+    let title = match head {
+        Some(bytes) => first_user_message(bytes)
+            .map(|text| clean_title(&text))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| NO_TITLE.to_owned()),
+        None => UNREADABLE_TITLE.to_owned(),
+    };
+    format!("{id} · {} · {title}", age(elapsed(now, mtime)))
+}
+
+/// Los avisos del final de la lista: cuántas quedan sin enseñar y si no se pudo mirar todo. Sin esto,
+/// el modelo diría que no hay más (G2 de F2, SF B1).
+pub(crate) fn list_footer(total: usize, failed: usize, capped: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if total > MAX_SESSIONS {
+        lines.push(format!("(y {} más)", total - MAX_SESSIONS));
+    }
+    match failed {
+        0 => {}
+        1 => lines.push("(1 sesión no se pudo mirar; puede faltar)".to_owned()),
+        n => lines.push(format!(
+            "({n} sesiones no se pudieron mirar; puede faltar alguna)"
+        )),
+    }
+    if capped {
+        lines.push(CAPPED_LINE.to_owned());
+    }
+    lines
+}
+
+/// Por qué no se puede decir «no hay sesiones» sin haber visto ninguna: lecturas fallidas o el tope.
+pub(crate) fn unsure(failed: usize, capped: bool) -> Option<&'static str> {
+    if failed > 0 {
+        Some(SESSIONS_FAILED)
+    } else if capped {
+        Some(CAPPED_NONE)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::validate::clean_title;
 
     const SIMPLE: &[u8] = include_bytes!("../../tests/fixtures/claude/simple_text.jsonl");
     const BLOCKS: &[u8] = include_bytes!("../../tests/fixtures/claude/content_blocks.jsonl");

@@ -1773,15 +1773,16 @@ mod apps_off_prompt {
     }
 }
 
-/// RF-05 en Windows: Claude Code todavía no existe y la puerta lo para antes de clasificar, preguntar
-/// o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara a ejecutarse).
+/// RF-05 en Windows: buscar una carpeta de Claude Code por su nombre todavía no existe y la puerta lo
+/// para antes de clasificar, preguntar o lanzar nada (`NoRunner` haría fallar la prueba si algo llegara
+/// a ejecutarse). Listar por ruta sí existe (#125).
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_denies_claude_code_at_the_gate_without_asking_or_running() {
     let (gated, view) = gate_tool(
         Executor::new(NoRunner),
         "claude_code",
-        json!({ "action": "list_sessions", "folder": "~/proyecto" }),
+        json!({ "action": "list_sessions", "folder": "proyecto" }),
         false,
         None,
         false,

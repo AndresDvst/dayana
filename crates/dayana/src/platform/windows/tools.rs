@@ -27,6 +27,7 @@ pub mod media;
 pub mod net;
 pub mod process;
 pub(crate) mod screen;
+mod sessions;
 pub mod system;
 
 /// El sistema operativo visto por las herramientas: una función por cada llamada de `dayana-win32`.
@@ -252,9 +253,8 @@ impl Os for RealOs {
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
         apps::read_start_menu()
     }
-    fn claude_sessions(&self, _: &Path, _: &Path) -> io::Result<SessionsDir> {
-        // RED (#125 T6): todavía sin implementar.
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    fn claude_sessions(&self, home: &Path, folder: &Path) -> io::Result<SessionsDir> {
+        sessions::read(home, folder)
     }
 }
 

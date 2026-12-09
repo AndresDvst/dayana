@@ -14,11 +14,14 @@ use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 pub use crate::tools::claude_sessions::encode_folder;
-use crate::tools::claude_sessions::{age, elapsed, first_user_message, session_of};
+use crate::tools::claude_sessions::{
+    MAX_ENTRIES, MAX_READ, MAX_SESSIONS, NO_SESSIONS, SESSIONS_FAILED, SESSIONS_NOT_DIR,
+    list_footer, session_line, session_of, unsure,
+};
 use crate::tools::command::utf8;
 use crate::tools::fs::{PrepareError, REOPEN};
 use crate::tools::system::{check, in_scope, launcher_env, prepare, spec, var_of};
-use crate::tools::validate::{clean_title, is_folder_name, is_session_id};
+use crate::tools::validate::{is_folder_name, is_session_id};
 use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
@@ -35,23 +38,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
-/// Sesiones que lista `list_sessions`.
-pub(crate) const MAX_SESSIONS: usize = 10;
-/// Bytes que se leen de cada `.jsonl`.
-pub(crate) const MAX_READ: usize = 64 * 1024;
 /// Candidatos que se enseñan cuando un nombre es ambiguo.
 pub(crate) const MAX_CANDIDATES: usize = 5;
 /// Profundidad máxima de la búsqueda de un nombre bajo `~` (los hijos de `~` son 1).
 pub(crate) const MAX_DEPTH: usize = 4;
-/// Para una sesión sin ningún mensaje de usuario que mostrar.
-pub(crate) const NO_TITLE: &str = "(sin título)";
 
 /// Entradas que mira la búsqueda de un nombre como mucho: `~` puede tener millones (D1).
 const MAX_WALK: usize = 10_000;
 /// Lo que puede durar la búsqueda de un nombre: el turno espera por ella (ronda 1 de la G2).
 const WALK_TIME: Duration = Duration::from_secs(2);
-/// Entradas de la carpeta de sesiones que se miran como mucho (D7).
-const MAX_ENTRIES: usize = 1_000;
 /// `gnome-terminal` pide la ventana a su servidor y sale: si tarda más, algo va mal (D5).
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Una carpeta, sin seguir el enlace final.
@@ -73,15 +68,6 @@ const FOLDER_CHANGED: &str = "la carpeta cambió o es protegida; no se ejecutó.
 const BAD_ID: &str = "identificador de sesión no válido; no se ejecutó";
 const MISSING_SESSION: &str = "esa sesión no existe en esa carpeta; no se ejecutó";
 const NO_PREVIOUS: &str = "no hay sesiones anteriores en esa carpeta; puedo abrir una nueva";
-const NO_SESSIONS: &str = "no hay sesiones de Claude Code en esa carpeta";
-const SESSIONS_FAILED: &str = "no se pudieron leer las sesiones de Claude Code";
-const SESSIONS_NOT_DIR: &str =
-    "la carpeta de sesiones de Claude Code es un enlace o no es una carpeta; no se leyó";
-const CAPPED_NONE: &str = "no se vio ninguna sesión entre las primeras 1000 entradas de la carpeta \
-     de sesiones; puede haber más";
-const CAPPED_LINE: &str =
-    "(solo se miraron las primeras 1000 entradas de la carpeta de sesiones; puede faltar alguna)";
-const UNREADABLE_TITLE: &str = "(no se pudo leer)";
 const NOT_LAUNCHED: &str = "cancelado; no se ejecutó";
 
 /// Convierte el nombre de una carpeta en una ruta (D1). Solo mira `Claude` con `Name`; el resto de
@@ -579,7 +565,7 @@ fn ready(
             if !scan.found.is_empty() {
                 return Ok(());
             }
-            match unsure(&scan) {
+            match unsure(scan.failed, scan.capped) {
                 Some(why) => Err(not_launched(done(Outcome::Error, why))),
                 None => Err(done(Outcome::NotExecuted, NO_PREVIOUS)),
             }
@@ -632,7 +618,7 @@ fn list_in(home: &Path, folder: &Path) -> ToolOutput {
         Err(out) => return out,
     };
     if scan.found.is_empty() {
-        return match unsure(&scan) {
+        return match unsure(scan.failed, scan.capped) {
             Some(why) => done(Outcome::Error, why),
             None => done(Outcome::Ok, NO_SESSIONS),
         };
@@ -649,43 +635,10 @@ fn list_in(home: &Path, folder: &Path) -> ToolOutput {
         .found
         .iter()
         .take(MAX_SESSIONS)
-        .map(|s| {
-            let title = match head(fd, &s.id) {
-                Some(bytes) => first_user_message(&bytes)
-                    .map(|text| clean_title(&text))
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| NO_TITLE.to_owned()),
-                None => UNREADABLE_TITLE.to_owned(),
-            };
-            format!("{} · {} · {title}", s.id, age(elapsed(now, s.modified.0)))
-        })
+        .map(|s| session_line(now, &s.id, s.modified.0, head(fd, &s.id).as_deref()))
         .collect();
-    // Sin esto, el modelo diría que no hay más (G2 de F2, SF B1).
-    if scan.found.len() > MAX_SESSIONS {
-        lines.push(format!("(y {} más)", scan.found.len() - MAX_SESSIONS));
-    }
-    match scan.failed {
-        0 => {}
-        1 => lines.push("(1 sesión no se pudo mirar; puede faltar)".to_owned()),
-        n => lines.push(format!(
-            "({n} sesiones no se pudieron mirar; puede faltar alguna)"
-        )),
-    }
-    if scan.capped {
-        lines.push(CAPPED_LINE.to_owned());
-    }
+    lines.extend(list_footer(scan.found.len(), scan.failed, scan.capped));
     done(Outcome::Ok, lines.join("\n"))
-}
-
-/// Por qué no se puede decir «no hay sesiones» sin haber visto ninguna: lecturas fallidas o el tope.
-fn unsure(scan: &Scan) -> Option<&'static str> {
-    if scan.failed > 0 {
-        Some(SESSIONS_FAILED)
-    } else if scan.capped {
-        Some(CAPPED_NONE)
-    } else {
-        None
-    }
 }
 
 /// Una sesión encontrada: su id y su `mtime` (segundos y nanosegundos Unix).
