@@ -94,6 +94,15 @@ pub(crate) fn check_library(path: &Path, _owner: Owner) -> Result<(), VadError> 
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| lib(format!("no se pudo leer «{name}»: {e}")))?;
     check_opened(meta.file_attributes(), meta.is_file(), 0, u64::MAX, &name).map_err(lib)?;
+    let volume_file =
+        std::fs::File::open(path).map_err(|e| lib(format!("no se pudo abrir «{name}»: {e}")))?;
+    dayana_win32::check_local_volume(&volume_file).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            lib(format!("«{name}» está en un volumen remoto"))
+        } else {
+            lib(format!("«{name}»: no se pudo comprobar su volumen: {e}"))
+        }
+    })?;
     dayana_win32::check_not_writable_by_others(path)
         .map_err(|e| lib(format!("«{name}»: {}", d95_reason(&e))))?;
     let parent = path
@@ -121,6 +130,16 @@ fn d95_reason(e: &std::io::Error) -> String {
         "admite escritura de otros usuarios".into()
     } else {
         format!("no se pudo comprobar sus permisos: {e}")
+    }
+}
+
+/// Windows: el motivo de un fallo de volumen local (`check_local_volume`).
+#[cfg(windows)]
+fn remote_volume_reason(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        "está en un volumen remoto".into()
+    } else {
+        format!("no se pudo comprobar su volumen: {e}")
     }
 }
 
@@ -253,6 +272,7 @@ fn open_checked(path: &Path, owner: Owner, max_bytes: u64) -> Result<File, Strin
     if actual != owner {
         return Err(fail("es de otro usuario".into()));
     }
+    dayana_win32::check_local_volume(&file).map_err(|e| fail(remote_volume_reason(&e)))?;
     dayana_win32::check_file_not_writable_by_others(&file).map_err(|e| fail(d95_reason(&e)))?;
     Ok(file)
 }

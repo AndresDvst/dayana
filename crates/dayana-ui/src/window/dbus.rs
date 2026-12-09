@@ -13,6 +13,7 @@ use dayana_common::accent::Accent;
 use dayana_common::dbus_api::{
     ApprovalWire, BUS_NAME, DayanaProxy, MeetWire, NextMeeting, UNVERIFIED_CALLER,
 };
+use dayana_common::ui_text::NO_MEMORY;
 use dayana_ui::{ClientError, deliverable, reload_refusal, respond};
 use tokio::sync::mpsc;
 use zbus::export::futures_core::Stream;
@@ -50,8 +51,8 @@ fn dictate_error(e: zbus::Error) -> String {
         fdo::Error::TimedOut(_) => "No te oí: vuelve a intentarlo".to_owned(),
         fdo::Error::Disconnected(_) => "Dictado cancelado".to_owned(),
         fdo::Error::NotSupported(_) => "La voz no está disponible".to_owned(),
-        // Mismo texto que dicen la voz y la isla (`NO_MEMORY` del demonio, ADR-73).
-        fdo::Error::NoMemory(_) => "No hay memoria para entenderte ahora".to_owned(),
+        // Mismo texto que dice la voz (`voice/text.rs::NO_MEMORY` → `ui_text`, ADR-73); la isla no lo pinta.
+        fdo::Error::NoMemory(_) => NO_MEMORY.to_owned(),
         fdo::Error::Failed(m) => {
             // El texto del demonio no se enseña (la frase es fija), pero queda en el registro.
             warn(&format!(
@@ -760,8 +761,8 @@ mod tests {
         assert!(all[1].contains("No te oí"), "{all:?}");
         assert!(all[2].contains("cancelado"), "{all:?}");
         assert!(all[3].contains("voz no está disponible"), "{all:?}");
-        // #77: el mismo texto que dicen la voz y la isla (`voice/text.rs::NO_MEMORY`).
-        assert_eq!(all[5], "No hay memoria para entenderte ahora");
+        // #77 / #102: el mismo texto que dice la voz (`ui_text::NO_MEMORY`).
+        assert_eq!(said(fdo::Error::NoMemory("x".into())), NO_MEMORY);
         let mut distinct = all.to_vec();
         distinct.sort();
         distinct.dedup();

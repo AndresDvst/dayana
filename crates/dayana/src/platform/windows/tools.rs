@@ -215,6 +215,9 @@ pub(super) async fn raw<T: Send + 'static>(
     what: &str,
     job: impl FnOnce(&dyn Os) -> io::Result<T> + Send + 'static,
 ) -> Result<io::Result<T>, ToolOutput> {
+    if cancel.is_cancelled() {
+        return Err(done(Outcome::Cancelled, CANCELLED));
+    }
     let os = Arc::clone(os);
     match blocking(move || job(&*os), cancel, Duration::ZERO).await {
         Ok(result) => Ok(result),

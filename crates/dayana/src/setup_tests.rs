@@ -18,6 +18,7 @@ use dayana_common::secrets::Secrets;
 use super::*;
 
 const KEY: &str = "fake-key-0123456789";
+const OLD_KEY: &str = "fake-previa-9876543210";
 
 /// Un stdin que no debe leerse: pánico si alguien lo intenta.
 struct NeverRead;
@@ -482,6 +483,45 @@ fn key_stdin(text: &str) -> &[u8] {
     text.as_bytes()
 }
 
+/// Nombres de entradas en `dir`, ordenados (sin recursión).
+fn entry_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn setup_error_shown(e: &SetupError) -> String {
+    format!("{e} | {e:?}")
+}
+
+/// Deja un `secrets` inválido que aun así incluye `OLD_KEY` en claro (sellado con DPAPI en Windows).
+fn write_corrupt_secrets_with_old_key(paths: &Paths) -> Vec<u8> {
+    // Comilla sin cerrar: la carga falla sin reescribir el archivo.
+    let plain = format!("groq = \"{OLD_KEY}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&paths.secrets_file, &plain).expect("escribir");
+        std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        std::fs::read(&paths.secrets_file).expect("leer")
+    }
+    #[cfg(windows)]
+    {
+        let sealed = dayana_win32::dpapi_protect(plain.as_bytes()).expect("sellar");
+        std::fs::write(&paths.secrets_file, &sealed).expect("escribir");
+        sealed
+    }
+}
+
 #[test]
 fn set_key_saves_the_key_and_keeps_the_others() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -561,7 +601,7 @@ fn set_key_when_elevated_refuses_without_reading_or_writing() {
 fn set_key_write_failure_exits_2_and_does_not_leak_the_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
-    // Una carpeta donde va el archivo de secretos: la carga o la escritura fallan.
+    // Carpeta donde iría el archivo: falla por E/S al escribir; no hay contenido previo que filtrar.
     std::fs::create_dir(&paths.secrets_file).expect("carpeta");
     let e = set_key(
         &paths,
@@ -575,13 +615,74 @@ fn set_key_write_failure_exits_2_and_does_not_leak_the_key() {
     assert!(!format!("{e:?}").contains(KEY), "{e:?}");
 }
 
+#[test]
+fn set_key_with_corrupt_secrets_exits_2_without_leaking_keys_or_touching_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let before = write_corrupt_secrets_with_old_key(&paths);
+    let secret_name = paths
+        .secrets_file
+        .file_name()
+        .expect("nombre")
+        .to_string_lossy()
+        .into_owned();
+    let parent = paths.secrets_file.parent().expect("carpeta del secreto");
+    assert_eq!(
+        entry_names(parent),
+        [secret_name.as_str()],
+        "sin .bak ni temporal"
+    );
+
+    let e = set_key(
+        &paths,
+        ProviderKind::Vertex,
+        key_stdin(&format!("{KEY}\n")),
+        false,
+    )
+    .expect_err("secrets inválido");
+    assert_eq!(code(&e), 2, "{e}");
+    let shown = setup_error_shown(&e);
+    for leaked in [KEY, OLD_KEY] {
+        assert!(!shown.contains(leaked), "{shown}");
+    }
+    assert_eq!(
+        std::fs::read(&paths.secrets_file).expect("leer"),
+        before,
+        "el archivo no debe cambiar"
+    );
+    assert_eq!(
+        entry_names(parent),
+        [secret_name.as_str()],
+        "sin .bak ni temporal tras el fallo"
+    );
+    for file in files(dir.path()) {
+        let bytes = std::fs::read(&file).expect("leer");
+        for leaked in [KEY.as_bytes(), OLD_KEY.as_bytes()] {
+            let in_file = bytes.windows(leaked.len()).any(|w| w == leaked);
+            let allowed = cfg!(unix) && file == paths.secrets_file && leaked == OLD_KEY.as_bytes();
+            assert!(!in_file || allowed, "clave filtrada en {}", file.display());
+        }
+    }
+}
+
+#[test]
+fn init_config_when_elevated_refuses_without_reading_or_writing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = paths_in(dir.path());
+    let e = init_config(&paths, NeverRead, true).expect_err("elevado");
+    assert!(matches!(e, SetupError::Elevated), "{e}");
+    assert_eq!(code(&e), 2);
+    assert!(!paths.config_file.exists());
+    assert!(files(&paths.config_dir).is_empty());
+}
+
 // ---------------------------------------------------------------- init_config
 
 #[test]
 fn init_config_writes_a_config_that_parses_back_as_asked() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
-    init_config(&paths, GOOD.as_bytes()).expect("ok");
+    init_config(&paths, GOOD.as_bytes(), false).expect("ok");
     let text = std::fs::read_to_string(&paths.config_file).expect("config.toml");
     let config = Config::parse(&text).expect("válido");
     let got: Vec<_> = config
@@ -628,7 +729,7 @@ fn init_config_writes_a_config_that_parses_back_as_asked() {
 fn init_config_without_ram_leaves_it_unset() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
-    init_config(&paths, good_without("ram_total_mb").as_bytes()).expect("ok");
+    init_config(&paths, good_without("ram_total_mb").as_bytes(), false).expect("ok");
     let text = std::fs::read_to_string(&paths.config_file).expect("config.toml");
     assert_eq!(Config::parse(&text).expect("válido").ram().total_mb, None);
 }
@@ -639,7 +740,7 @@ fn init_config_with_an_existing_config_exits_3_without_reading_or_touching_it() 
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
     std::fs::write(&paths.config_file, original).expect("escribir");
-    let e = init_config(&paths, NeverRead).expect_err("existe");
+    let e = init_config(&paths, NeverRead, false).expect_err("existe");
     assert!(matches!(e, SetupError::ConfigExists), "{e}");
     assert_eq!(code(&e), 3);
     assert_eq!(std::fs::read(&paths.config_file).expect("leer"), original);
@@ -655,7 +756,7 @@ fn init_config_counts_a_directory_as_existing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
     std::fs::create_dir(&paths.config_file).expect("carpeta");
-    let e = init_config(&paths, NeverRead).expect_err("existe");
+    let e = init_config(&paths, NeverRead, false).expect_err("existe");
     assert_eq!(code(&e), 3, "{e}");
 }
 
@@ -665,7 +766,7 @@ fn init_config_counts_a_dangling_symlink_as_existing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
     std::os::unix::fs::symlink(dir.path().join("no-existe"), &paths.config_file).expect("enlace");
-    let e = init_config(&paths, NeverRead).expect_err("existe");
+    let e = init_config(&paths, NeverRead, false).expect_err("existe");
     assert_eq!(code(&e), 3, "{e}");
     assert!(
         !dir.path().join("no-existe").exists(),
@@ -684,7 +785,7 @@ fn init_config_with_bad_input_exits_4_and_writes_nothing() {
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = paths_in(dir.path());
-        let e = init_config(&paths, input.as_bytes()).expect_err("entrada mala");
+        let e = init_config(&paths, input.as_bytes(), false).expect_err("entrada mala");
         assert_eq!(code(&e), 4, "{e}");
         assert!(!e.to_string().contains(KEY), "{e}");
         assert!(!paths.config_file.exists());
@@ -698,7 +799,7 @@ fn init_config_does_not_read_or_write_the_secrets_file() {
     let paths = paths_in(dir.path());
     // Basura que `Secrets::load` rechazaría: si la orden lo abriera, fallaría o lo cambiaría.
     std::fs::write(&paths.secrets_file, b"esto no es un archivo de secretos").expect("escribir");
-    init_config(&paths, GOOD.as_bytes()).expect("ok");
+    init_config(&paths, GOOD.as_bytes(), false).expect("ok");
     assert_eq!(
         std::fs::read(&paths.secrets_file).expect("leer"),
         b"esto no es un archivo de secretos"
@@ -725,6 +826,6 @@ fn init_config_ignores_a_leading_utf8_bom() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = paths_in(dir.path());
     let input = [&b"\xEF\xBB\xBF"[..], GOOD.as_bytes()].concat();
-    init_config(&paths, &input[..]).expect("con BOM");
+    init_config(&paths, &input[..], false).expect("con BOM");
     assert!(paths.config_file.exists());
 }

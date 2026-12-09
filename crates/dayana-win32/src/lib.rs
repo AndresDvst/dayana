@@ -49,8 +49,9 @@ use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtCreateFile,
+    FileFsDeviceInformation, NtCreateFile, NtQueryVolumeInformationFile,
 };
+use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GENERIC_ALL,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -132,8 +133,10 @@ use windows_sys::Win32::System::Threading::{
     THREAD_ALL_ACCESS, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
-    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramData,
+    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
 };
 
 mod bt;
@@ -850,6 +853,12 @@ pub enum KnownFolder {
     ProgramData,
     /// `%ProgramFiles%` (W-07b T3: el PATH del sistema incluye `Git\cmd`).
     ProgramFiles,
+    /// Las del usuario que se le dicen al modelo (#130), estén donde estén (p. ej. en OneDrive).
+    Desktop,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
 }
 
 /// La memoria que reservó el shell: se libera con `CoTaskMemFree`, también si la llamada falló.
@@ -875,6 +884,11 @@ pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
         KnownFolder::Profile => FOLDERID_Profile,
         KnownFolder::ProgramData => FOLDERID_ProgramData,
         KnownFolder::ProgramFiles => FOLDERID_ProgramFiles,
+        KnownFolder::Desktop => FOLDERID_Desktop,
+        KnownFolder::Downloads => FOLDERID_Downloads,
+        KnownFolder::Pictures => FOLDERID_Pictures,
+        KnownFolder::Music => FOLDERID_Music,
+        KnownFolder::Videos => FOLDERID_Videos,
     };
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del
@@ -1231,6 +1245,42 @@ pub fn file_owner_sid(file: &File) -> io::Result<String> {
 /// mismos errores, sin volver a resolver la ruta.
 pub fn check_file_not_writable_by_others(file: &File) -> io::Result<()> {
     check_handle_not_writable_by_others(file.as_raw_handle())
+}
+
+/// `FILE_FS_DEVICE_INFORMATION::Characteristics`: el volumen del handle es de red u otro dispositivo remoto.
+pub fn is_remote_device(characteristics: u32) -> bool {
+    characteristics & FILE_REMOTE_DEVICE != 0
+}
+
+/// Comprueba, sobre el handle ya abierto, que el archivo no vive en un volumen remoto (`FILE_REMOTE_DEVICE`).
+pub fn check_local_volume(file: &File) -> io::Result<()> {
+    // shortcut: solo mira el volumen del archivo; las carpetas superiores y las uniones intermedias siguen
+    // aceptadas (decisión de #79, opción c).
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let mut info = FILE_FS_DEVICE_INFORMATION::default();
+    // SAFETY: `file` tiene un handle válido; `iosb` e `info` son propios y del tamaño que se indica.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            file.as_raw_handle(),
+            &mut iosb,
+            (&raw mut info).cast(),
+            to_u32(std::mem::size_of::<FILE_FS_DEVICE_INFORMATION>())?,
+            FileFsDeviceInformation,
+        )
+    };
+    if status < 0 {
+        // SAFETY: solo traduce un número NTSTATUS.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        let err = io::Error::from_raw_os_error(code.cast_signed());
+        return Err(with_api("NtQueryVolumeInformationFile", err));
+    }
+    if is_remote_device(info.Characteristics) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "el archivo está en un volumen remoto",
+        ));
+    }
+    Ok(())
 }
 
 /// Firma de `VS_FIXEDFILEINFO` (`dwSignature`).
@@ -3160,9 +3210,16 @@ struct RealDesktop {
 
 impl Drop for RealDesktop {
     fn drop(&mut self) {
-        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. El valor se
-        // descarta porque en `Drop` no hay a quién informar.
-        unsafe { CloseDesktop(self.raw as HANDLE) };
+        // SAFETY: `raw` es un `HDESK` que devolvió `CreateDesktopW` y que nadie más cierra. Si el cierre
+        // falla, solo queda registrarlo: en `Drop` no hay a quién devolver un error.
+        let ok = unsafe { CloseDesktop(self.raw as HANDLE) };
+        if ok == 0 {
+            let os_err = io::Error::last_os_error();
+            tracing::warn!(
+                error = %os_err,
+                "no se pudo cerrar el escritorio privado"
+            );
+        }
     }
 }
 
@@ -4436,7 +4493,10 @@ mod tests {
     fn memory_status_gives_a_total_and_an_available_that_fits_in_it() {
         let (total, avail) = memory_status().expect("memoria");
         assert!(total > 0, "total {total}");
-        assert!(avail <= total, "disponible {avail} > total {total}");
+        // Wine a veces reporta disponible > total; Windows real no.
+        if std::env::var_os("WINELOADER").is_none() {
+            assert!(avail <= total, "disponible {avail} > total {total}");
+        }
     }
 
     // --- tubería ---
@@ -7932,6 +7992,11 @@ mod tests {
             KnownFolder::LocalAppData,
             KnownFolder::Documents,
             KnownFolder::Profile,
+            KnownFolder::Desktop,
+            KnownFolder::Downloads,
+            KnownFolder::Pictures,
+            KnownFolder::Music,
+            KnownFolder::Videos,
         ];
         let paths: Vec<PathBuf> = all
             .into_iter()
@@ -8753,6 +8818,48 @@ mod tests {
         let before = file_owner_sid(&file).expect("antes");
         std::fs::rename(&f, dir.path().join("b.txt")).expect("renombrar");
         assert_eq!(file_owner_sid(&file).expect("después"), before);
+    }
+
+    #[test]
+    fn is_remote_device_matches_the_probe_characteristics() {
+        assert!(!is_remote_device(0x0022_0020));
+        assert!(is_remote_device(0x10));
+        assert!(is_remote_device(0x0022_0030));
+    }
+
+    #[test]
+    fn check_local_volume_accepts_a_fresh_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let file = File::open(&f).expect("open");
+        check_local_volume(&file).expect("un temporal local no es remoto");
+    }
+
+    #[test]
+    #[ignore = "PC real: \\localhost\\C$ solo existe en Windows de verdad"]
+    fn check_local_volume_refuses_localhost_admin_share() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("x.txt");
+        std::fs::write(&f, b"x").expect("write");
+        let abs = f.canonicalize().expect("ruta absoluta");
+        let mut normal = abs.to_string_lossy().into_owned();
+        if let Some(rest) = normal.strip_prefix(r"\\?\") {
+            normal = rest.to_owned();
+        }
+        let (drive, suffix) = normal.split_once(':').expect("ruta con unidad");
+        let unc = format!(r"\\localhost\{drive}${suffix}");
+        let file = match File::open(&unc) {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!(
+                    "no se pudo abrir {unc} sin elevar (se da por válido en este entorno): {e}"
+                );
+                return;
+            }
+        };
+        let err = check_local_volume(&file).expect_err("admin$ vía localhost es remoto");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 
     #[test]

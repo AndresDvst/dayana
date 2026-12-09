@@ -7,8 +7,8 @@
 //! CONTRATO que fijan estas pruebas (para `gan-generator`), en `crate::pipe_server`
 //! (`#[cfg(any(windows, test))]`; todo `pub`). Los mensajes son los de `dayana_common::pipe`:
 //!
-//! - `struct ClientInfo { pub exe_ok: bool, pub pid: u32, pub creation_time: u64 }` (`Debug`, `Clone`,
-//!   `Copy`): lo que `pipe_client_exe`, `same_image` y `process_creation_time` dicen del cliente.
+//! - `enum ClientInfo { Unverified, Verified { pid, creation_time } }` (`Debug`, `Clone`, `Copy`):
+//!   lo que `pipe_client_exe`, `same_image` y `process_creation_time` dicen del cliente.
 //! - `trait Transport` con `async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>>` (una línea
 //!   SIN el `\n`; `None` = el otro lado cerró; `Err` = línea de más de 1 MiB o fallo de E/S; tiene que
 //!   ser cancelable: lo usa un `select!`) y `async fn write_line(&mut self, line: &[u8]) ->
@@ -34,7 +34,7 @@
 //!   desconocido, o un mensaje que no toca: el primero no es un `Opening`, o después de un `Hello`
 //!   llega otro `Hello`), o una línea demasiado larga.
 //! - `async fn handle_connection<T: Transport>(conn: &mut T, client: ClientInfo, ctx: &Ctx<'_>) -> Closed`:
-//!   1. si `!client.exe_ok`: `Rejected`, sin leer nada más;
+//!   1. si `ClientInfo::Unverified`: `Rejected`, sin leer nada más;
 //!   2. el primer mensaje es un `Opening`. `OpenWindow` llama a `ctx.open_window` una vez y termina
 //!      con `Done`, sin leer nada más. `Hello`: `NonceTable::redeem` con el PID y la hora del
 //!      cliente; `None` -> `Rejected`; `Some(rol)` -> `classify_pipe_client(true, Some(rol))`;
@@ -87,9 +87,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKOFF_MAX, BACKOFF_MIN, ClientInfo, Closed, Ctx, IDLE_LIMIT, MAX_CONNECTIONS, MeetControl,
-    NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, UiPrefs, UiSource,
-    WRITE_LIMIT, digest_matches, handle_connection, log_closed, next_backoff, should_log_failure,
+    BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
+    MAX_CONNECTIONS, MeetControl, NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher,
+    Transport, UiPrefs, UiSource, WRITE_LIMIT, connect_failure_level, digest_matches,
+    handle_connection, log_closed, next_backoff, should_log_failure,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -120,8 +121,7 @@ fn id(n: u64) -> ApprovalId {
 }
 
 fn client() -> ClientInfo {
-    ClientInfo {
-        exe_ok: true,
+    ClientInfo::Verified {
         pid: PID,
         creation_time: BORN,
     }
@@ -167,6 +167,26 @@ fn an_unknown_nonce_is_none_and_burns_nothing() {
     let mut table = counter_rng();
     let good = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
     assert_eq!(table.redeem(&[0xEE; 32], PID, BORN), None);
+    assert_eq!(table.redeem(&good, PID, BORN), Some(NonceRole::Window));
+}
+
+#[test]
+fn a_nonce_that_differs_only_in_the_first_byte_does_not_redeem_and_the_good_one_still_works() {
+    let mut table = counter_rng();
+    let good = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
+    let mut bad = good;
+    bad[0] ^= 0x01;
+    assert_eq!(table.redeem(&bad, PID, BORN), None);
+    assert_eq!(table.redeem(&good, PID, BORN), Some(NonceRole::Window));
+}
+
+#[test]
+fn a_nonce_that_differs_only_in_the_last_byte_does_not_redeem_and_the_good_one_still_works() {
+    let mut table = counter_rng();
+    let good = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
+    let mut bad = good;
+    bad[31] ^= 0x01;
+    assert_eq!(table.redeem(&bad, PID, BORN), None);
     assert_eq!(table.redeem(&good, PID, BORN), Some(NonceRole::Window));
 }
 
@@ -626,10 +646,7 @@ async fn without_a_nonce_only_open_window_goes_through_and_it_ends_the_connectio
 async fn an_unknown_exe_is_rejected_and_opens_nothing() {
     let env = Env::new();
     let (task, _view) = env.pend().await;
-    let unknown = ClientInfo {
-        exe_ok: false,
-        ..client()
-    };
+    let unknown = ClientInfo::Unverified;
     let nonce = env.issue(NonceRole::Window);
     let closed = env
         .run_as(unknown, async |peer| peer.send(&hello(nonce)))
@@ -666,9 +683,9 @@ async fn a_reused_pid_with_another_creation_time_is_rejected_and_the_nonce_is_bu
     let env = Env::new();
     let (task, _view) = env.pend().await;
     let nonce = env.issue(NonceRole::Window);
-    let impostor = ClientInfo {
+    let impostor = ClientInfo::Verified {
+        pid: PID,
         creation_time: BORN + 1,
-        ..client()
     };
     let closed = env.run_as(impostor, async |p| p.send(&hello(nonce))).await;
     assert_eq!(closed, Closed::Rejected);
@@ -683,14 +700,41 @@ async fn a_reused_pid_with_another_creation_time_is_rejected_and_the_nonce_is_bu
 async fn a_nonce_presented_by_another_process_is_rejected() {
     let env = Env::new();
     let nonce = env.issue(NonceRole::Window);
-    let other = ClientInfo {
+    let other = ClientInfo::Verified {
         pid: PID + 1,
-        ..client()
+        creation_time: BORN,
     };
     let closed = env.run_as(other, async |p| p.send(&hello(nonce))).await;
     assert_eq!(closed, Closed::Rejected);
     let closed = env.run(async |p| p.send(&hello(nonce))).await;
     assert_eq!(closed, Closed::Rejected, "quemado");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hello_with_a_nonce_off_by_one_byte_is_rejected_without_burning_the_real_one() {
+    let env = Env::new();
+    let good = env.issue(NonceRole::Window);
+    for mutator in [
+        |n: &mut [u8; 32]| {
+            n[0] ^= 0x01;
+        },
+        |n: &mut [u8; 32]| {
+            n[31] ^= 0x01;
+        },
+    ] {
+        let mut bad = good;
+        mutator(&mut bad);
+        let closed = env.run(async |p| p.send(&hello(bad))).await;
+        assert_eq!(closed, Closed::Rejected);
+    }
+    let closed = env
+        .run(async |peer| {
+            peer.send(&hello(good));
+            assert_eq!(peer.recv().await, no_approval());
+            peer.close();
+        })
+        .await;
+    assert_eq!(closed, Closed::Eof);
 }
 
 #[tokio::test(start_paused = true)]
@@ -903,10 +947,10 @@ async fn an_island_with_a_wrong_digest_does_not_approve() {
     .await;
 }
 
-/// RF-05: un `sudo` solo lo contesta su ventana de administrador. La isla, aun con el digest bueno,
-/// no lo aprueba: `Approvals::answer` dice que no y la aprobación sigue pendiente.
+/// RF-05: un `sudo` solo lo contesta su ventana de administrador. La isla no lo aprueba ni lo rechaza:
+/// `Approvals::answer` dice que no y la aprobación sigue pendiente.
 #[tokio::test(start_paused = true)]
-async fn an_island_cannot_approve_a_sudo() {
+async fn an_island_cannot_approve_or_reject_a_sudo() {
     let env = Env::new();
     let (task, view) = env.pend_sudo().await;
     let nonce = env.issue(NonceRole::Island);
@@ -915,6 +959,14 @@ async fn an_island_cannot_approve_a_sudo() {
         assert_eq!(peer.recv().await, approval_prop(&view));
         peer.send(&approve(5, view.id.get(), sudo_digest_of(&view)));
         assert_refused(&peer.recv().await, 5);
+        env.assert_pending(&task).await;
+        peer.send(&call(
+            6,
+            CallKind::Reject {
+                approval: view.id.get(),
+            },
+        ));
+        assert_refused(&peer.recv().await, 6);
         env.assert_pending(&task).await;
         peer.close();
     })
@@ -1868,6 +1920,23 @@ fn only_the_first_failure_and_one_in_ten_are_logged() {
     assert!(should_log_failure(1), "el primer fallo siempre se registra");
     let logged: Vec<u32> = (1..=40).filter(|n| should_log_failure(*n)).collect();
     assert_eq!(logged, [1, 10, 20, 30, 40]);
+}
+
+#[test]
+fn connect_failure_level_for_each_attempt_up_to_forty() {
+    use tracing::Level;
+
+    assert_eq!(CONNECT_FAIL_ERROR, 20);
+    for failures in 1..=40 {
+        let level = connect_failure_level(failures);
+        if !should_log_failure(failures) {
+            assert_eq!(level, None, "fallo {failures}");
+        } else if failures >= CONNECT_FAIL_ERROR {
+            assert_eq!(level, Some(Level::ERROR), "fallo {failures}");
+        } else {
+            assert_eq!(level, Some(Level::WARN), "fallo {failures}");
+        }
+    }
 }
 
 // -- Meet por la tubería (W-12a, RF-06.5, RF-07.13) --
