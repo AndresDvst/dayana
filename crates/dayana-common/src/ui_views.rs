@@ -94,6 +94,10 @@ pub const HISTORY_PICK: &str = "Elige una conversación para leerla.";
 pub const HISTORY_NO_TURNS: &str = "Esta conversación no tiene turnos que mostrar.";
 pub const RESUME_LABEL: &str = "Retomar esta conversación";
 pub const RESUME_TOOLTIP: &str = "Lo que escribas continúa esta conversación";
+/// Lo que dice Ajustes cuando Dayana aceptó reiniciarse para aplicar lo guardado (#117, T9). Es el
+/// mismo texto que en Linux.
+pub const RESTARTING_NOTE: &str = "Reiniciando Dayana…";
+
 /// La fila de una sesión sin vista previa.
 pub const NO_PREVIEW: &str = "(sin texto)";
 /// La sesión que continúa otra que no está en la lista.

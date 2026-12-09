@@ -60,7 +60,17 @@ fn changes_without_effect(loaded: &SettingsSnapshot, now: &SettingsSnapshot) -> 
     effective != *now
 }
 
-/// Un Guardar que cambió el acento o la posición y espera que Dayana los aplique.
+/// Qué le pide un Guardar a Dayana (#117, T9): relee solo `[ui]` y lo aplica en caliente, o valida
+/// todo y se reinicia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadKind {
+    /// Solo cambió `[ui]`: `Link::reload_ui`.
+    Ui,
+    /// Cambió algo más (o una clave): `Link::reload_config`.
+    Config,
+}
+
+/// Un Guardar que cambió algo y espera que Dayana lo aplique.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PendingUi {
     /// Además cambió algo que solo se aplica al reiniciar.
@@ -74,6 +84,12 @@ impl PendingUi {
     pub fn after(mut self, older: Option<PendingUi>) -> PendingUi {
         self.restart_too |= older.is_some_and(|o| o.restart_too);
         self
+    }
+
+    /// Qué llamada hace falta. RED (#117, T9): sin implementar, siempre `Ui`.
+    #[must_use]
+    pub fn kind(&self) -> ReloadKind {
+        ReloadKind::Ui
     }
 
     /// Lo que se dice mientras no llega la respuesta.

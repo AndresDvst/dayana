@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use dayana_common::callers::{ApprovalId, CallerClass, may_read_sudo_request};
 use dayana_common::config::{Config, ConfigError};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire};
 use dayana_common::island::IslandPosition;
+use dayana_common::paths::Paths;
 use dayana_common::pipe::{
     Access, CallKind, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg, classify_pipe_client,
     encode_line, parse_call, parse_opening,
@@ -474,6 +476,23 @@ impl UiSource {
     }
 }
 
+/// Los textos con los que `ReloadConfig` rechaza (#117, T9), fijos: nunca llevan lo que dice un archivo.
+pub const RELOAD_ALREADY: &str = "ya hay un reinicio en marcha";
+pub const RELOAD_INVALID: &str = "config.toml o los secretos no son válidos";
+pub const RELOAD_BUSY: &str = "Dayana está ocupada";
+
+/// Lo que `ReloadConfig` pide al bucle principal: reiniciar el demonio (#117, T9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadRequest;
+
+/// Lo que necesita `CallKind::ReloadConfig`: de dónde validar la configuración, por dónde pedir el
+/// reinicio y la bandera que impide pedirlo dos veces (paridad con `ReloadConfig` de D-Bus).
+pub struct ReloadControl {
+    pub paths: Paths,
+    pub tx: mpsc::Sender<ReloadRequest>,
+    pub reloading: AtomicBool,
+}
+
 /// Meet para la tubería (W-12a). Solo la isla pide y ve reuniones (RF-06.5, RF-07.13).
 pub struct MeetControl {
     pub link: MeetLink,
@@ -515,6 +534,8 @@ pub struct Ctx<'a> {
     /// `ReloadUi` lo relee (W-11b).
     pub ui: &'a UiSource,
     pub meet: &'a MeetControl,
+    /// El reinicio que pide `ReloadConfig` (#117, T9).
+    pub reload: &'a ReloadControl,
     /// Lanza la ventana (`OpenWindow`).
     pub open_window: &'a (dyn Fn() -> io::Result<()> + Sync),
 }
@@ -908,7 +929,7 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
         CallKind::Reject { .. } => Method::Reject,
         CallKind::Cancel => Method::Cancel,
         // El mismo permiso que `ReloadConfig` en D-Bus: solo la ventana, que es quien guarda Ajustes.
-        CallKind::ReloadUi => Method::ReloadConfig,
+        CallKind::ReloadUi | CallKind::ReloadConfig => Method::ReloadConfig,
         CallKind::StartMeet { .. } => Method::StartMeet,
         CallKind::StopMeet => Method::StopMeet,
     };
@@ -982,6 +1003,8 @@ fn run_call(call: &CallKind, class: CallerClass, ctx: &Ctx<'_>) -> Result<Later,
             tracing::warn!(error = %e, "no se pudo releer [ui]; se mantiene lo anterior");
             "no se pudo leer config.toml"
         }),
+        // RED (#117, T9): sin lógica todavía.
+        CallKind::ReloadConfig => Err("sin implementar"),
         CallKind::Reject { approval } => {
             let (id, by, _view) = pending_for(*approval, class, ctx)?;
             answer(ctx, id, by, false)

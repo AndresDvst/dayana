@@ -11,6 +11,7 @@ use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use dayana::agent::{Conversation, ToolCtx};
@@ -29,7 +30,7 @@ use dayana::pipe_server::os::{
     serve_pipe as serve_connections,
 };
 use dayana::pipe_server::{
-    MAX_CONNECTIONS, MeetControl, NonceTable, SudoNonceSpawner, UiPrefs, UiSource,
+    MAX_CONNECTIONS, MeetControl, NonceTable, ReloadControl, SudoNonceSpawner, UiPrefs, UiSource,
 };
 use dayana::platform::windows::elevator::RealElevator;
 use dayana::platform::windows::path_resolver::RealResolver;
@@ -406,6 +407,12 @@ async fn serve(
                 meet: meet_control,
                 nonces: &nonces,
                 turn: state.subscribe(),
+                // shortcut: T9b conecta el receptor al bucle principal; sin él, `ReloadConfig` da «Dayana se está cerrando».
+                reload: ReloadControl {
+                    paths: paths.clone(),
+                    tx: mpsc::channel(1).0,
+                    reloading: AtomicBool::new(false),
+                },
                 ui: UiSource::new(
                     paths.config_file.clone(),
                     UiPrefs {
@@ -547,6 +554,8 @@ struct PipeParts<'a> {
     /// `[ui]`; sin él, el acento de la plataforma (en Windows, `system`, ADR-74) y la isla arriba
     /// (RF-06.12). `ReloadUi` lo relee de `config.toml` (W-11b).
     ui: UiSource,
+    /// El reinicio que pide `ReloadConfig` (#117, T9).
+    reload: ReloadControl,
 }
 
 /// Cuántas órdenes de «Abrir isla» caben sin atender.
@@ -587,6 +596,7 @@ async fn serve_pipe(
         nonces,
         turn,
         ui,
+        reload,
     } = parts;
     let voice_state = voice.state();
     let (state_tx, state) = watch::channel(combined(*turn.borrow(), *voice_state.borrow()));
@@ -611,6 +621,7 @@ async fn serve_pipe(
         state,
         ui,
         meet,
+        reload,
     });
     // Se para al soltarla, también si el demonio sale por Ctrl+C.
     let _tray = tray_ui::start(Arc::clone(&shared), island_tx);

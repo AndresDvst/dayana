@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Accept, ClientInfo, Ctx, MeetControl, NonceTable, SudoUiChild, SudoUiLauncher, Transport,
-    UiSource, accept_client, handle_connection, log_closed, supervise_instances,
+    Accept, ClientInfo, Ctx, MeetControl, NonceTable, ReloadControl, SudoUiChild, SudoUiLauncher,
+    Transport, UiSource, accept_client, handle_connection, log_closed, supervise_instances,
 };
 use crate::daemon::{Request, State, TurnSlot, VoiceLink, lock_recovering};
 use crate::island::{IslandChild, IslandLauncher};
@@ -460,6 +460,8 @@ pub struct Shared {
     pub ui: UiSource,
     /// Meet, para la isla (W-12a).
     pub meet: MeetControl,
+    /// El reinicio que pide `ReloadConfig` (#117, T9).
+    pub reload: ReloadControl,
 }
 
 /// Atiende las instancias de `pool` (el conjunto de `create_pipe_pool`), una tarea por instancia. Las
@@ -508,6 +510,7 @@ async fn serve_instance(mut pipe: NamedPipeServer, shared: Arc<Shared>) {
             state: &shared.state,
             ui: &shared.ui,
             meet: &shared.meet,
+            reload: &shared.reload,
             open_window: &open,
         };
         let closed = handle_connection(&mut transport, info, &ctx).await;
@@ -677,6 +680,15 @@ mod tests {
                 link: crate::meet::link().0,
                 whole_system: watch::channel(false).1,
                 off: false,
+            },
+            reload: ReloadControl {
+                paths: dayana_common::paths::Paths::resolve_windows(
+                    Path::new(r"C:\no\existe"),
+                    Path::new(r"C:\no\existe\Roaming"),
+                    Path::new(r"C:\no\existe\Local"),
+                ),
+                tx: mpsc::channel(1).0,
+                reloading: std::sync::atomic::AtomicBool::new(false),
             },
         })
     }

@@ -70,7 +70,7 @@
 //!      reinicia con cada línea recibida.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,6 +78,7 @@ use dayana_common::accent::{Accent, VIOLET};
 use dayana_common::callers::{ApprovalId, CallerClass};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::IslandPosition;
+use dayana_common::paths::Paths;
 use dayana_common::pipe::{
     Call, CallKind, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg, encode_line,
     parse_server_msg,
@@ -90,10 +91,10 @@ use tokio_util::sync::CancellationToken;
 use super::RejectLimiter;
 use super::{
     Accept, BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
-    MAX_CONNECTIONS, MeetControl, NonceTable, Rejection, SudoNonceSpawner, SudoUiChild,
-    SudoUiLauncher, Transport, UiPrefs, UiSource, WRITE_LIMIT, accept_client,
-    connect_failure_level, digest_matches, drain_instances, handle_connection, log_closed,
-    next_backoff, should_log_failure, supervise_instances,
+    MAX_CONNECTIONS, MeetControl, NonceTable, Rejection, ReloadControl, ReloadRequest,
+    SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, UiPrefs, UiSource, WRITE_LIMIT,
+    accept_client, connect_failure_level, digest_matches, drain_instances, handle_connection,
+    log_closed, next_backoff, should_log_failure, supervise_instances,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -400,6 +401,9 @@ struct Env {
     dir: tempfile::TempDir,
     opened: AtomicUsize,
     meet: MeetControl,
+    /// El reinicio que pide `ReloadConfig` (#117, T9) y su receptor, para ver qué se pidió.
+    reload: ReloadControl,
+    reload_rx: Mutex<mpsc::Receiver<ReloadRequest>>,
     /// El lado de la rama de Meet: las pruebas de Meet lo toman y lo atienden.
     meet_branch: Mutex<Option<MeetBranch>>,
     whole_system: watch::Sender<bool>,
@@ -413,7 +417,20 @@ impl Env {
         let ui = UiSource::new(dir.path().join("config.toml"), PREFS);
         let (link, meet_branch) = meet::link();
         let whole_system = watch::Sender::new(false);
+        let (reload_tx, reload_rx) = mpsc::channel(1);
+        // Sin archivos: los de `reload.rs` los escribe quien los necesita.
+        let paths = Paths::resolve(
+            dir.path(),
+            Some(dir.path().as_os_str()),
+            Some(dir.path().as_os_str()),
+        );
         Self {
+            reload: ReloadControl {
+                paths,
+                tx: reload_tx,
+                reloading: AtomicBool::new(false),
+            },
+            reload_rx: Mutex::new(reload_rx),
             meet: MeetControl {
                 link,
                 whole_system: whole_system.subscribe(),
@@ -531,6 +548,7 @@ impl Env {
             state: &self.state_rx,
             ui: &self.ui,
             meet: &self.meet,
+            reload: &self.reload,
             open_window: &open,
         };
         // Con el reloj pausado, una conexión que no cierra cuando debía se quedaría esperando para
@@ -828,6 +846,7 @@ async fn an_oversize_line_from_the_transport_closes_with_protocol() {
         state: &env.state_rx,
         ui: &env.ui,
         meet: &env.meet,
+        reload: &env.reload,
         open_window: &open,
     };
     let closed = handle_connection(&mut TooLong, client(), &ctx).await;
@@ -1095,6 +1114,10 @@ async fn a_sudo_window_cannot_approve_another_id_nor_send_text_nor_cancel() {
 // -- SendText con `resume` (T8, #117) --
 
 mod resume;
+
+// -- ReloadConfig (T9, #117) --
+
+mod reload;
 
 // -- SendText y Cancel --
 
@@ -1822,6 +1845,7 @@ async fn serve_window(
         state: &env.state_rx,
         ui: &env.ui,
         meet: &env.meet,
+        reload: &env.reload,
         open_window: &open,
     };
     tokio::time::timeout(limit, handle_connection(conn, client(), &ctx)).await
