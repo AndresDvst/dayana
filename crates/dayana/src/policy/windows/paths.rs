@@ -243,9 +243,11 @@ pub const WIN_CONFIRM_WRITE: &[(Base, &str)] = &[
     (Base::Documents, "PowerShell"),
     (Base::Documents, "WindowsPowerShell"),
     // Lo que se ejecuta al abrir una consola, el editor o un cliente MCP (paridad con `.local/bin` y
-    // `.config/Code`): los `.cmd` globales de npm, Claude Desktop, Windows Terminal y VS Code.
+    // `.config/Code`): los `.cmd` globales de npm, Claude Desktop, Windows Terminal y VS Code. De Claude
+    // Desktop, la carpeta entera: carga extensiones y servidores MCP de ella. Su versión MSIX
+    // (`Packages\Claude_*`) va aparte, en `in_claude_package`.
     (Base::Roaming, "npm"),
-    (Base::Roaming, r"Claude\claude_desktop_config.json"),
+    (Base::Roaming, "Claude"),
     (Base::Roaming, r"Code\User"),
     (Base::Local, r"Microsoft\Windows Terminal"),
     (Base::Profile, ".claude.json"),
@@ -531,6 +533,18 @@ fn in_terminal_package(comps: &[String], packages: &[String]) -> bool {
             .is_some_and(|c| name_matches(c, TERMINAL_PACKAGE))
 }
 
+/// Dentro de la carpeta de datos de Claude Desktop empaquetado:
+/// `Local\Packages\Claude_<id>\LocalCache\Roaming\Claude` (la copia de `%APPDATA%\Claude` del MSIX).
+fn in_claude_package(comps: &[String], packages: &[String]) -> bool {
+    comps.starts_with(packages)
+        && comps
+            .get(packages.len())
+            .is_some_and(|c| name_matches(c, &["claude_*"]))
+        && comps
+            .get(packages.len() + 1..packages.len() + 4)
+            .is_some_and(|rest| rest == ["localcache", "roaming", "claude"])
+}
+
 /// La protección de UNA ruta ya final, sin mirar su texto de entrada.
 fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection {
     let comps = norm(path);
@@ -550,6 +564,7 @@ fn classify(path: &str, access: Access, links: u32, roots: &Roots) -> Protection
                     || name_matches(name, WRITE_NAME_PATTERNS)
                     || runs_on_its_own(&comps)
                     || in_terminal_package(&comps, &roots.packages)
+                    || in_claude_package(&comps, &roots.packages)
             }
             // Recorrer un antepasado acaba leyendo lo protegido que cuelga de él.
             Access::Search => {
@@ -2118,11 +2133,49 @@ mod tests {
         }
     }
 
+    /// Claude Desktop carga extensiones y servidores MCP de su carpeta: escribir en ella es ejecutar (#129).
+    #[test]
+    fn la_carpeta_de_claude_desktop_entera_se_protege_solo_al_escribir() {
+        let msix = format!(r"{LOCAL}\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude");
+        let mut all = Vec::new();
+        for base in [format!(r"{ROAM}\Claude"), msix] {
+            for rel in [
+                "",
+                r"\otro.json",
+                r"\claude_desktop_config.json",
+                r"\Claude Extensions\x\manifest.json",
+                r"\CLAUDE EXTENSIONS",
+                r"\a\b\c.js",
+            ] {
+                all.push(format!("{base}{rel}"));
+            }
+        }
+        for p in all {
+            assert_eq!(prot(&p, Access::Write), Protection::Confirm, "{p}");
+            assert_eq!(prot(&p, Access::Read), Protection::Free, "{p} al leer");
+        }
+    }
+
+    #[test]
+    fn lo_que_se_parece_a_la_carpeta_de_claude_desktop_es_libre() {
+        for p in [
+            format!(r"{ROAM}\Claude2\a.json"),
+            format!(r"{ROAM}\a\Claude\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalState\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalCache\Roaming\Otra\a.json"),
+            format!(r"{LOCAL}\Packages\Claude_x\LocalCache\Roaming\Claude2\a.json"),
+            format!(r"{LOCAL}\Packages\Otra_x\LocalCache\Roaming\Claude\a.json"),
+            format!(r"{LOCAL}\Packages\Claude2\LocalCache\Roaming\Claude\a.json"),
+        ] {
+            assert_eq!(prot(&p, Access::Write), Protection::Free, "{p}");
+        }
+    }
+
     #[test]
     fn lo_que_se_parece_a_los_destinos_nuevos_es_libre() {
         for p in [
             format!(r"{ROAM}\npm2\a.cmd"),
-            format!(r"{ROAM}\Claude\otro.json"),
+            format!(r"{ROAM}\Claude2\otro.json"),
             format!(r"{ROAM}\Code\Cache\a"),
             format!(r"{ROAM}\Code\User2\settings.json"),
             format!(r"{LOCAL}\Packages\Otra.App_x\LocalState\settings.json"),
