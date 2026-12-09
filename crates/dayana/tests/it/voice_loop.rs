@@ -11,7 +11,7 @@
 //! - `Wake` se acepta en reposo, en `Transcribing`, en `Thinking`, en `Speaking` y en `FollowUp`;
 //!   en `Listening` y `Muted` no hace nada.
 //! - G2 ronda 1: cada petición lleva su número de turno; un resultado con otro número es rezagado.
-//!   Plazos de seguridad: 45 s en `Transcribing`, 60 s en `Speaking` y tope de 60 s de escucha.
+//!   Plazos de seguridad: 85 s en `Transcribing`, 60 s en `Speaking` y tope de 60 s de escucha.
 //! - Un `Phrase` solo vale tras su `SpeechStart` abierto, y solo en `Listening`.
 //! - «para»: `CancelOwn` si la voz tiene una petición suya viva (de `Enqueue` a `Reply`), y si no,
 //!   `CancelTurnSlot`; después, reposo.
@@ -1678,13 +1678,13 @@ fn un_enqueued_ok_tardio_tras_interrumpir_gasta_la_sesion_nueva() {
 // ---- 2. plazos de seguridad ----
 
 #[test]
-fn transcribing_vence_a_45_s() {
+fn transcribing_vence_a_85_s() {
     let mut h = H::new(false);
     h.at(1000);
     to_transcribing(&mut h);
-    assert_eq!(h.at(1000 + 44_999).step(Event::Tick), vec![]);
+    assert_eq!(h.at(1000 + 84_999).step(Event::Tick), vec![]);
     assert_eq!(h.phase(), P::Transcribing);
-    assert_eq!(h.at(1000 + 45_000).step(Event::Tick), rest());
+    assert_eq!(h.at(1000 + 85_000).step(Event::Tick), rest());
     assert_eq!(h.phase(), P::Idle);
     // La transcripción que llega tarde ya no hace nada.
     assert_eq!(h.heard("abre el navegador"), vec![]);
@@ -2811,7 +2811,7 @@ fn exit_by(name: &str) -> Vec<Command> {
         }
         "plazo de la transcripción" => {
             to_transcribing(&mut h);
-            h.at(45_000).step(Event::Tick);
+            h.at(85_000).step(Event::Tick);
         }
         "plazo del habla" => {
             to_speaking(&mut h);
@@ -3780,7 +3780,7 @@ fn a_transcription_that_never_returns_ends_the_dictation_at_its_deadline() {
     h.at(0).step(Event::Dictate);
     h.at(100).step(Event::SpeechStart);
     h.at(1_000).step(Event::Phrase(audio()));
-    let cmds = h.at(47_000).step(Event::Tick);
+    let cmds = h.at(87_000).step(Event::Tick);
     let all = dictated_all(&cmds);
     assert!(matches!(all.as_slice(), [Err(_)]), "{cmds:?}");
     assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");

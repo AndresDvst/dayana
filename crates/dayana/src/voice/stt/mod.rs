@@ -40,7 +40,7 @@ pub enum SttError {
     /// El ayudante `dayana-stt` falló, murió o respondió algo inválido. El texto es el motivo.
     #[error("fallo del ayudante de transcripción: {0}")]
     Helper(String),
-    /// Venció un plazo (10 s hasta «listo», de 15 a 25 s por petición local, 8 s en el remoto).
+    /// Venció un plazo (10 s hasta «listo», de 30 a 45 s por petición local, 8 s en el remoto).
     #[error("la transcripción tardó demasiado")]
     Timeout,
     /// Texto vacío o solo con espacios o U+FFFD: «no se entendió», nunca una orden.
@@ -107,10 +107,16 @@ pub trait Transcriber: Send {
 /// Plazo de espera de la ranura del Whisper local (y, en Linux, hasta que el ayudante escribe
 /// «listo»).
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Suelo del plazo por petición.
-pub const REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(15);
-/// Tope del plazo por petición: con el remoto (8 s) y el arranque (10 s) cabe en `TRANSCRIBE_WINDOW`.
-pub const REQUEST_TIMEOUT_MAX: Duration = Duration::from_secs(25);
+/// Suelo del plazo por petición. Medido en el PC de Andrés (Whisper local con la barrera, release):
+/// la primera transcripción con la caché de disco fría tarda 15,0 s con 2 s de audio (carga
+/// `ggml-small-q5_1.bin`, 190 MB; `whisper-cli` carga el modelo en CADA petición, así que se repite
+/// cada vez que se enfría la caché); en caliente, 3,7 s. Con el suelo anterior (15 s) la primera
+/// orden por voz vencía. (El suelo cuenta desde que el hijo se lanza, no desde verificar: #151.)
+pub const REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(30);
+/// Tope del plazo por petición: con el remoto (8 s) y el arranque (10 s en Linux, 30 s de verificar
+/// y lanzar en Windows) el peor caso es de 63 s (Linux) u 83 s (Windows), y cabe en
+/// `TRANSCRIBE_WINDOW` (85 s).
+pub const REQUEST_TIMEOUT_MAX: Duration = Duration::from_secs(45);
 
 /// Plazo por petición (AR-06): 10 s más el doble de lo que dura el audio a 16 kHz, entre
 /// [`REQUEST_TIMEOUT_MIN`] y [`REQUEST_TIMEOUT_MAX`].

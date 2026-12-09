@@ -37,9 +37,10 @@ pub const LISTEN_WINDOW: Duration = Duration::from_secs(8);
 pub const SPEECH_WINDOW: Duration = Duration::from_secs(35);
 /// Tope de una escucha desde que empieza, para que el ruido descartado no la alargue sin fin.
 pub const LISTEN_MAX: Duration = Duration::from_secs(60);
-/// Plazo de seguridad de una transcripción: por encima del peor caso de ~43 s (8 s del remoto,
-/// 10 s de arranque del ayudante y hasta 25 s del local).
-pub const TRANSCRIBE_WINDOW: Duration = Duration::from_secs(45);
+/// Plazo de seguridad de una transcripción: por encima del peor caso, 83 s en Windows (8 s del
+/// remoto, 30 s de verificar y lanzar y hasta 45 s del local) y 63 s en Linux (8 + 10 de arranque
+/// del ayudante + 45).
+pub const TRANSCRIBE_WINDOW: Duration = Duration::from_secs(85);
 /// Plazo de seguridad de la habla desde el último `Speak` o `SentenceStarted`.
 pub const SPEAK_WINDOW: Duration = Duration::from_secs(60);
 
