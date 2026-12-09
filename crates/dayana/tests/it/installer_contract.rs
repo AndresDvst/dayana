@@ -493,3 +493,151 @@ fn phase_2_verifies_each_zip_before_expanding_it() {
         "el sha256 se comprueba antes de extraer"
     );
 }
+
+// --- #135 (W1-T7): Visual C++ Redistributable 2015-2022 (x64) ---
+
+/// El código de una función sin sus líneas de comentario: una prueba de texto no puede pasar por un comentario.
+fn code_of(name: &str) -> String {
+    function_body(INSTALL_PS1, name)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Posición de `needle` en `text`, con un mensaje claro si falta.
+fn at(text: &str, needle: &str) -> usize {
+    text.find(needle)
+        .unwrap_or_else(|| panic!("falta `{needle}`"))
+}
+
+#[test]
+fn vc_detection_reads_the_registry_and_the_five_dlls() {
+    let body = code_of("Get-VcRedistVersion");
+    assert!(body.contains(r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64"));
+    for needle in [
+        "'Installed'",
+        "'Major'",
+        "SystemDirectory",
+        "Test-PathPresent",
+    ] {
+        assert!(body.contains(needle), "la detección debe usar {needle}");
+    }
+    assert!(body.contains("$VcRedistDlls"));
+    let list = INSTALL_PS1
+        .lines()
+        .find(|l| l.starts_with("$VcRedistDlls = "))
+        .expect("falta $VcRedistDlls");
+    for dll in [
+        "MSVCP140.dll",
+        "MSVCP140_1.dll",
+        "VCRUNTIME140.dll",
+        "VCRUNTIME140_1.dll",
+        "VCOMP140.dll",
+    ] {
+        assert!(list.contains(dll), "la detección debe exigir {dll}");
+    }
+}
+
+#[test]
+fn vc_download_is_https_from_microsoft_with_tls12() {
+    let url = concat!(
+        "$VcRedistUrl = '",
+        "https://aka.ms/vs/17/release/vc_redist.x64.exe'"
+    );
+    assert_eq!(INSTALL_PS1.matches(url).count(), 1);
+    let pattern = INSTALL_PS1
+        .lines()
+        .find(|l| l.starts_with("$MicrosoftHostPattern = "))
+        .expect("falta $MicrosoftHostPattern");
+    for host in [
+        r"aka\.ms",
+        r"download\.microsoft\.com",
+        r"visualstudio\.microsoft\.com",
+    ] {
+        assert!(pattern.contains(host), "{host} debe estar permitido");
+    }
+    let receive = code_of("Receive-File");
+    assert!(receive.contains("Tls12"));
+    assert!(receive.contains("$HostPattern") && receive.contains("ResponseUri.Host"));
+    let install = code_of("Install-VcRedist");
+    assert!(
+        install.contains("Receive-File $VcRedistUrl $file")
+            && install.contains("-HostPattern $MicrosoftHostPattern")
+    );
+}
+
+#[test]
+fn vc_signature_must_be_valid_and_microsoft() {
+    let sig = code_of("Assert-MicrosoftSigned");
+    for needle in [
+        "Get-AuthenticodeSignature -LiteralPath",
+        "'Valid'",
+        "O=Microsoft Corporation",
+        "throw",
+    ] {
+        assert!(
+            sig.contains(needle),
+            "la comprobación de firma necesita {needle}"
+        );
+    }
+}
+
+#[test]
+fn vc_install_order_whatif_signature_then_run() {
+    let install = code_of("Install-VcRedist");
+    let detect = at(&install, "Get-VcRedistVersion");
+    let whatif = at(&install, "$WhatIfPreference");
+    let ask = at(&install, "Read-YesNo");
+    let download = at(&install, "Receive-File");
+    let signed = at(&install, "Assert-MicrosoftSigned");
+    let run = at(&install, "Start-Process");
+    assert!(detect < whatif && whatif < ask && ask < download && download < signed && signed < run);
+    // El registro de «WhatIf» no descarga ni instala: sale antes de la pregunta.
+    assert!(install[whatif..ask].contains("return"));
+}
+
+#[test]
+fn vc_install_uses_quiet_flags_and_handles_exit_codes() {
+    let install = code_of("Install-VcRedist");
+    assert!(install.contains("'/install', '/quiet', '/norestart'"));
+    for needle in ["-Verb RunAs", "-Wait", "-PassThru", "3010", "1638"] {
+        assert!(install.contains(needle), "falta {needle}");
+    }
+}
+
+#[test]
+fn vc_download_is_always_deleted() {
+    let install = code_of("Install-VcRedist");
+    let finally = at(&install, "finally");
+    assert!(install[finally..].contains("Delete($file)"));
+    assert!(!install.contains("Invoke-Expression") && !code_of("Receive-File").contains("iex "));
+}
+
+#[test]
+fn vc_step_runs_in_install_before_the_downloads() {
+    let install = code_of("Install-Dayana");
+    let aces = at(&install, "$folderAces = ");
+    let vc = at(&install, "Install-VcRedist $stage $folderAces");
+    let downloads = at(&install, "Save-Downloads $stage");
+    assert!(aces < vc && vc < downloads);
+}
+
+/// El exe se abre sin compartir escritura ni borrado antes de comprobar la firma, y no se suelta hasta el `finally`:
+/// así nadie puede cambiar lo verificado antes de que el UAC lo eleve.
+#[test]
+fn vc_exe_is_locked_from_signature_check_until_it_has_run() {
+    let install = code_of("Install-VcRedist");
+    let open = at(
+        &install,
+        "$lock = [System.IO.File]::Open($file, 'Open', 'Read', 'Read')",
+    );
+    let download = at(&install, "Receive-File");
+    let signed = at(&install, "Assert-MicrosoftSigned");
+    let run = at(&install, "Start-Process");
+    let finally = at(&install, "finally");
+    assert!(download < open && open < signed && signed < run && run < finally);
+    let cleanup = &install[finally..];
+    let release = at(cleanup, "$lock.Dispose()");
+    assert!(release < at(cleanup, "Delete($file)"));
+}

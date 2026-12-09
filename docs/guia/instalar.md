@@ -87,6 +87,7 @@ Si usas Whisper local, descarga un modelo cuantizado (por defecto, `ggml-small-q
 - El paquete se genera desde Linux con `scripts/build-windows.sh` (mingw-w64).
 - Se ejecuta desde la carpeta del paquete, en una PowerShell de 64 bits sin elevar: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
 - Pregunta por 3 proveedores y sus modelos, el Whisper, las claves de API (sin mostrarlas) y el arranque con la sesión.
+- Si falta el Visual C++ Redistributable 2015-2022 (x64), que necesita la voz, pide permiso, lo descarga de Microsoft, comprueba su firma e instala tras el UAC.
 - Con un solo UAC copia el programa a `%ProgramFiles%\Dayana` y verifica su sha256.
 - `-WhatIf` no cambia nada; `-Uninstall` desinstala.
 

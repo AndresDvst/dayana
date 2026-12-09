@@ -13,6 +13,8 @@ preguntas de CC-05 (todas antes de cambiar nada, para que haya un solo UAC), cre
 pone las ACE del marcador en el registro. Con Dayana en marcha no instala (hay que cerrarla antes de descargar nada).
 Tras la fase 2 y tras guardar las claves y la configuración escribe la clave Run (si se quiere arrancar con la sesión) y
 registra el AUMID de los avisos (HKCU\Software\Classes\AppUserModelId): nombre e icono de los toasts.
+Si falta el Visual C++ Redistributable 2015-2022 (x64), que importan Whisper, Piper y ONNX Runtime, lo dice, pide permiso, lo baja de Microsoft
+(HTTPS, hosts de Microsoft), comprueba su firma Authenticode e instala tras el UAC (no se desinstala con Dayana: es compartido).
 También descarga (HTTPS, tamaño y sha256 fijados, unos 470 MB la primera vez) Whisper, Piper, ONNX Runtime, pdftotext
 y los modelos de voz. Lo bajado se guarda en %LOCALAPPDATA%\Dayana-descargas hasta que la instalación termina; los
 modelos van a %LOCALAPPDATA%\Dayana-models y los programas, a %ProgramFiles%\Dayana (los copia, verifica y extrae la
@@ -77,6 +79,13 @@ $DefaultStt = 'groq'
 # Plazo total de las descargas (no solo por solicitud): Save-Downloads arranca el reloj.
 $DownloadLimitMinutes = 90
 $script:DownloadClock = [Diagnostics.Stopwatch]::new()
+
+# Visual C++ Redistributable 2015-2022 (x64): lo importan Whisper, Piper y ONNX Runtime. No hay sha256 fijo (cambia con cada versión):
+# la comprobación es la firma Authenticode de Microsoft. aka.ms redirige a download.visualstudio.microsoft.com.
+$VcRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+$MicrosoftHostPattern = '^(aka\.ms|download\.microsoft\.com|([a-z0-9-]+\.)*visualstudio\.microsoft\.com)\z'
+$VcRedistMaxBytes = 64MB
+$VcRedistDlls = @('MSVCP140.dll', 'MSVCP140_1.dll', 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'VCOMP140.dll')
 
 # Descargas (W-13b-2, #88). El sha256 de cada zip está en Get-Zips. Files son los archivos que se comprueban uno a
 # uno ya instalados ("nombre sha256", los de voice/verified.rs); Need, una carpeta que además tiene que estar.
@@ -985,9 +994,10 @@ function Test-ThirdParty {
     return $true
 }
 
-# Baja $Url al archivo nuevo $Path por HTTPS con TLS 1.2, sin pasar de $Size bytes.
+# Baja $Url al archivo nuevo $Path por HTTPS con TLS 1.2, sin pasar de $Size bytes (con -AtMost, $Size es solo el tope).
+# Con $HostPattern, el servidor final tras las redirecciones tiene que casar con él.
 function Receive-File {
-    param([string]$Url, [string]$Path, [long]$Size)
+    param([string]$Url, [string]$Path, [long]$Size, [string]$HostPattern = '', [switch]$AtMost)
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $request = [System.Net.WebRequest]::Create($Url)
     $request.UserAgent = 'Dayana-installer'
@@ -997,6 +1007,7 @@ function Receive-File {
     $response = $request.GetResponse()
     try {
         if ($response.ResponseUri.Scheme -cne 'https') { throw 'el servidor redirigió fuera de HTTPS.' }
+        if ($HostPattern -and ($response.ResponseUri.Host -cnotmatch $HostPattern)) { throw "el servidor redirigió a un host no permitido ($($response.ResponseUri.Host))." }
         $source = $response.GetResponseStream()
         $target = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
         try {
@@ -1008,7 +1019,7 @@ function Receive-File {
                 if ($total -gt $Size) { throw "la descarga pasa del tamaño fijado ($Size bytes)." }
                 $target.Write($buffer, 0, $read)
             }
-            if ($total -ne $Size) { throw "la descarga quedó en $total de $Size bytes." }
+            if (-not $AtMost -and ($total -ne $Size)) { throw "la descarga quedó en $total de $Size bytes." }
         } finally { $target.Dispose() }
     } finally { $response.Close() }
 }
@@ -1065,6 +1076,79 @@ function Save-Downloads {
     foreach ($d in $needed) {
         if (-not $script:Cmdlet.ShouldProcess($d.Url, ('Descargar {0} ({1:N0} MB)' -f $d.Name, ($d.Size / 1MB)))) { continue }
         Save-Download $d.Url (Join-Path $Stage $d.Name) $d.Size $d.Sha
+    }
+}
+
+# La versión del Visual C++ Redistributable 2015-2022 (x64) instalado, o $null si falta (clave del registro o alguna de las 5 DLL).
+function Get-VcRedistVersion {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64')
+    if ($null -eq $key) { return $null }
+    try {
+        if (($key.GetValue('Installed') -ne 1) -or ([int]$key.GetValue('Major') -lt 14)) { return $null }
+        $version = '{0}.{1}.{2}' -f $key.GetValue('Major'), $key.GetValue('Minor'), $key.GetValue('Bld')
+    } finally { $key.Close() }
+    foreach ($dll in $VcRedistDlls) {
+        if (-not (Test-PathPresent (Join-Path ([Environment]::SystemDirectory) $dll))) { return $null }
+    }
+    return $version
+}
+
+# Falla cerrado: sin firma válida de Microsoft no se ejecuta lo descargado.
+function Assert-MicrosoftSigned {
+    param([string]$Path)
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if (($sig.Status -ne 'Valid') -or ($null -eq $sig.SignerCertificate) -or ($sig.SignerCertificate.Subject -cnotmatch '(^|, )O=Microsoft Corporation(,|\z)')) {
+        throw "Lo descargado no tiene una firma válida de Microsoft Corporation (estado: $($sig.Status)). Se borra y no se instala nada."
+    }
+}
+
+# Si falta el VC++ Redistributable, lo dice, pide permiso, lo baja de Microsoft, comprueba su firma e instala tras el UAC.
+# Con -WhatIf solo lo dice: no pregunta, no descarga y no instala.
+function Install-VcRedist {
+    param([string]$Stage, [string[]]$StageAces)
+    $found = Get-VcRedistVersion
+    if ($null -ne $found) {
+        Write-Host "  VC++ Redistributable: ya instalado (v$found)."
+        return
+    }
+    Write-Host '  Falta el Visual C++ Redistributable 2015-2022 (x64), que necesitan Whisper, Piper y ONNX Runtime (sin él la voz falla).'
+    if ($WhatIfPreference) {
+        Write-Host "  Instalaría VC++ Redistributable (se bajaría de $VcRedistUrl y se comprobaría su firma de Microsoft)."
+        return
+    }
+    if (-not (Read-YesNo "¿Descargar de Microsoft ($VcRedistUrl) e instalar el Visual C++ Redistributable 2015-2022 (x64)?" $true)) {
+        Write-Host '  No se instala el VC++ Redistributable: la voz no funcionará hasta que lo instales.'
+        return
+    }
+    if (Initialize-DataFolder $Stage) { Add-AclEntries -Path $Stage -Aces $StageAces }
+    $file = Join-Path $Stage 'vc_redist.x64.exe'
+    $script:DownloadClock.Restart()
+    $lock = $null
+    try {
+        [System.IO.File]::Delete($file)
+        Write-Host '  Descargando vc_redist.x64.exe de Microsoft...'
+        Receive-File $VcRedistUrl $file $VcRedistMaxBytes -AtMost -HostPattern $MicrosoftHostPattern
+        # Abierto sin compartir escritura ni borrado hasta que termine la instalación: nadie puede cambiar lo ya verificado antes del UAC.
+        $lock = [System.IO.File]::Open($file, 'Open', 'Read', 'Read')
+        Assert-MicrosoftSigned $file
+        Write-Host '  Instalando (pide permiso de administrador)...'
+        try {
+            $proc = Start-Process -FilePath $file -ArgumentList '/install', '/quiet', '/norestart' -Verb RunAs -Wait -PassThru
+        } catch {
+            for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) {
+                if (($e -is [System.ComponentModel.Win32Exception]) -and ($e.NativeErrorCode -eq 1223)) {
+                    throw 'Se canceló la petición de administrador (UAC) del VC++ Redistributable. No se instaló.'
+                }
+            }
+            throw "No se pudo lanzar el instalador del VC++ Redistributable: $($_.Exception.Message)"
+        }
+        $code = [int]$proc.ExitCode
+        if ($code -eq 3010) { Write-Host '  VC++ Redistributable instalado, pero Windows pide reiniciar para terminar (no se reinicia solo).' }
+        elseif (($code -eq 0) -or ($code -eq 1638)) { Write-Host '  VC++ Redistributable instalado.' }
+        else { throw "El instalador del VC++ Redistributable falló (código $code)." }
+    } finally {
+        if ($null -ne $lock) { $lock.Dispose() }
+        try { [System.IO.File]::Delete($file) } catch { Write-Host "  Aviso: no se pudo borrar $file ($($_.Exception.Message)). Bórralo a mano si estorba." }
     }
 }
 
@@ -1253,6 +1337,10 @@ function Install-Dayana {
     # shortcut: las máscaras 0x000D0156 (carpetas) y 0x000D0006 (registro) solo viven aquí; el demonio no
     # tiene equivalente con que compararlas. Mejorar si el demonio llega a ponerlas.
     $folderAces = @(('(D;OICI;0x000D0156;;;{0})' -f $sids.Marker), '(A;OICI;RC;;;OW)')
+
+    # El VC++ lo necesita la voz: antes de bajar nada más, y si falla se para aquí.
+    Write-Host 'Visual C++ Redistributable:'
+    Install-VcRedist $stage $folderAces
 
     # Antes de instalar nada: si una descarga falla, se para aquí.
     Write-Host 'Descargas (voz y PDF):'
