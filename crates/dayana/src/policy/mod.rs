@@ -169,6 +169,9 @@ pub enum Denied {
     Expired,
     Cancelled,
     WrongApprover,
+    /// Solo lo produce `gate`: el modo no tiene a nadie a quien preguntar (`Approvals::rejecting`),
+    /// y nadie rechazó nada. `authorize` nunca lo devuelve.
+    NoApprover,
     Forbidden(&'static str),
 }
 

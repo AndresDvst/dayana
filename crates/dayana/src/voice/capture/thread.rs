@@ -14,7 +14,7 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use super::frames::{FrameReader, Next};
 use super::source::Source;
-use super::watchdog::{VadReport, Verdict, Watchdog, WatchdogTiming};
+use super::watchdog::{VadReport, Verdict, Watchdog, WatchdogTiming, is_access_denied};
 use super::{LONG_FROM, POLL_MAX, POLL_MIN, VAD_FAIL_FRAMES};
 
 /// Modo del hilo. Arranca en `DetectorOnly`. Para pararlo: `AudioThread::stop` o soltarlo.
@@ -41,6 +41,9 @@ pub enum AudioEvent {
     /// El micrófono no da audio y se relanza `pw-record` (para la isla, F4). Va con los
     /// relanzamientos que dejan `error!`: el 1.º de la caída, el 3.º y cada 10.º después.
     Deaf { restarts: u32 },
+    /// Como `Deaf`, pero el último motivo fue «acceso denegado»: el micrófono está apagado o la app
+    /// no tiene permiso (#147). Mismo ritmo de avisos que `Deaf`.
+    MicDenied { restarts: u32 },
     /// Tras una caída, vuelve a llegar audio seguido.
     Recovered,
     /// Solo en `Listen`: el VAD oyó la primera trama con voz de una frase.
@@ -63,6 +66,10 @@ impl fmt::Debug for AudioEvent {
             AudioEvent::Deaf { restarts } => {
                 f.debug_struct("Deaf").field("restarts", restarts).finish()
             }
+            AudioEvent::MicDenied { restarts } => f
+                .debug_struct("MicDenied")
+                .field("restarts", restarts)
+                .finish(),
             AudioEvent::Recovered => f.write_str("Recovered"),
             AudioEvent::SpeechStart => f.write_str("SpeechStart"),
             AudioEvent::Phrase(audio) => write!(f, "Phrase({} muestras)", audio.len()),
@@ -145,7 +152,7 @@ pub struct AudioThread {
 /// además, `vad` y `segmenter.push` (por ese orden): salen `SpeechStart`, `Phrase` y
 /// `SpeechDiscarded`. Con el canal lleno el evento se descarta con UN `warn!` cuyo texto contiene
 /// «canal de eventos lleno»; un `Phrase` perdido así deja su propio `error!` («se perdió una frase»).
-/// `Deaf` y `Recovered` no se descartan: el último se reintenta en cada vuelta hasta que entre.
+/// `Deaf`, `MicDenied` y `Recovered` no se descartan: el último se reintenta en cada vuelta hasta que entre.
 /// En cada relanzamiento con éxito salvo el primero del hilo, `detector.reset()` y `ring.clear()`;
 /// también en el primero si el anillo trae audio de un hilo anterior. Al abrir la primera fuente del
 /// hilo, `refractory.reset()`.
@@ -173,6 +180,7 @@ pub fn spawn(
         mode: Mode::DetectorOnly,
         idle: IdleRelease::new(config.vad_release),
         cause: silent(),
+        denied: false,
         dropped: 0,
         dropped_at_listen: 0,
         first_frame_pending: false,
@@ -227,7 +235,7 @@ struct Worker {
     opened: bool,
     /// Ya se avisó de que el canal está lleno (se vuelve a avisar tras un envío que entre).
     warned_full: bool,
-    /// El último `Deaf` / `Recovered` que no cupo en el canal: se reintenta en cada vuelta hasta que
+    /// El último `Deaf` / `MicDenied` / `Recovered` que no cupo en el canal: se reintenta en cada vuelta hasta que
     /// entre. Si se perdiera, la isla se quedaría en «sin audio» (o al revés) para siempre.
     edge: Option<AudioEvent>,
     /// Tramas seguidas en que el VAD falló, y su último error (para el aviso al cerrarse la racha).
@@ -242,6 +250,8 @@ struct Worker {
     idle: IdleRelease,
     /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
     cause: String,
+    /// El último motivo fue «acceso denegado» (#147); lo borra abrir bien la fuente o una trama.
+    denied: bool,
     /// Muestras descartadas por la cola de la fuente actual, leídas con la última trama (#151).
     dropped: u64,
     /// Lo que valía `dropped` al entrar en `Listen`.
@@ -320,15 +330,27 @@ impl Worker {
                 // Sin fuente no hay descriptor que esperar: se duerme lo mismo que un `poll`.
                 None => std::thread::sleep(config.poll),
             }
+            watchdog.set_denied(self.denied);
             if let Verdict::Restart { restarts, log } = watchdog.check(Instant::now()) {
                 if log {
-                    tracing::error!(
-                        restarts,
-                        "voz: el micrófono no da audio; se relanza {RECORDER} (relanzamiento \
-                         {restarts}; último motivo: {})",
-                        self.cause
-                    );
-                    if let Step::Closed = self.emit(AudioEvent::Deaf { restarts }) {
+                    let event = if self.denied {
+                        tracing::error!(
+                            restarts,
+                            "voz: el micrófono está apagado o sin permiso; se relanza {RECORDER} \
+                             (relanzamiento {restarts}; último motivo: {})",
+                            self.cause
+                        );
+                        AudioEvent::MicDenied { restarts }
+                    } else {
+                        tracing::error!(
+                            restarts,
+                            "voz: el micrófono no da audio; se relanza {RECORDER} (relanzamiento \
+                             {restarts}; último motivo: {})",
+                            self.cause
+                        );
+                        AudioEvent::Deaf { restarts }
+                    };
+                    if let Step::Closed = self.emit(event) {
                         break;
                     }
                 }
@@ -376,11 +398,13 @@ impl Worker {
                 self.dropped = 0;
                 self.dropped_at_listen = 0;
                 self.cause = silent();
+                self.denied = false;
                 Some(FrameReader::new(source))
             }
             Err(e) => {
                 tracing::debug!("voz: no se pudo lanzar {RECORDER}: {e}");
                 self.cause = format!("no se pudo lanzar {RECORDER}: {e}");
+                self.denied = is_access_denied(&e);
                 None
             }
         }
@@ -397,10 +421,14 @@ impl Worker {
             Ok(false) => return Step::Going,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Step::Going,
             Ok(true) => {}
-            Err(e) => return self.died(reader, format!("poll de la captura falló: {e}")),
+            Err(e) => {
+                let denied = is_access_denied(&e);
+                return self.died(reader, format!("poll de la captura falló: {e}"), denied);
+            }
         }
         match reader.next_frame() {
             Ok(Next::Frame(frame)) => {
+                self.denied = false;
                 if watchdog.frame(Instant::now()) {
                     tracing::info!("voz: el micrófono vuelve a dar audio");
                     if let Step::Closed = self.emit(AudioEvent::Recovered) {
@@ -411,13 +439,22 @@ impl Worker {
                 self.feed(&frame)
             }
             Ok(Next::Pending) => Step::Going,
-            Ok(Next::Eof) => self.died(reader, format!("{RECORDER} cerró su salida")),
-            Err(e) => self.died(reader, format!("error al leer de {RECORDER}: {e}")),
+            Ok(Next::Eof) => self.died(reader, format!("{RECORDER} cerró su salida"), false),
+            Err(e) => {
+                let denied = is_access_denied(&e);
+                self.died(reader, format!("error al leer de {RECORDER}: {e}"), denied)
+            }
         }
     }
 
     /// La fuente murió por `what`: se apunta el motivo (con el `ExitStatus` si el hijo ya salió).
-    fn died(&mut self, reader: &mut FrameReader<Box<dyn Source>>, what: String) -> Step {
+    fn died(
+        &mut self,
+        reader: &mut FrameReader<Box<dyn Source>>,
+        what: String,
+        denied: bool,
+    ) -> Step {
+        self.denied = denied;
         self.cause = match reader.inner.exit_status() {
             Some(status) => format!("{what} ({status})"),
             None => what,
@@ -578,15 +615,22 @@ impl Worker {
     }
 
     /// `try_send`: con el canal lleno se descarta (un solo `warn!` hasta que vuelva a entrar uno),
-    /// salvo `Deaf` / `Recovered`, que quedan en `edge` para la vuelta siguiente. Un borde nuevo
+    /// salvo `Deaf` / `MicDenied` / `Recovered`, que quedan en `edge` para la vuelta siguiente. Un borde nuevo
     /// sustituye al pendiente: solo cuenta el último nivel, y así no llegan desordenados.
     fn emit(&mut self, event: AudioEvent) -> Step {
-        if matches!(event, AudioEvent::Deaf { .. } | AudioEvent::Recovered) {
+        if matches!(
+            event,
+            AudioEvent::Deaf { .. } | AudioEvent::MicDenied { .. } | AudioEvent::Recovered
+        ) {
             self.edge = None;
         }
         match self.events.try_send(event) {
             Ok(()) => self.warned_full = false,
-            Err(TrySendError::Full(edge @ (AudioEvent::Deaf { .. } | AudioEvent::Recovered))) => {
+            Err(TrySendError::Full(
+                edge @ (AudioEvent::Deaf { .. }
+                | AudioEvent::MicDenied { .. }
+                | AudioEvent::Recovered),
+            )) => {
                 self.edge = Some(edge);
             }
             Err(TrySendError::Full(AudioEvent::Phrase(audio))) => {
@@ -724,6 +768,7 @@ mod tests {
             mode: Mode::DetectorOnly,
             idle: IdleRelease::new(Duration::from_secs(30)),
             cause: silent(),
+            denied: false,
             dropped: 0,
             dropped_at_listen: 0,
             first_frame_pending: false,

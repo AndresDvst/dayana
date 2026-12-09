@@ -71,6 +71,41 @@ mod tests {
     }
 
     #[test]
+    fn is_image_accepts_the_header_of_each_supported_format() {
+        let heads: [&[u8]; 6] = [
+            b"\x89PNG\r\n\x1a\n\0\0\0\r",
+            b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01",
+            b"RIFF\x24\0\0\0WEBPVP8 ",
+            b"GIF87a\x01\0\x01\0\0\0",
+            b"GIF89a\x01\0\x01\0\0\0",
+            b"BM\x36\0\0\0\0\0\0\0\x36\0",
+        ];
+        for head in heads {
+            assert!(is_image(head), "{head:?}");
+        }
+    }
+
+    #[test]
+    fn is_image_rejects_bm_without_zeros_other_formats_and_short_heads() {
+        let heads: [&[u8]; 11] = [
+            b"BM\x36\0\0\0\x01\0\0\0\x36\0",
+            b"BM\x36\0\0\0",
+            b"<svg xmlns=\"x\">",
+            b"\0\0\0\x18ftypheic",
+            b"II*\0\x08\0\0\0\x01\0\0\0",
+            b"MM\0*\0\0\0\x08\0\x01\0\0",
+            b"RIFF\x24\0\0\0WAVEfmt ",
+            b"RIFF\x24\0\0\0",
+            b"\xFF\xD8",
+            b"\x89PNG\r\n",
+            b"",
+        ];
+        for head in heads {
+            assert!(!is_image(head), "{head:?}");
+        }
+    }
+
+    #[test]
     fn a_regular_file_with_an_image_header_passes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("a.png");
@@ -130,5 +165,42 @@ mod tests {
         let link = dir.path().join("b.png");
         std::os::unix::fs::symlink(&file, &link).expect("enlace");
         assert_eq!(kind(&link), Some(ErrorKind::InvalidData));
+    }
+
+    /// Un fondo que está dentro de una unión (o es una) se rechaza con `PermissionDenied` (lo que el
+    /// modelo recibe como «pasa por un enlace o una unión»). No se puede doblar en Linux: la
+    /// comprobación es la de Win32 (`has_reparse_in_path`).
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // prueba de PC: `cmd` corto y propio, sin el segador del demonio
+    #[ignore = "PC real: `mklink /J` falla en Wine 10; una unión de verdad solo está en Windows"]
+    fn an_image_behind_a_junction_is_permission_denied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("a.png"), PNG).expect("imagen");
+        let link = dir.path().join("enlace");
+        let cmd = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("cmd.exe");
+        let made = std::process::Command::new(cmd)
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("lanzar cmd");
+        assert!(made.status.success(), "mklink /J falló");
+        assert_eq!(kind(&real.join("a.png")), None, "sin unión pasa");
+        assert_eq!(
+            kind(&link.join("a.png")),
+            Some(ErrorKind::PermissionDenied),
+            "un antepasado es una unión"
+        );
+        assert_eq!(
+            kind(&link),
+            Some(ErrorKind::PermissionDenied),
+            "la unión misma"
+        );
     }
 }

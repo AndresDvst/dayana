@@ -2,8 +2,8 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.43 |
-| Fecha | 2026-12-06 |
+| Versión | 0.44 |
+| Fecha | 2026-12-09 |
 | Estado | **Fase W (Windows): aprobada en el G0 (#4) el 2026-12-04**; el plan está en `docs/planes/fase-W.md` y las unidades, en los issues #24 a #52. **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Multi-SO (RNF-01): **Windows 11** primero → Debian 13 (trixie) · GNOME 48 · Wayland → macOS |
 
@@ -289,7 +289,7 @@ Sugerencias que el usuario aprobó el 2026-11-04, más dos avisos que añadió �
 | RNF-01 | Multi-SO, por este orden: **Windows 11** (referencia: LTSC 2024, i5-7300U, 16 GB, sin GPU dedicada) → **Linux** con GNOME 48 en Wayland (después KDE Plasma, Hyprland, XFCE y Cinnamon) → **macOS**. El núcleo es común; lo propio de cada SO va en `platform/<so>` (ADR-62) |
 | RNF-02 | Idioma: **español**, tanto la voz como la interfaz y las respuestas |
 | RNF-03 | **Estética** cuidada, al estilo de Agent Island (RF-06.4) |
-| RNF-04 | **Seguridad**: nada crítico se ejecuta sin aprobación (RF-05), y solo los procesos de Dayana pueden pedirlo o aprobarlo. **Linux:** D-Bus con la comprobación de `/proc/<pid>/exe` y el anclaje a la isla (ADR-28). **Windows:** la tubería con nombre `\\.\pipe\dayana-<SID>` con una DACL mínima; la comprobación mutua de cliente y servidor; un *nonce* por cada hijo lanzado por el demonio; y la aprobación con el *digest* de lo que se mostró. Además, «Aprobar» se activa tras 1,5 s y descarta la entrada inyectada (ADR-64 y ADR-65) |
+| RNF-04 | **Seguridad**: nada crítico se ejecuta sin aprobación (RF-05), y solo los procesos de Dayana pueden pedirlo o aprobarlo. **Linux:** D-Bus con la comprobación de `/proc/<pid>/exe` y el anclaje a la isla (ADR-28). **Windows:** la tubería con nombre `\\.\pipe\dayana-<SID>` con una DACL mínima; la comprobación mutua de cliente y servidor; un *nonce* por cada hijo lanzado por el demonio; y la aprobación con el *digest* de lo que se mostró. Además, «Aprobar» se activa tras 1,5 s y descarta la entrada inyectada (ADR-64 y ADR-65). Si el demonio corta a un cliente lento de la tubería, la aprobación pendiente que se le envió **se anula en ese momento** (no espera a caducar; #84, 2026-12-09) |
 | RNF-05 | **Configurable** sin tocar el código: proveedores, modelos y orden (RF-01.4) |
 | RNF-06 | **Voz local por defecto**: la activación y Piper funcionan siempre en el PC. Whisper funciona en el PC o en un proveedor externo, según RF-02.1 |
 | RNF-07 | **Siempre encendido**: arranca con la sesión (RF-06.6), así que en reposo debe consumir **muy poca RAM** y poca CPU. Ver el criterio **CC-01** |
@@ -640,7 +640,7 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 3. **Desinstalar:** con **`install.sh --uninstall`** (F6-U04). Por defecto conserva la configuración, los datos, los modelos y las reuniones.
 4. **Los MEDIO de SEC heredados de F2** (un plazo para suspender o bloquear en bucle, `Confirm` ante muchos cierres de procesos seguidos, Wi-Fi y Bluetooth con `tainted`, `set_authorizer` de SQLite) van en **una unidad aparte**, en paralelo con F6.
 5. **Valores recomendados que se toman** (el usuario no los cambió):
-   - si `models/wake` está vacía, el instalador pide una carpeta y copia de 1 a 8 WAV en 600;
+   - ~~si `models/wake` está vacía, el instalador pide una carpeta y copia de 1 a 8 WAV en 600~~ *(cambiado el 2026-12-09, #146: Dayana trae referencias de serie de «Dayana», hechas con las voces de Piper, y funciona sin grabar; grabar las propias es opcional y, si existen, sustituyen a las de serie)*;
    - el instalador **nunca** toca un `config.toml` o un `secrets.toml` que ya existan: los cambios se hacen en Ajustes.
 6. **Sigue en pie CC-11.1:** F6 se implementa cuando terminen el plan de mejoras y su G3.
 7. **G0 de la fase 6 aprobado (2026-11-16):** el plan `docs/planes/fase-6.md` (U01, U02a, U02b, U03a, U03b, U04, SECa, SECb y el cierre) se aprueba tal cual. **O-1:** «Desconectar Google» al desinstalar se hace **desde la ventana** (Ajustes → Cuentas), sin Rust nuevo. Los valores de SECa (10 min; 3 cierres en 60 s) quedan como están.
@@ -761,3 +761,4 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 | 0.41 | 2026-12-04 | **Código abierto (#96):** CC-04 añade la publicación en `AndresDvst/dayana` (historia limpiada, GPL-3.0 con atribución, CLA, el público pasa a principal) y sus condiciones (correo corporativo y visto bueno del mantenedor). G0 de la fase 6 aprobado (#54, D-F6-1 aceptada). | Después, ese mismo día: el contacto público es, de momento, un correo personal del mantenedor, y la publicación ya solo espera su visto bueno.
 | 0.42 | 2026-12-05 | **RF-06.12:** en Windows la isla va pegada al borde elegido, sin margen; en GNOME sigue a 8 px por la línea superior de Wayland (decisión del mantenedor al ver la isla en el PC, #43; ADR-76). En Windows, `open` pasa a una **lista blanca de datos** (ADR-70, #38) y los exe no abren consola (ADR-77, #104). |
 | 0.43 | 2026-12-06 | **RF-06.12:** la isla es **vertical a la izquierda y a la derecha** (antes, siempre horizontal); arriba y abajo sigue horizontal. Decisión del mantenedor al verla en el PC en la G3 (#105); entra antes de cerrar Windows (#150). En Linux, con su fase. |
+| 0.44 | 2026-12-09 | Decisiones del mantenedor sobre lo que quedó fuera del cierre: **RNF-04/RF-05:** al cortar a un cliente lento de la tubería, la aprobación pendiente se anula (#84). **Voz:** Dayana funciona sin grabar «Dayana», con referencias de serie de Piper que las grabaciones del usuario sustituyen (#146); en Windows se aprueba solo con clic y la voz dice «Apruébalo en la isla» (#111). **Windows:** las apps salen del menú Inicio y se cierran con `WM_CLOSE`, y cuentan en la ráfaga de CC-12.4 también en Linux (#123); un `claude.exe` sin la firma esperada pide aprobación (#124); antes de cerrar Windows entran «Retomar» y la recarga de Ajustes (#117). **Instalador:** Vertex sin proyecto queda fuera, solo modelos con herramientas y «corregir» pide de nuevo las claves (#145); instalación de un comando con una *release* de GitHub y `get.ps1` con sha256 (#99). Planes en `docs/planes/plan-*.md` |
