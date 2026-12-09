@@ -3644,28 +3644,8 @@ fn a_windows_path_is_a_folder_and_not_a_name() {
 }
 
 #[test]
-fn searching_a_folder_by_name_is_not_available_yet_but_listing_by_path_is() {
+fn a_path_passes_resolve_untouched_listing_included() {
     let env = env_at("C:/prueba", DAEMON_PID);
-    let name = || FolderRef::Name("proyecto".to_owned());
-    // Un nombre sigue rechazado, también al listar (T7 lo hará).
-    for a in [
-        ClaudeAction::ListSessions { folder: name() },
-        ClaudeAction::New { folder: name() },
-        ClaudeAction::Continue { folder: name() },
-        ClaudeAction::Resume {
-            folder: name(),
-            session_id: SESSION.to_owned(),
-        },
-    ] {
-        match claude_code::resolve(claude(a.clone()), &env) {
-            Err(PrepareError::Refused(why)) => {
-                assert!(why.contains("todavía no disponible en Windows"), "{why}");
-                assert!(why.contains("ruta completa"), "{a:?}: {why}");
-            }
-            other => panic!("{a:?}: {other:?}"),
-        }
-    }
-    // Una ruta pasa tal cual, también al listar.
     let list = claude(ClaudeAction::ListSessions {
         folder: at(FREE_FOLDER),
     });
@@ -3675,6 +3655,396 @@ fn searching_a_folder_by_name_is_not_available_yet_but_listing_by_path_is() {
     }
     let other = sys(SystemAction::Battery);
     assert_eq!(claude_code::resolve(other.clone(), &env), Ok(other));
+}
+
+// ---- buscar una carpeta por su nombre bajo `~` (#125 T7) ----
+
+/// Tope y plazo generosos: lo que se prueba es otra cosa (los topes pequeños tienen sus pruebas).
+const WALK_CAP: usize = 10_000;
+const WALK_LONG: Duration = Duration::from_secs(60);
+
+fn named(name: &str) -> Action {
+    claude(ClaudeAction::New {
+        folder: FolderRef::Name(name.to_owned()),
+    })
+}
+
+/// Un `~` de prueba con esas carpetas dentro.
+fn tree(folders: &[&str]) -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("tempdir");
+    for rel in folders {
+        std::fs::create_dir_all(home.path().join(rel)).expect("crear carpetas");
+    }
+    home
+}
+
+fn find(home: &Path, name: &str) -> Result<Action, PrepareError> {
+    claude_code::resolve_with(named(name), &env_at(home, DAEMON_PID), WALK_CAP, WALK_LONG)
+}
+
+fn found(r: Result<Action, PrepareError>) -> PathBuf {
+    match r {
+        Ok(Action::ClaudeCode(ClaudeAction::New {
+            folder: FolderRef::Path(p),
+        })) => p,
+        other => panic!("debía dar la carpeta y fue {other:?}"),
+    }
+}
+
+fn refused(r: Result<Action, PrepareError>) -> String {
+    match r {
+        Err(PrepareError::Refused(text)) => text,
+        other => panic!("debía ser un rechazo y fue {other:?}"),
+    }
+}
+
+#[test]
+fn a_name_resolves_to_its_only_folder_in_every_action() {
+    let home = tree(&["uno", "a/b/proyecto", "dos"]);
+    let env = env_at(home.path(), DAEMON_PID);
+    let want = at(home.path().join(r"a\b\proyecto"));
+    let by_name = || FolderRef::Name("proyecto".to_owned());
+    for (asked, expected) in [
+        (
+            ClaudeAction::New { folder: by_name() },
+            ClaudeAction::New {
+                folder: want.clone(),
+            },
+        ),
+        (
+            ClaudeAction::Continue { folder: by_name() },
+            ClaudeAction::Continue {
+                folder: want.clone(),
+            },
+        ),
+        (
+            // La sesión que pidió el modelo llega intacta.
+            ClaudeAction::Resume {
+                folder: by_name(),
+                session_id: SESSION.to_owned(),
+            },
+            ClaudeAction::Resume {
+                folder: want.clone(),
+                session_id: SESSION.to_owned(),
+            },
+        ),
+        (
+            ClaudeAction::ListSessions { folder: by_name() },
+            ClaudeAction::ListSessions {
+                folder: want.clone(),
+            },
+        ),
+    ] {
+        // `resolve` es la del demonio: con los topes de siempre.
+        assert_eq!(
+            claude_code::resolve(claude(asked.clone()), &env),
+            Ok(claude(expected)),
+            "{asked:?}"
+        );
+    }
+}
+
+#[test]
+fn matching_a_name_ignores_case_and_gives_the_real_spelling() {
+    let home = tree(&["Proyecto"]);
+    for asked in ["proyecto", "PROYECTO", "Proyecto", "pRoYeCtO"] {
+        assert_eq!(
+            found(find(home.path(), asked)),
+            home.path().join("Proyecto"),
+            "{asked}"
+        );
+    }
+}
+
+#[test]
+fn only_a_folder_counts_not_a_file_with_that_name() {
+    let home = tree(&["otra"]);
+    std::fs::write(home.path().join("proj"), "no soy una carpeta").expect("archivo");
+    std::fs::write(home.path().join(r"otra\proj"), "ni yo").expect("archivo");
+    let text = refused(find(home.path(), "proj"));
+    assert!(text.contains("ninguna carpeta llamada «proj»"), "{text}");
+}
+
+#[test]
+fn the_search_goes_four_levels_deep_and_no_further() {
+    // Los hijos de `~` son el nivel 1: `d` está en el 4 y `e`, en el 5.
+    let home = tree(&[r"a\b\c\d\e"]);
+    assert_eq!(found(find(home.path(), "d")), home.path().join(r"a\b\c\d"));
+    let text = refused(find(home.path(), "e"));
+    assert!(text.contains("ninguna carpeta llamada «e»"), "{text}");
+    assert!(text.contains("hasta 4 niveles"), "{text}");
+}
+
+#[test]
+fn a_name_with_no_folder_says_so_and_asks_for_the_path() {
+    let home = tree(&["uno", r"dos\tres"]);
+    let text = refused(find(home.path(), "proj"));
+    assert!(text.contains("ninguna carpeta llamada «proj»"), "{text}");
+    assert!(text.contains("tu carpeta personal"), "{text}");
+    assert!(text.contains("di su ruta completa"), "{text}");
+    // Una búsqueda entera no se disculpa por ninguna cosa a medias.
+    assert!(
+        !text.contains("incompleta") && !text.contains("entradas"),
+        "{text}"
+    );
+}
+
+#[test]
+fn dot_folders_are_neither_entered_nor_matched() {
+    let home = tree(&[r".oculta\proj", ".proj", "visible"]);
+    let text = refused(find(home.path(), "proj"));
+    assert!(text.contains("ninguna"), "{text}");
+    // Ni siquiera pidiéndola por su nombre con el punto.
+    let text = refused(find(home.path(), ".proj"));
+    assert!(text.contains("ninguna"), "{text}");
+    // Lo visible de al lado sigue encontrándose.
+    assert_eq!(
+        found(find(home.path(), "visible")),
+        home.path().join("visible")
+    );
+}
+
+#[test]
+fn a_protected_folder_is_not_named_and_not_entered() {
+    // `id_*` y `*.kdbx` son nombres protegidos de la política, cuelguen de donde cuelguen.
+    let home = tree(&["id_proj", "claves.kdbx", r"id_trabajo\proj", "libre"]);
+    for name in ["id_proj", "claves.kdbx"] {
+        let text = refused(find(home.path(), name));
+        assert!(text.contains("ninguna"), "{name}: {text}");
+    }
+    // Una carpeta protegida no se recorre: lo que cuelga de ella no sale.
+    let text = refused(find(home.path(), "proj"));
+    assert!(text.contains("ninguna"), "{text}");
+    assert_eq!(found(find(home.path(), "libre")), home.path().join("libre"));
+}
+
+#[test]
+fn several_folders_with_the_name_are_listed_with_their_paths() {
+    let home = tree(&[r"a\proj", r"b\proj"]);
+    let text = refused(find(home.path(), "proj"));
+    assert!(
+        text.contains("hay varias carpetas llamadas «proj»"),
+        "{text}"
+    );
+    for rel in [r"a\proj", r"b\proj"] {
+        let path = home.path().join(rel);
+        assert!(text.contains(&*path.to_string_lossy()), "{rel}: {text}");
+    }
+}
+
+#[test]
+fn more_than_five_candidates_show_five_and_count_the_rest() {
+    let paths: Vec<String> = (0..7).map(|i| format!(r"d{i}\proj")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let home = tree(&refs);
+    let text = refused(find(home.path(), "proj"));
+    // La cabecera, 5 candidatas y «(y 2 más)».
+    assert_eq!(text.lines().count(), 1 + 5 + 1, "{text}");
+    assert!(text.ends_with("(y 2 más)"), "{text}");
+}
+
+#[test]
+fn a_single_hit_with_the_entry_cap_reached_is_not_taken_as_the_only_one() {
+    // `~` tiene 2 entradas y `a`, 2 más: con tope 3, `proj` se ve y `a\y` ya no.
+    let home = tree(&["proj", r"a\x", r"a\y"]);
+    let env = env_at(home.path(), DAEMON_PID);
+    let text = refused(claude_code::resolve_with(named("proj"), &env, 3, WALK_LONG));
+    let candidate = home.path().join("proj");
+    assert!(text.contains(&*candidate.to_string_lossy()), "{text}");
+    assert!(text.contains("incompleta"), "{text}");
+    assert!(text.contains("tras mirar 3 entradas"), "{text}");
+    assert!(text.contains("di la ruta completa"), "{text}");
+    // Con la búsqueda entera, el mismo acierto sí es la carpeta.
+    assert_eq!(
+        claude_code::resolve_with(named("proj"), &env, 10, WALK_LONG),
+        Ok(new_in(&candidate))
+    );
+}
+
+#[test]
+fn a_small_cap_without_a_hit_says_none_and_why() {
+    let home = tree(&["uno", "dos", r"tres\objetivo"]);
+    let env = env_at(home.path(), DAEMON_PID);
+    // Las 3 entradas de `~` agotan el tope antes de bajar a `tres`.
+    let text = refused(claude_code::resolve_with(
+        named("objetivo"),
+        &env,
+        3,
+        WALK_LONG,
+    ));
+    assert!(text.contains("ninguna"), "{text}");
+    assert!(text.contains("tras mirar 3 entradas"), "{text}");
+    // Con una entrada más ya se encuentra.
+    assert_eq!(
+        claude_code::resolve_with(named("objetivo"), &env, 4, WALK_LONG),
+        Ok(new_in(home.path().join(r"tres\objetivo")))
+    );
+    // Sin agotar el tope, el error no lo menciona.
+    let text = refused(claude_code::resolve_with(
+        named("otra"),
+        &env,
+        10,
+        WALK_LONG,
+    ));
+    assert!(!text.contains("entradas"), "{text}");
+}
+
+#[test]
+fn the_search_goes_by_levels_so_the_cap_does_not_hide_a_shallow_folder() {
+    // 5 carpetas `h<i>` con una `deep` con 5 hijas cada una y `h2\Proyecto`: los niveles 1 y 2
+    // son 11 entradas. En profundidad, el tope se agotaría dentro de la primera `deep`.
+    let mut paths: Vec<String> = (0..5)
+        .flat_map(|h| (0..5).map(move |d| format!(r"h{h}\deep\d{d}")))
+        .collect();
+    paths.push(r"h2\Proyecto".to_owned());
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let home = tree(&refs);
+    let env = env_at(home.path(), DAEMON_PID);
+    let text = refused(claude_code::resolve_with(
+        named("Proyecto"),
+        &env,
+        11,
+        WALK_LONG,
+    ));
+    let candidate = home.path().join(r"h2\Proyecto");
+    assert!(text.contains(&*candidate.to_string_lossy()), "{text}");
+    assert!(text.contains("tras mirar 11 entradas"), "{text}");
+}
+
+#[test]
+fn an_expired_deadline_stops_the_search_and_says_so() {
+    let home = tree(&["proj"]);
+    let env = env_at(home.path(), DAEMON_PID);
+    let text = refused(claude_code::resolve_with(
+        named("proj"),
+        &env,
+        WALK_CAP,
+        Duration::ZERO,
+    ));
+    assert!(text.contains("ninguna"), "{text}");
+    assert!(text.contains("plazo de 0 s"), "{text}");
+    assert!(!text.contains("entradas"), "{text}");
+}
+
+#[test]
+fn a_bad_name_is_refused_before_touching_the_disk() {
+    // `~` no existe: si se tocara el disco, el error sería otro («carpeta personal»).
+    let env = env_at(r"C:\dayana-no-existe\nunca", DAEMON_PID);
+    for bad in [
+        "..",
+        ".",
+        "a/b",
+        r"a\b",
+        r"..\x",
+        "../x",
+        "",
+        "   ",
+        "a\u{202E}b",
+    ] {
+        let text = refused(claude_code::resolve(named(bad), &env));
+        assert!(
+            text.contains("nombre de carpeta no válido"),
+            "{bad:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_home_is_an_error_to_search_and_not_a_none_found() {
+    let env = env_at(r"C:\dayana-no-existe\nunca", DAEMON_PID);
+    match claude_code::resolve(named("proj"), &env) {
+        Err(PrepareError::Failed(text)) => {
+            assert!(text.contains("carpeta personal"), "{text}");
+            assert!(text.contains("ruta completa"), "{text}");
+        }
+        other => panic!("debía ser un fallo al buscar y fue {other:?}"),
+    }
+}
+
+#[test]
+fn the_resolved_path_uses_backslashes_even_if_home_was_given_with_slashes() {
+    let home = tree(&[r"a\proj"]);
+    let slashed = PathBuf::from(home.path().to_string_lossy().replace('\\', "/"));
+    let got = found(find(&slashed, "proj"));
+    let text = got.to_string_lossy();
+    assert!(!text.contains('/'), "{text}");
+    assert!(text.ends_with(r"a\proj"), "{text}");
+}
+
+#[test]
+fn a_name_that_resolves_goes_through_the_normal_classification_afterwards() {
+    // Lo resuelto es una ruta como las demás: `classify` ya la entiende (y un nombre sin resolver, no).
+    let home = tree(&["proj"]);
+    let env = env_at(home.path(), DAEMON_PID);
+    let resolved = claude_code::resolve(named("proj"), &env).expect("resuelta");
+    assert_eq!(
+        classify(&resolved, &env),
+        classify(&new_in(home.path().join("proj")), &env)
+    );
+    assert!(matches!(classify(&named("proj"), &env), Risk::Deny(_)));
+}
+
+/// Atributos de Windows y uniones: Wine 10 no las crea de verdad, así que solo en el PC.
+/// Una prueba de PC real: `cmd` va solo y no necesita el registro del segador.
+#[allow(clippy::disallowed_methods)]
+fn cmd(args: &[&std::ffi::OsStr]) {
+    let made = std::process::Command::new("cmd")
+        .arg("/C")
+        .args(args)
+        .output()
+        .expect("cmd");
+    assert!(made.status.success(), "cmd {args:?}: {made:?}");
+}
+
+#[test]
+#[ignore = "PC real: `attrib +h` (el atributo oculto) no se aplica de verdad en Wine"]
+fn hidden_attribute_folders_are_neither_entered_nor_matched() {
+    use std::ffi::OsStr;
+    let home = tree(&[r"oculta\proj", "proj_oculta", r"visible\otra"]);
+    // Una carpeta oculta con algo dentro, y otra oculta que tiene justo el nombre buscado.
+    let hidden = home.path().join("oculta");
+    cmd(&[OsStr::new("attrib"), OsStr::new("+h"), hidden.as_os_str()]);
+    let named_hidden = home.path().join("proj_oculta");
+    cmd(&[
+        OsStr::new("attrib"),
+        OsStr::new("+h"),
+        named_hidden.as_os_str(),
+    ]);
+    for name in ["proj", "proj_oculta"] {
+        let text = refused(find(home.path(), name));
+        assert!(text.contains("ninguna"), "{name}: {text}");
+    }
+    // Lo visible de al lado sigue encontrándose.
+    assert_eq!(
+        found(find(home.path(), "otra")),
+        home.path().join(r"visible\otra")
+    );
+}
+
+#[test]
+#[ignore = "PC real: `mklink /J` falla en Wine 10 y su symlink_dir no crea nada; una unión de verdad solo está en Windows"]
+fn a_junction_is_neither_followed_nor_taken_as_a_hit() {
+    use std::ffi::OsStr;
+    let home = tree(&[r"real\proj"]);
+    let outside = tree(&["proj", r"profunda\otra"]);
+    let join = |link: &str, to: &Path| {
+        cmd(&[
+            OsStr::new("mklink"),
+            OsStr::new("/J"),
+            home.path().join(link).as_os_str(),
+            to.as_os_str(),
+        ]);
+    };
+    // Una unión que lleva a una carpeta con el nombre y otra con una carpeta hija.
+    join("proj", &outside.path().join("proj"));
+    join("enlace", outside.path());
+    // Solo cuenta la real: la unión `proj` no es un segundo acierto ni `enlace` se recorre.
+    assert_eq!(
+        found(find(home.path(), "proj")),
+        home.path().join(r"real\proj")
+    );
+    let text = refused(find(home.path(), "otra"));
+    assert!(text.contains("ninguna"), "{text}");
 }
 
 #[test]

@@ -21,9 +21,10 @@ const CAPPED_LINE: &str =
     "(solo se miraron las primeras 1000 entradas de la carpeta de sesiones; puede faltar alguna)";
 const UNREADABLE_TITLE: &str = "(no se pudo leer)";
 
+use crate::tools::fs::PrepareError;
 use crate::tools::validate::{clean_title, is_session_id};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Nombre con que Claude Code guarda las sesiones de una carpeta: todo lo que no es ASCII
@@ -150,6 +151,59 @@ pub(crate) fn unsure(failed: usize, capped: bool) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+// ---- buscar una carpeta por su nombre (#125 T7): el reparto de resultados, común a Linux y Windows ----
+
+/// Candidatos que se enseñan cuando un nombre es ambiguo.
+pub(crate) const MAX_CANDIDATES: usize = 5;
+/// Profundidad máxima de la búsqueda de un nombre bajo `~` (los hijos de `~` son 1).
+pub(crate) const MAX_DEPTH: usize = 4;
+/// Entradas que mira la búsqueda de un nombre como mucho: `~` puede tener millones (D1).
+pub(crate) const MAX_WALK: usize = 10_000;
+/// Lo que puede durar la búsqueda de un nombre: el turno espera por ella.
+pub(crate) const WALK_TIME: Duration = Duration::from_secs(2);
+/// Un nombre que no vale como nombre de carpeta; no se toca el disco.
+pub(crate) const BAD_NAME: &str = "nombre de carpeta no válido; no se ejecutó";
+
+/// Por qué un recorrido se paró antes de acabar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Se miraron todas las entradas del tope.
+    Cap,
+    /// Se cumplió el plazo.
+    Time,
+}
+
+// RED (#125 T7): esqueletos. El GREEN los hace de verdad y los usan Linux y Windows.
+
+/// Un nombre o una ruta para un texto de error: lo que no se ve o engaña (`is_unsafe_char`) pasa a
+/// U+FFFD, para que se note que en la ruta hay algo raro.
+#[allow(dead_code)]
+pub(crate) fn marked(_text: &str) -> String {
+    todo!("#125 T7")
+}
+
+/// Por qué la búsqueda no fue completa; vacío si lo fue.
+#[allow(dead_code)]
+pub(crate) fn incomplete(
+    _unreadable: usize,
+    _stopped: Option<Stop>,
+    _cap: usize,
+    _time: Duration,
+) -> Vec<String> {
+    todo!("#125 T7")
+}
+
+/// El resultado de buscar `name`: la carpeta si hay una sola y la búsqueda acabó entera (`why` vacío); si
+/// no, el rechazo con el texto que corresponda (una incompleta, ninguna o varias).
+#[allow(dead_code)]
+pub(crate) fn folder_outcome(
+    _name: &str,
+    _hits: &[PathBuf],
+    _why: &[String],
+) -> Result<PathBuf, PrepareError> {
+    todo!("#125 T7")
 }
 
 #[cfg(test)]
@@ -333,6 +387,196 @@ mod tests {
             (r"C:\Users\x\", "C--Users-x-"),
         ] {
             assert_eq!(encode_folder(Path::new(folder)), expected, "{folder}");
+        }
+    }
+
+    // ---- buscar una carpeta por su nombre: reparto de resultados (#125 T7) ----
+
+    fn path(text: &str) -> PathBuf {
+        PathBuf::from(text)
+    }
+
+    fn refused_with(r: Result<PathBuf, PrepareError>) -> String {
+        match r {
+            Err(PrepareError::Refused(text)) => text,
+            other => panic!("debía ser un rechazo y fue {other:?}"),
+        }
+    }
+
+    #[test]
+    fn los_topes_de_la_busqueda_son_los_acordados() {
+        assert_eq!(MAX_WALK, 10_000);
+        assert_eq!(WALK_TIME, Duration::from_secs(2));
+        assert_eq!(MAX_DEPTH, 4);
+        assert_eq!(MAX_CANDIDATES, 5);
+    }
+
+    #[test]
+    fn marked_cambia_lo_que_no_se_ve_o_engana_por_el_caracter_de_reemplazo() {
+        // Bidi, control y ancho cero: nada de eso puede pasar al texto que lee el modelo.
+        for (raw, expected) in [
+            ("a\u{202E}b", "a\u{FFFD}b"),
+            ("a\u{1b}[31mb", "a\u{FFFD}[31mb"),
+            ("a\u{200B}b", "a\u{FFFD}b"),
+            ("\u{202E}\u{202E}", "\u{FFFD}\u{FFFD}"),
+        ] {
+            assert_eq!(marked(raw), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn marked_deja_pasar_lo_normal_incluidas_las_rutas_de_windows_y_los_acentos() {
+        for text in [
+            "proyecto",
+            r"C:\Users\ana\Descripción 🦜",
+            "/home/ana/mi proyecto",
+            "",
+        ] {
+            assert_eq!(marked(text), text);
+        }
+    }
+
+    #[test]
+    fn una_busqueda_entera_sin_motivos_da_el_motivo_vacio() {
+        assert!(incomplete(0, None, 10, Duration::from_secs(2)).is_empty());
+    }
+
+    #[test]
+    fn los_motivos_de_una_busqueda_incompleta_se_dicen_uno_por_uno_y_en_orden() {
+        let t = Duration::from_secs(2);
+        assert_eq!(
+            incomplete(1, None, 10, t),
+            ["1 carpeta no se pudo leer".to_owned()]
+        );
+        assert_eq!(
+            incomplete(3, None, 10, t),
+            ["3 carpetas no se pudieron leer".to_owned()]
+        );
+        assert_eq!(
+            incomplete(0, Some(Stop::Cap), 3, t),
+            ["se dejó de buscar tras mirar 3 entradas".to_owned()]
+        );
+        assert_eq!(
+            incomplete(0, Some(Stop::Time), 3, t),
+            ["se dejó de buscar al cumplirse el plazo de 2 s".to_owned()]
+        );
+        // Con las dos cosas, primero las ilegibles.
+        assert_eq!(
+            incomplete(2, Some(Stop::Cap), 7, t),
+            [
+                "2 carpetas no se pudieron leer".to_owned(),
+                "se dejó de buscar tras mirar 7 entradas".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn una_sola_carpeta_con_la_busqueda_entera_es_la_carpeta() {
+        let one = path(r"C:\Users\ana\proj");
+        assert_eq!(
+            folder_outcome("proj", std::slice::from_ref(&one), &[]),
+            Ok(one)
+        );
+    }
+
+    #[test]
+    fn una_sola_carpeta_con_la_busqueda_incompleta_se_rechaza_con_la_candidata() {
+        let one = path(r"C:\Users\ana\proj");
+        let why = ["se dejó de buscar tras mirar 3 entradas".to_owned()];
+        let text = refused_with(folder_outcome("proj", &[one], &why));
+        assert_eq!(
+            text,
+            "encontré «proj» en C:\\Users\\ana\\proj, pero la búsqueda quedó incompleta (se dejó de \
+             buscar tras mirar 3 entradas) y puede haber otra con el mismo nombre; di la ruta completa"
+        );
+    }
+
+    #[test]
+    fn varios_motivos_de_una_incompleta_van_separados_por_punto_y_coma() {
+        let why = ["1 carpeta no se pudo leer".to_owned(), "otro".to_owned()];
+        let text = refused_with(folder_outcome("p", &[path(r"C:\p")], &why));
+        assert!(text.contains("(1 carpeta no se pudo leer; otro)"), "{text}");
+    }
+
+    #[test]
+    fn ninguna_carpeta_con_la_busqueda_entera_lo_dice_sin_motivos() {
+        let text = refused_with(folder_outcome("proj", &[], &[]));
+        assert_eq!(
+            text,
+            "no encontré ninguna carpeta llamada «proj» en tu carpeta personal (hasta 4 niveles, \
+             sin las ocultas); di su ruta completa"
+        );
+    }
+
+    #[test]
+    fn ninguna_carpeta_con_la_busqueda_incompleta_anade_cada_motivo() {
+        let why = [
+            "2 carpetas no se pudieron leer".to_owned(),
+            "se dejó de buscar al cumplirse el plazo de 2 s".to_owned(),
+        ];
+        let text = refused_with(folder_outcome("proj", &[], &why));
+        assert_eq!(
+            text,
+            "no encontré ninguna carpeta llamada «proj» en tu carpeta personal (hasta 4 niveles, \
+             sin las ocultas); 2 carpetas no se pudieron leer; se dejó de buscar al cumplirse el \
+             plazo de 2 s; di su ruta completa"
+        );
+    }
+
+    #[test]
+    fn varias_carpetas_se_ensenan_una_por_linea() {
+        let hits = [path(r"C:\u\a\proj"), path(r"C:\u\b\proj")];
+        let text = refused_with(folder_outcome("proj", &hits, &[]));
+        assert_eq!(
+            text,
+            "hay varias carpetas llamadas «proj»; pregunta cuál y usa su ruta:\nC:\\u\\a\\proj\nC:\\u\\b\\proj"
+        );
+    }
+
+    #[test]
+    fn varias_carpetas_con_la_busqueda_incompleta_lo_dicen_antes_de_los_candidatos() {
+        let hits = [path(r"C:\u\a\proj"), path(r"C:\u\b\proj")];
+        let why = ["se dejó de buscar tras mirar 9 entradas".to_owned()];
+        let text = refused_with(folder_outcome("proj", &hits, &why));
+        assert!(
+            text.starts_with(
+                "hay varias carpetas llamadas «proj» (y la búsqueda quedó incompleta: se dejó de \
+                 buscar tras mirar 9 entradas); pregunta cuál y usa su ruta:\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn con_cinco_candidatas_no_hay_resto_y_con_seis_se_cuenta_la_que_falta() {
+        let many = |n: usize| -> Vec<PathBuf> {
+            (0..n).map(|i| path(&format!(r"C:\u\d{i}\proj"))).collect()
+        };
+        let five = refused_with(folder_outcome("proj", &many(5), &[]));
+        assert_eq!(five.lines().count(), 1 + 5, "{five}");
+        assert!(!five.contains("más)"), "{five}");
+        let six = refused_with(folder_outcome("proj", &many(6), &[]));
+        // La cabecera, 5 candidatas y el resto; la sexta no se enseña.
+        assert_eq!(six.lines().count(), 1 + 5 + 1, "{six}");
+        assert!(six.ends_with("\n(y 1 más)"), "{six}");
+        assert!(!six.contains(r"d5\proj"), "{six}");
+        let nine = refused_with(folder_outcome("proj", &many(9), &[]));
+        assert!(nine.ends_with("\n(y 4 más)"), "{nine}");
+    }
+
+    #[test]
+    fn un_nombre_o_una_ruta_con_caracteres_peligrosos_sale_marcado_en_todos_los_textos() {
+        let name = "p\u{202E}j";
+        let hit = path("C:\\u\\a\u{202E}\\p\u{202E}j");
+        let why = ["m".to_owned()];
+        let texts = [
+            refused_with(folder_outcome(name, std::slice::from_ref(&hit), &why)),
+            refused_with(folder_outcome(name, &[], &[])),
+            refused_with(folder_outcome(name, &[hit.clone(), hit], &[])),
+        ];
+        for text in texts {
+            assert!(!text.contains('\u{202E}'), "{text:?}");
+            assert!(text.contains("p\u{FFFD}j"), "{text:?}");
         }
     }
 

@@ -19,7 +19,8 @@ use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify, folder_risk};
 use crate::tools::claude_sessions::{
-    MAX_SESSIONS, NO_SESSIONS, SESSIONS_FAILED, SESSIONS_NOT_DIR, list_footer, session_line, unsure,
+    MAX_SESSIONS, MAX_WALK, NO_SESSIONS, SESSIONS_FAILED, SESSIONS_NOT_DIR, WALK_TIME, list_footer,
+    session_line, unsure,
 };
 use crate::tools::fs::PrepareError;
 use crate::tools::validate::{clean_field, is_session_id};
@@ -45,7 +46,18 @@ const UNKNOWN_END: &str = "cancelado; no se sabe si la terminal llegó a abrirse
 
 /// Antes de clasificar: lo que en Windows todavía no existe (buscar una carpeta por su nombre) se
 /// rechaza sin tocar el disco ni preguntar al usuario; el resto pasa tal cual.
-pub fn resolve(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError> {
+pub fn resolve(action: Action, env: &PolicyEnv) -> Result<Action, PrepareError> {
+    resolve_with(action, env, MAX_WALK, WALK_TIME)
+}
+
+/// [`resolve`] con el tope de entradas y el plazo como parámetros, para probarlos pequeños (#125 T7).
+// RED: todavía rechaza todo nombre con `NO_SEARCH`; el GREEN busca bajo `env.home`.
+pub fn resolve_with(
+    action: Action,
+    _env: &PolicyEnv,
+    _cap: usize,
+    _time: Duration,
+) -> Result<Action, PrepareError> {
     let why = match &action {
         Action::ClaudeCode(
             ClaudeAction::ListSessions {
