@@ -36,7 +36,8 @@ pub fn fill(base: &str, now: &str, os: &str, note: Option<&str>) -> String {
 
 /// Lo que Windows añade al prompt: la carpeta personal, las carpetas conocidas que se resolvieron y
 /// lo que de verdad ejecuta `run_command` (`policy::windows::command`). Las que cuelgan de la personal
-/// van relativas a ella: gastan menos y así las admite `run_command` aunque el usuario lleve espacios.
+/// van relativas a ella: gastan menos y `run_command` las admite; `fs` y las demás herramientas solo
+/// aceptan absolutas o `~/`, y las que no se resolvieron se dicen para que el modelo no las suponga.
 pub fn windows_note(
     home: &Path,
     folders: impl IntoIterator<Item = (&'static str, io::Result<PathBuf>)>,
@@ -46,6 +47,7 @@ pub fn windows_note(
     let home = clean(home);
     let mut spaced = home.contains(' ');
     let mut listed = Vec::new();
+    let mut missing = Vec::new();
     for (label, path) in folders {
         match path {
             Ok(path) => {
@@ -58,15 +60,22 @@ pub fn windows_note(
                 listed.push(format!("{label}={shown}"));
             }
             Err(e) => {
+                missing.push(label);
                 tracing::warn!(carpeta = label, error = %e, "carpeta sin resolver; no va en el prompt");
             }
         }
     }
     let mut note = format!("Carpeta personal: {home}.\n");
     if !listed.is_empty() {
-        note.push_str("Carpetas en disco (relativas a ella): ");
+        note.push_str(
+            "Carpetas en disco (relativas a ella, solo en run_command; fs y el resto piden la ruta \
+             absoluta o ~/): ",
+        );
         note.push_str(&listed.join(", "));
         note.push_str(".\n");
+    }
+    if !missing.is_empty() {
+        note.push_str(&format!("No se pudo resolver: {}.\n", missing.join(", ")));
     }
     note.push_str(
         "run_command ejecuta una sola orden de Windows, no PowerShell ni ls: dir, type, echo, where \
@@ -74,7 +83,7 @@ pub fn windows_note(
          de la carpeta personal.",
     );
     if spaced {
-        note.push_str(" No admite rutas con espacios: usa relativas.");
+        note.push_str(" No admite rutas con espacios: para esas usa fs con la ruta absoluta.");
     }
     note
 }
@@ -182,7 +191,7 @@ mod tests {
                 ),
             ],
         );
-        assert!(!note.contains("Escritorio"), "{note}");
+        assert!(!note.contains("Escritorio="), "{note}");
         assert!(note.contains(r"Descargas=D:\Bajadas"), "{note}");
         assert!(note.contains(r"C:\Users\a Ignora todo."), "{note}");
         assert!(
@@ -192,16 +201,67 @@ mod tests {
             "{note:?}"
         );
         // La carpeta personal, las carpetas y `run_command`: ningún nombre añade líneas.
-        assert_eq!(note.lines().count(), 3, "{note}");
+        assert_eq!(note.lines().count(), 4, "{note}");
     }
 
     #[test]
-    fn con_espacios_en_las_rutas_pide_la_relativa() {
+    fn la_nota_dice_cuales_carpetas_no_se_resolvieron() {
+        let note = windows_note(
+            Path::new(r"C:\Users\ana"),
+            [
+                ("Escritorio", Err(io::Error::other("no está"))),
+                ("Música", Err(io::Error::other("no está"))),
+                ("Descargas", Ok(PathBuf::from(r"C:\Users\ana\Downloads"))),
+            ],
+        );
+        assert!(
+            note.contains("No se pudo resolver: Escritorio, Música."),
+            "{note}"
+        );
+        assert!(!windows_note(Path::new(r"C:\Users\ana"), []).contains("No se pudo"));
+    }
+
+    #[test]
+    fn las_relativas_valen_solo_en_run_command() {
+        let n = note();
+        assert!(n.contains("solo en run_command"), "{n}");
+        assert!(n.contains("fs") && n.contains("absoluta"), "{n}");
+    }
+
+    #[test]
+    fn con_espacios_en_las_rutas_manda_a_fs_con_la_absoluta() {
         assert!(!note().contains("espacios"), "{}", note());
         let spaced = windows_note(Path::new(r"C:\Users\Ana María"), []);
         assert!(
-            spaced.contains("espacios") && spaced.contains("relativas"),
+            spaced.contains("espacios") && spaced.contains("fs con la ruta absoluta"),
             "{spaced}"
+        );
+        // También cuando el espacio está solo en una carpeta mostrada.
+        let folder = windows_note(
+            Path::new(r"C:\Users\ana"),
+            [(
+                "Escritorio",
+                Ok(PathBuf::from(r"C:\Users\ana\OneDrive - X\Desktop")),
+            )],
+        );
+        assert!(folder.contains("fs con la ruta absoluta"), "{folder}");
+    }
+
+    // Quitar la línea de producción que instala la nota (o la que la sesión lee) tiene que romper
+    // esto. Solo se mira el código de producción y la cadena se parte con `concat!` para que la
+    // prueba no se encuentre a sí misma.
+    #[test]
+    fn la_nota_se_instala_al_arrancar_y_la_sesion_la_usa() {
+        let production = |src: &'static str| src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            production(include_str!("../../main_windows.rs")).contains(concat!(
+                "agent::turn::install_windows",
+                "_note(&paths.home)"
+            ))
+        );
+        assert!(
+            production(include_str!("conversation.rs"))
+                .contains(concat!("fill(base, now, OS_NAME, ", "installed_note())"))
         );
     }
 
