@@ -37,7 +37,7 @@
 //!   1. si `ClientInfo::Unverified`: `Rejected`, sin leer nada más;
 //!   2. el primer mensaje es un `Opening`. `OpenWindow` llama a `ctx.open_window` una vez y termina
 //!      con `Done`, sin leer nada más. `Hello`: `NonceTable::redeem` con el PID y la hora del
-//!      cliente; `None` -> `Rejected`; `Some(rol)` -> `classify_pipe_client(true, Some(rol))`;
+//!      cliente; `None` -> `Rejected`; `Some(rol)` -> `classify_pipe_client(Some(rol))`;
 //!   3. tras un `Hello` válido, el servidor envía SIEMPRE primero `ServerMsg::Prop(Prop::Approval(x))`:
 //!      la pendiente (`ApprovalWire::from(&view)`) o `None`. Una `SudoWindow(n)` solo recibe la
 //!      pendiente si su id es `n` (`may_read_sudo_request`); si no, `None`. Después, un `Prop` cada
@@ -79,18 +79,20 @@ use dayana_common::callers::{ApprovalId, CallerClass};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::island::IslandPosition;
 use dayana_common::pipe::{
-    Call, CallKind, MeetProp, NonceRole, Opening, Prop, ServerMsg, encode_line, parse_server_msg,
+    Call, CallKind, MeetProp, NonceRole, Opening, Prop, Role, ServerMsg, encode_line,
+    parse_server_msg,
 };
 use dayana_common::ui_text::{approval_card, shown_digest, sudo_card};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
-    MAX_CONNECTIONS, MeetControl, NonceTable, SudoNonceSpawner, SudoUiChild, SudoUiLauncher,
-    Transport, UiPrefs, UiSource, WRITE_LIMIT, connect_failure_level, digest_matches,
-    handle_connection, log_closed, next_backoff, should_log_failure,
+    Accept, BACKOFF_MAX, BACKOFF_MIN, CONNECT_FAIL_ERROR, ClientInfo, Closed, Ctx, IDLE_LIMIT,
+    MAX_CONNECTIONS, MeetControl, NonceTable, Rejection, SudoNonceSpawner, SudoUiChild,
+    SudoUiLauncher, Transport, UiPrefs, UiSource, WRITE_LIMIT, accept_client,
+    connect_failure_level, digest_matches, drain_instances, handle_connection, log_closed,
+    next_backoff, should_log_failure, supervise_instances,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -1117,7 +1119,7 @@ async fn send_text_reaches_the_queue_and_the_answer_comes_back_as_a_message() {
         assert_eq!(
             peer.recv().await,
             ServerMsg::Message {
-                role: "assistant".to_owned(),
+                role: Role::Assistant,
                 text: "respuesta".to_owned()
             }
         );
@@ -1148,7 +1150,7 @@ async fn a_failed_turn_arrives_as_an_error_message_without_the_clients_text() {
         assert_eq!(
             msg,
             ServerMsg::Message {
-                role: "error".to_owned(),
+                role: Role::Error,
                 text: TurnError::TimedOut.to_string()
             }
         );
@@ -1927,16 +1929,29 @@ fn connect_failure_level_for_each_attempt_up_to_forty() {
     use tracing::Level;
 
     assert_eq!(CONNECT_FAIL_ERROR, 20);
-    for failures in 1..=40 {
-        let level = connect_failure_level(failures);
-        if !should_log_failure(failures) {
-            assert_eq!(level, None, "fallo {failures}");
-        } else if failures >= CONNECT_FAIL_ERROR {
-            assert_eq!(level, Some(Level::ERROR), "fallo {failures}");
-        } else {
-            assert_eq!(level, Some(Level::WARN), "fallo {failures}");
-        }
+    let (w, e) = (Some(Level::WARN), Some(Level::ERROR));
+    let expected = [
+        (1, w),
+        (2, None),
+        (9, None),
+        (10, w),
+        (11, None),
+        (19, None),
+        (20, e),
+        (21, None),
+        (29, None),
+        (30, e),
+        (39, None),
+        (40, e),
+    ];
+    for (failures, level) in expected {
+        assert_eq!(connect_failure_level(failures), level, "fallo {failures}");
     }
+}
+
+#[test]
+fn zero_failures_count_as_loggable_because_zero_is_a_multiple_of_ten() {
+    assert!(should_log_failure(0));
 }
 
 // -- Meet por la tubería (W-12a, RF-06.5, RF-07.13) --
@@ -2148,5 +2163,366 @@ async fn the_window_and_the_sudo_window_never_get_the_meeting() {
             peer.close();
         })
         .await;
+    }
+}
+
+// -- #84 (D1-T5): un intento de `connect`, el apagado y los motivos del rechazo --
+
+async fn attempt(
+    connect: io::Result<()>,
+    disconnect_ok: bool,
+    shutdown: &CancellationToken,
+    failures: &mut u32,
+    pause: &mut Duration,
+) -> Accept {
+    accept_client(
+        async move { connect },
+        move || {
+            if disconnect_ok {
+                Ok(())
+            } else {
+                Err(io::Error::other("no desconecta"))
+            }
+        },
+        shutdown,
+        failures,
+        pause,
+    )
+    .await
+}
+
+fn failed_connect() -> io::Result<()> {
+    Err(io::Error::other("fallo de prueba"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_connects_back_off_and_a_success_resets_failures_and_pause() {
+    let (log, _guard) = capture_log();
+    let shutdown = CancellationToken::new();
+    let (mut failures, mut pause) = (0u32, Duration::ZERO);
+    let started = tokio::time::Instant::now();
+    for (n, ms) in [(1, 100), (2, 200), (3, 400)] {
+        let next = attempt(failed_connect(), true, &shutdown, &mut failures, &mut pause).await;
+        assert_eq!(next, Accept::Retry);
+        assert_eq!((failures, pause), (n, Duration::from_millis(ms)));
+    }
+    assert_eq!(started.elapsed(), Duration::from_millis(700));
+    assert!(!log.text().contains("se recuperó"), "{}", log.text());
+    let next = attempt(Ok(()), true, &shutdown, &mut failures, &mut pause).await;
+    assert_eq!(next, Accept::Client);
+    assert_eq!((failures, pause), (0, Duration::ZERO));
+    // Al recuperarse queda constancia de cuántos fallos hubo.
+    let text = log.text();
+    assert!(text.contains("se recuperó"), "{text}");
+    assert!(text.contains("failures=3"), "{text}");
+    // Sin fallos previos, un éxito no escribe nada.
+    log.0.lock().expect("candado").clear();
+    attempt(Ok(()), true, &shutdown, &mut failures, &mut pause).await;
+    assert!(!log.text().contains("se recuperó"), "{}", log.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_connect_is_logged_as_warn_error_or_not_at_all_by_its_number() {
+    // (fallos antes del intento, nivel esperado del intento siguiente)
+    let cases = [
+        (0, Some("WARN")),
+        (1, None),
+        (8, None),
+        (9, Some("WARN")),
+        (18, None),
+        (19, Some("ERROR")),
+        (20, None),
+        (29, Some("ERROR")),
+    ];
+    for (before, level) in cases {
+        let (log, _guard) = capture_log();
+        let shutdown = CancellationToken::new();
+        let (mut failures, mut pause) = (before, Duration::ZERO);
+        let next = attempt(failed_connect(), true, &shutdown, &mut failures, &mut pause).await;
+        assert_eq!(next, Accept::Retry, "tras {before}");
+        assert_eq!(failures, before + 1);
+        let text = log.text();
+        for name in ["WARN", "ERROR"] {
+            assert_eq!(
+                text.contains(name),
+                level == Some(name),
+                "fallo {}: {text}",
+                before + 1
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_instance_that_cannot_be_disconnected_is_lost_and_logged() {
+    let (log, _guard) = capture_log();
+    let shutdown = CancellationToken::new();
+    let (mut failures, mut pause) = (0u32, Duration::ZERO);
+    let next = attempt(
+        failed_connect(),
+        false,
+        &shutdown,
+        &mut failures,
+        &mut pause,
+    )
+    .await;
+    assert_eq!(next, Accept::Stop);
+    let text = log.text();
+    assert!(
+        text.contains("ERROR") && text.contains("se pierde"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_shutdown_stops_a_waiting_connect_and_a_pause() {
+    let (mut failures, mut pause) = (0u32, Duration::ZERO);
+    // Durante `connect`.
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let next = accept_client(
+        std::future::pending::<io::Result<()>>(),
+        || Ok(()),
+        &shutdown,
+        &mut failures,
+        &mut pause,
+    )
+    .await;
+    assert_eq!(next, Accept::Stop);
+    assert_eq!(failures, 0);
+    // Durante la pausa creciente: no espera a que acabe.
+    let shutdown = CancellationToken::new();
+    let started = tokio::time::Instant::now();
+    let (next, ()) = tokio::join!(
+        attempt(failed_connect(), true, &shutdown, &mut failures, &mut pause),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            shutdown.cancel();
+        }
+    );
+    assert_eq!(next, Accept::Stop);
+    assert_eq!(started.elapsed(), Duration::from_millis(50));
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_waits_for_the_instances_that_end_and_aborts_the_ones_that_do_not() {
+    let (log, _guard) = capture_log();
+    let mut set = JoinSet::new();
+    set.spawn(tokio::time::sleep(Duration::from_secs(1)));
+    let started = tokio::time::Instant::now();
+    drain_instances(&mut set).await;
+    assert!(set.is_empty());
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert!(!log.text().contains("WARN"), "{}", log.text());
+
+    set.spawn(std::future::pending::<()>());
+    let started = tokio::time::Instant::now();
+    drain_instances(&mut set).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    let aborted = set
+        .join_next()
+        .await
+        .expect("la tarea abortada sigue en el conjunto");
+    assert!(aborted.expect_err("abortada").is_cancelled());
+    assert!(
+        log.text().contains("no terminaron a tiempo"),
+        "{}",
+        log.text()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_logs_an_instance_that_panicked() {
+    let (log, _guard) = capture_log();
+    let mut set = JoinSet::new();
+    set.spawn(async { panic!("fallo de prueba de una instancia") });
+    drain_instances(&mut set).await;
+    assert!(set.is_empty());
+    let text = log.text();
+    assert!(
+        text.contains("ERROR") && text.contains("instancia al apagar"),
+        "{text}"
+    );
+}
+
+/// El `select!` tiene `biased`: el apagado gana a una instancia que ya acabó (o a un conjunto vacío),
+/// así que no se da por perdidas todas las instancias cuando es un cierre normal. Sin `biased`,
+/// la elección es aleatoria: 32 vueltas lo delatan.
+#[tokio::test]
+async fn the_shutdown_wins_over_an_instance_that_already_ended() {
+    for _ in 0..32 {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let mut set = JoinSet::new();
+        set.spawn(async {});
+        tokio::task::yield_now().await;
+        assert!(supervise_instances(set, &shutdown).await.is_ok());
+        assert!(supervise_instances(JoinSet::new(), &shutdown).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn without_a_shutdown_it_fails_when_no_instance_is_left() {
+    let (log, _guard) = capture_log();
+    let mut set = JoinSet::new();
+    set.spawn(async { panic!("fallo de prueba de una instancia") });
+    let ended = supervise_instances(set, &CancellationToken::new()).await;
+    assert!(ended.is_err());
+    assert!(log.text().contains("terminó con pánico"), "{}", log.text());
+}
+
+/// #16 de D1-T5: el corte por `WRITE_LIMIT` de un cliente que no lee NO anula la aprobación pendiente:
+/// sigue pendiente hasta que caduca por su plazo (y después ya no se puede contestar).
+// decisión pendiente del mantenedor (#84): ¿debe anularse al cortar al cliente?
+#[tokio::test(start_paused = true)]
+async fn cutting_a_slow_client_leaves_the_approval_pending_until_it_expires() {
+    let env = Env::new();
+    let (task, view) = env.pend().await;
+    let (mut conn, _) = slow_reader(&env, None);
+    let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    env.assert_pending(&task).await;
+    // Nadie contesta: caduca, no se aprueba.
+    assert_eq!(task.await.expect("la tarea"), Decision::Expired);
+    assert!(env.approvals.watch().borrow().is_none());
+    assert!(
+        !env.approvals.answer(view.id, ApprovedBy::Window, true),
+        "tras caducar ya no es aprobable"
+    );
+}
+
+/// Tras cortar al cliente lento, una conexión de la ventana recién abierta recibe la aprobación
+/// pendiente y la contesta (aprobar o rechazar): la decisión llega a quien la espera.
+#[tokio::test(start_paused = true)]
+async fn after_cutting_a_slow_client_a_new_window_gets_the_pending_approval_and_can_answer_it() {
+    for approving in [true, false] {
+        let env = Env::new();
+        let (task, view) = env.pend().await;
+        let (mut conn, _) = slow_reader(&env, None);
+        let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
+        assert_eq!(closed.ok(), Some(Closed::Eof));
+        env.assert_pending(&task).await;
+
+        let nonce = env.issue(NonceRole::Window);
+        let closed = env
+            .run(async |peer| {
+                peer.send(&hello(nonce));
+                assert_eq!(peer.recv().await, approval_prop(&view));
+                if approving {
+                    peer.send(&approve(1, view.id.get(), digest_of(&view)));
+                } else {
+                    peer.send(&call(
+                        1,
+                        CallKind::Reject {
+                            approval: view.id.get(),
+                        },
+                    ));
+                }
+                let got = [peer.recv().await, peer.recv().await];
+                assert!(got.contains(&ok_reply(1)), "{got:?}");
+                assert!(got.contains(&no_approval()), "{got:?}");
+                peer.close();
+            })
+            .await;
+        assert_eq!(closed, Closed::Eof);
+        match (approving, task.await.expect("la tarea")) {
+            (true, Decision::Approved(granted)) => {
+                assert_eq!(granted.by(), ApprovedBy::Window);
+                assert_eq!(granted.id(), view.id);
+            }
+            (false, Decision::Rejected) => {}
+            (_, other) => panic!("aprobando={approving}: salió {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn redeeming_says_why_it_failed_and_burns_the_nonce() {
+    let mut table = counter_rng();
+    let nonce = table.issue(NonceRole::Window, PID, BORN).expect("emitir");
+    assert_eq!(
+        table.redeem_checked(&[0xEE; 32], PID, BORN),
+        Err(Rejection::Nonce)
+    );
+    assert_eq!(
+        table.redeem_checked(&nonce, PID + 1, BORN),
+        Err(Rejection::Pid)
+    );
+    assert_eq!(
+        table.redeem_checked(&nonce, PID, BORN),
+        Err(Rejection::Nonce),
+        "quemado"
+    );
+    let nonce = table.issue(NonceRole::Island, PID, BORN).expect("emitir");
+    assert_eq!(
+        table.redeem_checked(&nonce, PID, BORN + 1),
+        Err(Rejection::CreationTime)
+    );
+    let nonce = table.issue(NonceRole::Island, PID, BORN).expect("emitir");
+    assert_eq!(
+        table.redeem_checked(&nonce, PID, BORN),
+        Ok(NonceRole::Island)
+    );
+}
+
+/// RF-08.3, #84: cada causa de rechazo deja UN `warn!` con su motivo fijo, distinto del de las demás, y
+/// sin nada del cliente (ni PID, ni hora de creación, ni nonce).
+#[tokio::test(start_paused = true)]
+async fn each_rejection_logs_its_own_fixed_reason_without_client_data() {
+    const OTHER_PID: u32 = 8_765_432;
+    const OTHER_BORN: u64 = 133_987_654_321_098_765;
+    let all = [
+        Rejection::Exe,
+        Rejection::Nonce,
+        Rejection::Pid,
+        Rejection::CreationTime,
+    ];
+    let reasons: Vec<&str> = all.iter().map(|r| r.as_str()).collect();
+    for (i, cause) in all.iter().enumerate() {
+        let (log, _guard) = capture_log();
+        let env = Env::new();
+        let nonce = env.issue(NonceRole::Window);
+        let (info, sent) = match cause {
+            Rejection::Exe => (ClientInfo::Unverified, nonce),
+            Rejection::Nonce => (client(), [0xEE; 32]),
+            Rejection::Pid => (
+                ClientInfo::Verified {
+                    pid: OTHER_PID,
+                    creation_time: BORN,
+                },
+                nonce,
+            ),
+            Rejection::CreationTime => (
+                ClientInfo::Verified {
+                    pid: PID,
+                    creation_time: OTHER_BORN,
+                },
+                nonce,
+            ),
+            Rejection::Class => continue,
+        };
+        let closed = env.run_as(info, async |p| p.send(&hello(sent))).await;
+        assert_eq!(closed, Closed::Rejected, "{cause:?}");
+        let text = log.text();
+        for (j, reason) in reasons.iter().enumerate() {
+            assert_eq!(
+                text.matches(reason).count(),
+                usize::from(i == j),
+                "{cause:?} / {reason}: {text}"
+            );
+        }
+        let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for secret in [
+            hex(&nonce),
+            hex(&sent),
+            OTHER_PID.to_string(),
+            OTHER_BORN.to_string(),
+            BORN.to_string(),
+        ] {
+            assert!(
+                !text.contains(&secret),
+                "{cause:?} registra {secret}: {text}"
+            );
+        }
     }
 }

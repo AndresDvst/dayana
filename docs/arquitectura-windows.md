@@ -172,8 +172,8 @@
   - **DACL (A1):**
 
     `D:P(D;;GA;;;<marcador>)(A;;0x00120083;;;<SID-usuario>)(A;;;;;OW)`
-    - el usuario solo tiene `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE` (`0x00120083`), **sin** `FILE_CREATE_PIPE_INSTANCE`;
-    - `OW` sin derechos quita los derechos implícitos del dueño (`READ_CONTROL` y `WRITE_DAC`);
+    - el usuario solo tiene `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE` (`0x00120083`), **sin** `FILE_WRITE_ATTRIBUTES` ni `FILE_CREATE_PIPE_INSTANCE`;
+    - `OW` sin derechos quita los derechos implícitos del dueño (`READ_CONTROL` y `WRITE_DAC`), así que `READ_CONTROL` del usuario va explícito (lo pide tokio al abrir y la comprobación de la DACL);
     - sin SYSTEM;
     - el marcador de ADR-67 tiene el acceso denegado.
 

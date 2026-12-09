@@ -347,3 +347,11 @@
 | D3-T2 | 2026-12-09 | Las rutas de Windows salen tal cual en la tarjeta (isla, ventana y Narrador), y las que llevan control o bidi siguen escapadas sin colisiones (D3) [RF-05] ([D3-T2](D3-T2.md), #149) |
 | D2-T1 | 2026-12-09 | Vigilante del bloqueo de sesión: muere avisando `Unknown`, `catch_unwind` en `wndproc` y pruebas del camino real; implementó gan-generator (D2) [RF-02, RF-05] ([D2-T1](D2-T1.md), #86, #89, #112) |
 | D4-T7 | 2026-12-09 | Restos del #87 (Wi-Fi, Bluetooth y radios): fallos con su texto, `(código 6)`, contratos documentados; PC `windows_tools::` 84/84 y `bt/radio/wlan` 34/34 (D4) [RF-04] ([D4-T7](D4-T7.md), #87) |
+| D4-T1 | 2026-12-09 | `--init-config` guarda de forma exclusiva, el búfer de la clave se pone a cero y un fallo al saber si el token va elevado es un error; implementaron tdd-guide y gan-generator (D4) [CC-05, RF-05] ([D4-T1](D4-T1.md), #93) |
+| D4-T2 | 2026-12-09 | Pruebas de contrato entre `install.ps1` y Rust: caracteres de clave, proveedores y rutas de `secrets.bin` y `config.toml` (D4) [CC-05, CC-03] ([D4-T2](D4-T2.md), #93) |
+| D4-T3 | 2026-12-09 | `install.ps1` más robusto: Enter vacío = «ahora no», Run y AUMID tras guardar las respuestas, Dayana en marcha falla cerrado y deshacer con el `.old`; PC: ParseFile en PS 5.1 sin errores (D4) [CC-05, RF-05] ([D4-T3](D4-T3.md), #93, #81, #136) |
+| D4-T4 | 2026-12-09 | Contratos de `install.ps1`: sha256 antes de renombrar, tope de tamaño, solo HTTPS, zip-slip, modelos y longitud del comando elevado (D4) [CC-05, CC-03] ([D4-T4](D4-T4.md), #136) |
+| D4-T5 | 2026-12-09 | `build-windows.sh` borra el paquete a medias al fallar y `icon-ico.sh` escribe su `.sha256` de forma atómica; Grok Build y gan-generator (D4) [CC-05] ([D4-T5](D4-T5.md), #81, #91, #93) |
+| D4-T10 | 2026-12-09 | Las `#[ignore]` de Windows de `setup_cli` toman el exe de `DAYANA_EXE` para poder correr en el PC (D4) [CC-03] ([D4-T10](D4-T10.md), #93) |
+| D3-T7 | 2026-12-09 | La isla de GNOME avisa «No hay memoria para entenderte ahora» cuando Whisper local no tiene RAM (D3) [RF-05, RNF-04] ([D3-T7](D3-T7.md), #139) |
+| W2-T5 | 2026-12-09 | Windows protege al escribir lo mismo que Linux y sus equivalentes (perfiles de PowerShell, editores, Claude Code, Inicio, `SendTo`), los antepasados de lo protegido y los enlaces colgantes por su destino (W2) [RF-05] ([I129](I129.md), #129) |

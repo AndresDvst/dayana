@@ -14,7 +14,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {ApprovalCard} from './card.js';
 import {Character} from './character.js';
 import {Daemon} from './daemon.js';
-import {GNOME_ACCENTS, accentToApply, alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, islandPlacement, lookup, meetAction, meetErrorText, meetView, nextAccent, nextIslandPosition, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
+import {GNOME_ACCENTS, accentToApply, alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, islandPlacement, lookup, meetAction, meetErrorText, meetView, nextAccent, nextIslandPosition, isNoMemory, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 // Nombre del tema, no una ruta: ctrlAltTab.js de GNOME 48 solo admite icon_name; lo instala el instalador.
@@ -64,6 +64,7 @@ export class Island {
         this._inChrome = false;
         this._inCtrlAltTab = false;
         this._lastUnknown = null;
+        this._noMemoryShown = false;
         this._warnedNoMonitor = false;
         this._warnedProviders = false;
         this._kbd = false;
@@ -300,6 +301,11 @@ export class Island {
         this._status.visible = panel.statusText !== '';
         this._transcript.text = panel.transcript;
         this._transcript.visible = panel.transcriptVisible;
+        // #139: el aviso de falta de memoria despliega el panel una vez; el Transcript sigue ahí hasta el reposo.
+        const noMemory = isNoMemory(panel.transcript);
+        if (noMemory && !this._noMemoryShown)
+            this._unfoldBriefly();
+        this._noMemoryShown = noMemory;
         this._provider.text = panel.provider;
         this._provider.visible = panel.providerVisible;
         if (panel.providerWarn && !this._warnedProviders)
@@ -693,6 +699,11 @@ export class Island {
         this._message.visible = true;
         // shortcut: sin animaciones del sistema el mensaje no se pliega solo (se pliega al salir el
         // ratón o con Escape), porque el plegado diferido usa ease; mejorarlo si se echa de menos.
+        this._unfoldBriefly();
+    }
+
+    // Despliega el panel y, si no hay ratón ni foco dentro, lo pliega solo a los MESSAGE_MS.
+    _unfoldBriefly() {
         this._unfold(() => {
             if (!this._actor.hover && !this._focusInside())
                 this._fold(MESSAGE_MS);
