@@ -397,3 +397,4 @@
 | D2-T13 | 2026-12-09 | No decir «música pausada» si no se pausó nada (D2) [RF-02] ([D2-T13](D2-T13.md), #149) |
 | W2-T8 | 2026-12-09 | «Retomar» una conversación desde el Historial; el botón real, en la G3 (W2) [RF-05] ([W2-T8](W2-T8.md), #117) |
 | D3-T5 | 2026-12-09 | Errores visibles de la ventana de Windows, menú de la bandeja al llegar una aprobación y Ajustes sin voces inexistentes (D3) [RF-06] ([D3-T5](D3-T5.md), #157) |
+| PV-T1c | 2026-12-09 | Detector openWakeWord propio (`OwwDetector`): mel, embedding y clasificador ONNX; sin cablear hasta T2 (P1) [RF-02] ([PV-T1c](PV-T1c.md), #146) |
