@@ -1,4 +1,4 @@
-//! `list_apps` y `open_app` en Windows (P2-T2, #123; RF-07.9, RF-05, D1): las apps son los `.lnk` de los
+//! `list_apps`, `open_app` y `close_app` en Windows (P2-T2, #123; RF-07.9, RF-05, D1): las apps son los `.lnk` de los
 //! menús Inicio (`Programs` y `CommonPrograms`), sin las de la Tienda. Todo el sistema pasa por
 //! [`Os::start_menu_apps`].
 //!
@@ -7,6 +7,7 @@
 //! - `open_app`: coincidencia exacta sin distinguir mayúsculas y, si no hay, subcadena. Un solo candidato
 //!   se abre con `ShellOp::Open` del `.lnk`; varios dan un error con 5 nombres como mucho y no abren
 //!   nada; ninguno, error (con un recorrido incompleto no se afirma que no exista).
+//! - `close_app` (P2-T3): `WM_CLOSE` a las ventanas visibles de los procesos con esa imagen; nunca termina nada.
 //! - Un `.lnk` fuera de las raíces o con punto de reanálisis no se abre.
 
 use std::fs;
@@ -15,12 +16,14 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use super::{Os, StartApp, StartMenu, call};
+use super::{MAY_LAND, Os, ProcHandle, StartApp, StartMenu, call, failed, raw};
 use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
 use crate::policy::risk::classify;
+use crate::policy::windows::process::{ANCESTOR, CHAIN_UNKNOWN, UNKNOWN, ancestors, pid_refusal};
 use crate::policy::windows::wiring;
 use crate::tools::shell_windows::{self, ShellOpRunner};
+use crate::tools::validate::clean_field;
 use crate::tools::{Action, DesktopAction, done};
 use dayana_common::db::Outcome;
 use dayana_common::sanitize_line;
@@ -52,6 +55,11 @@ const NO_APP_UNSURE: &str =
     "no encontré esa aplicación, pero algunas no se pudieron leer; no se ejecutó";
 const NOT_IN_MENU: &str =
     "ese acceso directo no cuelga del menú Inicio o pasa por un enlace; no se ejecutó";
+const CLOSE: &str = "pedir el cierre";
+const NO_WINDOW: &str = "no encontré esa app entre las abiertas; no se cerró nada";
+const NO_WINDOW_UNSURE: &str =
+    "no encontré esa app, pero algunas ventanas no se pudieron leer; no se cerró nada";
+const CLOSE_PARTIAL: &str = "(algunas ventanas no se pudieron leer; puede quedar alguna abierta)";
 const NOT_APPS: &str = "no es una acción de aplicaciones; no se ejecutó";
 
 /// Una app del menú: su nombre (saneado) y su acceso directo.
@@ -70,6 +78,10 @@ pub(crate) async fn run(
     let Some(os) = os else {
         return unavailable();
     };
+    // Cerrar mira las ventanas abiertas, no el menú Inicio.
+    if let Action::Desktop(DesktopAction::CloseApp { name }) = a.action() {
+        return close(os, name, a, cancel).await;
+    }
     let menu = match call(os, cancel, None, LIST, |os| os.start_menu_apps()).await {
         Ok(menu) => menu,
         Err(out) => return out,
@@ -84,6 +96,178 @@ pub(crate) async fn run(
             done(Outcome::Error, NOT_APPS)
         }
     }
+}
+
+/// `close_app` (P2-T3, #123; D2: `WM_CLOSE`, nunca terminar el proceso): avisa a las ventanas visibles de los
+/// procesos cuya imagen se llama así (exacto, con o sin `.exe`), salvo las protegidas, las de Dayana y las de
+/// quien la lanzó.
+async fn close(
+    os: &Arc<dyn Os>,
+    name: &str,
+    a: &Authorized,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    // La política se mira otra vez justo antes de actuar (RF-05).
+    if let Err(changed) = wiring::recheck(a.risk(), classify(a.action(), a.env())) {
+        return done(Outcome::Error, changed);
+    }
+    let query = sanitize_line(name, MAX_NAME).to_lowercase();
+    let (daemon_pid, stop) = (a.env().daemon_pid, cancel.clone());
+    match raw(os, cancel, Some(MAY_LAND), CLOSE, move |os| {
+        Ok(close_now(os, &query, daemon_pid, &stop))
+    })
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            tracing::warn!("apps: no se pudo cerrar: {e}");
+            failed(CLOSE)
+        }
+        Err(out) => out,
+    }
+}
+
+/// El nombre de la imagen (el último tramo de la ruta) sin `.exe` y en minúsculas.
+fn image_stem(image: &str) -> String {
+    let file = image
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image)
+        .to_lowercase();
+    file.strip_suffix(".exe")
+        .map_or(file.clone(), str::to_owned)
+}
+
+fn close_now(os: &dyn Os, query: &str, daemon_pid: u32, stop: &CancellationToken) -> ToolOutput {
+    let windows = match os.visible_windows() {
+        Ok(windows) => windows,
+        Err(e) => {
+            tracing::warn!("apps: no se pudieron listar las ventanas: {e}");
+            return failed("listar las ventanas");
+        }
+    };
+    // 1. Quién es cada dueño de ventana. Abrir el proceso fija su número mientras viva el handle.
+    // Los handles se guardan: mientras vivan, ningún número pasa a otro proceso.
+    let mut matches: Vec<(u32, Box<dyn ProcHandle>, String)> = Vec::new();
+    let wanted = query.strip_suffix(".exe").unwrap_or(query);
+    let mut seen: Vec<u32> = Vec::new();
+    let mut unsure = false;
+    for pid in windows.iter().map(|w| w.pid) {
+        if seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
+        let handle = match os.process_open(pid, false) {
+            Ok(handle) => handle,
+            // Terminó, o es de otro nivel que no se deja abrir: no falta nada que se pueda cerrar.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!("apps: no se pudo abrir el PID {pid}: {e}");
+                unsure = true;
+                continue;
+            }
+        };
+        match handle.pid() {
+            Ok(real) if real == pid => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::debug!("apps: sin el número del PID {pid}: {e}");
+                unsure = true;
+                continue;
+            }
+        }
+        match handle.image() {
+            Ok(image) => {
+                if image_stem(&image) == wanted {
+                    matches.push((pid, handle, image));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::debug!("apps: sin la imagen del PID {pid}: {e}");
+                unsure = true;
+            }
+        }
+    }
+    let Some(shown) = matches
+        .first()
+        .map(|(_, _, image)| clean_field(&image_stem(image)))
+    else {
+        return done(
+            Outcome::Error,
+            if unsure { NO_WINDOW_UNSURE } else { NO_WINDOW },
+        );
+    };
+    // 2. A quién no se cierra (RF-05.10): por proceso, y sin saberlo, no se cierra.
+    let protected = match os.protected() {
+        Ok(protected) => protected,
+        Err(e) => {
+            tracing::warn!("apps: sin las carpetas protegidas: {e}");
+            return done(Outcome::NotExecuted, UNKNOWN);
+        }
+    };
+    let table: Vec<(u32, u32)> = match os.processes() {
+        Ok(all) => all.iter().map(|p| (p.pid, p.parent)).collect(),
+        Err(e) => {
+            tracing::warn!("apps: sin la instantánea de procesos: {e}");
+            return done(Outcome::NotExecuted, CHAIN_UNKNOWN);
+        }
+    };
+    let Some(chain) = ancestors(daemon_pid, &table) else {
+        return done(Outcome::NotExecuted, CHAIN_UNKNOWN);
+    };
+    let mut refusal: Option<String> = None;
+    let mut allowed: Vec<u32> = Vec::new();
+    for (pid, _, image) in &matches {
+        let why = pid_refusal(*pid, daemon_pid)
+            .map(str::to_owned)
+            .or_else(|| protected.refusal(image))
+            .or_else(|| chain.contains(pid).then(|| ANCESTOR.to_owned()));
+        match why {
+            Some(why) => {
+                tracing::info!("apps: no se cierra el {pid}: {why}");
+                refusal.get_or_insert(why);
+            }
+            None => allowed.push(*pid),
+        }
+    }
+    if allowed.is_empty() {
+        // Siempre hay motivo (hubo coincidencias y ninguna se admitió); sin él, el de «no se sabe».
+        return done(
+            Outcome::NotExecuted,
+            refusal.unwrap_or_else(|| UNKNOWN.to_owned()),
+        );
+    }
+    // 3. Un `WM_CLOSE` por ventana, como la X: la app decide si pregunta por lo sin guardar.
+    let (mut tried, mut asked) = (0usize, 0usize);
+    for window in windows.iter().filter(|w| allowed.contains(&w.pid)) {
+        if stop.is_cancelled() {
+            return done(Outcome::Cancelled, MAY_LAND);
+        }
+        tried += 1;
+        match os.post_close(window.pid, window.hwnd) {
+            Ok(()) => asked += 1,
+            Err(e) => tracing::warn!(
+                "apps: no se pudo avisar a una ventana del {}: {e}",
+                window.pid
+            ),
+        }
+    }
+    if asked == 0 && tried > 0 {
+        return failed(CLOSE);
+    }
+    let mut text = format!("pedí que se cierre «{shown}»; si tiene algo sin guardar, preguntará");
+    if unsure {
+        text = format!("{text} {CLOSE_PARTIAL}");
+    }
+    done(Outcome::Ok, text)
 }
 
 /// Las apps con nombre, por orden (sin distinguir mayúsculas). Un nombre es texto ajeno.

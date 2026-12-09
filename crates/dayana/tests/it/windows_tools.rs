@@ -35,6 +35,7 @@ use crate::common;
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
+use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -54,8 +55,10 @@ use dayana::platform::windows::tools::{
 };
 use dayana::policy::approval::{Approvals, ApprovedBy};
 use dayana::policy::caller::SudoSlot;
-use dayana::policy::risk::{ClaudeSig, PolicyEnv, Reason, Risk, classify};
-use dayana::policy::windows::process::Protected;
+use dayana::policy::risk::{APP_OFF, ClaudeSig, PolicyEnv, Reason, Risk, classify};
+use dayana::policy::windows::process::{
+    ANCESTOR, CHAIN_UNKNOWN, MYSELF, Protected, UNKNOWN, ancestors, pid_refusal,
+};
 use dayana::policy::{Denied, authorize};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::fs::PrepareError;
@@ -72,6 +75,7 @@ use dayana_win32::audio::VolumeStep;
 use dayana_win32::media::{MediaOrder, MediaSession, MediaStatus};
 use dayana_win32::power::{PowerStatus, SessionEnd};
 use dayana_win32::process::ProcessEntry;
+use dayana_win32::window_list::WindowInfo;
 use dayana_win32::{BtDevice, HARDWARE_OFF, RadioKind, WifiNetwork};
 use rusqlite::Connection;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
@@ -141,6 +145,10 @@ struct FakeOs {
     sig_reads: AtomicUsize,
     /// Lo que lee `start_menu_apps` (P2-T2).
     menu: Result<StartMenu, ErrorKind>,
+    /// Lo que lee `visible_windows` (P2-T3).
+    windows: Result<Vec<WindowInfo>, ErrorKind>,
+    /// Las ventanas a las que `post_close` contesta con error (P2-T3).
+    post_fails: Vec<NonZeroIsize>,
     /// Lo que da `claude_sessions` (#125, T6) y con qué (`home`, carpeta) se le llamó.
     sessions_dir: Result<SessionsDir, ErrorKind>,
     sessions_args: Mutex<Vec<(PathBuf, PathBuf)>>,
@@ -157,6 +165,8 @@ impl FakeOs {
             approved_sigs: Mutex::new(Vec::new()),
             sig_reads: AtomicUsize::new(0),
             menu: Ok(StartMenu::default()),
+            windows: Ok(Vec::new()),
+            post_fails: Vec::new(),
             sessions_dir: Ok(SessionsDir::Missing),
             sessions_args: Mutex::new(Vec::new()),
             list_gate: Mutex::new(None),
@@ -290,6 +300,17 @@ impl Os for FakeOs {
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
         self.note("start_menu_apps");
         lift(&self.menu)
+    }
+    fn visible_windows(&self) -> io::Result<Vec<WindowInfo>> {
+        self.note("visible_windows");
+        lift(&self.windows)
+    }
+    fn post_close(&self, pid: u32, hwnd: NonZeroIsize) -> io::Result<()> {
+        self.note(format!("post_close({pid}, {hwnd})"));
+        if self.post_fails.contains(&hwnd) {
+            return Err(fail(ErrorKind::PermissionDenied));
+        }
+        Ok(())
     }
     fn claude_sessions(&self, home: &Path, folder: &Path) -> io::Result<SessionsDir> {
         self.note("claude_sessions");
@@ -5100,6 +5121,537 @@ async fn the_real_os_lists_the_real_start_menu() {
     let out = run_free(&ex, list_apps()).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     println!("{}", out.content);
+}
+
+// ---- apps: cerrar (P2-T3, #123; RF-07.9, RF-05.10; D2: `WM_CLOSE` como la X, nunca terminar el proceso) ----
+//
+// Contrato que fijan estas pruebas (`apps::close`, vía `Os::visible_windows`, `Os::process_open(pid, false)`
+// y `Os::post_close(pid, hwnd)`):
+// - `name` coincide con el nombre de la imagen del proceso dueño de la ventana, sin distinguir mayúsculas y
+//   con o sin `.exe`; exacto, nunca por subcadena (cerrar es destructivo: «edit» no cierra «editor»).
+// - Se manda un `post_close` por ventana visible de cada proceso que coincide. Jamás `terminate`,
+//   `request_close`, `wait_exit` ni un `process_open(_, true)`.
+// - No se avisa a las ventanas de procesos protegidos, del demonio, de Dayana ni de los antepasados del
+//   demonio (decide cada proceso, no el nombre). Si todas las que coinciden se saltan: `NotExecuted` con el
+//   motivo de `policy::windows::process`.
+// - Un error al listar las ventanas, o al decidir qué es protegido, no filtra el detalle del sistema.
+
+const NO_WINDOW: &str = "no encontré esa app entre las abiertas; no se cerró nada";
+const NO_WINDOW_UNSURE: &str =
+    "no encontré esa app, pero algunas ventanas no se pudieron leer; no se cerró nada";
+const CLOSE_PARTIAL: &str = "(algunas ventanas no se pudieron leer; puede quedar alguna abierta)";
+
+fn close_app(name: &str) -> Action {
+    Action::Desktop(DesktopAction::CloseApp {
+        name: name.to_owned(),
+    })
+}
+
+fn win(pid: u32, hwnd: isize, title: &str) -> WindowInfo {
+    WindowInfo {
+        pid,
+        title: title.to_owned(),
+        hwnd: NonZeroIsize::new(hwnd).expect("hwnd distinto de 0"),
+    }
+}
+
+/// La tabla de siempre más lo que se pase, con esas ventanas visibles.
+fn os_closing(extra: Vec<FakeProc>, windows: Vec<WindowInfo>) -> Arc<FakeOs> {
+    let mut procs = table();
+    procs.extend(extra);
+    Arc::new(FakeOs {
+        procs,
+        windows: Ok(windows),
+        ..FakeOs::new()
+    })
+}
+
+fn posted(os: &FakeOs) -> Vec<String> {
+    os.calls()
+        .into_iter()
+        .filter(|c| c.starts_with("post_close("))
+        .collect()
+}
+
+/// D2: cerrar no es matar. Ni se termina, ni se pide el cierre por el proceso, ni se abre para terminarlo.
+fn assert_never_forced(os: &FakeOs) {
+    for call in os.calls() {
+        assert!(
+            !call.ends_with(".terminate")
+                && !call.ends_with(".request_close")
+                && !call.contains(".wait_exit")
+                && !call.contains(", true)"),
+            "se forzó el cierre: {call} en {:?}",
+            os.calls()
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_app_posts_wm_close_to_every_visible_window_of_the_image_and_nothing_else() {
+    let os = os_closing(
+        vec![],
+        vec![
+            win(516, 11, "Documento SECRETO - editor"),
+            win(516, 12, "Otra"),
+            win(520, 21, "Navegador"),
+        ],
+    );
+    let ex = executor(&os);
+    let out = run_free(&ex, close_app("EDITOR")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        out.content,
+        "pedí que se cierre «editor»; si tiene algo sin guardar, preguntará"
+    );
+    assert_eq!(posted(&os), ["post_close(516, 11)", "post_close(516, 12)"]);
+    assert_never_forced(&os);
+    // Ni la ruta ni los títulos de terceros llegan al modelo.
+    assert!(
+        !out.content.contains("SECRETO") && !out.content.contains("prueba"),
+        "{}",
+        out.content
+    );
+    let reads = os
+        .calls()
+        .iter()
+        .filter(|c| *c == "visible_windows")
+        .count();
+    assert_eq!(reads, 1, "{:?}", os.calls());
+}
+
+#[tokio::test]
+async fn close_app_matches_the_image_name_exactly_with_or_without_exe_and_never_by_substring() {
+    for query in ["editor", "Editor", "EDITOR.EXE", "editor.exe"] {
+        let os = os_closing(vec![], vec![win(516, 11, "x")]);
+        let out = run_free(&executor(&os), close_app(query)).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{query}: {}", out.content);
+        assert_eq!(posted(&os), ["post_close(516, 11)"], "{query}");
+    }
+    for query in [
+        "edit",
+        "dit",
+        "app",
+        r"app\editor",
+        "editor.exe.exe",
+        "editor.com",
+    ] {
+        let os = os_closing(vec![], vec![win(516, 11, "x")]);
+        let out = run_free(&executor(&os), close_app(query)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{query}: {}", out.content);
+        assert_eq!(out.content, NO_WINDOW, "{query}");
+        assert!(posted(&os).is_empty(), "{query}: {:?}", os.calls());
+    }
+}
+
+#[tokio::test]
+async fn close_app_reaches_every_process_with_the_same_image() {
+    let os = os_closing(
+        vec![],
+        vec![win(520, 21, "a"), win(524, 22, "b"), win(528, 23, "c")],
+    );
+    let out = run_free(&executor(&os), close_app("navegador")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        posted(&os),
+        [
+            "post_close(520, 21)",
+            "post_close(524, 22)",
+            "post_close(528, 23)"
+        ]
+    );
+    assert_never_forced(&os);
+}
+
+#[tokio::test]
+async fn close_app_without_a_visible_window_of_that_image_says_so_and_sends_nothing() {
+    // Hay un proceso con esa imagen pero ninguna ventana visible suya, y ninguna ventana con ese nombre.
+    let os = os_closing(vec![], vec![win(520, 21, "Navegador")]);
+    for query in ["editor", "nada"] {
+        let out = run_free(&executor(&os), close_app(query)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{query}: {}", out.content);
+        assert_eq!(out.content, NO_WINDOW, "{query}");
+    }
+    assert!(posted(&os).is_empty(), "{:?}", os.calls());
+    assert_never_forced(&os);
+}
+
+#[tokio::test]
+async fn close_app_ok_counts_as_a_close_but_a_failed_one_does_not() {
+    // 504 es `lsass.exe` de System32: protegido.
+    let os = os_closing(vec![], vec![win(516, 11, "x"), win(504, 12, "y")]);
+    let ex = executor(&os);
+    assert_eq!(ex.recent().kills_last_minute, 0);
+    let out = run_free(&ex, close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(ex.recent().kills_last_minute, 1);
+    let out = run_free(&ex, close_app("nada")).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    let out = run_free(&ex, close_app("lsass")).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(ex.recent().kills_last_minute, 1, "lo que falla no suma");
+}
+
+#[tokio::test]
+async fn close_app_never_closes_what_is_protected_dayana_or_what_dayana_depends_on() {
+    // 504: `lsass.exe` de System32; 508: `explorer.exe` de Windows; 512: la interfaz de Dayana; el
+    // demonio mismo; 900: el terminal del que cuelga el demonio (no es de una carpeta protegida).
+    let cases: [(&str, u32, Option<&str>); 5] = [
+        ("lsass", 504, Some("es un proceso del sistema")),
+        ("explorer", 508, Some("es un proceso del sistema")),
+        ("dayana-win-ui", 512, Some(MYSELF)),
+        ("dayana", DAEMON_PID, Some(MYSELF)),
+        ("wt", 900, Some(ANCESTOR)),
+    ];
+    for (query, pid, why) in cases {
+        let os = os_closing(vec![], vec![win(pid, 31, "ventana")]);
+        let out = run_free(&executor(&os), close_app(query)).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{query}: {}",
+            out.content
+        );
+        assert!(
+            out.content.starts_with(why.expect("motivo")),
+            "{query}: {}",
+            out.content
+        );
+        assert!(posted(&os).is_empty(), "{query}: {:?}", os.calls());
+        assert_never_forced(&os);
+    }
+}
+
+#[tokio::test]
+async fn close_app_decides_per_process_when_two_share_a_name() {
+    // `lsass.exe` de Temp (500) se puede cerrar; el de System32 (504), no. Y de dos `wt.exe`, solo el que
+    // no es antepasado del demonio (901).
+    let os = os_closing(
+        vec![proc(901, EXPLORER, r"C:\Program Files\Terminal\wt.exe")],
+        vec![
+            win(504, 41, "sistema"),
+            win(500, 42, "libre"),
+            win(900, 43, "antepasado"),
+            win(901, 44, "otro terminal"),
+        ],
+    );
+    let ex = executor(&os);
+    let out = run_free(&ex, close_app("lsass")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(posted(&os), ["post_close(500, 42)"]);
+    let out = run_free(&ex, close_app("wt")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(posted(&os), ["post_close(500, 42)", "post_close(901, 44)"]);
+    assert_never_forced(&os);
+}
+
+#[tokio::test]
+async fn close_app_fails_closed_when_it_cannot_tell_what_is_protected() {
+    let windows = vec![win(516, 11, "x")];
+    // Sin las carpetas protegidas.
+    let os = Arc::new(FakeOs {
+        procs: table(),
+        windows: Ok(windows.clone()),
+        places: Err(ErrorKind::Other),
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, UNKNOWN);
+    assert!(posted(&os).is_empty(), "{:?}", os.calls());
+    // Sin la instantánea de procesos: no se sabe de quién depende Dayana.
+    let os = Arc::new(FakeOs {
+        procs: table(),
+        windows: Ok(windows),
+        table: Err(ErrorKind::Other),
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, CHAIN_UNKNOWN);
+    assert!(posted(&os).is_empty(), "{:?}", os.calls());
+}
+
+#[tokio::test]
+async fn close_app_does_not_leak_a_system_error_when_the_windows_cannot_be_listed() {
+    let os = Arc::new(FakeOs {
+        procs: table(),
+        windows: Err(ErrorKind::PermissionDenied),
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_error_without_detail(&out, "listar las ventanas");
+    assert!(posted(&os).is_empty(), "{:?}", os.calls());
+}
+
+#[tokio::test]
+async fn close_app_never_claims_completeness_when_an_image_could_not_be_read() {
+    // El proceso 600 existe pero no deja leer su imagen; el 601 ya terminó (no falta nada).
+    let unreadable = FakeProc {
+        open: Err(ErrorKind::Other),
+        ..proc(600, EXPLORER, r"C:\Users\prueba\app\raro.exe")
+    };
+    let windows = vec![win(600, 51, "raro"), win(601, 52, "fantasma")];
+    let os = os_closing(vec![unreadable.clone()], windows.clone());
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, NO_WINDOW_UNSURE);
+    assert!(!out.content.contains(MARKER));
+    assert!(posted(&os).is_empty(), "{:?}", os.calls());
+
+    // Solo el que terminó: no hay duda de que no estaba abierta.
+    let os = os_closing(vec![], vec![win(601, 52, "fantasma")]);
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_eq!(out.content, NO_WINDOW);
+
+    // Si hay una que cerrar, se cierra y se avisa de que pudo quedar otra.
+    let mut windows = windows;
+    windows.push(win(516, 11, "x"));
+    let os = os_closing(vec![unreadable], windows);
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(out.content.ends_with(CLOSE_PARTIAL), "{}", out.content);
+    assert_eq!(posted(&os), ["post_close(516, 11)"]);
+}
+
+#[tokio::test]
+async fn close_app_tries_every_window_and_is_ok_if_the_request_left_for_any() {
+    let h = |n| NonZeroIsize::new(n).expect("hwnd");
+    let windows = vec![win(516, 11, "a"), win(516, 12, "b")];
+    let os = Arc::new(FakeOs {
+        procs: table(),
+        windows: Ok(windows.clone()),
+        post_fails: vec![h(11)],
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(posted(&os), ["post_close(516, 11)", "post_close(516, 12)"]);
+
+    // Si el aviso no salió a ninguna, no se da por pedido ni se filtra el detalle del sistema.
+    let os = Arc::new(FakeOs {
+        procs: table(),
+        windows: Ok(windows),
+        post_fails: vec![h(11), h(12)],
+        ..FakeOs::new()
+    });
+    let out = run_free(&executor(&os), close_app("editor")).await;
+    assert_error_without_detail(&out, "pedir el cierre");
+    assert!(
+        !out.content.contains("pedí que se cierre"),
+        "{}",
+        out.content
+    );
+    assert_eq!(posted(&os).len(), 2);
+    assert_never_forced(&os);
+}
+
+#[tokio::test]
+async fn a_cancelled_close_app_sends_nothing_and_does_not_even_look() {
+    let os = os_closing(vec![], vec![win(516, 11, "x")]);
+    let ex = executor(&os);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let auth = authorize(close_app("editor"), &env_for(&ex), None).expect("libre");
+    let out = ex.run(auth, &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert!(os.calls().is_empty(), "{:?}", os.calls());
+}
+
+#[tokio::test]
+async fn close_app_without_an_os_is_not_executed() {
+    let ex = Executor::new(FakeRunner::default());
+    let out = run_free(&ex, close_app("editor")).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+}
+
+#[test]
+fn with_the_apps_app_off_close_app_is_denied_even_if_approved_and_touches_nothing() {
+    let os = os_closing(vec![], vec![win(516, 11, "x")]);
+    let ex = executor(&os);
+    let env = PolicyEnv {
+        apps_off: AppsOff::default().with(App::Apps),
+        ..env_for(&ex)
+    };
+    assert_eq!(
+        classify(&close_app("editor"), &env),
+        Risk::Deny(APP_OFF),
+        "el interruptor de Apps apaga también el cierre"
+    );
+    for decision in [None, approve::approved(ApprovedBy::Window)] {
+        assert!(matches!(
+            authorize(close_app("editor"), &env, decision),
+            Err(Denied::Forbidden(_))
+        ));
+    }
+    assert!(os.calls().is_empty(), "{:?}", os.calls());
+}
+
+/// Programas Win32 clásicos de `System32`, con ventana propia y sin ser lanzadores (en Windows 11,
+/// `notepad.exe`, `mspaint.exe` y `calc.exe` de `System32` son alias de la Store: abren OTRO proceso y la
+/// copia nunca tiene ventana). Ninguno es de la Store, ni pide elevación, ni abre otro proceso para
+/// mostrarse; la prueba prueba uno por uno y usa el primero que enseñe ventana copiado fuera de `System32`.
+const CLASSIC_WINDOWED: [&str; 6] = ["charmap", "winver", "dialer", "mstsc", "msinfo32", "dxdiag"];
+
+/// Mata y espera al hijo propio si la prueba termina (o falla) con él vivo.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    #[allow(clippy::disallowed_methods)] // un hijo de prueba propio
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+}
+
+/// Copia `System32\<stem>.exe` a `<dir>\<stem>\<name>.exe`, con sus `.mui` (`System32\<idioma>\<stem>.exe.mui`
+/// a `<dir>\<stem>\<idioma>\<name>.exe.mui`), y lo lanza. `Err` si no existe o no arranca.
+#[allow(clippy::disallowed_methods)] // un hijo de prueba: se mata siempre (`KillOnDrop`)
+fn spawn_own_copy(dir: &Path, stem: &str, name: &str) -> Result<KillOnDrop, String> {
+    let system32 = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+    let target = dir.join(stem);
+    std::fs::create_dir_all(&target).map_err(|e| format!("crear carpeta: {e}"))?;
+    let copy = target.join(format!("{name}.exe"));
+    std::fs::copy(system32.join(format!("{stem}.exe")), &copy)
+        .map_err(|e| format!("copiar: {e}"))?;
+    for entry in std::fs::read_dir(&system32)
+        .map_err(|e| format!("leer System32: {e}"))?
+        .flatten()
+    {
+        let mui = entry.path().join(format!("{stem}.exe.mui"));
+        if mui.is_file() {
+            let lang = target.join(entry.file_name());
+            std::fs::create_dir_all(&lang).map_err(|e| format!("crear idioma: {e}"))?;
+            std::fs::copy(&mui, lang.join(format!("{name}.exe.mui")))
+                .map_err(|e| format!("copiar mui: {e}"))?;
+        }
+    }
+    std::process::Command::new(&copy)
+        .spawn()
+        .map(KillOnDrop)
+        .map_err(|e| format!("lanzar: {e}"))
+}
+
+/// Con un programa clásico PROPIO (una copia con otro nombre en una carpeta temporal, para no tocar ninguna
+/// app del usuario), `close_app` lo cierra de verdad con `WM_CLOSE`. Sin micrófono, cámara ni altavoz.
+#[tokio::test]
+#[ignore = "PC real: abre y cierra un programa propio"]
+async fn the_real_os_closes_its_own_notepad_with_wm_close() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let name = format!("dayana-p2t3-{}", std::process::id());
+    let mut tried: Vec<String> = Vec::new();
+    let mut chosen: Option<KillOnDrop> = None;
+    for stem in CLASSIC_WINDOWED {
+        let child = match spawn_own_copy(dir.path(), stem, &name) {
+            Ok(child) => child,
+            Err(why) => {
+                tried.push(format!("{stem}: {why}"));
+                continue;
+            }
+        };
+        let pid = child.0.id();
+        // Espera (≤ 5 s) a que tenga una ventana visible con título.
+        let mut shown = false;
+        for _ in 0..50 {
+            let windows = RealOs.visible_windows().expect("listar las ventanas");
+            if windows.iter().any(|w| w.pid == pid) {
+                shown = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if shown {
+            chosen = Some(child);
+            break;
+        }
+        tried.push(format!("{stem}: sin ventana visible propia en 5 s"));
+        // Al soltarlo, `KillOnDrop` lo mata antes de probar el siguiente.
+    }
+    let Some(mut child) = chosen else {
+        panic!("ninguna copia mostró ventana; probé: {tried:?}");
+    };
+    let ex = Executor::new(FakeRunner::default()).with_os(Arc::new(RealOs));
+    let env = PolicyEnv {
+        recent: ex.recent(),
+        ..env_at("C:/prueba", std::process::id())
+    };
+    let auth = authorize(close_app(&name), &env, None).expect("libre");
+    let out = ex.run(auth, &CancellationToken::new()).await;
+    let mut exited = false;
+    for _ in 0..100 {
+        if child.0.try_wait().expect("estado del hijo").is_some() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Si no salió, `KillOnDrop` lo mata al terminar la prueba.
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        ex.recent().kills_last_minute,
+        1,
+        "el cierre cuenta en la ráfaga"
+    );
+    assert!(exited, "la copia no se cerró con WM_CLOSE en 10 s");
+}
+
+/// SONDA de solo lectura: qué vería `close_app("notepad")` en este PC (p. ej. si el Bloc de notas de la
+/// Store, `Notepad.exe` bajo `WindowsApps`, se encuentra por nombre y no lo rechaza `Protected::refusal`).
+/// Una línea por proceso con ventana visible: imagen (solo el nombre), PID, nº de ventanas y veredicto.
+/// No muestra títulos ni rutas completas y no manda mensajes ni abre procesos para escribir.
+/// Lanzar: `cargo test -p dayana --test it -- windows_tools::probe_what_close_app_would_see --include-ignored --nocapture`
+#[test]
+#[ignore = "PC real: solo lee ventanas y procesos"]
+fn probe_what_close_app_would_see() {
+    let windows = RealOs.visible_windows().expect("listar las ventanas");
+    let protected = RealOs.protected().expect("carpetas protegidas");
+    let table: Vec<(u32, u32)> = RealOs
+        .processes()
+        .expect("procesos")
+        .iter()
+        .map(|p| (p.pid, p.parent))
+        .collect();
+    let daemon_pid = std::process::id();
+    let chain = ancestors(daemon_pid, &table).unwrap_or_default();
+    let stem = |image: &str| {
+        let file = image
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(image)
+            .to_lowercase();
+        file.strip_suffix(".exe")
+            .map_or(file.clone(), str::to_owned)
+    };
+    let mut seen: Vec<u32> = Vec::new();
+    let mut matches = 0usize;
+    for pid in windows.iter().map(|w| w.pid) {
+        if seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
+        let count = windows.iter().filter(|w| w.pid == pid).count();
+        let (image, verdict) = match RealOs.process_open(pid, false) {
+            Err(e) => ("?".to_owned(), format!("process_open: {:?}", e.kind())),
+            Ok(handle) => match handle.image() {
+                Err(e) => ("?".to_owned(), format!("image: {:?}", e.kind())),
+                Ok(image) => {
+                    let verdict = pid_refusal(pid, daemon_pid)
+                        .map(str::to_owned)
+                        .or_else(|| protected.refusal(&image))
+                        .or_else(|| chain.contains(&pid).then(|| ANCESTOR.to_owned()))
+                        .unwrap_or_else(|| "se cerraría".to_owned());
+                    if stem(&image) == "notepad" {
+                        matches += usize::from(verdict == "se cerraría");
+                    }
+                    (stem(&image), verdict)
+                }
+            },
+        };
+        eprintln!("PID {pid} imagen={image} ventanas={count} -> {verdict}");
+    }
+    eprintln!("coincidencias para «notepad»: {matches}");
 }
 
 // ---- list_sessions con el sistema real (P3-T6, #125): solo en el PC, con una carpeta temporal ----

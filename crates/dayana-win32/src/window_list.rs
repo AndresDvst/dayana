@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible,
+    IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 
 use crate::{last_error, owned_handle, process_image, with_api};
@@ -77,6 +77,27 @@ pub fn visible_windows() -> io::Result<Vec<WindowInfo>> {
         return Err(last_error("EnumWindows"));
     }
     Ok(out)
+}
+
+/// Pide a la ventana `hwnd` que se cierre (`PostMessageW(WM_CLOSE)`, como la X): no espera ni termina nada
+/// (P2-T3, #123). El HWND viene de una lista vieja y pudo pasar a otro proceso: solo se avisa si su dueño
+/// sigue siendo `pid`; si no, o si no se pudo encolar, es un error.
+pub fn post_close(pid: u32, hwnd: NonZeroIsize) -> io::Result<()> {
+    let hwnd = hwnd.get() as HWND;
+    let mut owner = 0u32;
+    // SAFETY: `owner` es un `u32` válido para escribir; con un HWND ya destruido deja 0.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+    if owner != pid {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "la ventana ya no es del proceso",
+        ));
+    }
+    // SAFETY: `PostMessageW` solo encola; con un HWND ya destruido falla sin más.
+    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+        return Err(last_error("PostMessageW"));
+    }
+    Ok(())
 }
 
 /// Si `pid` es el proceso del escritorio (`GetShellWindow`) o un `explorer.exe`: las carpetas abiertas
@@ -179,6 +200,11 @@ mod tests {
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, SetLastError,
     };
 
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, IsWindow, MSG, PM_REMOVE,
+        PeekMessageW,
+    };
+
     use super::*;
 
     /// Un PID que no puede existir (los PID de Windows son múltiplos de 4 y pequeños).
@@ -279,6 +305,50 @@ mod tests {
         for _ in 0..2 {
             std::thread::spawn(once).join().unwrap();
         }
+    }
+
+    /// Con un `pid` que no es el dueño no se manda nada y se dice. Se usa una ventana propia y viva: si
+    /// faltara la comprobación del dueño, `PostMessageW` tendría éxito y la ventana recibiría `WM_CLOSE`.
+    #[test]
+    fn post_close_refuses_a_window_that_is_not_the_process_s() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // Ventana solo de mensajes (padre `HWND_MESSAGE`): no necesita escritorio interactivo.
+        // SAFETY: clase del sistema ya registrada, sin parámetros; el HWND se destruye abajo.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                10,
+                10,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let handle = NonZeroIsize::new(hwnd as isize).expect("crear la ventana de prueba");
+        let own = std::process::id();
+        assert_eq!(
+            post_close(own + 1, handle).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // La ventana no recibió `WM_CLOSE`: STATIC lo trata destruyéndose, así que seguiría viva solo si
+        // no se mandó. Se deja la cola atender cualquier mensaje pendiente antes de comprobarlo.
+        let mut msg = MSG::default();
+        // SAFETY: `msg` es un `MSG` válido para escribir; solo se leen los mensajes de este hilo.
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            // SAFETY: `msg` lo acaba de rellenar `PeekMessageW`.
+            unsafe { DispatchMessageW(&msg) };
+        }
+        // SAFETY: `hwnd` es nuestra, creada en este hilo; solo lee.
+        let alive = unsafe { IsWindow(hwnd) } != 0;
+        // SAFETY: como arriba; si ya se destruyó, falla sin más.
+        unsafe { DestroyWindow(hwnd) };
+        assert!(alive, "la ventana ajena recibió WM_CLOSE");
     }
 
     #[test]

@@ -148,9 +148,10 @@ pub fn closed_note(restarting: bool, error: &crate::LinkError) -> String {
 
 /// Las apps que existen en Windows, en el orden de `DISPLAY_ORDER`. Las demás no se muestran y se
 /// conservan como estén al guardar.
-// shortcut: «Abrir y cerrar apps» entra con #123, Meet con W-12a, y Google cuando exista en Windows.
-pub const WINDOWS_APPS: [App; 7] = [
+// shortcut: Meet entra con W-12a, y Google cuando exista en Windows.
+pub const WINDOWS_APPS: [App; 8] = [
     App::Music,
+    App::Apps,
     App::Screen,
     App::WifiBluetooth,
     App::Terminal,
