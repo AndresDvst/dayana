@@ -72,7 +72,7 @@ gnome-extensions enable dayana@andresdvst.github.io
 El demonio no los descarga solo en Linux. Hay que ponerlos a mano (la voz no arranca sin ellos):
 
 - **VAD (Silero):** el archivo `silero_vad.onnx` (v6.2.3, 2 327 524 bytes) en `~/.local/share/dayana/models/`. Dayana comprueba su sha256 al cargarlo; si no coincide, lo rechaza. La biblioteca `libonnxruntime1.21` ya viene en los paquetes de arriba.
-- **Piper:** el ejecutable en `~/.local/share/dayana/piper/piper`, de tu usuario y sin permiso de escritura para grupo ni otros (`chmod go-w`). Las voces se descargan después desde **Ajustes → Voz**.
+- **Piper:** el ejecutable en `~/.local/share/dayana/piper/piper`, de tu usuario y sin permiso de escritura para grupo ni otros (`chmod go-w`). Descarga: `piper_linux_x86_64.tar.gz` de la versión 2023.11.14-2 de `rhasspy/piper` (sha256 `a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992`, según `docs/construccion/F3-U05.md`; el código solo fija la ruta, no la descarga en Linux). Las voces se descargan después desde **Ajustes → Voz** y se guardan en `~/.local/share/dayana/models/` (`<voz>.onnx` y `<voz>.onnx.json`; la de por defecto es `es_AR-daniela-high`).
 
 > Estas órdenes no se han probado en una máquina limpia.
 
