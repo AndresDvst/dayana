@@ -203,7 +203,7 @@ impl Os for RealOs {
         dayana_win32::console::spawn_claude(args, cwd)
     }
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
-        unimplemented!("P2-T2 (#123): leer los menús Inicio")
+        apps::read_start_menu()
     }
 }
 
