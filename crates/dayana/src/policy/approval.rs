@@ -309,15 +309,21 @@ impl Approvals {
     }
 
     /// Una máquina que rechaza toda aprobación al momento y sin publicar nada: lo crítico se deniega
-    /// siempre, sin canal para preguntar. El texto que recibe el modelo dice que el usuario la rechazó.
+    /// siempre, sin canal para preguntar. `gate` lo reconoce con [`Approvals::has_approver`] y le dice
+    /// al modelo que no hay forma de aprobar, no que el usuario rechazó.
     // shortcut: solo el modo `--text` de Windows (sin nadie a quien preguntar); el modo `--pipe` usa
-    // `from_clock`. Quitarlo si `--text` se retira, y mientras, el texto al modelo miente sobre quién rechazó.
+    // `from_clock`. Quitarlo si `--text` se retira.
     pub fn rejecting() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             view: watch::Sender::new(None),
             rejecting: true,
         })
+    }
+
+    /// `false` si es [`Approvals::rejecting`]: nadie puede contestar y un «no» no lo dio el usuario.
+    pub fn has_approver(&self) -> bool {
+        !self.rejecting
     }
 
     /// Vista de la pendiente; `None` si no hay ninguna.

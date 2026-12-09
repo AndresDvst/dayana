@@ -134,12 +134,93 @@ fn a_rejection_says_the_user_rejected_it() {
     assert!(!text.contains("sistema"), "{text}");
 }
 
+// El texto no cita las frases a evitar («no digas que no existe…»): citarlas las pone en el contexto
+// del modelo. Cada fragmento se busca por separado y entero (sin cruzar el salto de línea del literal).
 #[test]
 fn a_rejection_tells_the_model_not_to_invent_reasons() {
     let text = denied_text(Denied::Rejected);
-    assert!(text.contains("rechazó"), "{text}");
     assert!(text.contains("no hubo ningún error"), "{text}");
     assert!(text.contains("sin inventar motivos"), "{text}");
+    assert!(!text.contains("no existe"), "{text}");
+}
+
+// Quien aprobó desde donde no debía no rechazó nada: su texto no hereda el del rechazo del usuario.
+#[test]
+fn a_wrong_approver_text_does_not_say_the_user_rejected() {
+    let text = denied_text(Denied::WrongApprover);
+    assert!(!text.contains("rechaz"), "{text}");
+    assert!(!text.contains("a propósito"), "{text}");
+    assert!(!text.contains("no hubo ningún error"), "{text}");
+}
+
+// Sin aprobador (`--text` en Windows) nadie contestó: afirmar un rechazo sería mentirle al modelo.
+#[test]
+fn the_no_approver_text_does_not_claim_a_rejection() {
+    let text = denied_text(Denied::NoApprover);
+    assert!(
+        text.contains("no hay forma de aprobar en este modo; no se ejecutó"),
+        "{text}"
+    );
+    assert!(!text.contains("rechaz"), "{text}");
+    assert!(!text.contains("el usuario"), "{text}");
+}
+
+/// Sin aprobador, lo crítico se deniega al momento con el texto de «sin aprobador»; con la
+/// aprobación rechazada de verdad, con el del rechazo del usuario.
+#[tokio::test]
+async fn the_gate_without_an_approver_denies_without_saying_the_user_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+    let (executor, approvals) = (Executor::new(NoRunner), Approvals::rejecting());
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        uid: 1000,
+        daemon_pid: 1,
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    let router = Router::new(Vec::new());
+    let cancel = CancellationToken::new();
+    let ctx = TurnCtx {
+        db: &db,
+        router: &router,
+        tools: &tools,
+        now: "2026-11-16 10:00",
+        cancel: &cancel,
+        tainted: Cell::new(false),
+        expired: Cell::new(false),
+        logged: Default::default(),
+    };
+    let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
+    let action = tools::Action::parse("system", &json!({"action": "poweroff"}), &env)
+        .expect("acción válida");
+    let gated = gate(
+        &ctx,
+        action,
+        env,
+        crate::policy::recipients::UnverifiedRecipients::none(),
+    )
+    .await;
+    let Gate::Stop(out, entry) = gated else {
+        panic!("sin aprobador debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        out.content.contains("no hay forma de aprobar"),
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("rechaz"), "{}", out.content);
+    // La fila sigue diciendo que no se aprobó.
+    assert_eq!(entry.approval, Approval::Rejected);
 }
 
 #[test]
