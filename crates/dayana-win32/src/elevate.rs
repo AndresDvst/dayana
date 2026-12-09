@@ -891,7 +891,7 @@ fn recycle_in_sta(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsString;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     /// `mklink /J enlace destino` con `cmd`, que no pide privilegios.
-    fn make_junction(link: &Path, target: &Path) {
+    pub(crate) fn make_junction(link: &Path, target: &Path) {
         let cmd = system_cmd_exe().expect("cmd.exe");
         let args = [
             OsString::from("/d"),

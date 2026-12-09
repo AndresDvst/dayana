@@ -226,7 +226,8 @@ impl Args<'_> {
     /// Una ruta (`/…`, `~`, `~/…`) o un nombre de carpeta (F2-U17, D1). No toca el disco.
     pub(super) fn folder(&self, key: &str) -> Result<FolderRef, ToolError> {
         let text = self.text(key)?;
-        if text.starts_with(['/', '~']) {
+        // En Windows, `C:\x` o `\\srv\x` son rutas: un nombre no lleva `\` ni `:`.
+        if text.starts_with(['/', '~']) || cfg!(windows) && text.contains(['\\', ':']) {
             return self.path(key).map(FolderRef::Path);
         }
         if is_folder_name(&text) {

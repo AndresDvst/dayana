@@ -70,7 +70,7 @@ use crate::tools::{
     DesktopAction, FsAction, claude_code, desktop, fs, media, net, process, system,
 };
 #[cfg(windows)]
-use crate::tools::{DesktopAction, FsAction, fs, media, system};
+use crate::tools::{DesktopAction, FsAction, claude_code, fs, media, system};
 
 /// Cómo se recoge un proceso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,6 +727,8 @@ impl<R: CommandRunner> Executor<R> {
             #[cfg(windows)]
             Action::System(_) => system::run(self.os.as_ref(), &a, cancel).await,
             #[cfg(windows)]
+            Action::ClaudeCode(_) => claude_code::run(self.os.as_ref(), &a, cancel).await,
+            #[cfg(windows)]
             Action::Fs(FsAction::Trash { .. })
             | Action::Desktop(
                 DesktopAction::Wallpaper { .. }
@@ -738,7 +740,7 @@ impl<R: CommandRunner> Executor<R> {
             Action::Fs(_) => fs::run(&a, cancel).await,
             // Todo esto lanza procesos o toca el escritorio, y en Windows todavía no se puede.
             #[cfg(windows)]
-            Action::Desktop(_) | Action::ClaudeCode(_) => unavailable(),
+            Action::Desktop(_) => unavailable(),
         };
         self.note_recent(a.action(), &out);
         out

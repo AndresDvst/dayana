@@ -1,9 +1,10 @@
 //! Herramientas del PC en Windows (W-10b, ADR-70). Todo lo que toca Win32 pasa por [`Os`]: el demonio
 //! usa [`RealOs`] y las pruebas, un doble que nunca llama al sistema.
 
+use std::ffi::OsString;
 use std::fmt::Debug;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use dayana_win32::process::{Process, ProcessEntry};
 use dayana_win32::{BtDevice, KnownFolder, RadioKind, WifiNetwork};
 use tokio_util::sync::CancellationToken;
 
+pub mod claude_code;
 pub mod media;
 pub mod net;
 pub mod process;
@@ -66,6 +68,9 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// El monitor principal en PNG, en memoria. `Err`: no se llegó a capturar. `Ok(Err(_))`: la
     /// pantalla se capturó, pero no se pudo hacer el PNG. `stop` se mira en cada espera.
     fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>>;
+    /// `claude.exe` del perfil en una consola nueva, con `cwd` de directorio de trabajo; no lo espera.
+    /// `NotFound`: no está instalado.
+    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()>;
 }
 
 /// Un proceso abierto: se comprueba y se termina con el mismo (M6).
@@ -163,6 +168,9 @@ impl Os for RealOs {
     }
     fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>> {
         dayana_win32::capture::screen_png(stop)
+    }
+    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()> {
+        dayana_win32::console::spawn_claude(args, cwd)
     }
 }
 

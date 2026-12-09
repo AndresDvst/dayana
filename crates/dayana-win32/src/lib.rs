@@ -12,6 +12,7 @@ pub mod appearance;
 pub mod audio;
 pub mod capture;
 mod com;
+pub mod console;
 pub mod elevate;
 pub mod input_guard;
 pub mod media;
