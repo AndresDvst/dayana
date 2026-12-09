@@ -12,6 +12,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
@@ -62,6 +63,13 @@ impl ProcHandle for MiniHandle {
     }
     fn memory(&self) -> io::Result<u64> {
         self.0.map_or(Ok(1 << 20), |k| Err(io::Error::from(k)))
+    }
+    // Estas pruebas solo listan y capturan: un proceso sin ventanas no tiene a quién avisar.
+    fn request_close(&self) -> io::Result<usize> {
+        Ok(0)
+    }
+    fn wait_exit(&self, _: Duration) -> io::Result<bool> {
+        Ok(false)
     }
     fn terminate(&self) -> io::Result<()> {
         Err(io::Error::from(ErrorKind::Unsupported))
