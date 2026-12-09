@@ -19,7 +19,7 @@ use crate::exec::{ToolOutput, unavailable};
 use crate::policy::Authorized;
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify, folder_risk};
 use crate::tools::claude_sessions::{
-    NO_SESSIONS, SESSIONS_FAILED, SESSIONS_NOT_DIR, list_footer, session_line, unsure,
+    MAX_SESSIONS, NO_SESSIONS, SESSIONS_FAILED, SESSIONS_NOT_DIR, list_footer, session_line, unsure,
 };
 use crate::tools::fs::PrepareError;
 use crate::tools::validate::{clean_field, is_session_id};
@@ -194,9 +194,12 @@ fn sessions_text(dir: SessionsDir) -> ToolOutput {
     let mut lines: Vec<String> = list
         .found
         .iter()
+        // Defensa en profundidad: `Os` ya da como mucho 10, pero no se confía en ello.
+        .take(MAX_SESSIONS)
         .map(|s| session_line(now, &s.id, s.mtime, s.head.as_deref()))
         .collect();
-    lines.extend(list_footer(list.total, list.failed, list.capped));
+    let shown = lines.len();
+    lines.extend(list_footer(list.total, shown, list.failed, list.capped));
     done(Outcome::Ok, lines.join("\n"))
 }
 

@@ -121,12 +121,12 @@ pub(crate) fn session_line(now: SystemTime, id: &str, mtime: i64, head: Option<&
     format!("{id} · {} · {title}", age(elapsed(now, mtime)))
 }
 
-/// Los avisos del final de la lista: cuántas quedan sin enseñar y si no se pudo mirar todo. Sin esto,
-/// el modelo diría que no hay más (G2 de F2, SF B1).
-pub(crate) fn list_footer(total: usize, failed: usize, capped: bool) -> Vec<String> {
+/// Los avisos del final de la lista: cuántas quedan sin enseñar (`total` menos las `shown` líneas) y si
+/// no se pudo mirar todo. Sin esto, el modelo diría que no hay más (G2 de F2, SF B1).
+pub(crate) fn list_footer(total: usize, shown: usize, failed: usize, capped: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    if total > MAX_SESSIONS {
-        lines.push(format!("(y {} más)", total - MAX_SESSIONS));
+    if total > shown {
+        lines.push(format!("(y {} más)", total - shown));
     }
     match failed {
         0 => {}

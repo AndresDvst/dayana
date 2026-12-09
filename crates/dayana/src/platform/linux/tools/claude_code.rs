@@ -637,7 +637,13 @@ fn list_in(home: &Path, folder: &Path) -> ToolOutput {
         .take(MAX_SESSIONS)
         .map(|s| session_line(now, &s.id, s.modified.0, head(fd, &s.id).as_deref()))
         .collect();
-    lines.extend(list_footer(scan.found.len(), scan.failed, scan.capped));
+    let shown = lines.len();
+    lines.extend(list_footer(
+        scan.found.len(),
+        shown,
+        scan.failed,
+        scan.capped,
+    ));
     done(Outcome::Ok, lines.join("\n"))
 }
 

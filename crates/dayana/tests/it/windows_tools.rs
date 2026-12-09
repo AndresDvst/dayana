@@ -3920,6 +3920,16 @@ async fn more_than_ten_sessions_say_how_many_are_left() {
 }
 
 #[tokio::test]
+async fn an_os_that_returns_more_than_ten_sessions_still_shows_ten_and_counts_the_rest() {
+    let found: Vec<SessionFile> = (0..15).map(|n| claude_session(n, 60, Some(b"x"))).collect();
+    let os = os_with_dir(Ok(listed(found, 15, false, 0)));
+    let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content.lines().count(), 11, "{}", out.content);
+    assert_eq!(out.content.lines().last(), Some("(y 5 más)"));
+}
+
+#[tokio::test]
 async fn a_partial_read_says_so_in_the_list() {
     let one = || vec![claude_session(1, 60, Some(b"x"))];
     for (failed, capped, says) in [
@@ -4779,7 +4789,6 @@ mod real_sessions {
     }
 
     #[test]
-    #[ignore = "PC real: lee una carpeta temporal"]
     fn without_a_sessions_folder_there_is_nothing_to_list() {
         let home = tempfile::tempdir().expect("tempdir");
         assert_eq!(list(home.path()).expect("leer"), SessionsDir::Missing);
@@ -4790,7 +4799,6 @@ mod real_sessions {
     }
 
     #[test]
-    #[ignore = "PC real: lee una carpeta temporal"]
     fn the_ten_newest_sessions_come_first_and_the_total_counts_all() {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = sessions_path(home.path());
@@ -4818,7 +4826,7 @@ mod real_sessions {
     }
 
     #[test]
-    #[ignore = "PC real: lee una carpeta temporal"]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10; una unión de verdad solo está en Windows"]
     fn a_session_that_is_a_folder_or_a_link_does_not_count() {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = sessions_path(home.path());
@@ -4845,7 +4853,6 @@ mod real_sessions {
     }
 
     #[test]
-    #[ignore = "PC real: lee una carpeta temporal"]
     fn only_the_first_64_kib_of_a_session_are_read() {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = sessions_path(home.path());
@@ -4865,7 +4872,6 @@ mod real_sessions {
     }
 
     #[test]
-    #[ignore = "PC real: crea más de mil archivos temporales"]
     fn the_scan_stops_at_a_thousand_entries() {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = sessions_path(home.path());
@@ -4899,7 +4905,6 @@ mod real_sessions {
     }
 
     #[test]
-    #[ignore = "PC real: lee una carpeta temporal"]
     fn a_file_in_place_of_the_sessions_folder_is_not_read() {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = sessions_path(home.path());
@@ -4909,7 +4914,6 @@ mod real_sessions {
     }
 
     #[tokio::test]
-    #[ignore = "PC real: lee una carpeta temporal"]
     async fn the_real_os_lists_through_the_executor() {
         let home = tempfile::tempdir().expect("tempdir");
         // Una carpeta libre que existe, para que el turno no pida aprobación.
