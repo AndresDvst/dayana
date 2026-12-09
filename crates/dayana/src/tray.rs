@@ -220,10 +220,28 @@ mod tests {
     /// D-13: el aviso de la captura de pantalla sale aunque Dayana esté silenciada.
     #[test]
     fn the_screen_capture_notice_shows_even_when_muted() {
-        let rows = [alert(1, "otra cosa"), alert(2, "Capturé la pantalla")];
+        let rows = [alert(1, "otra cosa"), alert(2, SCREEN_TAKEN)];
         let (shown, last) = pending_toasts(&rows, 0, true);
         let texts: Vec<&str> = shown.iter().map(|a| a.text.as_str()).collect();
-        assert_eq!((texts, last), (vec!["Capturé la pantalla"], 2));
+        assert_eq!((texts, last), (vec![SCREEN_TAKEN], 2));
+    }
+
+    /// Con el silencio puesto, solo el texto exacto de la captura sale; el resto (también uno que se le
+    /// parece) se calla, y el id avanza hasta el último aunque no se muestre.
+    #[test]
+    fn muted_silences_everything_but_the_exact_screen_notice() {
+        let near = format!("{SCREEN_TAKEN}.");
+        let rows = [
+            alert(1, "Batería baja: 10 %"),
+            alert(2, &near),
+            alert(3, SCREEN_TAKEN),
+            alert(4, "Recordatorio: algo"),
+        ];
+        let (shown, last) = pending_toasts(&rows, 0, true);
+        let ids: Vec<u64> = shown.iter().map(|a| a.id).collect();
+        assert_eq!((ids, last), (vec![3], 4));
+        let (all, _) = pending_toasts(&rows, 0, false);
+        assert_eq!(all.len(), 4, "sin silencio salen todos");
     }
 
     /// Un texto hostil no añade etiquetas, atributos ni comillas sin escapar: el XML tiene las mismas
