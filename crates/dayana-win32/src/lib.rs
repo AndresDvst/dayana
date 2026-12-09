@@ -2987,11 +2987,85 @@ pub fn protect_interactive_desktop() -> io::Result<()> {
 /// Las ACE de `aces` sin las que nombran `MARKER_SID` (#85): `None` si ninguna lo nombra (no hay nada que
 /// escribir); `Some(resto)` con las demás EN SU ORDEN si alguna lo nombra, sea `D` o `A` y esté o no
 /// heredada. Compara el SID entero: `…-1001` no es el marcador `…-1000`.
-// RED (#85): devuelve siempre `None` (valor erróneo) hasta la GREEN, que quita este `allow`.
-#[allow(dead_code)]
 fn strip_marker_aces(aces: &[AceInfo]) -> Option<Vec<AceInfo>> {
-    let _ = aces;
-    None
+    aces.iter().any(|a| a.sid == MARKER_SID).then(|| {
+        aces.iter()
+            .filter(|a| a.sid != MARKER_SID)
+            .cloned()
+            .collect()
+    })
+}
+
+/// `(descriptor, DACL)` de una ventana (estación o escritorio) abierta con `READ_CONTROL`. La DACL
+/// apunta dentro del descriptor, que la libera al soltarse.
+fn read_window_dacl(handle: HANDLE) -> io::Result<(LocalMem, *mut ACL)> {
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `handle` es de ventana y con `READ_CONTROL`; los punteros de salida son válidos y los no
+    // pedidos son nulos.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let sd = LocalMem(sd);
+    if rc != 0 {
+        return Err(with_api(
+            "GetSecurityInfo(ventana)",
+            io::Error::from_raw_os_error(rc.cast_signed()),
+        ));
+    }
+    Ok((sd, dacl))
+}
+
+/// Una ACL nueva con TODAS las ACE de `dacl` menos las que nombran `MARKER_SID`, copiadas tal cual (tipo,
+/// banderas y máscara) y en su orden: no se reconstruyen desde `AceInfo`, que pierde detalles. Mismo
+/// armado que `with_barrier_aces`. `dacl` es una ACL válida y viva, no nula.
+fn without_marker_aces(dacl: *const ACL) -> io::Result<NewAcl> {
+    // SAFETY: `dacl` no es nulo y, por el contrato, es una ACL válida y viva.
+    let count = u32::from(unsafe { (*dacl).AceCount });
+    // SAFETY: igual que arriba.
+    let revision = u32::from(unsafe { (*dacl).AclRevision }).max(MIN_ACL_REVISION);
+    let mut size = to_u32(std::mem::size_of::<ACL>())?;
+    let mut kept: Vec<(*const c_void, u32)> = Vec::new();
+    for index in 0..count {
+        if read_ace(dacl, index)?.sid == MARKER_SID {
+            continue;
+        }
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `index` es menor que el `AceCount` de `dacl`, que es válida y viva; `raw` es de salida.
+        let ok = unsafe { GetAce(dacl, index, &mut raw) };
+        if ok == 0 || raw.is_null() {
+            return Err(last_error("GetAce"));
+        }
+        // SAFETY: `GetAce` devolvió un puntero a una ACE dentro de la ACL, que empieza por su cabecera.
+        let header = unsafe { ptr::read_unaligned(raw.cast::<ACE_HEADER>()) };
+        size += u32::from(header.AceSize);
+        kept.push((raw.cast_const(), u32::from(header.AceSize)));
+    }
+    // Una ACL mide un múltiplo de 4 bytes.
+    let size = size.next_multiple_of(4);
+    let words = usize::try_from(size / 4).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut acl = NewAcl(vec![0u32; words]);
+    // SAFETY: `acl` tiene `size` bytes alineados a 4 y se escribe solo dentro de ellos.
+    if unsafe { InitializeAcl(acl.as_mut_ptr(), size, revision) } == 0 {
+        return Err(last_error("InitializeAcl"));
+    }
+    for (ace, ace_size) in kept {
+        // SAFETY: `ace` apunta a una ACE de `dacl` (viva) de `ace_size` bytes; `acl` tiene sitio (contado arriba).
+        let ok = unsafe { AddAce(acl.as_mut_ptr(), revision, u32::MAX, ace, ace_size) };
+        if ok == 0 {
+            return Err(last_error("AddAce"));
+        }
+    }
+    Ok(acl)
 }
 
 /// Los pasos nuevos de la barrera completa sobre los de `BarrierSys` (token, *job*, asignar, reanudar,
@@ -3016,8 +3090,6 @@ trait FullSys: BarrierSys {
     /// el hijo, que tiene el marcador entre sus SID restrictivos, no inicializa `user32`. Solo quita lo
     /// nuestro (ninguna otra ACE ni su orden) y no escribe nada si no hay ninguna. Se llama justo tras
     /// `create_window_station` y antes de `create_desktop`; si falla, la barrera falla cerrada.
-    // RED (#85): aún no la llama `barrier_with_io`; GREEN quita este `allow`.
-    #[allow(dead_code)]
     fn sanitize_window_station(&self, station: &Self::Station) -> io::Result<()>;
     /// `CreateDesktopW` con `desktop_name` al azar, DENTRO de `station`. El proceso vuelve a su
     /// estación de siempre aunque falle.
@@ -3110,6 +3182,7 @@ fn barrier_with_io<S: FullSys>(
     }
     sys.restrict_job_ui(&job)?;
     let station = sys.create_window_station()?;
+    sys.sanitize_window_station(&station)?;
     let desktop = sys.create_desktop(&station)?;
     let mut io = match memory_limit {
         Some(_) => sys.create_io_piped()?,
@@ -3488,8 +3561,57 @@ impl FullSys for RealSys {
     }
 
     fn sanitize_window_station(&self, station: &RealStation) -> io::Result<()> {
-        // RED (#85): no hace nada hasta la GREEN.
-        let _ = station;
+        // Se lee con el *handle* del creador (tiene `READ_CONTROL`); si no hay ACE nuestra no se escribe
+        // nada, y así no hace falta `WRITE_DAC`, que la DACL de una estación ya creada por la barrera
+        // no da al usuario.
+        let (_sd, dacl) = read_window_dacl(station.raw as HANDLE)?;
+        let Some(aces) = read_aces(dacl)? else {
+            return Ok(());
+        };
+        if strip_marker_aces(&aces).is_none() {
+            return Ok(());
+        }
+        let mut new_acl = without_marker_aces(dacl)?;
+        // `WRITE_DAC` no va en `STATION_CREATOR_ACCESS` (pedirlo en `CreateWindowStationW` fallaría contra una
+        // estación ajena o nuestra con DACL mínima): se reabre por nombre solo para este paso.
+        let wide = to_wide(OsStr::new(&station.name))?;
+        // SAFETY: `wide` termina en NUL y vive durante la llamada.
+        let raw = unsafe { OpenWindowStationW(wide.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
+        if raw.is_null() {
+            return Err(last_error("OpenWindowStationW(READ_CONTROL | WRITE_DAC)"));
+        }
+        // Se adopta ya: el `Drop` cierra el *handle*.
+        let writable = RealStation {
+            raw: raw as usize,
+            name: String::new(),
+        };
+        // SAFETY: `writable.raw` es una estación abierta con `WRITE_DAC`; `new_acl` es una ACL válida que
+        // vive durante la llamada; los demás componentes son nulos.
+        let rc = unsafe {
+            SetSecurityInfo(
+                writable.raw as HANDLE,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_acl.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(with_api(
+                "SetSecurityInfo(estación)",
+                io::Error::from_raw_os_error(rc.cast_signed()),
+            ));
+        }
+        // Se vuelve a leer: si el marcador sigue, el hijo fallaría con 0xC0000142, así que no se lanza.
+        let (_sd, dacl) = read_window_dacl(writable.raw as HANDLE)?;
+        let still = read_aces(dacl)?.is_some_and(|a| strip_marker_aces(&a).is_some());
+        if still {
+            return Err(io::Error::other(
+                "la DACL de la estación sigue nombrando al marcador tras quitarlo",
+            ));
+        }
         Ok(())
     }
 
