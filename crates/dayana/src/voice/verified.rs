@@ -279,22 +279,105 @@ pub fn verify_named(base: &Path, name: &str) -> Result<Verified, VerifyError> {
     verify(base, pinned)
 }
 
+/// Profundidad máxima de subcarpetas que se recorren dentro de la carpeta de binarios.
+const MAX_DEPTH: usize = 6;
+/// Entradas máximas que se miran en total: `espeak-ng-data` tiene unos cientos.
+const MAX_ENTRIES: usize = 4096;
+
 /// La carpeta de unos binarios que se van a ejecutar: solo la pueden escribir el usuario y los
-/// administradores (D-95; en Unix, sin escritura de grupo ni de otros). Quien pueda crear archivos
-/// ahí puede plantar una DLL que no está en [`PINNED`], así que se comprueba antes de lanzar (#112).
-// shortcut: `espeak-ng-data` (la carpeta de datos de Piper) no está en `PINNED`: solo la protege la
-// ACL que hereda de la carpeta de Piper; no se comprueba la suya ni su contenido. Fijar sus hashes en
-// #88 si el instalador deja de copiarla con la ACL heredada.
+/// administradores (D-95; en Unix, sin escritura de grupo ni de otros), y no hay en ella ninguna DLL
+/// fuera de [`PINNED`]. Quien pueda crear archivos ahí puede plantar una DLL que se cargaría sin
+/// verificar, así que se comprueba antes de lanzar (#112).
+///
+/// Las subcarpetas (`espeak-ng-data`, los datos de Piper) se recorren enteras: D-95 en cada una y
+/// ninguna DLL dentro. Un enlace, un punto de reanálisis o cualquier cosa que no sea carpeta ni
+/// archivo regular se rechaza, y pasar de [`MAX_DEPTH`] o [`MAX_ENTRIES`] también (fallo cerrado).
 ///
 /// # Errors
-/// [`VerifyError::UnsafeDir`]: no se ejecuta nada.
+/// [`VerifyError::UnsafeDir`], [`VerifyError::Unknown`] (DLL ajena), [`VerifyError::NotRegular`] o
+/// [`VerifyError::Io`]: no se ejecuta nada.
 pub fn check_bin_dir(dir: &Path) -> Result<(), VerifyError> {
-    dir_not_writable_by_others(dir).map_err(|reason| VerifyError::UnsafeDir {
-        name: dir
-            .file_name()
-            .map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned()),
-        reason,
-    })
+    let unsafe_dir = |name: String, reason: String| VerifyError::UnsafeDir { name, reason };
+    dir_not_writable_by_others(dir).map_err(|reason| {
+        unsafe_dir(
+            dir.file_name()
+                .map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned()),
+            reason,
+        )
+    })?;
+    // Pendientes: (carpeta, nombre relativo con «/», profundidad).
+    let mut pending = vec![(dir.to_path_buf(), String::new(), 0_usize)];
+    let mut seen = 0_usize;
+    while let Some((path, rel, depth)) = pending.pop() {
+        let io = |source| VerifyError::Io {
+            name: if rel.is_empty() {
+                "?".into()
+            } else {
+                rel.clone()
+            },
+            source,
+        };
+        for entry in std::fs::read_dir(&path).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return Err(unsafe_dir(rel, "tiene demasiados archivos".to_owned()));
+            }
+            let raw = entry.file_name().to_string_lossy().into_owned();
+            let name = if rel.is_empty() {
+                raw.clone()
+            } else {
+                format!("{rel}/{raw}")
+            };
+            let meta = entry.metadata().map_err(|source| VerifyError::Io {
+                name: name.clone(),
+                source,
+            })?;
+            if is_link(&meta) {
+                return Err(VerifyError::NotRegular {
+                    name,
+                    reason: "es un enlace".to_owned(),
+                });
+            }
+            if meta.is_dir() {
+                if depth + 1 > MAX_DEPTH {
+                    return Err(unsafe_dir(name, "tiene demasiadas subcarpetas".to_owned()));
+                }
+                dir_not_writable_by_others(&entry.path())
+                    .map_err(|reason| unsafe_dir(name.clone(), reason))?;
+                pending.push((entry.path(), name, depth + 1));
+            } else if !meta.is_file() {
+                return Err(VerifyError::NotRegular {
+                    name,
+                    reason: "no es un archivo ni una carpeta".to_owned(),
+                });
+            } else if is_foreign_dll(&raw, depth) {
+                return Err(VerifyError::Unknown(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Windows ignora mayúsculas y quita los puntos y espacios finales (`evil.DLL.` carga como
+/// `evil.dll`). Una DLL vale solo si está en la carpeta raíz y en [`PINNED`].
+fn is_foreign_dll(file_name: &str, depth: usize) -> bool {
+    let trimmed = file_name.trim_end_matches(['.', ' ']);
+    trimmed.to_ascii_lowercase().ends_with(".dll")
+        && (depth > 0 || !PINNED.iter().any(|p| p.name.eq_ignore_ascii_case(trimmed)))
+}
+
+/// Un enlace simbólico o, en Windows, cualquier punto de reanálisis (unión, OneDrive…).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+        const REPARSE_POINT: u32 = 0x400;
+        meta.file_type().is_symlink() || meta.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
 }
 
 #[cfg(unix)]
@@ -685,6 +768,138 @@ mod tests {
         let text = check_bin_dir(dir.path()).expect_err("abierta").to_string();
         assert!(text.contains("no es segura"), "{text}");
         assert!(!text.contains("S-1-"), "el SID no va en el mensaje: {text}");
+    }
+
+    // ---- #112: lo que hay DENTRO de la carpeta de binarios ----
+
+    /// Una carpeta propia y cerrada a otros, con un archivo bueno de la tabla dentro (el control).
+    fn bin_dir_with_listed_dll() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        close_to_others(dir.path());
+        std::fs::write(dir.path().join("ggml.dll"), b"x").expect("escribir");
+        dir
+    }
+
+    /// #112: una DLL que no está en `PINNED` se cargaría sin verificar (Windows busca primero junto al
+    /// `.exe`), aunque la carpeta sea segura. Se rechaza por su nombre, sin la ruta.
+    #[test]
+    fn una_dll_fuera_de_la_tabla_en_la_carpeta_no_vale() {
+        let dir = bin_dir_with_listed_dll();
+        check_bin_dir(dir.path()).expect("control: solo hay una DLL de la tabla");
+        std::fs::write(dir.path().join("evil.dll"), b"x").expect("plantar");
+        let err = check_bin_dir(dir.path()).expect_err("DLL ajena");
+        let text = err.to_string();
+        assert!(
+            matches!(&err, VerifyError::Unknown(n) if n == "evil.dll"),
+            "{err:?}"
+        );
+        assert!(
+            !text.contains(dir.path().to_str().expect("utf-8")),
+            "sin rutas: {text}"
+        );
+    }
+
+    /// Windows no distingue mayúsculas: `EVIL.DLL` carga igual que `evil.dll`.
+    #[test]
+    fn la_extension_dll_se_compara_sin_distinguir_mayusculas() {
+        let dir = bin_dir_with_listed_dll();
+        std::fs::write(dir.path().join("EVIL.DLL"), b"x").expect("plantar");
+        assert!(matches!(
+            check_bin_dir(dir.path()),
+            Err(VerifyError::Unknown(n)) if n.eq_ignore_ascii_case("evil.dll")
+        ));
+    }
+
+    /// El cambio no puede romper la carpeta de verdad: datos y archivos que no son DLL conviven.
+    #[test]
+    fn lo_que_no_es_dll_en_la_carpeta_no_molesta() {
+        let dir = bin_dir_with_listed_dll();
+        std::fs::write(dir.path().join("LEEME.txt"), b"x").expect("escribir");
+        std::fs::write(dir.path().join("piper.exe"), b"x").expect("escribir");
+        check_bin_dir(dir.path()).expect("sin DLL ajenas");
+    }
+
+    /// `espeak-ng-data/` (datos de Piper) también entra: una DLL plantada dentro no puede quedar sin
+    /// mirar, y los datos de verdad (sin DLL) siguen valiendo.
+    #[test]
+    fn una_dll_fuera_de_la_tabla_dentro_de_espeak_ng_data_no_vale() {
+        let dir = bin_dir_with_listed_dll();
+        let data = dir.path().join("espeak-ng-data");
+        std::fs::create_dir(&data).expect("subcarpeta");
+        close_to_others(&data);
+        std::fs::write(data.join("es_dict"), b"x").expect("datos");
+        check_bin_dir(dir.path()).expect("control: solo datos");
+        std::fs::write(data.join("evil.dll"), b"x").expect("plantar");
+        assert!(matches!(
+            check_bin_dir(dir.path()),
+            Err(VerifyError::Unknown(n)) if n.ends_with("evil.dll")
+        ));
+    }
+
+    /// Una subcarpeta que otros pueden escribir permite plantar archivos tras la comprobación de la
+    /// carpeta padre: se le aplica D-95 como a la padre y el mensaje nombra la subcarpeta.
+    #[cfg_attr(
+        windows,
+        ignore = "PC real: Wine 10 no guarda las DACL y no tiene `icacls`"
+    )]
+    #[test]
+    fn una_subcarpeta_que_otros_pueden_escribir_no_vale() {
+        let dir = bin_dir_with_listed_dll();
+        let data = dir.path().join("espeak-ng-data");
+        std::fs::create_dir(&data).expect("subcarpeta");
+        close_to_others(&data);
+        check_bin_dir(dir.path()).expect("control: la subcarpeta es segura");
+        open_to_others(&data);
+        let err = check_bin_dir(dir.path()).expect_err("subcarpeta abierta");
+        let text = err.to_string();
+        assert!(
+            matches!(&err, VerifyError::UnsafeDir { name, .. } if name == "espeak-ng-data"),
+            "{text}"
+        );
+        assert!(!text.contains("S-1-"), "el SID no va en el mensaje: {text}");
+    }
+
+    /// Un enlace dentro de la carpeta puede apuntar a una DLL o carpeta de otro sitio: fallo cerrado.
+    #[cfg(unix)]
+    #[test]
+    fn un_enlace_dentro_de_la_carpeta_no_vale() {
+        let dir = bin_dir_with_listed_dll();
+        std::os::unix::fs::symlink("/", dir.path().join("espeak-ng-data")).expect("enlace");
+        assert!(matches!(
+            check_bin_dir(dir.path()),
+            Err(VerifyError::NotRegular { name, .. }) if name == "espeak-ng-data"
+        ));
+    }
+
+    /// `evil.DLL.` (punto final) carga como DLL en Windows; y una DLL de la tabla en una subcarpeta
+    /// no cuenta como de la tabla.
+    #[test]
+    fn los_puntos_finales_y_las_dll_de_la_tabla_en_subcarpetas_no_valen() {
+        assert!(is_foreign_dll("evil.DLL.", 0));
+        assert!(is_foreign_dll("evil.dll ", 0));
+        assert!(!is_foreign_dll("GGML.dll", 0));
+        assert!(is_foreign_dll("ggml.dll", 1));
+        assert!(!is_foreign_dll("piper.exe", 0));
+    }
+
+    /// Pasarse de profundidad o de entradas es un error, no un recorrido sin fin.
+    #[test]
+    fn un_arbol_demasiado_hondo_o_grande_se_rechaza() {
+        let dir = bin_dir_with_listed_dll();
+        let deep = dir.path().join("a/b/c/d/e/f/g");
+        std::fs::create_dir_all(&deep).expect("árbol");
+        assert!(matches!(
+            check_bin_dir(dir.path()),
+            Err(VerifyError::UnsafeDir { .. })
+        ));
+        std::fs::remove_dir_all(dir.path().join("a")).expect("limpiar");
+        for i in 0..=MAX_ENTRIES {
+            std::fs::write(dir.path().join(format!("f{i}.txt")), b"x").expect("archivo");
+        }
+        assert!(matches!(
+            check_bin_dir(dir.path()),
+            Err(VerifyError::UnsafeDir { .. })
+        ));
     }
 
     // ---- fallo cerrado de Windows ----
