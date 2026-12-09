@@ -88,3 +88,253 @@ pub fn elapsed(now: SystemTime, mtime: i64) -> Duration {
     let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     Duration::from_secs(u64::try_from(mtime).map_or(now, |m| now.saturating_sub(m)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::validate::clean_title;
+
+    const SIMPLE: &[u8] = include_bytes!("../../tests/fixtures/claude/simple_text.jsonl");
+    const BLOCKS: &[u8] = include_bytes!("../../tests/fixtures/claude/content_blocks.jsonl");
+    const WRAPPERS: &[u8] = include_bytes!("../../tests/fixtures/claude/meta_and_wrappers.jsonl");
+    const TOOL_RESULT: &[u8] =
+        include_bytes!("../../tests/fixtures/claude/tool_result_first.jsonl");
+    const MALFORMED: &[u8] = include_bytes!("../../tests/fixtures/claude/malformed_line.jsonl");
+    const NO_NEWLINE: &[u8] =
+        include_bytes!("../../tests/fixtures/claude/no_trailing_newline.jsonl");
+    const TRUNCATED: &[u8] = include_bytes!("../../tests/fixtures/claude/truncated_tail.jsonl");
+    const NO_USER: &[u8] = include_bytes!("../../tests/fixtures/claude/no_user.jsonl");
+    const SECRETS: &[u8] =
+        include_bytes!("../../tests/fixtures/claude/hidden_token_and_control.jsonl");
+
+    // ---- codificación de la carpeta (D3) ----
+
+    #[test]
+    fn la_carpeta_del_proyecto_se_codifica_como_la_que_hay_en_el_equipo() {
+        // Observada con `ls ~/.claude/projects` (R-13): `/` y el espacio pasan a `-`.
+        assert_eq!(
+            encode_folder(Path::new("/home/user/Documentos/Proyecto Dayana")),
+            "-home-user-Documentos-Proyecto-Dayana"
+        );
+    }
+
+    #[test]
+    fn todo_lo_que_no_es_ascii_alfanumerico_pasa_a_guion() {
+        // Hipótesis de D3 para lo que `ls` no confirmó; la G3 la comprueba con carpetas reales.
+        for (folder, expected) in [
+            ("/home/a/.config/x", "-home-a--config-x"),
+            ("/home/a/my_proj", "-home-a-my-proj"),
+            ("/home/a/a-b", "-home-a-a-b"),
+            ("/home/a/v1.2", "-home-a-v1-2"),
+            ("/home/a/Descripción", "-home-a-Descripci-n"),
+            ("/home/a/~x", "-home-a--x"),
+            ("/home/a/ab12", "-home-a-ab12"),
+            // Un `-` por unidad UTF-16: fuera del plano básico, un carácter son dos.
+            ("/home/a/🦜", "-home-a---"),
+            ("/home/a/x🦜y", "-home-a-x--y"),
+            ("/", "-"),
+        ] {
+            assert_eq!(encode_folder(Path::new(folder)), expected, "{folder}");
+        }
+    }
+
+    #[test]
+    fn la_codificacion_pierde_informacion_y_lo_dice_el_propio_test() {
+        // shortcut conocido de D3: `a.b` y `a-b` dan lo mismo.
+        assert_eq!(
+            encode_folder(Path::new("/h/a.b")),
+            encode_folder(Path::new("/h/a-b"))
+        );
+    }
+
+    // ---- primer mensaje (D7, D9) ----
+
+    #[test]
+    fn el_primer_mensaje_es_el_primero_del_usuario() {
+        assert_eq!(
+            first_user_message(SIMPLE).as_deref(),
+            Some("Arregla el fallo del login en la API")
+        );
+    }
+
+    #[test]
+    fn un_content_en_bloques_de_texto_tambien_vale() {
+        let first = first_user_message(BLOCKS).expect("hay mensaje");
+        // Cómo se unen los bloques no importa: queda en una línea tras sanear.
+        assert_eq!(clean_title(&first), "Revisa el README y la licencia");
+    }
+
+    #[test]
+    fn se_saltan_los_meta_y_los_envoltorios_que_empiezan_por_menor_que() {
+        assert_eq!(
+            first_user_message(WRAPPERS).as_deref(),
+            Some("Esta es la pregunta real")
+        );
+    }
+
+    #[test]
+    fn se_saltan_los_mensajes_con_tool_result() {
+        assert_eq!(
+            first_user_message(TOOL_RESULT).as_deref(),
+            Some("Después del resultado")
+        );
+    }
+
+    #[test]
+    fn las_lineas_mal_formadas_se_ignoran() {
+        assert_eq!(
+            first_user_message(MALFORMED).as_deref(),
+            Some("Tras las líneas rotas")
+        );
+    }
+
+    #[test]
+    fn la_ultima_linea_completa_cuenta_aunque_no_acabe_en_salto() {
+        assert_eq!(
+            first_user_message(NO_NEWLINE).as_deref(),
+            Some("Sin salto final")
+        );
+    }
+
+    #[test]
+    fn la_ultima_linea_cortada_se_ignora() {
+        assert_eq!(first_user_message(TRUNCATED), None);
+    }
+
+    #[test]
+    fn sin_mensaje_de_usuario_valido_no_hay_primer_mensaje() {
+        assert_eq!(first_user_message(NO_USER), None);
+        assert_eq!(first_user_message(b""), None);
+        assert_eq!(first_user_message(b"\n\n"), None);
+        // Bytes que no son UTF-8: no hay pánico ni mensaje.
+        assert_eq!(first_user_message(&[0xff, 0xfe, b'\n', 0x80]), None);
+    }
+
+    #[test]
+    fn el_primer_mensaje_conserva_el_texto_sin_sanear() {
+        // El saneado es de `clean_title`: aquí el secreto y el control siguen en el texto.
+        let raw = first_user_message(SECRETS).expect("hay mensaje");
+        assert!(raw.contains("token=abc123"), "{raw:?}");
+    }
+
+    // ---- saneado del título (D6) ----
+
+    #[test]
+    fn el_titulo_no_lleva_secretos_control_bidi_ni_saltos_de_linea() {
+        let raw = first_user_message(SECRETS).expect("hay mensaje");
+        let title = clean_title(&raw);
+        assert!(title.contains("token=***"), "{title:?}");
+        assert!(!title.contains("abc123"), "{title:?}");
+        assert!(!title.contains('\n'), "{title:?}");
+        assert!(!title.contains('\u{1b}'), "{title:?}");
+        assert!(
+            !title.contains('\u{202E}') && !title.contains('\u{202C}'),
+            "{title:?}"
+        );
+        assert!(!title.chars().any(char::is_control), "{title:?}");
+        // Los saltos de línea pasan a espacios: las dos líneas siguen separadas.
+        assert!(title.contains("entrar segunda"), "{title:?}");
+    }
+
+    // ---- antigüedad (D7) ----
+
+    #[test]
+    fn la_antiguedad_se_dice_en_minutos_horas_y_dias() {
+        let s = Duration::from_secs;
+        for (elapsed, expected) in [
+            (s(0), "hace un momento"),
+            (s(59), "hace un momento"),
+            (s(60), "hace 1 min"),
+            (s(5 * 60), "hace 5 min"),
+            (s(59 * 60 + 59), "hace 59 min"),
+            (s(3600), "hace 1 h"),
+            (s(3 * 3600 + 1800), "hace 3 h"),
+            (s(23 * 3600 + 3599), "hace 23 h"),
+            (s(86_400), "hace 1 día"),
+            (s(2 * 86_400), "hace 2 días"),
+            (s(2 * 86_400 + 86_399), "hace 2 días"),
+            (s(30 * 86_400), "hace 30 días"),
+        ] {
+            assert_eq!(age(elapsed), expected, "{elapsed:?}");
+        }
+    }
+
+    // ---- rutas de Windows (#125) ----
+
+    #[test]
+    fn una_ruta_de_windows_se_codifica_igual_que_una_de_unix() {
+        for (folder, expected) in [
+            (r"C:\Users\x\mi proyecto", "C--Users-x-mi-proyecto"),
+            ("D:/a/b", "D--a-b"),
+            (r"\\srv\sh", "--srv-sh"),
+            (r"C:\Users\x\Descripción", "C--Users-x-Descripci-n"),
+            (r"C:\Users\x\", "C--Users-x-"),
+        ] {
+            assert_eq!(encode_folder(Path::new(folder)), expected, "{folder}");
+        }
+    }
+
+    // ---- nombre de un `.jsonl` (D8) ----
+
+    const ID: &str = "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b";
+
+    #[test]
+    fn solo_un_uuid_punto_jsonl_es_una_sesion() {
+        assert_eq!(
+            session_of(format!("{ID}.jsonl").as_bytes()).as_deref(),
+            Some(ID)
+        );
+        // Mayúsculas: sigue siendo hexadecimal.
+        let upper = ID.to_uppercase();
+        assert_eq!(session_of(format!("{upper}.jsonl").as_bytes()), Some(upper));
+        for bad in [
+            ID.to_owned(),
+            format!("{ID}.json"),
+            format!("{ID}.jsonl.bak"),
+            format!("{ID}.JSONL"),
+            format!(" {ID}.jsonl"),
+            format!("../{ID}.jsonl"),
+            format!(r"..\{ID}.jsonl"),
+            format!("-{}.jsonl", &ID[1..]),
+            "agent-0b9e5a52.jsonl".to_owned(),
+            ".jsonl".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(session_of(bad.as_bytes()), None, "{bad:?}");
+        }
+        // Un nombre que no es UTF-8 no es una sesión, y no hay pánico.
+        assert_eq!(session_of(&[0xff, 0xfe, b'.', b'j']), None);
+    }
+
+    // ---- tiempo desde el `mtime` (D7) ----
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn el_tiempo_transcurrido_es_ahora_menos_mtime() {
+        assert_eq!(elapsed(at(1_000), 400), Duration::from_secs(600));
+        assert_eq!(elapsed(at(1_000), 1_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn un_mtime_futuro_da_cero_y_no_pasa_a_hace_siglos() {
+        assert_eq!(elapsed(at(1_000), 1_001), Duration::ZERO);
+        assert_eq!(elapsed(at(1_000), i64::MAX), Duration::ZERO);
+        assert_eq!(age(elapsed(at(1_000), 5_000)), "hace un momento");
+    }
+
+    #[test]
+    fn un_mtime_negativo_se_cuenta_desde_1970() {
+        assert_eq!(elapsed(at(1_000), -1), Duration::from_secs(1_000));
+        assert_eq!(elapsed(at(1_000), i64::MIN), Duration::from_secs(1_000));
+    }
+
+    #[test]
+    fn un_reloj_anterior_a_1970_no_hace_panico() {
+        let before = UNIX_EPOCH - Duration::from_secs(10);
+        assert_eq!(elapsed(before, 500), Duration::ZERO);
+        assert_eq!(elapsed(before, -5), Duration::ZERO);
+    }
+}

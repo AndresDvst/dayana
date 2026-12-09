@@ -49,7 +49,9 @@ use dayana::agent::{Conversation, Native, Part, ToolCtx};
 use dayana::alerts::{AlertStore, Level};
 use dayana::daemon::{QUEUE_CAP, Request, TurnSlot, TurnState, run_worker, serve_text};
 use dayana::exec::{Executor, ToolOutput};
-use dayana::platform::windows::tools::{Os, ProcHandle, RealOs, StartApp, StartMenu};
+use dayana::platform::windows::tools::{
+    Os, ProcHandle, RealOs, SessionFile, SessionList, SessionsDir, StartApp, StartMenu,
+};
 use dayana::policy::approval::{Approvals, ApprovedBy};
 use dayana::policy::caller::SudoSlot;
 use dayana::policy::risk::{ClaudeSig, PolicyEnv, Reason, Risk, classify};
@@ -139,6 +141,9 @@ struct FakeOs {
     sig_reads: AtomicUsize,
     /// Lo que lee `start_menu_apps` (P2-T2).
     menu: Result<StartMenu, ErrorKind>,
+    /// Lo que da `claude_sessions` (#125, T6) y con qué (`home`, carpeta) se le llamó.
+    sessions_dir: Result<SessionsDir, ErrorKind>,
+    sessions_args: Mutex<Vec<(PathBuf, PathBuf)>>,
     /// Si lo hay, la llamada que lleva ese nombre («protected» o «processes») espera a que se suelte el
     /// otro extremo (o a 30 s): un sistema que no contesta a la lista.
     list_gate: Mutex<Option<(&'static str, mpsc::Receiver<()>)>>,
@@ -152,6 +157,8 @@ impl FakeOs {
             approved_sigs: Mutex::new(Vec::new()),
             sig_reads: AtomicUsize::new(0),
             menu: Ok(StartMenu::default()),
+            sessions_dir: Ok(SessionsDir::Missing),
+            sessions_args: Mutex::new(Vec::new()),
             list_gate: Mutex::new(None),
             calls: Arc::default(),
             procs: Vec::new(),
@@ -283,6 +290,14 @@ impl Os for FakeOs {
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
         self.note("start_menu_apps");
         lift(&self.menu)
+    }
+    fn claude_sessions(&self, home: &Path, folder: &Path) -> io::Result<SessionsDir> {
+        self.note("claude_sessions");
+        self.sessions_args
+            .lock()
+            .expect("argumentos")
+            .push((home.to_path_buf(), folder.to_path_buf()));
+        lift(&self.sessions_dir)
     }
     fn power_status(&self) -> io::Result<PowerStatus> {
         self.note("power_status");
@@ -3629,13 +3644,11 @@ fn a_windows_path_is_a_folder_and_not_a_name() {
 }
 
 #[test]
-fn listing_sessions_and_searching_by_name_are_not_available_yet() {
+fn searching_a_folder_by_name_is_not_available_yet_but_listing_by_path_is() {
     let env = env_at("C:/prueba", DAEMON_PID);
     let name = || FolderRef::Name("proyecto".to_owned());
+    // Un nombre sigue rechazado, también al listar (T7 lo hará).
     for a in [
-        ClaudeAction::ListSessions {
-            folder: at(FREE_FOLDER),
-        },
         ClaudeAction::ListSessions { folder: name() },
         ClaudeAction::New { folder: name() },
         ClaudeAction::Continue { folder: name() },
@@ -3647,10 +3660,16 @@ fn listing_sessions_and_searching_by_name_are_not_available_yet() {
         match claude_code::resolve(claude(a.clone()), &env) {
             Err(PrepareError::Refused(why)) => {
                 assert!(why.contains("todavía no disponible en Windows"), "{why}");
+                assert!(why.contains("ruta completa"), "{a:?}: {why}");
             }
             other => panic!("{a:?}: {other:?}"),
         }
     }
+    // Una ruta pasa tal cual, también al listar.
+    let list = claude(ClaudeAction::ListSessions {
+        folder: at(FREE_FOLDER),
+    });
+    assert_eq!(claude_code::resolve(list.clone(), &env), Ok(list));
     for a in launches(FREE_FOLDER) {
         assert_eq!(claude_code::resolve(a.clone(), &env), Ok(a));
     }
@@ -3758,20 +3777,286 @@ async fn a_session_id_that_looks_like_anything_else_launches_nothing() {
     assert!(os.calls().is_empty(), "{:?}", os.calls());
 }
 
-#[tokio::test]
-async fn listing_sessions_never_launches() {
-    let os = Arc::new(FakeOs::new());
-    let a = claude(ClaudeAction::ListSessions {
-        folder: at(FREE_FOLDER),
+// ---- list_sessions (P3-T6, #125; RF-07.8) ----
+
+const NO_SESSIONS: &str = "no hay sesiones de Claude Code en esa carpeta";
+const SESSIONS_FAILED: &str = "no se pudieron leer las sesiones de Claude Code";
+const SESSIONS_NOT_DIR: &str =
+    "la carpeta de sesiones de Claude Code es un enlace o no es una carpeta; no se leyó";
+
+fn list_in(folder: impl Into<PathBuf>) -> Action {
+    claude(ClaudeAction::ListSessions { folder: at(folder) })
+}
+
+fn now_secs() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("reloj");
+    i64::try_from(since.as_secs()).expect("segundos")
+}
+
+/// El id de la sesión `n`, con la forma de un uuid.
+fn id_of(n: usize) -> String {
+    format!("{n:08x}-7c1d-4f4e-9a3b-1c2d3e4f5a6b")
+}
+
+/// Una sesión de mentira, con `age` segundos de antigüedad y `head` como cabecera.
+fn claude_session(n: usize, age: i64, head: Option<&[u8]>) -> SessionFile {
+    SessionFile {
+        id: id_of(n),
+        mtime: now_secs() - age,
+        head: head.map(<[u8]>::to_vec),
+    }
+}
+
+fn user_line(text: &str) -> Vec<u8> {
+    let line = serde_json::json!({
+        "type": "user",
+        "message": { "role": "user", "content": text },
     });
-    let out = run_free(&executor(&os), a).await;
-    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    format!("{line}\n").into_bytes()
+}
+
+fn listed(found: Vec<SessionFile>, total: usize, capped: bool, failed: usize) -> SessionsDir {
+    SessionsDir::Listed(SessionList {
+        found,
+        total,
+        capped,
+        failed,
+    })
+}
+
+fn os_with_dir(dir: Result<SessionsDir, ErrorKind>) -> Arc<FakeOs> {
+    Arc::new(FakeOs {
+        sessions_dir: dir,
+        ..FakeOs::new()
+    })
+}
+
+#[tokio::test]
+async fn listing_sessions_reads_the_folder_once_and_never_launches_nor_reads_the_signature() {
+    let os = os_with_dir(Ok(listed(
+        vec![claude_session(1, 30, Some(&user_line("hola")))],
+        1,
+        false,
+        0,
+    )));
+    let ex = executor(&os);
+    let out = run_free(&ex, list_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    // Una sola llamada, y no es `claude_launch`.
+    assert_eq!(os.calls(), ["claude_sessions"]);
+    assert_eq!(os.sig_reads.load(Ordering::SeqCst), 0);
+    assert!(os.approved_sigs().is_empty());
+    // Recibe el `home` del entorno y la carpeta pedida.
+    assert_eq!(
+        os.sessions_args.lock().expect("argumentos").clone(),
+        [(PathBuf::from("C:/prueba"), PathBuf::from(FREE_FOLDER))]
+    );
+}
+
+#[tokio::test]
+async fn each_session_is_a_line_with_its_id_age_and_clean_title() {
+    let secret = user_line("Arregla el login token=abc123 \u{1b}[31mya\u{202E}\nsegunda línea");
+    let os = os_with_dir(Ok(listed(
+        vec![
+            claude_session(1, 30, Some(&user_line("Arregla el fallo del login"))),
+            claude_session(2, 2 * 3600 + 30, Some(&secret)),
+            // Sin ningún mensaje de usuario que mostrar.
+            claude_session(3, 3 * 86_400 + 30, Some(b"{\"type\":\"summary\"}\n")),
+            // No se pudo leer la cabecera.
+            claude_session(4, 5 * 60 + 5, None),
+        ],
+        4,
+        false,
+        0,
+    )));
+    let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let lines: Vec<&str> = out.content.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", out.content);
+    assert_eq!(
+        lines[0],
+        format!(
+            "{} · hace un momento · Arregla el fallo del login",
+            id_of(1)
+        )
+    );
     assert!(
-        out.content.contains("todavía no disponible en Windows"),
+        lines[1].starts_with(&format!(
+            "{} · hace 2 h · Arregla el login token=***",
+            id_of(2)
+        )),
+        "{}",
+        lines[1]
+    );
+    assert!(!lines[1].contains("abc123"), "{}", lines[1]);
+    assert!(!lines[1].contains('\u{1b}') && !lines[1].contains('\u{202E}'));
+    assert!(lines[1].contains("segunda línea"), "{}", lines[1]);
+    assert_eq!(
+        lines[2],
+        format!("{} · hace 3 días · (sin título)", id_of(3))
+    );
+    assert_eq!(
+        lines[3],
+        format!("{} · hace 5 min · (no se pudo leer)", id_of(4))
+    );
+}
+
+#[tokio::test]
+async fn more_than_ten_sessions_say_how_many_are_left() {
+    let found: Vec<SessionFile> = (0..10).map(|n| claude_session(n, 60, Some(b"x"))).collect();
+    let os = os_with_dir(Ok(listed(found, 13, false, 0)));
+    let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content.lines().count(), 11, "{}", out.content);
+    assert_eq!(out.content.lines().last(), Some("(y 3 más)"));
+    // Con exactamente 10 no hay aviso.
+    let found: Vec<SessionFile> = (0..10).map(|n| claude_session(n, 60, Some(b"x"))).collect();
+    let os = os_with_dir(Ok(listed(found, 10, false, 0)));
+    let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+    assert_eq!(out.content.lines().count(), 10, "{}", out.content);
+    assert!(!out.content.contains("más)"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn a_partial_read_says_so_in_the_list() {
+    let one = || vec![claude_session(1, 60, Some(b"x"))];
+    for (failed, capped, says) in [
+        (1, false, "(1 sesión no se pudo mirar; puede faltar)"),
+        (
+            3,
+            false,
+            "(3 sesiones no se pudieron mirar; puede faltar alguna)",
+        ),
+        (
+            0,
+            true,
+            "(solo se miraron las primeras 1000 entradas de la carpeta de sesiones; puede faltar alguna)",
+        ),
+    ] {
+        let os = os_with_dir(Ok(listed(one(), 1, capped, failed)));
+        let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(out.content.lines().last(), Some(says), "{}", out.content);
+    }
+    // Las dos cosas a la vez: los dos avisos.
+    let os = os_with_dir(Ok(listed(one(), 1, true, 2)));
+    let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+    assert!(
+        out.content.contains("2 sesiones no se pudieron mirar"),
         "{}",
         out.content
     );
+    assert!(
+        out.content.contains("primeras 1000 entradas"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn a_missing_or_empty_sessions_folder_means_there_are_none() {
+    for dir in [SessionsDir::Missing, listed(Vec::new(), 0, false, 0)] {
+        let os = os_with_dir(Ok(dir.clone()));
+        let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{dir:?}: {}", out.content);
+        assert_eq!(out.content, NO_SESSIONS, "{dir:?}");
+        assert_eq!(os.calls(), ["claude_sessions"]);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_list_after_a_failed_or_capped_read_is_never_no_sessions() {
+    for (failed, capped, says) in [(2, false, SESSIONS_FAILED), (0, true, "1000")] {
+        let os = os_with_dir(Ok(listed(Vec::new(), 0, capped, failed)));
+        let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(out.is_error());
+        assert!(out.content.contains(says), "{}", out.content);
+        assert!(!out.content.contains(NO_SESSIONS), "{}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn a_link_in_place_of_the_sessions_folder_is_an_error_and_not_followed() {
+    let os = os_with_dir(Ok(SessionsDir::Link));
+    let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, SESSIONS_NOT_DIR);
+    assert_eq!(os.calls(), ["claude_sessions"]);
+}
+
+#[tokio::test]
+async fn a_system_error_reading_sessions_gives_a_fixed_text_without_the_detail() {
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::NotFound,
+        ErrorKind::Other,
+    ] {
+        let os = os_with_dir(Err(kind));
+        let out = run_free(&executor(&os), list_in(FREE_FOLDER)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{kind:?}: {}", out.content);
+        assert_eq!(out.content, SESSIONS_FAILED, "{kind:?}");
+        assert!(!out.content.contains(MARKER), "{}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_listing_reads_nothing_and_without_an_os_it_is_unavailable() {
+    let os = os_with_dir(Ok(SessionsDir::Missing));
+    let ex = executor(&os);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let auth = authorize(list_in(FREE_FOLDER), &env_for(&ex), None).expect("libre");
+    let out = ex.run(auth, &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
     assert!(os.calls().is_empty(), "{:?}", os.calls());
+
+    let bare = Executor::new(FakeRunner::default());
+    let out = run_free(&bare, list_in(FREE_FOLDER)).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(out.content.contains(NOT_YET), "{}", out.content);
+}
+
+fn list_turn(folder: &str) -> Vec<Result<AssistantTurn, ProviderError>> {
+    vec![
+        AssistantTurn::new(
+            vec![Part::ToolCall {
+                call_id: "c1".into(),
+                name: "claude_code".into(),
+                args: serde_json::json!({ "action": "list_sessions", "folder": folder }),
+            }],
+            native(),
+            Stop::ToolUse,
+        ),
+        text_reply("Hecho"),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_turn_lists_sessions_without_asking_even_with_an_untrusted_claude() {
+    // Listar no lanza `claude.exe`: ni lee su firma ni pide la tarjeta de la firma dudosa.
+    let os = Arc::new(FakeOs {
+        sig: ClaudeSig::OtherSigner,
+        ..FakeOs::new()
+    });
+    let (rows, os_calls, launched) = ask_script_with(os.clone(), list_turn(FREE_FOLDER)).await;
+    assert_eq!(os_calls, ["claude_sessions"]);
+    assert_eq!(launched, 0);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].3.as_str()),
+        ("claude_code", "ok")
+    );
+    assert_eq!(os.sig_reads.load(Ordering::SeqCst), 0);
+
+    // Una carpeta protegida se pregunta aunque sea para leer, y sin aprobación no se lee.
+    let (_dir, protected) = folder(".env-proyecto");
+    let (rows, os_calls, _) = ask_script(list_turn(&protected.display().to_string())).await;
+    assert!(os_calls.is_empty(), "{os_calls:?}");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ne!(rows[0].3, "ok", "{rows:?}");
 }
 
 #[tokio::test]
@@ -4435,4 +4720,215 @@ async fn the_real_os_lists_the_real_start_menu() {
     let out = run_free(&ex, list_apps()).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     println!("{}", out.content);
+}
+
+// ---- list_sessions con el sistema real (P3-T6, #125): solo en el PC, con una carpeta temporal ----
+
+mod real_sessions {
+    use super::*;
+    use dayana::tools::claude_sessions::encode_folder;
+    use std::fs::{self, File};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const BASE: u64 = 1_700_000_000;
+
+    /// La carpeta de trabajo (no hace falta que exista) y la carpeta de sesiones que le toca bajo `home`.
+    fn project() -> PathBuf {
+        PathBuf::from(r"C:\prueba\mi proyecto")
+    }
+
+    fn sessions_path(home: &Path) -> PathBuf {
+        home.join(".claude")
+            .join("projects")
+            .join(encode_folder(&project()))
+    }
+
+    fn list(home: &Path) -> io::Result<SessionsDir> {
+        RealOs.claude_sessions(home, &project())
+    }
+
+    fn listed_of(home: &Path) -> SessionList {
+        match list(home).expect("leer") {
+            SessionsDir::Listed(list) => list,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn write_session(dir: &Path, n: usize, bytes: &[u8], secs: u64) {
+        let path = dir.join(format!("{}.jsonl", id_of(n)));
+        fs::write(&path, bytes).expect("sesión");
+        File::options()
+            .write(true)
+            .open(&path)
+            .expect("abrir")
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .expect("mtime");
+    }
+
+    /// `mklink /J`: una unión no necesita permisos especiales, pero Wine 10 no la crea.
+    fn junction(link: &Path, target: &Path) {
+        // Una prueba de PC real: `cmd` va solo y no necesita el registro del segador.
+        #[allow(clippy::disallowed_methods)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("cmd");
+        assert!(made.status.success(), "mklink: {made:?}");
+    }
+
+    #[test]
+    #[ignore = "PC real: lee una carpeta temporal"]
+    fn without_a_sessions_folder_there_is_nothing_to_list() {
+        let home = tempfile::tempdir().expect("tempdir");
+        assert_eq!(list(home.path()).expect("leer"), SessionsDir::Missing);
+        // Con `.claude\projects` pero sin la carpeta de este proyecto, tampoco se lista todo `projects`.
+        fs::create_dir_all(home.path().join(".claude").join("projects").join("otra"))
+            .expect("otra");
+        assert_eq!(list(home.path()).expect("leer"), SessionsDir::Missing);
+    }
+
+    #[test]
+    #[ignore = "PC real: lee una carpeta temporal"]
+    fn the_ten_newest_sessions_come_first_and_the_total_counts_all() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = sessions_path(home.path());
+        fs::create_dir_all(&dir).expect("carpeta de sesiones");
+        for n in 0..12 {
+            write_session(&dir, n, b"x", BASE + (n as u64) * 100);
+        }
+        // Lo que no es `<uuid>.jsonl` no cuenta.
+        fs::write(dir.join("notas.txt"), "x").expect("txt");
+        fs::write(dir.join(format!("{}.json", id_of(99))), "x").expect("json");
+        let got = listed_of(home.path());
+        assert_eq!((got.total, got.capped, got.failed), (12, false, 0));
+        let ids: Vec<&str> = got.found.iter().map(|f| f.id.as_str()).collect();
+        let expected: Vec<String> = (2..12).rev().map(id_of).collect();
+        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            got.found[0].mtime,
+            i64::try_from(BASE + 1_100).expect("i64")
+        );
+        assert!(
+            got.found
+                .iter()
+                .all(|f| f.head.as_deref() == Some(b"x".as_slice()))
+        );
+    }
+
+    #[test]
+    #[ignore = "PC real: lee una carpeta temporal"]
+    fn a_session_that_is_a_folder_or_a_link_does_not_count() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = sessions_path(home.path());
+        fs::create_dir_all(&dir).expect("carpeta de sesiones");
+        write_session(&dir, 1, b"x", BASE);
+        // Una carpeta con nombre de sesión.
+        fs::create_dir(dir.join(format!("{}.jsonl", id_of(2)))).expect("carpeta");
+        // Una unión con nombre de sesión.
+        let elsewhere = home.path().join("otra");
+        fs::create_dir(&elsewhere).expect("otra");
+        junction(&dir.join(format!("{}.jsonl", id_of(3))), &elsewhere);
+        // Un enlace simbólico a un archivo real: si Windows no deja crearlo sin privilegios, se salta.
+        let target = home.path().join("destino.txt");
+        fs::write(&target, "x").expect("destino");
+        match std::os::windows::fs::symlink_file(&target, dir.join(format!("{}.jsonl", id_of(4)))) {
+            Ok(()) => {}
+            Err(e) => println!("sin enlaces simbólicos ({e}): se salta esa parte"),
+        }
+        let got = listed_of(home.path());
+        assert_eq!(got.total, 1, "{got:?}");
+        assert_eq!(got.found.len(), 1, "{got:?}");
+        assert_eq!(got.found[0].id, id_of(1));
+        assert_eq!(got.failed, 0, "{got:?}");
+    }
+
+    #[test]
+    #[ignore = "PC real: lee una carpeta temporal"]
+    fn only_the_first_64_kib_of_a_session_are_read() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = sessions_path(home.path());
+        fs::create_dir_all(&dir).expect("carpeta de sesiones");
+        write_session(&dir, 1, &vec![b'a'; 200 * 1024], BASE);
+        write_session(&dir, 2, b"", BASE + 1);
+        let got = listed_of(home.path());
+        let head = |id: &str| {
+            got.found
+                .iter()
+                .find(|f| f.id == id)
+                .and_then(|f| f.head.clone())
+                .expect("cabecera")
+        };
+        assert_eq!(head(&id_of(1)), vec![b'a'; 64 * 1024]);
+        assert!(head(&id_of(2)).is_empty());
+    }
+
+    #[test]
+    #[ignore = "PC real: crea más de mil archivos temporales"]
+    fn the_scan_stops_at_a_thousand_entries() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = sessions_path(home.path());
+        fs::create_dir_all(&dir).expect("carpeta de sesiones");
+        for n in 0..1000 {
+            write_session(&dir, n, b"x", BASE + n as u64);
+        }
+        // Mil justas: se vio todo.
+        let got = listed_of(home.path());
+        assert_eq!((got.total, got.capped), (1000, false));
+        // Una más: se corta y se dice.
+        write_session(&dir, 1000, b"x", BASE + 1000);
+        let got = listed_of(home.path());
+        assert!(got.capped, "{got:?}");
+        assert_eq!(got.total, 1000, "{got:?}");
+        assert_eq!(got.found.len(), 10, "{got:?}");
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10; una unión de verdad solo está en Windows"]
+    fn a_junction_in_place_of_the_sessions_folder_is_not_followed() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let elsewhere = home.path().join("otra");
+        fs::create_dir(&elsewhere).expect("otra");
+        // Con una sesión dentro: si se siguiera la unión, saldría en la lista.
+        write_session(&elsewhere, 1, b"x", BASE);
+        let dir = sessions_path(home.path());
+        fs::create_dir_all(dir.parent().expect("padre")).expect("projects");
+        junction(&dir, &elsewhere);
+        assert_eq!(list(home.path()).expect("leer"), SessionsDir::Link);
+    }
+
+    #[test]
+    #[ignore = "PC real: lee una carpeta temporal"]
+    fn a_file_in_place_of_the_sessions_folder_is_not_read() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = sessions_path(home.path());
+        fs::create_dir_all(dir.parent().expect("padre")).expect("projects");
+        fs::write(&dir, "x").expect("archivo");
+        assert_eq!(list(home.path()).expect("leer"), SessionsDir::Link);
+    }
+
+    #[tokio::test]
+    #[ignore = "PC real: lee una carpeta temporal"]
+    async fn the_real_os_lists_through_the_executor() {
+        let home = tempfile::tempdir().expect("tempdir");
+        // Una carpeta libre que existe, para que el turno no pida aprobación.
+        let dir = home
+            .path()
+            .join(".claude")
+            .join("projects")
+            .join(encode_folder(Path::new(FREE_FOLDER)));
+        fs::create_dir_all(&dir).expect("carpeta de sesiones");
+        write_session(&dir, 1, &user_line("Revisa el README"), BASE);
+        let ex = Executor::new(FakeRunner::default()).with_os(Arc::new(RealOs));
+        let env = PolicyEnv {
+            home: home.path().to_path_buf(),
+            ..env_for(&ex)
+        };
+        let a = list_in(FREE_FOLDER);
+        let auth = authorize(a, &env, None).expect("libre");
+        let out = ex.run(auth, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(out.content.contains("Revisa el README"), "{}", out.content);
+    }
 }

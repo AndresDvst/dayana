@@ -86,6 +86,42 @@ pub trait Os: Debug + Send + Sync + 'static {
     /// Los `.lnk` de los menús Inicio del usuario y de todos (P2-T2, #123). El nombre de archivo es texto
     /// ajeno. `Err`: no se leyó nada.
     fn start_menu_apps(&self) -> io::Result<StartMenu>;
+    /// La carpeta de sesiones de Claude Code de `folder` bajo `home` (`.claude\projects\<carpeta codificada>`),
+    /// sin seguir enlaces ni uniones (#125, RF-07.8). `Err`: no se pudo leer.
+    fn claude_sessions(&self, home: &Path, folder: &Path) -> io::Result<SessionsDir>;
+}
+
+/// Lo que hay en el lugar de la carpeta de sesiones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsDir {
+    /// No existe: no hay sesiones.
+    Missing,
+    /// Es un enlace, una unión o no es una carpeta: no se lee su destino.
+    Link,
+    Listed(SessionList),
+}
+
+/// Las sesiones de una carpeta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionList {
+    /// Las más recientes primero, a lo sumo 10, con su cabecera leída.
+    pub found: Vec<SessionFile>,
+    /// Sesiones regulares vistas (no solo las de `found`).
+    pub total: usize,
+    /// Se cortó la lectura a las 1000 entradas: puede haber más.
+    pub capped: bool,
+    /// Sesiones que no se pudieron mirar.
+    pub failed: usize,
+}
+
+/// Un `<uuid>.jsonl` regular.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFile {
+    pub id: String,
+    /// Segundos Unix.
+    pub mtime: i64,
+    /// Los primeros 64 KiB; `None` si no se pudo leer.
+    pub head: Option<Vec<u8>>,
 }
 
 /// Lo que se leyó de los menús Inicio.
@@ -215,6 +251,10 @@ impl Os for RealOs {
     }
     fn start_menu_apps(&self) -> io::Result<StartMenu> {
         apps::read_start_menu()
+    }
+    fn claude_sessions(&self, _: &Path, _: &Path) -> io::Result<SessionsDir> {
+        // RED (#125 T6): todavía sin implementar.
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
 
