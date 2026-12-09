@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL};
 use dayana_common::pipe::{
-    Call, CallKind, MAX_LINE, Opening, Prop, ServerMsg, encode_line, parse_call, parse_opening,
+    Call, CallKind, MAX_LINE, Opening, Prop, Role, ServerMsg, encode_line, parse_call,
+    parse_opening,
 };
 use dayana_win_ui::{Connector, Event, Launch, LinkError, MessageRole, Nonce, PipeConnector};
 use dayana_win32::create_pipe_pool;
@@ -114,7 +115,7 @@ fn a_full_conversation_with_the_real_client() {
                 error: None,
             },
             ServerMsg::Message {
-                role: "assistant".to_owned(),
+                role: Role::Assistant,
                 text: "Hola desde el servidor".to_owned(),
             },
         ] {
@@ -285,7 +286,7 @@ fn the_line_limit_is_exact_on_the_real_pipe() {
     // Un `Message` cuya línea mide exactamente `MAX_LINE` bytes sin el `\n`.
     let message = |text: String| {
         line_of(&ServerMsg::Message {
-            role: "assistant".to_owned(),
+            role: Role::Assistant,
             text,
         })
     };

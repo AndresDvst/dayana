@@ -217,6 +217,13 @@ assert(rsHint !== undefined, 'ui_text.rs: VOICE_HINT');
 assert(typeof model.VOICE_HINT === 'string' && model.VOICE_HINT === rsHint, `model.js: VOICE_HINT igual que la ventana (${rsHint})`);
 assert(typeof model.heardState === 'function' && typeof model.voiceHint === 'function', 'model.js exporta heardState y voiceHint');
 
+// #139: el aviso de falta de memoria es el mismo texto que la ventana y la voz.
+const rsNoMem = new TextDecoder().decode(GLib.file_get_contents(rs)[1]).match(/pub const NO_MEMORY: &str = "([^"]*)";/)?.[1];
+assert(rsNoMem !== undefined, 'ui_text.rs: NO_MEMORY');
+assert(model.NO_MEMORY === rsNoMem, `model.js: NO_MEMORY igual que ui_text.rs (${rsNoMem})`);
+assert(model.isNoMemory(rsNoMem) === true, 'isNoMemory: el aviso');
+assert(model.isNoMemory('hola') === false && model.isNoMemory(null) === false && model.isNoMemory(`${rsNoMem} y más`) === false, 'isNoMemory: solo el aviso exacto');
+
 // Pista de desplazamiento (PN3, ADR-60): el mismo texto que la ventana. SCROLL_HINT vive en ui_text.rs.
 const rsView = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-common', 'src', 'ui_text.rs']);
 const rsScroll = new TextDecoder().decode(GLib.file_get_contents(rsView)[1]).match(/pub const SCROLL_HINT:\s*&str = "([^"]*)";/)?.[1];

@@ -82,8 +82,11 @@ fn setup_env() -> Result<(dayana_common::paths::Paths, bool), dayana::setup::Set
         &folder(RoamingAppData)?,
         &folder(LocalAppData)?,
     );
-    // Si no se puede saber, se trata como elevado (falla cerrado, como `daemon::refuse_elevated`).
-    Ok((paths, dayana_win32::is_elevated().unwrap_or(true)))
+    // Si no se puede saber, la orden falla con error de E/S (no escribe nada), como `daemon::refuse_elevated`.
+    Ok((
+        paths,
+        dayana::setup::elevation_or_io(dayana_win32::is_elevated())?,
+    ))
 }
 
 /// `dayana --set-key <proveedor>` y `dayana --init-config` (W-13b-1, CC-05): los datos entran por
@@ -95,7 +98,8 @@ fn setup_if_asked() -> Option<std::process::ExitCode> {
     let command = match dayana::setup::parse_args(&args)? {
         Ok(command) => command,
         Err(e) => {
-            eprintln!("dayana: {e}");
+            // El uso de estas dos órdenes, no el del demonio.
+            eprintln!("dayana: {}", dayana::setup::SetupError::from(e));
             return Some(std::process::ExitCode::from(EXIT_USAGE));
         }
     };

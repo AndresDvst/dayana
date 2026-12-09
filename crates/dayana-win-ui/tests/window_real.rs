@@ -34,7 +34,7 @@ impl Drop for Ui {
         if self.0.wait(Duration::ZERO).is_err()
             && let Err(e) = self.0.terminate()
         {
-            eprintln!("no se pudo matar la ventana (PID {}): {e}", self.0.pid);
+            eprintln!("no se pudo matar la ventana (PID {}): {e}", self.0.pid());
         }
     }
 }
@@ -123,7 +123,7 @@ fn the_real_window_opens_inside_the_work_area_and_comes_back_inside() {
         let found = visible_windows()
             .expect("enumerar ventanas")
             .into_iter()
-            .find(|w| w.pid == ui.0.pid && w.title == "Dayana");
+            .find(|w| w.pid == ui.0.pid() && w.title == "Dayana");
         if let Some(window) = found {
             break window.hwnd;
         }
