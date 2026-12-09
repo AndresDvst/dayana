@@ -334,6 +334,10 @@
   - **R3:** se confirmó A1 (el hijo abría el escritorio del usuario). Una estación con nombre dio acceso denegado.
   - **R4:** estación sin nombre; el hijo ya no abre `Default`, pero volvía a `WinSta0` por el SID de inicio de sesión, y quitarlo rompe `user32`.
   - **R5** (aprobada por el mantenedor tras el límite de 3 rondas): `protect_interactive_desktop()`. En el PC, `user32`, los objetos con nombre, `cmd` y `powershell` funcionan; `winsta_escape` y `desktop_escape` dan acceso denegado; la DACL se restauró idéntica. **A1 cerrado.**
+- **Estación compartida de la sesión (#85, 2026-12-09).**
+  - **Problema:** Chromium (Cursor, Edge) crea la estación sin nombre de la sesión (`Service-0x0-<luid>$`) copiando la DACL de `WinSta0`, con la Deny al marcador. `CreateWindowStationW(NULL)` devolvía esa misma estación y los hijos con el marcador no inicializaban user32 (0xC0000142).
+  - **Arreglo:** tras crearla, `sanitize_window_station` quita de su DACL solo las ACE del marcador (idempotente; falla cerrado si es `WinSta0` o si la DACL quedaría vacía; se relee para verificar). Una estación con nombre propio no vale: sin admin da error 5.
+  - **Limitación (SEC, aceptada por el mantenedor):** esa DACL es de la sesión, así que cualquier hijo con barrera puede modificarla (quitar nuestras Deny al marcador) mientras viva la estación, y la Deny de `WinSta0` se copia a objetos de otras aplicaciones.
 - **Consecuencias:**
   - todo va en `dayana-win32`;
   - las pruebas de seguridad son manuales en el PC (§17).
