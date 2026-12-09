@@ -446,7 +446,8 @@ fn the_build_ships_the_launcher() {
         sums.contains(COM) || sums.contains("${exes[@]}"),
         "SHA256SUMS debe incluir `{COM}` (a mano o por `${{exes[@]}}`): `{sums}`"
     );
-    for l in code_lines(BUILD_SH).filter(|l| l.contains("rm -f")) {
+    // Solo los borrados de archivos del paquete (`$dist`); los del zip de la release no llevan el lanzador.
+    for l in code_lines(BUILD_SH).filter(|l| l.contains("rm -f") && l.contains("$dist")) {
         assert!(
             l.contains(COM),
             "la línea `rm -f` debe incluir `{COM}`: `{l}`"
