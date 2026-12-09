@@ -253,7 +253,8 @@ mod tests {
         speaker_muted().expect("silencio del altavoz");
     }
 
-    // Solo lectura: nunca `set_*`, `step_*` ni `toggle_*`. Cubre el mismo fallo de COM que `radio`.
+    // Solo lectura: nunca `set_*`, `step_*` ni `toggle_*`. Guarda de regresión: no reproduce el 0xC0000005 de
+    // `radio` (WinRT), porque el audio usa COM clásico (`CoCreateInstance`) y no la caché ágil de WinRT.
     #[test]
     #[ignore = "lee el volumen real del altavoz (solo lectura); se comprueba en el PC"]
     fn speaker_reads_survive_20_reads_each_on_a_new_thread() {
