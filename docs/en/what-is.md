@@ -53,7 +53,7 @@ The table covers Linux, built in part: GNOME on Wayland; other desktops later. W
 | Meeting summary (tasks → notes) | ✅ | At end of transcription |
 | Google Calendar (today's meetings, advance notices) | ✅ | OAuth connection; app in Production |
 | Gmail (send, read, search, reply, drafts) | ✅ | Send/reply with approval (never by voice); drafts without approval |
-| Google Drive (list, upload, download, move, rename, trash, share) | ✅ | Approved always; download = write file |
+| Google Drive (list, upload, download, move, rename, trash, share) | ✅ | Search and list need no approval; upload, share and trash always do; download = write file; move and rename only if the conversation is tainted |
 | **Alerts and extras** | | |
 | "Dayana, stop" (instant cutoff) | ✅ | Kills `pw-play`, releases HTTP, SIGTERM to child, approval→Cancelled |
 | Mute listening (button on island + indicator) | ✅ | |
