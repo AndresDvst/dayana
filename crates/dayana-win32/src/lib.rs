@@ -2078,7 +2078,16 @@ pub fn create_in(dir: &File, name: &OsStr, kind: NewKind) -> io::Result<(File, P
             options: options | FILE_OPEN_REPARSE_POINT,
             ignore_case: true,
         },
-    )?;
+    )
+    // Medido en el PC (#131): con `FILE_NON_DIRECTORY_FILE`, lo que ya existe como carpeta o unión
+    // (colgante o no) da STATUS_FILE_IS_A_DIRECTORY y no OBJECT_NAME_COLLISION; para quien llama es lo mismo.
+    .map_err(|e| match (kind, e.kind()) {
+        (NewKind::File, io::ErrorKind::IsADirectory) => io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "NtCreateFile: ya existe (es una carpeta)",
+        ),
+        _ => e,
+    })?;
     let real = final_of(&created)?;
     Ok((File::from(created), real))
 }
@@ -2225,11 +2234,16 @@ pub fn copy_zone_identifier(src: &File, dest: &File) -> io::Result<()> {
         ));
     }
     // `FILE_OVERWRITE_IF`: si la copia ya llevaba el flujo, queda el del origen.
+    // Se comparte todo: el *handle* de `create_in` lleva DELETE y, medido en el PC (#131), un flujo
+    // abierto con share READ choca con él (error 32). Es seguro: el flujo se abre RELATIVO a `dest`, el
+    // archivo nuevo de la propia copia, que solo tiene el *handle* de quien llama (ningún otro lo ha
+    // abierto aún: `create_in` lo creó con share READ, sin escritura ajena); compartir no da a nadie
+    // más un *handle* de escritura, solo no choca con los que ya hay.
     let mut name: Vec<u16> = ZONE_STREAM.encode_utf16().collect();
     let mut output = File::from(open_relative(
         dest,
         &mut name,
-        &stream(FILE_OVERWRITE_IF, GENERIC_WRITE, FILE_SHARE_READ),
+        &stream(FILE_OVERWRITE_IF, GENERIC_WRITE, ALL_SHARE),
     )?);
     output.write_all(&data)
 }
@@ -4718,6 +4732,30 @@ mod tests {
         }
         assert_eq!(read_all(&dir.path().join("a.txt")), "original");
         assert!(dir.path().join("carpeta").join("dentro").exists());
+    }
+
+    /// El flujo se copia hacia un destino de `create_in` (con DELETE y share READ): en el PC, con share
+    /// READ en el flujo daba el error 32.
+    #[test]
+    #[ignore = "PC real: flujo alternativo de NTFS hacia un destino de create_in"]
+    fn copy_zone_identifier_reaches_a_destination_made_by_create_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        let src = dir.path().join("origen.exe");
+        std::fs::write(&src, b"MZ").expect("write");
+        std::fs::write(format!("{}:Zone.Identifier", src.display()), zone).expect("flujo");
+        let parent = writable_dir(dir.path());
+        let (dest, _) = create_in(&parent, OsStr::new("copia.exe"), NewKind::File).expect("crear");
+        let source = open_final(&src).expect("open_final").0;
+        for _ in 0..3 {
+            copy_zone_identifier(&source, &dest).expect("copiar el flujo");
+        }
+        drop(dest);
+        let copy = dir.path().join("copia.exe");
+        assert_eq!(
+            read_all(Path::new(&format!("{}:Zone.Identifier", copy.display()))),
+            zone
+        );
     }
 
     #[test]
