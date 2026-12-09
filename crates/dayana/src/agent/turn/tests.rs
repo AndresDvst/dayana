@@ -134,12 +134,93 @@ fn a_rejection_says_the_user_rejected_it() {
     assert!(!text.contains("sistema"), "{text}");
 }
 
+// El texto no cita las frases a evitar («no digas que no existe…»): citarlas las pone en el contexto
+// del modelo. Cada fragmento se busca por separado y entero (sin cruzar el salto de línea del literal).
 #[test]
 fn a_rejection_tells_the_model_not_to_invent_reasons() {
     let text = denied_text(Denied::Rejected);
-    assert!(text.contains("rechazó"), "{text}");
     assert!(text.contains("no hubo ningún error"), "{text}");
     assert!(text.contains("sin inventar motivos"), "{text}");
+    assert!(!text.contains("no existe"), "{text}");
+}
+
+// Quien aprobó desde donde no debía no rechazó nada: su texto no hereda el del rechazo del usuario.
+#[test]
+fn a_wrong_approver_text_does_not_say_the_user_rejected() {
+    let text = denied_text(Denied::WrongApprover);
+    assert!(!text.contains("rechaz"), "{text}");
+    assert!(!text.contains("a propósito"), "{text}");
+    assert!(!text.contains("no hubo ningún error"), "{text}");
+}
+
+// Sin aprobador (`--text` en Windows) nadie contestó: afirmar un rechazo sería mentirle al modelo.
+#[test]
+fn the_no_approver_text_does_not_claim_a_rejection() {
+    let text = denied_text(Denied::NoApprover);
+    assert!(
+        text.contains("no hay forma de aprobar en este modo; no se ejecutó"),
+        "{text}"
+    );
+    assert!(!text.contains("rechaz"), "{text}");
+    assert!(!text.contains("el usuario"), "{text}");
+}
+
+/// Sin aprobador, lo crítico se deniega al momento con el texto de «sin aprobador»; con la
+/// aprobación rechazada de verdad, con el del rechazo del usuario.
+#[tokio::test]
+async fn the_gate_without_an_approver_denies_without_saying_the_user_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+    let (executor, approvals) = (Executor::new(NoRunner), Approvals::rejecting());
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        uid: 1000,
+        daemon_pid: 1,
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    let router = Router::new(Vec::new());
+    let cancel = CancellationToken::new();
+    let ctx = TurnCtx {
+        db: &db,
+        router: &router,
+        tools: &tools,
+        now: "2026-11-16 10:00",
+        cancel: &cancel,
+        tainted: Cell::new(false),
+        expired: Cell::new(false),
+        logged: Default::default(),
+    };
+    let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
+    let action = tools::Action::parse("system", &json!({"action": "poweroff"}), &env)
+        .expect("acción válida");
+    let gated = gate(
+        &ctx,
+        action,
+        env,
+        crate::policy::recipients::UnverifiedRecipients::none(),
+    )
+    .await;
+    let Gate::Stop(out, entry) = gated else {
+        panic!("sin aprobador debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        out.content.contains("no hay forma de aprobar"),
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("rechaz"), "{}", out.content);
+    // La fila sigue diciendo que no se aprobó.
+    assert_eq!(entry.approval, Approval::Rejected);
 }
 
 #[test]
@@ -771,6 +852,34 @@ async fn gate_tool(
     voice_first: bool,
     cancel: CancellationToken,
 ) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    type Respond = Box<dyn Fn(&Approvals, &crate::policy::approval::ApprovalView)>;
+    let respond: Option<Respond> = answer.map(|yes| {
+        Box::new(
+            move |approvals: &Approvals, view: &crate::policy::approval::ApprovalView| {
+                if voice_first {
+                    assert!(
+                        !approvals.answer(view.id, ApprovedBy::Voice, yes),
+                        "la voz no puede contestar"
+                    );
+                }
+                assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
+            },
+        ) as Respond
+    });
+    gate_tool_with(executor, tool, args, tainted, respond.as_deref(), cancel).await
+}
+
+type RespondFn = dyn Fn(&Approvals, &crate::policy::approval::ApprovalView);
+
+/// Como [`gate_tool`], con lo que hace quien contesta (`respond`) a mano. Sin él, nadie contesta.
+async fn gate_tool_with(
+    executor: Executor<NoRunner>,
+    tool: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    respond: Option<&RespondFn>,
+    cancel: CancellationToken,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
     let approvals = Approvals::new();
@@ -806,7 +915,7 @@ async fn gate_tool(
     };
     let action = tools::Action::parse(tool, &args, &env).expect("acción válida");
     let ask = async {
-        let yes = answer?;
+        let respond = respond?;
         let mut rx = approvals.watch();
         // Acotado: si `gate` no llega a preguntar, la prueba falla en vez de quedarse esperando.
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -819,13 +928,7 @@ async fn gate_tool(
         })
         .await;
         let view = seen.ok()?;
-        if voice_first {
-            assert!(
-                !approvals.answer(view.id, ApprovedBy::Voice, yes),
-                "la voz no puede contestar"
-            );
-        }
-        assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
+        respond(&approvals, &view);
         Some(view)
     };
     // Acotado: si `gate` pregunta cuando no debía, la prueba falla pronto en vez de esperar 2 min.
@@ -1111,6 +1214,34 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     });
     assert_eq!(motive(&upload, &uploaded), Some("no_se_sabe_si_se_subio"));
     assert_eq!(motive(&upload, &applied), None);
+}
+
+/// #84, D1-T11: una aprobación anulada (se cortó al cliente lento de la tubería) llega al `gate` como
+/// `Cancelled`: la acción NO se ejecuta (`NoRunner` fallaría si se lanzara), la fila queda `cancelada`
+/// y el resultado, `AuthCancelled`.
+#[tokio::test]
+async fn gate_with_a_voided_approval_stops_as_cancelled_and_runs_nothing() {
+    let void = |approvals: &Approvals, view: &crate::policy::approval::ApprovalView| {
+        assert!(approvals.void(view.id), "debía anularse la pendiente");
+    };
+    // `drive`/`trash` pregunta igual en Linux y en Windows (`rm` en Windows no pregunta).
+    let (base, _seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
+    let (gated, view) = gate_tool_with(
+        drive_executor(&base),
+        "drive",
+        json!({"action": "trash", "id": "1aB_c-D"}),
+        false,
+        Some(&void),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(view.is_some(), "debía preguntar");
+    let Gate::Stop(out, entry) = gated else {
+        panic!("anulada debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::AuthCancelled, "{}", out.content);
+    assert_eq!(entry.approval, Approval::Cancelled);
+    assert_eq!(entry.duration_ms, None, "no llegó a lanzarse");
 }
 
 // ---------------------------------------------------------------- G2 de MC-04

@@ -111,6 +111,10 @@ pub trait ProcHandle {
     fn image(&self) -> io::Result<String>;
     /// Memoria residente en bytes.
     fn memory(&self) -> io::Result<u64>;
+    /// Pide a sus ventanas que se cierren (`WM_CLOSE`) y da a cuántas avisó; no espera.
+    fn request_close(&self) -> io::Result<usize>;
+    /// Espera hasta `limit` a que el proceso salga; `true` si salió.
+    fn wait_exit(&self, limit: Duration) -> io::Result<bool>;
     fn terminate(&self) -> io::Result<()>;
 }
 
@@ -212,19 +216,32 @@ impl ProcHandle for Process {
         Process::pid(self)
     }
     fn image(&self) -> io::Result<String> {
-        let raw = self.image_path()?;
-        // Una UNC no se abre (conecta por SMB y filtra NTLM): va tal cual y la política la rechaza.
-        if raw.as_os_str().as_encoded_bytes().starts_with(br"\\") {
-            text(raw)
-        } else {
-            text(dayana_win32::final_path(&raw)?)
-        }
+        image_text(self.image_path()?, dayana_win32::final_path)
     }
     fn memory(&self) -> io::Result<u64> {
         self.working_set()
     }
+    fn request_close(&self) -> io::Result<usize> {
+        Process::request_close(self)
+    }
+    fn wait_exit(&self, limit: Duration) -> io::Result<bool> {
+        Process::wait_exit(self, limit)
+    }
     fn terminate(&self) -> io::Result<()> {
         Process::terminate(self)
+    }
+}
+
+/// La imagen de un proceso como texto. Una UNC no se abre (conecta por SMB y filtra NTLM): va tal
+/// cual, sin llamar a `final_path`, y la política la rechaza. Aparte de `image` para poder probarlo.
+fn image_text(
+    raw: PathBuf,
+    final_path: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> io::Result<String> {
+    if raw.as_os_str().as_encoded_bytes().starts_with(br"\\") {
+        text(raw)
+    } else {
+        text(final_path(&raw)?)
     }
 }
 
@@ -287,5 +304,32 @@ pub(super) async fn call<T: Send + 'static>(
             );
             Err(failed(what))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_unc_image_goes_as_text_without_asking_for_its_final_path() {
+        let unc = PathBuf::from(r"\\srv\share\x.exe");
+        let got = image_text(unc, |_| panic!("una UNC no se abre")).expect("texto");
+        assert_eq!(got, r"\\srv\share\x.exe");
+    }
+
+    #[test]
+    fn a_local_image_is_resolved_with_its_final_path() {
+        let got = image_text(PathBuf::from(r"C:\PROGRA~1\x.exe"), |raw| {
+            assert_eq!(raw, Path::new(r"C:\PROGRA~1\x.exe"));
+            Ok(PathBuf::from(r"C:\Program Files\x.exe"))
+        })
+        .expect("texto");
+        assert_eq!(got, r"C:\Program Files\x.exe");
+        let err = image_text(PathBuf::from(r"C:\x.exe"), |_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .expect_err("el error de final_path sube");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

@@ -200,7 +200,7 @@ impl From<AudioEvent> for Event {
     fn from(event: AudioEvent) -> Event {
         match event {
             AudioEvent::Wake { .. } => Event::Wake,
-            AudioEvent::Deaf { .. } => Event::Deaf,
+            AudioEvent::Deaf { .. } | AudioEvent::MicDenied { .. } => Event::Deaf,
             AudioEvent::Recovered => Event::Recovered,
             AudioEvent::SpeechStart => Event::SpeechStart,
             AudioEvent::Phrase(v) => Event::Phrase(Audio(v)),

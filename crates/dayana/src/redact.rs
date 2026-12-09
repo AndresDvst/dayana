@@ -53,7 +53,7 @@ pub(crate) fn hide_params(program: &str, params: &str) -> String {
 /// Con `cmd` no se sabe si un `sudo` es la herramienta propia (un solo argv: `&` es parte de la clave)
 /// o texto de `run_command` (que `cmd` parte en `&`): se hacen las dos lecturas y se tapa la unión de
 /// los rangos, que es tapar de más y nunca de menos.
-// shortcut: quedan a la vista `cmdkey`, la orden que va tras `psexec`, `for`, `if` o `@`, las opciones de `start` con valor (`/d dir`) y `-File`/`-EncodedCommand` de PowerShell, la orden de PowerShell tras `Invoke-Expression`, `iex`, `Start-Process` o una variable (solo se ven `-c 'orden'` y `-c "& { orden }"`), `cmd /c"…"` pegado, un programa con espacios tras una sola comilla de `cmd /c "`, lo que sigue a un `;()` sin comillas dentro de una clave, las opciones tras una redirección en medio de la orden y las líneas que siguen a una comilla sin cerrar; ampliar si aparece en actions; tras un `sudo` se tapa de más: la unión de leerlo como un solo argv y como órdenes de `cmd` (`a & sudo net user x p & b` tapa también lo que sigue a `p`)
+// shortcut: quedan a la vista `cmdkey`, la orden que va tras `psexec`, `for`, `if` o `@`, `-File`/`-EncodedCommand` de PowerShell, la orden de PowerShell tras `Invoke-Expression`, `iex`, `Start-Process` o una variable (solo se ven `-c 'orden'` y `-c "& { orden }"`), `cmd /c"…"` pegado, un programa con espacios tras una sola comilla de `cmd /c "`, lo que sigue a un `;()` sin comillas dentro de una clave, las opciones tras una redirección en medio de la orden y las líneas que siguen a una comilla sin cerrar; ampliar si aparece en actions; tras un `sudo` se tapa de más: la unión de leerlo como un solo argv y como órdenes de `cmd` (`a & sudo net user x p & b` tapa también lo que sigue a `p`)
 fn hide_windows_passwords(text: &str, cmd: bool) -> String {
     let mut hidden = scan(text, cmd, true);
     if cmd {
@@ -90,7 +90,7 @@ fn scan(text: &str, cmd: bool, sudo_argv: bool) -> Vec<Range<usize>> {
     let (mut start, mut quoted, mut wrapped) = (None, false, false);
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        let split = cmd && !order.one_argv;
+        let split = cmd && order.argv == Argv::Split;
         if quoted {
             quoted = c != '"';
             continue;
@@ -136,8 +136,16 @@ fn scan(text: &str, cmd: bool, sudo_argv: bool) -> Vec<Range<usize>> {
     hidden
 }
 
+/// Cómo se parte lo que sigue a `sudo`: como órdenes de `cmd` o como un solo argv.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Argv {
+    #[default]
+    Split,
+    One,
+}
+
 /// Lo que se sabe de la orden que se está leyendo: qué se espera de su siguiente palabra.
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Expect {
     #[default]
     Program,
@@ -155,9 +163,15 @@ enum Expect {
     Psexec,
     Reg,
     RegAdd,
-    /// `start` (con su título entre comillas si aún no salió: `true` si ya no se espera) y `call`:
-    /// la siguiente palabra que no es una opción es la orden.
-    Launcher(bool),
+    /// `start` y `call`: la siguiente palabra que no es una opción es la orden. `title_pending`: aún
+    /// puede venir el título entre comillas de `start` (`start "t" orden`).
+    Launcher {
+        title_pending: bool,
+    },
+    /// El valor de una opción de `start` que lo lleva (`/d dir`): no es el título ni la orden.
+    LauncherValue {
+        title_pending: bool,
+    },
     /// `powershell` y `pwsh`: la orden va tras `-c`/`-Command` o es la primera palabra que la sea.
     Powershell,
     Nothing,
@@ -173,7 +187,7 @@ struct Order {
     reg_secret: bool,
     reg_data: Vec<Range<usize>>,
     /// Tras `sudo` (si `sudo_argv`): el resto de la línea es un solo argv, sin separadores de `cmd`.
-    one_argv: bool,
+    argv: Argv,
 }
 
 impl Order {
@@ -205,18 +219,27 @@ impl Order {
             Expect::Sudo if option || word.starts_with('-') => {}
             Expect::Sudo => {
                 self.expect = program(&word);
-                self.one_argv = sudo_argv;
+                self.argv = if sudo_argv { Argv::One } else { Argv::Split };
             }
             Expect::Runas if option => self.switch(&word, raw, at, hidden),
             Expect::Runas => self.expect = program(&word),
-            Expect::Launcher(_) if option => {}
-            // El título de `start "t" orden`: una palabra entre comillas que no es un programa conocido.
-            Expect::Launcher(false)
-                if raw.starts_with('"') && matches!(program(&word), Expect::Nothing) =>
-            {
-                self.expect = Expect::Launcher(true);
+            Expect::Launcher { title_pending } if option => {
+                if matches!(word.as_str(), "/d" | "/node" | "/affinity") {
+                    self.expect = Expect::LauncherValue { title_pending };
+                }
             }
-            Expect::Launcher(_) => self.expect = program(&word),
+            Expect::LauncherValue { title_pending } => {
+                self.expect = Expect::Launcher { title_pending };
+            }
+            // El título de `start "t" orden`: una palabra entre comillas que no es un programa conocido.
+            Expect::Launcher {
+                title_pending: true,
+            } if raw.starts_with('"') && matches!(program(&word), Expect::Nothing) => {
+                self.expect = Expect::Launcher {
+                    title_pending: false,
+                };
+            }
+            Expect::Launcher { .. } => self.expect = program(&word),
             Expect::Powershell if is_command_switch(&word) => self.expect = Expect::CmdProgram,
             Expect::Powershell if word.starts_with('-') => {}
             // Un valor de otra opción (`-ExecutionPolicy Bypass`) no es la orden: se sigue buscando.
@@ -305,8 +328,12 @@ fn program(word: &str) -> Expect {
         "schtasks" => Expect::Schtasks,
         "psexec" | "psexec64" => Expect::Psexec,
         "reg" => Expect::Reg,
-        "start" => Expect::Launcher(false),
-        "call" => Expect::Launcher(true),
+        "start" => Expect::Launcher {
+            title_pending: true,
+        },
+        "call" => Expect::Launcher {
+            title_pending: false,
+        },
         "powershell" | "pwsh" => Expect::Powershell,
         _ => Expect::Nothing,
     }
@@ -938,6 +965,89 @@ mod tests {
             ("start notepad a.txt", "start notepad a.txt"),
             ("call :label net user", "call :label net user"),
             ("powershell -c Get-Date", "powershell -c Get-Date"),
+        ]);
+    }
+
+    // #107 (BAJO de la G2): variantes de la opción de orden de PowerShell y valores de otras opciones.
+    #[test]
+    fn finds_the_order_behind_powershell_option_variants() {
+        check(&[
+            (
+                "powershell -ExecutionPolicy Bypass -c net user ana Clave",
+                "powershell -ExecutionPolicy Bypass -c net user ana ***",
+            ),
+            (
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command net user ana Clave",
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command net user ana ***",
+            ),
+            (
+                r#"powershell -co "net user ana Clave""#,
+                r#"powershell -co "net user ana ***""#,
+            ),
+            ("pwsh -com net user ana Clave", "pwsh -com net user ana ***"),
+            (
+                "powershell /c net user ana Clave",
+                "powershell /c net user ana ***",
+            ),
+            (
+                "powershell /Command net user ana Clave",
+                "powershell /Command net user ana ***",
+            ),
+            (
+                "powershell -COMMAND net user ana Clave",
+                "powershell -COMMAND net user ana ***",
+            ),
+            (
+                "POWERSHELL.EXE -C net user ana Clave",
+                "POWERSHELL.EXE -C net user ana ***",
+            ),
+            // Sin clave no se toca nada.
+            (
+                "powershell -ExecutionPolicy Bypass -c Get-Date",
+                "powershell -ExecutionPolicy Bypass -c Get-Date",
+            ),
+        ]);
+    }
+
+    // #107 (BAJO de la G2): `start` con opciones que llevan valor (`/d dir`).
+    #[test]
+    fn finds_the_order_behind_start_options_with_a_value() {
+        check(&[
+            (
+                r"start /d C:\x net user ana Clave",
+                r"start /d C:\x net user ana ***",
+            ),
+            (
+                r#"start /D "C:\a b" net user ana Clave"#,
+                r#"start /D "C:\a b" net user ana ***"#,
+            ),
+            (
+                r#"start "t" /d C:\x /wait net user ana Clave"#,
+                r#"start "t" /d C:\x /wait net user ana ***"#,
+            ),
+            (
+                r#"start /d C:\x "t" net user ana Clave"#,
+                r#"start /d C:\x "t" net user ana ***"#,
+            ),
+            (
+                r"start /node 1 /affinity 3 net user ana Clave",
+                r"start /node 1 /affinity 3 net user ana ***",
+            ),
+            (
+                r"start /d C:\x notepad a.txt",
+                r"start /d C:\x notepad a.txt",
+            ),
+        ]);
+    }
+
+    // #107 (BAJO de la G2): `^` + salto de línea dentro de comillas; se tapa de más, nunca de menos.
+    #[test]
+    fn a_caret_and_newline_inside_quotes_stay_hidden() {
+        check(&[
+            ("net user ana \"Pa^\nss\"", "net user ana ***"),
+            ("net user ana \"Pa^\r\nss\" & ver", "net user ana *** & ver"),
+            ("net user \"a^\nb\" Clave", "net user \"a^\nb\" ***"),
+            ("net user ana \"Pa^\nss\"\nver", "net user ana ***\nver"),
         ]);
     }
 

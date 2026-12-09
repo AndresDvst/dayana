@@ -13,7 +13,7 @@ use dayana_common::paths::Paths;
 use dayana_voice::segment::{Ring, Segmenter};
 use dayana_voice::vad::{SILERO_MODEL, SpeechDetector, Vad, VadError};
 use dayana_voice::wake::{
-    DEFAULT_WAKE_THRESHOLD, DtwDetector, REFRACTORY_SAMPLES, Refractory, WakeDetector,
+    DEFAULT_WAKE_THRESHOLD, DtwDetector, REFRACTORY_SAMPLES, Refractory, VoiceGated, WakeDetector,
 };
 
 pub use super::DETECTOR;
@@ -262,7 +262,10 @@ pub fn detector(paths: &Paths, voice: &VoiceConfig) -> Result<Box<dyn WakeDetect
         "voz: detector de \"Dayana\" con {} referencias y umbral {threshold}",
         detector.refs_len()
     );
-    Ok(Box::new(detector))
+    // #147: «Dayana» solo si Silero oye voz en la misma trama y a la 2.ª evaluación seguida. Silero
+    // propio y perezoso (no el del hilo, que se suelta en reposo).
+    let vad = LazyVad::new(paths.models_dir.join(SILERO_MODEL));
+    Ok(Box::new(VoiceGated::new(Box::new(detector), Box::new(vad))))
 }
 
 /// Las piezas del hilo de audio de producción, con Silero perezoso.
