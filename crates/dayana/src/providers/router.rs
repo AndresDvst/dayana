@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use dayana_common::config::{Config, ProviderConfig, ProviderKind};
 use dayana_common::secrets::Secrets;
+use dayana_common::ui_text::provider_label;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -94,10 +95,16 @@ impl fmt::Display for SlotState {
             SlotState::CoolingDown { remaining } => {
                 write!(f, "enfriando ({} min)", minutes(*remaining))
             }
+            // Con un modelo inexistente el problema no es la clave: se manda a revisar el modelo.
             SlotState::Disabled { reason, remaining } => write!(
                 f,
-                "{reason} (se reintenta en {} min; si cambiaste la clave, guárdala en Ajustes)",
-                minutes(*remaining)
+                "{reason} (se reintenta en {} min; {})",
+                minutes(*remaining),
+                if reason.needs_user_fix() {
+                    "si cambiaste la clave, guárdala en Ajustes"
+                } else {
+                    "revisa el modelo en Ajustes"
+                }
             ),
             SlotState::MissingKey => f.write_str("sin clave"),
             SlotState::Failed => f.write_str("fallo interno"),
@@ -168,7 +175,7 @@ fn none_available_text(
         }
         (Some((kind, left)), _) => format!(
             "ningún proveedor disponible; vuelve {} en {} min",
-            kind.name(),
+            provider_label(kind.name()),
             minutes(*left)
         ),
         (None, None) if down.is_empty() => {
@@ -177,7 +184,7 @@ fn none_available_text(
         (None, None) => {
             let why: Vec<String> = down
                 .iter()
-                .map(|(kind, state)| format!("{}: {state}", kind.name()))
+                .map(|(kind, state)| format!("{}: {state}", provider_label(kind.name())))
                 .collect();
             format!("ningún proveedor disponible; {}", why.join("; "))
         }
@@ -613,15 +620,48 @@ mod tests {
         let text = |d| none_available_text(&Some((ProviderKind::Groq, d)), &None, &[]);
         assert_eq!(
             text(Duration::ZERO),
-            "ningún proveedor disponible; vuelve groq en 1 min"
+            "ningún proveedor disponible; vuelve Groq en 1 min"
         );
         assert_eq!(
             text(Duration::from_millis(60_001)),
-            "ningún proveedor disponible; vuelve groq en 2 min"
+            "ningún proveedor disponible; vuelve Groq en 2 min"
         );
         assert_eq!(
             text(Duration::from_secs(120)),
-            "ningún proveedor disponible; vuelve groq en 2 min"
+            "ningún proveedor disponible; vuelve Groq en 2 min"
+        );
+    }
+
+    // #149.1: al usuario le sale el nombre visible del proveedor, no el id interno.
+    #[test]
+    fn none_available_usa_el_nombre_visible_del_proveedor() {
+        let next = Some((ProviderKind::AiStudio, Duration::from_secs(30)));
+        assert_eq!(
+            none_available_text(&next, &None, &[]),
+            "ningún proveedor disponible; vuelve Google AI Studio en 1 min"
+        );
+        let down = [(ProviderKind::AiStudio, SlotState::MissingKey)];
+        assert_eq!(
+            none_available_text(&None, &None, &down),
+            "ningún proveedor disponible; Google AI Studio: sin clave"
+        );
+    }
+
+    // #149.1: con un modelo inexistente el problema no es la clave, y no se manda a guardarla.
+    #[test]
+    fn un_modelo_no_encontrado_no_manda_a_guardar_la_clave() {
+        let state = |reason| SlotState::Disabled {
+            reason,
+            remaining: Duration::from_secs(30 * 60),
+        };
+        assert_eq!(
+            state(DisableReason::ModelNotFound).to_string(),
+            "modelo no encontrado (se reintenta en 30 min; revisa el modelo en Ajustes)"
+        );
+        assert!(
+            state(DisableReason::Auth)
+                .to_string()
+                .contains("si cambiaste la clave, guárdala en Ajustes")
         );
     }
 
@@ -638,7 +678,7 @@ mod tests {
         assert_eq!(none_available_text(&None, &timeout, &[]), want);
         // Otro transitorio sigue diciendo cuándo vuelve.
         let other = Some(ProviderError::Transient("x".into()));
-        assert!(none_available_text(&next, &other, &[]).contains("vuelve groq en 1 min"));
+        assert!(none_available_text(&next, &other, &[]).contains("vuelve Groq en 1 min"));
     }
 
     fn entry(health: Health) -> Entry {

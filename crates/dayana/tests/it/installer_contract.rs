@@ -216,9 +216,21 @@ fn build_adds_the_icon_to_sha256sums() {
 /// borra el paquete previo, los cinco archivos: ni uno más (nunca la carpeta) ni uno menos.
 #[test]
 fn build_removes_the_icon_with_rm_f() {
-    let rm: Vec<_> = code_lines(BUILD_SH)
+    let all_rm: Vec<_> = code_lines(BUILD_SH)
         .filter(|l| l.contains("rm -f"))
         .collect();
+    // Las líneas que borran el zip de la release (I-T4) van aparte: nombran el zip y su sha256, y ninguna carpeta.
+    let (zip_rm, rm): (Vec<_>, Vec<_>) = all_rm.into_iter().partition(|l| l.contains("$zip"));
+    assert!(
+        zip_rm.len() >= 2,
+        "el paquete previo y el `trap` borran el zip de la release: {zip_rm:?}"
+    );
+    for l in &zip_rm {
+        assert!(
+            l.contains("$zip.sha256") && !l.contains("$dist"),
+            "la línea `rm -f` del zip debe nombrar `$zip` y `$zip.sha256` y ninguna carpeta: `{l}`"
+        );
+    }
     for l in &rm {
         assert!(
             l.contains(ICO),

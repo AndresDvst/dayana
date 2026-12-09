@@ -1,10 +1,12 @@
 //! Lo de las herramientas de archivos que en Windows todavía no existe: cada paso **falla cerrado**
-//! (RF-05). Nada se prepara, se sube ni se baja. `list` y `read` están en `windows.rs`.
+//! (RF-05). Nada se sube ni se baja. Las herramientas de archivos (`list`, `read`, `search`, `mkdir`,
+//! `move`, `copy` y `write`) están en `windows.rs`; aquí solo se prepara su `write`.
 
 use super::PrepareError;
 use crate::exec::ToolOutput;
 use crate::policy::Authorized;
 use crate::policy::risk::PolicyEnv;
+use crate::policy::windows::wiring;
 use crate::tools::{Action, DriveAction, FsAction};
 use dayana_common::db::Outcome;
 use std::fs::File;
@@ -23,19 +25,24 @@ fn unavailable() -> ToolOutput {
     }
 }
 
-/// Escribir y subir a Drive se rechazan antes de preguntar al usuario: aprobar algo que no se puede
-/// hacer no tiene sentido. El resto pasa tal cual y lo para `Executor::run`.
+/// Un `write` se prepara (diff y sello, `windows::plan_write`) antes de preguntar al usuario, y subir a
+/// Drive se rechaza: aprobar algo que no se puede hacer no tiene sentido. El resto pasa tal cual.
 pub fn prepare(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError> {
     match action {
-        Action::Fs(FsAction::Write { .. }) => {
-            Err(PrepareError::Refused(format!("{NO_FILES}; no se escribió")))
+        Action::Fs(FsAction::Write { path, content, .. }) => {
+            let plan = super::windows::plan_write(&path, &content, wiring::get())?;
+            Ok(Action::Fs(FsAction::Write {
+                path,
+                content,
+                plan: Some(plan),
+            }))
         }
         Action::Drive(DriveAction::Upload { .. }) => {
             Err(PrepareError::Refused(format!("{NO_FILES}; no se subió")))
         }
         // Igual que `linux/prepare.rs`. La papelera pasa: `Executor::run` la manda al hijo, solo aprobada
-        // (`shell_windows`). Del resto, `windows::run` solo ejecuta `list` y `read`, y los stubs de
-        // subida y bajada paran lo demás.
+        // (`shell_windows`). Lo demás de archivos lo ejecuta `windows::run`, y los stubs de subida y
+        // bajada paran lo que falta.
         other => Ok(other),
     }
 }

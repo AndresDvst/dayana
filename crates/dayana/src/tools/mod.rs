@@ -13,6 +13,7 @@ mod specs;
 mod tests;
 pub(crate) mod validate;
 
+pub mod claude_sessions;
 pub mod command;
 mod command_windows;
 pub mod drive;
@@ -28,9 +29,9 @@ pub mod sudo_windows;
 pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};
 
 #[cfg(windows)]
-pub use crate::platform::windows::tools::{claude_code, media, net, system};
+pub use crate::platform::windows::tools::{apps, claude_code, media, net, system};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use actions::fingerprint;
 pub use actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,

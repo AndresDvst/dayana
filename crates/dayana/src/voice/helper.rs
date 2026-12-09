@@ -97,17 +97,164 @@ impl<C: HelperChild> Drop for KillGuard<C> {
     }
 }
 
-/// Vacía stderr hasta su fin para que el hijo nunca se bloquee escribiendo. Es solo diagnóstico.
-pub(crate) fn drain(mut stderr: Box<dyn Read + Send>) {
-    let mut chunk = [0u8; 8192];
-    // Un error de lectura acaba igual que el EOF.
-    while let Ok(n @ 1..) = stderr.read(&mut chunk) {
-        if n == 0 {
-            break;
+/// Ejecuta `f` en un hilo propio y espera su resultado. A diferencia de `spawn_blocking`, un futuro
+/// que se suelta a medias no deja al ejecutor esperando al hilo (y el reloj pausado de las pruebas
+/// sigue avanzando). Lo que `f` devuelva tras soltarse el futuro se destruye en su hilo.
+pub(crate) async fn run_detached<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    spawn_detached(f)?
+        .await
+        .map_err(|_| "el hilo cayó".to_owned())
+}
+
+/// Como [`run_detached`], pero devuelve el receptor para poder sondearlo tras un plazo.
+pub(crate) fn spawn_detached<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<tokio::sync::oneshot::Receiver<T>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || drop(tx.send(f())))
+        .map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
+/// Tras vencer un plazo, da un instante de reloj real a un hilo que acaba de terminar: con el
+/// reloj pausado de las pruebas el plazo vence antes de que el hilo llegue a escribir su resultado.
+pub(crate) fn settle<T>(rx: &mut tokio::sync::oneshot::Receiver<T>) -> Option<T> {
+    // En producción, una sola mirada: sin dormir en un contexto async.
+    #[cfg(not(test))]
+    return rx.try_recv().ok();
+    #[cfg(test)]
+    {
+        for _ in 0..25 {
+            match rx.try_recv() {
+                Ok(value) => return Some(value),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
+            }
         }
+        None
     }
 }
 
+/// Lo que se conserva del final del stderr de un hijo para el registro.
+pub(crate) const STDERR_TAIL: usize = 2048;
+
+/// Vacía stderr hasta su fin para que el hijo nunca se bloquee escribiendo y devuelve el final
+/// (como mucho [`STDERR_TAIL`] bytes) para explicar un fallo. Registrarlo es cosa del llamador.
+pub(crate) fn drain(mut stderr: Box<dyn Read + Send>) -> Vec<u8> {
+    let mut chunk = [0u8; 8192];
+    let mut tail = Vec::new();
+    // Un error de lectura acaba igual que el EOF.
+    while let Ok(n @ 1..) = stderr.read(&mut chunk) {
+        tail.extend_from_slice(&chunk[..n]);
+        tail.drain(..tail.len().saturating_sub(STDERR_TAIL));
+    }
+    tail
+}
+
+/// Captura del registro para las pruebas de `voice`: el despachador es del hilo de la prueba, así
+/// que solo ve lo que se registra desde ese hilo (el futuro bajo prueba, no sus hilos de E/S).
+#[cfg(test)]
+pub(crate) mod test_log {
+    // En pruebas, un candado envenenado debe abortar con mensaje.
+    #![allow(clippy::expect_used)]
+
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("candado")).into_owned()
+        }
+    }
+
+    impl io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("candado").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+        type Writer = Log;
+
+        fn make_writer(&self) -> Log {
+            self.clone()
+        }
+    }
+
+    /// Un despachador fijo para todo el binario: sin él, el interés de un `warn!` se guarda en
+    /// caché con el del primer hilo que lo toca (lección del 2026-11-16).
+    fn pin_dispatchers() {
+        static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    }
+
+    pub(crate) fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+        pin_dispatchers();
+        let log = Log::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        (log, tracing::subscriber::set_default(sub))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    /// Un stderr de 1 MiB y, al final, una marca.
+    struct Noisy {
+        left: usize,
+        end: &'static [u8],
+    }
+
+    impl Read for Noisy {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left > 0 {
+                let n = self.left.min(buf.len());
+                buf[..n].fill(b'a');
+                self.left -= n;
+                return Ok(n);
+            }
+            let n = self.end.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.end[..n]);
+            self.end = &self.end[n..];
+            Ok(n)
+        }
+    }
+
+    /// #112: el stderr se vacía entero y se devuelve su cola, recortada, para el registro.
+    #[test]
+    fn drain_devuelve_la_cola_recortada_del_stderr() {
+        let tail = drain(Box::new(Noisy {
+            left: 1 << 20,
+            end: b"FIN-DEL-STDERR",
+        }));
+        assert!(tail.ends_with(b"FIN-DEL-STDERR"), "{} bytes", tail.len());
+        assert!(
+            tail.len() <= STDERR_TAIL,
+            "sin recortar: {} bytes",
+            tail.len()
+        );
+    }
+}
 /// Solo para las pruebas del PC: el lanzador real, guardando lo necesario para explicar un fallo.
 #[cfg(all(test, windows))]
 pub(crate) mod tap {

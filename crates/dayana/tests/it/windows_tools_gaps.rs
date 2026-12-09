@@ -21,7 +21,7 @@ use dayana::agent::turn::Input;
 use dayana::agent::{Conversation, Native, Part, Role, ToolCtx};
 use dayana::alerts::{AlertStore, Level};
 use dayana::exec::Executor;
-use dayana::platform::windows::tools::{Os, ProcHandle};
+use dayana::platform::windows::tools::{Os, ProcHandle, StartMenu};
 use dayana::policy::approval::Approvals;
 use dayana::policy::authorize;
 use dayana::policy::caller::SudoSlot;
@@ -81,6 +81,9 @@ fn no<T>() -> io::Result<T> {
 }
 
 impl Os for MiniOs {
+    fn start_menu_apps(&self) -> io::Result<StartMenu> {
+        no()
+    }
     fn power_status(&self) -> io::Result<PowerStatus> {
         no()
     }
