@@ -67,10 +67,7 @@ pub fn windows_note(
     }
     let mut note = format!("Carpeta personal: {home}.\n");
     if !listed.is_empty() {
-        note.push_str(
-            "Carpetas en disco (relativas a ella, solo en run_command; fs y el resto piden la ruta \
-             absoluta o ~/): ",
-        );
+        note.push_str("Carpetas: ");
         note.push_str(&listed.join(", "));
         note.push_str(".\n");
     }
@@ -78,12 +75,12 @@ pub fn windows_note(
         note.push_str(&format!("No se pudo resolver: {}.\n", missing.join(", ")));
     }
     note.push_str(
-        "run_command ejecuta una sola orden de Windows, no PowerShell ni ls: dir, type, echo, where \
-         o un .exe del sistema; sin ~, %VAR%, comillas, tuberías ni redirecciones; lo relativo parte \
-         de la carpeta personal.",
+        "run_command: una orden (dir, type, echo, where o .exe del sistema), no ls ni PowerShell; \
+         sin ~, %VAR%, comillas, tuberías ni redirecciones; rutas relativas solo aquí, desde la \
+         personal; fs pide absoluta o ~/.",
     );
     if spaced {
-        note.push_str(" No admite rutas con espacios: para esas usa fs con la ruta absoluta.");
+        note.push_str(" No admite espacios: usa fs con la ruta absoluta.");
     }
     note
 }
@@ -224,8 +221,10 @@ mod tests {
     #[test]
     fn las_relativas_valen_solo_en_run_command() {
         let n = note();
-        assert!(n.contains("solo en run_command"), "{n}");
-        assert!(n.contains("fs") && n.contains("absoluta"), "{n}");
+        assert!(
+            n.contains("rutas relativas solo aquí, desde la personal; fs pide absoluta o ~/"),
+            "{n}"
+        );
     }
 
     #[test]
@@ -294,14 +293,31 @@ mod tests {
         let json = serde_json::to_string(&tools::specs()).expect("serializa");
         let marcos =
             estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
-        for base in [SYSTEM_TEXT, SYSTEM_VOICE] {
-            let p = fill(base, NOW, OS_WINDOWS, Some(&note()));
-            let total = estimate_tokens(&p) + estimate_tokens(&json);
-            let con_notas = total * 13 / 10 + notes::ABOUT_USER_MAX_TOKENS + marcos;
-            assert!(
-                con_notas < 2000,
-                "presupuesto R-9 en Windows: {con_notas} de 2000"
-            );
+        // La normal y el peor caso que cabe: espacio en la personal y ninguna carpeta resuelta (suma
+        // su frase y la línea de las que faltan). shortcut: con espacios y las seis carpetas, o con
+        // rutas largas fuera del perfil, la nota pasa de 2000; subir R-9 o acortar la nota si pasa.
+        let labels = [
+            "Escritorio",
+            "Documentos",
+            "Descargas",
+            "Imágenes",
+            "Música",
+            "Vídeos",
+        ];
+        let ninguna = windows_note(
+            Path::new(r"C:\Users\Ana María"),
+            labels.map(|l| (l, Err(io::Error::other("no está")))),
+        );
+        for nota in [note(), ninguna] {
+            for base in [SYSTEM_TEXT, SYSTEM_VOICE] {
+                let p = fill(base, NOW, OS_WINDOWS, Some(&nota));
+                let total = estimate_tokens(&p) + estimate_tokens(&json);
+                let con_notas = total * 13 / 10 + notes::ABOUT_USER_MAX_TOKENS + marcos;
+                assert!(
+                    con_notas < 2000,
+                    "presupuesto R-9 en Windows: {con_notas} de 2000\n{nota}"
+                );
+            }
         }
     }
 
