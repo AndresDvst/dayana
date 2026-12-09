@@ -36,8 +36,8 @@ use crate::meet::{
 use crate::ui::{UiError, hwnd_of};
 use crate::{
     ApprovalAction, ApprovalState, Connector, IslandApproval, IslandShape, IslandUpdate,
-    IslandView, Link, LinkError, island_approval, island_colors, island_shape, island_view, look,
-    open_main_window_detached, place, run_events,
+    IslandView, Link, LinkError, is_vertical, island_approval, island_colors, island_shape,
+    island_view, look, open_main_window_detached, place, run_events,
 };
 use dayana_common::accent::Rgb;
 use dayana_common::cut_chars;
@@ -77,6 +77,28 @@ mod view {
             accessible-label: self.text;
         }
 
+        // El personaje en su caja de 18 px; el mismo en la píldora y en la columna.
+        component CharacterBox inherits Rectangle {
+            in property <[LayerItem]> layers;
+            in property <color> tint;
+            width: 18px;
+            height: 18px;
+            for item in root.layers: Image {
+                x: item.x;
+                y: item.y;
+                width: item.w;
+                height: item.h;
+                source: item.source;
+                image-fit: fill;
+                // `transparent` deja los colores del SVG.
+                colorize: item.tinted ? root.tint : transparent;
+                opacity: item.opacity;
+                // Defensa: el renderizador por software hace `unimplemented!` si un SVG sale sin área.
+                visible: item.w >= 1px && item.h >= 1px;
+                accessible-role: none;
+            }
+        }
+
         export component IslandWindow inherits Window {
             title: "Dayana";
             no-frame: true;
@@ -85,6 +107,9 @@ mod view {
             // no lo toca.
             in property <length> frame-width: 240px;
             in property <length> frame-height: 40px;
+            // La columna de `left` y `right` en reposo (RF-06.12, #150): sin el texto del estado, que va a
+            // la descripción emergente; con tarjeta o textos de Meet, la isla vuelve a ser horizontal.
+            in property <bool> vertical;
             width: root.frame-width;
             height: root.frame-height;
             background: root.back;
@@ -125,6 +150,8 @@ mod view {
             // Meet (W-12a): lo que sale de `meet::MeetLines`. Los textos vacíos no se pintan.
             in property <string> meet-button;
             in property <string> meet-button-name;
+            // La inicial del botón, para la columna.
+            in property <string> meet-glyph;
             in property <bool> meet-enabled;
             in property <bool> meet-wide;
             in property <string> meet-status;
@@ -145,7 +172,7 @@ mod view {
 
             // Sin tarjeta ni lista la isla nunca tiene el foco: se pulsa con el ratón o con la acción
             // por defecto de UIA. Con tarjeta el cuerpo no existe: no se puede pulsar de ninguna forma.
-            if root.pill-visible : HorizontalLayout {
+            if root.pill-visible && !root.vertical : HorizontalLayout {
                 x: 0px;
                 y: 0px;
                 width: root.frame-width;
@@ -165,23 +192,9 @@ mod view {
 
                         VerticalLayout {
                             alignment: center;
-                            Rectangle {
-                                width: 18px;
-                                height: 18px;
-                                for item in root.layers: Image {
-                                    x: item.x;
-                                    y: item.y;
-                                    width: item.w;
-                                    height: item.h;
-                                    source: item.source;
-                                    image-fit: fill;
-                                    // `transparent` deja los colores del SVG.
-                                    colorize: item.tinted ? root.tint : transparent;
-                                    opacity: item.opacity;
-                                    // Defensa: el renderizador por software hace `unimplemented!` si un SVG sale sin área.
-                                    visible: item.w >= 1px && item.h >= 1px;
-                                    accessible-role: none;
-                                }
+                            CharacterBox {
+                                layers: root.layers;
+                                tint: root.tint;
                             }
                         }
 
@@ -209,6 +222,64 @@ mod view {
                         enabled: root.meet-enabled;
                         accessible-role: button;
                         accessible-label: root.meet-button-name;
+                        clicked => { root.meet-clicked(); }
+                    }
+                }
+            }
+
+            // La columna: el personaje arriba y el botón de Meet, compacto, debajo. El nombre accesible es el de
+            // siempre; el estado, que no cabe, va además a la descripción emergente.
+            if root.pill-visible && root.vertical : VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.frame-width;
+                height: root.frame-height;
+                padding: 6px;
+                spacing: 6px;
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    accessible-role: button;
+                    accessible-label: root.name;
+                    accessible-description: root.label;
+                    accessible-action-default => { root.activated(); }
+
+                    CharacterBox {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        layers: root.layers;
+                        tint: root.tint;
+                    }
+
+                    TouchArea {
+                        clicked => { root.activated(); }
+                    }
+                }
+
+                if root.meet-button != "" : Rectangle {
+                    height: 28px;
+                    border-width: 1px;
+                    border-color: root.fore;
+                    opacity: root.meet-enabled ? 1.0 : 0.5;
+                    accessible-role: button;
+                    accessible-label: root.meet-button-name;
+                    accessible-description: root.meet-button;
+                    accessible-action-default => {
+                        if (root.meet-enabled) { root.meet-clicked(); }
+                    }
+
+                    Text {
+                        text: root.meet-glyph;
+                        color: root.fore;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    TouchArea {
+                        enabled: root.meet-enabled;
                         clicked => { root.meet-clicked(); }
                     }
                 }
@@ -509,6 +580,8 @@ impl Panel {
         let button = lines.button;
         window.set_meet_button(button.map_or("", MeetButton::label).into());
         window.set_meet_button_name(button.map_or("", MeetButton::accessible_name).into());
+        let glyph = button.and_then(|b| b.label().chars().next());
+        window.set_meet_glyph(glyph.map_or_else(String::new, String::from).into());
         window.set_meet_enabled(lines.enabled);
         window.set_meet_wide(lines.wide());
         window.set_meet_status(lines.status.as_str().into());
@@ -666,8 +739,11 @@ fn to_panel(f: impl FnOnce(&Rc<Panel>) + Send + 'static) -> Result<(), slint::Ev
 fn shape_of(window: &IslandWindow) -> IslandShape {
     let mut shape = island_shape(
         window.get_card_visible() || window.get_notice_visible() || window.get_picker_visible(),
+        POSITION.get(),
     );
-    if shape.body_responds && window.get_meet_wide() {
+    // En la columna el botón de Meet cabe sin ensancharla: solo sus textos la abren, en horizontal.
+    let needs_room = !is_vertical(POSITION.get()) || window.get_details_height() > 0.0;
+    if shape.body_responds && window.get_meet_wide() && needs_room {
         shape.size = wide_pill(window.get_details_height());
     }
     shape
@@ -676,6 +752,9 @@ fn shape_of(window: &IslandWindow) -> IslandShape {
 /// Da a la ventana su tamaño y después sus estilos y su sitio (aunque el tamaño no cambie).
 fn reframe(window: &IslandWindow) {
     let size = shape_of(window).size;
+    // La columna solo mientras la forma sea la de reposo de `left` o `right`.
+    let column = island_shape(false, POSITION.get());
+    window.set_vertical(is_vertical(POSITION.get()) && size == column.size);
     let logical = LogicalSize::new(size.w as f32, size.h as f32);
     window.set_frame_width(logical.width);
     window.set_frame_height(logical.height);
@@ -979,7 +1058,8 @@ fn spawn_reader(
                 IslandUpdate::Position(position) => {
                     let delivered = window.upgrade_in_event_loop(move |window| {
                         POSITION.set(position);
-                        settle_when_ready(window.as_weak(), SETTLE_TRIES);
+                        // El tamaño depende del borde: la columna de `left` y `right` no es la píldora.
+                        reframe(&window);
                     });
                     if let Err(e) = delivered {
                         crate::diag!("dayana-win-ui: no se pudo mover la isla ({e})");
@@ -1078,10 +1158,11 @@ mod tests {
 
     use dayana_common::pipe::MeetProp;
 
-    use super::{IslandWindow, Panel, Stage, shape_of};
+    use super::{IslandWindow, POSITION, Panel, Stage, island_shape, reframe, shape_of};
     use crate::approval_state::ISLAND_DETAIL_MAX;
     use crate::meet::{MEET_SETTLE, wide_pill};
     use crate::{Connector, Event, Launch, Link, LinkError};
+    use dayana_common::island::IslandPosition;
 
     const WHOLE: &str = "No grabo solo la reunión: grabo todo el sonido del equipo";
 
@@ -1323,6 +1404,7 @@ mod tests {
         assert_eq!(panel.notice_reject.get(), None, "{step}");
         assert!(shape_of(window).body_responds, "{step}");
         assert_eq!(window.get_frame_width(), 240.0, "{step}");
+        assert!(!window.get_vertical(), "{step}");
     }
 
     fn meet_prop(state: &str, notice: Option<&str>) -> MeetProp {
@@ -1406,6 +1488,35 @@ mod tests {
         assert_eq!(window.get_meet_button(), "");
         assert_pill(&panel, &window, "con Meet apagado");
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+
+        // RF-06.12 (#150): en `left` la isla es una columna con el botón de Meet compacto; con textos de
+        // Meet o con la lista toma la forma ancha, en horizontal, como la tarjeta.
+        POSITION.set(IslandPosition::Left);
+        panel.on_meet(meet_prop("off", None));
+        reframe(&window);
+        assert!(window.get_vertical());
+        assert_eq!(window.get_meet_glyph(), "R");
+        assert_eq!(
+            shape_of(&window).size,
+            island_shape(false, IslandPosition::Left).size
+        );
+        assert_eq!(window.get_frame_height(), 120.0);
+        panel.on_meet(meet_prop("recording", Some(WHOLE)));
+        assert!(!window.get_vertical());
+        assert_eq!(
+            shape_of(&window).size,
+            wide_pill(window.get_details_height())
+        );
+        assert!(window.get_frame_width() > 40.0 && window.get_frame_height() > 40.0);
+        panel.on_meet(meet_prop("off", None));
+        assert!(window.get_vertical());
+        settle();
+        window.invoke_meet_clicked();
+        assert!(window.get_picker_visible() && !window.get_vertical());
+        assert_eq!(window.get_frame_width(), 440.0);
+        window.invoke_meet_cancelled();
+        POSITION.set(IslandPosition::Top);
+        reframe(&window);
         Ok(())
     }
 

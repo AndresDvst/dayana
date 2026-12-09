@@ -5,6 +5,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+/// Cómo se borra el temporal tras enlazar en `write_new`.
+type Remove = fn(&Path) -> io::Result<()>;
+
 /// Lo que hizo [`write_atomic`] cuando el archivo nuevo ya quedó en su sitio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Written {
@@ -14,6 +17,9 @@ pub struct Written {
     /// `true` si el `config.toml` de antes no valía y quedó copiado en `config.toml.ilegible`
     /// (R-65): lo de dentro se rescató como se pudo y Ajustes debe avisarlo.
     pub unreadable: bool,
+    /// `true` si `write_new` enlazó el destino pero no pudo borrar el temporal: el archivo está bien
+    /// y queda `.<nombre>.<pid>.tmp` enlazado duro a su lado; se puede borrar a mano.
+    pub tmp_left: bool,
 }
 
 impl Written {
@@ -22,6 +28,7 @@ impl Written {
         Written {
             dir_synced: self.dir_synced && other.dir_synced,
             unreadable: self.unreadable || other.unreadable,
+            tmp_left: self.tmp_left || other.tmp_left,
         }
     }
 }
@@ -63,7 +70,7 @@ pub fn write_atomic(
         access,
         |file| file.write_all(bytes),
         before_rename,
-        false,
+        None,
     )
 }
 
@@ -72,7 +79,27 @@ pub fn write_atomic(
 /// `hard_link`, que falla si ya existe.
 // shortcut: exige un sistema de archivos con enlaces duros (NTFS y los de Linux); en uno sin ellos da error de E/S, no sobrescribe.
 pub fn write_new(path: &Path, bytes: &[u8], access: FileAccess) -> io::Result<Written> {
-    replace(path, access, |file| file.write_all(bytes), |_| Ok(()), true)
+    write_new_with(path, bytes, access, remove_tmp)
+}
+
+fn remove_tmp(tmp: &Path) -> io::Result<()> {
+    fs::remove_file(tmp)
+}
+
+/// `write_new` con el borrado del temporal inyectable (las pruebas lo hacen fallar).
+fn write_new_with(
+    path: &Path,
+    bytes: &[u8],
+    access: FileAccess,
+    remove: Remove,
+) -> io::Result<Written> {
+    replace(
+        path,
+        access,
+        |file| file.write_all(bytes),
+        |_| Ok(()),
+        Some(remove),
+    )
 }
 
 /// Copia `from` en `path` como [`write_atomic`], sin leerlo entero en memoria (un `config.toml`
@@ -91,18 +118,18 @@ pub fn copy_atomic(from: &Path, path: &Path, access: FileAccess) -> io::Result<W
         access,
         |file| io::copy(&mut source, file).map(|_| ()),
         |_| Ok(()),
-        false,
+        None,
     )
 }
 
 /// Lo común de [`write_atomic`], [`write_new`] y [`copy_atomic`]: `fill` escribe el temporal;
-/// `exclusive` no reemplaza un destino que ya existe.
+/// `exclusive` (con la función que borra el temporal tras enlazar) no reemplaza un destino que ya existe.
 fn replace(
     path: &Path,
     access: FileAccess,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
-    exclusive: bool,
+    exclusive: Option<Remove>,
 ) -> io::Result<Written> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => {
@@ -124,20 +151,22 @@ fn replace(
         ));
     }
     let (file, tmp) = create_temp(&tmp, &dir, access)?;
-    let written = finish(file, &tmp, path, fill, access, before_rename, exclusive);
-    if let Err(e) = written {
-        // El original no se tocó: solo queda quitar el temporal.
-        return match fs::remove_file(&tmp) {
-            Ok(()) => Err(e),
-            Err(rm) => Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "{e}; además no se pudo borrar el temporal {}: {rm}",
-                    tmp.display()
-                ),
-            )),
-        };
-    }
+    let tmp_left = match finish(file, &tmp, path, fill, access, before_rename, exclusive) {
+        Ok(tmp_left) => tmp_left,
+        Err(e) => {
+            // El original no se tocó: solo queda quitar el temporal.
+            return match fs::remove_file(&tmp) {
+                Ok(()) => Err(e),
+                Err(rm) => Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}; además no se pudo borrar el temporal {}: {rm}",
+                        tmp.display()
+                    ),
+                )),
+            };
+        }
+    };
     // Sin esto, el `rename` podría no sobrevivir a un corte de luz. El archivo ya está en su
     // sitio: si falla, no es un error de escritura, se devuelve para que quien guarda lo avise.
     // En Windows, `replace_file` ya esperó al disco (WRITE_THROUGH) y no se abre la carpeta: es lo
@@ -149,6 +178,7 @@ fn replace(
     Ok(Written {
         dir_synced,
         unreadable: false,
+        tmp_left,
     })
 }
 
@@ -200,6 +230,7 @@ fn create_temp(tmp: &Path, dir: &Path, access: FileAccess) -> io::Result<(File, 
 
 /// Escribe, fija el modo (la `umask` pudo recortarlo), sincroniza, revisa y reemplaza. El `File` se
 /// suelta antes del gancho y del reemplazo: en Windows un temporal abierto no se puede mover.
+/// Devuelve `true` si el temporal quedó sin borrar tras enlazar (solo `exclusive`).
 fn finish(
     mut file: File,
     tmp: &Path,
@@ -207,19 +238,35 @@ fn finish(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     access: FileAccess,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
-    exclusive: bool,
-) -> io::Result<()> {
+    exclusive: Option<Remove>,
+) -> io::Result<bool> {
     fill(&mut file)?;
     fix_mode(&file, access)?;
     file.sync_all()?;
     drop(file);
     before_rename(tmp)?;
-    if exclusive {
-        // `hard_link` falla con `AlreadyExists` si el destino existe; el temporal sobra después.
-        fs::hard_link(tmp, path)?;
-        return fs::remove_file(tmp);
+    if let Some(remove) = exclusive {
+        return link_exclusive(tmp, path, remove);
     }
-    move_into_place(tmp, path)
+    move_into_place(tmp, path).map(|()| false)
+}
+
+/// `hard_link` falla con `AlreadyExists` si el destino existe. Una vez enlazado, el archivo ya está
+/// en su sitio: que el temporal no se borre es un aviso (`true`), no un error; si no, el reintento
+/// daría `AlreadyExists` por un guardado que sí se hizo.
+fn link_exclusive(
+    tmp: &Path,
+    path: &Path,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    fs::hard_link(tmp, path)?;
+    Ok(match remove(tmp) {
+        Ok(()) => false,
+        Err(e) => {
+            tracing::warn!("no se pudo borrar el temporal {}: {e}", tmp.display());
+            true
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -440,6 +487,58 @@ mod write_new_tests {
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).expect("leer"), b"nuevo");
         // Ni temporales sueltos.
+        assert_eq!(fs::read_dir(dir.path()).expect("leer carpeta").count(), 1);
+        assert!(
+            !write_new(&dir.path().join("b"), b"x", FileAccess::Private)
+                .expect("crear")
+                .tmp_left
+        );
+    }
+
+    #[test]
+    fn a_temp_that_cannot_be_removed_after_linking_is_a_warning_not_an_error() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (tmp, path) = (dir.path().join(".tmp"), dir.path().join("config.toml"));
+        fs::write(&tmp, b"nuevo").expect("temporal");
+        let left = link_exclusive(&tmp, &path, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .expect("el destino quedó enlazado: no es un error");
+        assert!(left);
+        assert_eq!(fs::read(&path).expect("leer"), b"nuevo");
+        assert!(tmp.exists(), "el temporal sobrante sigue ahí");
+    }
+
+    #[test]
+    fn write_new_reports_tmp_left_when_the_temp_cannot_be_removed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("config.toml");
+        let written = write_new_with(&path, b"nuevo", FileAccess::Private, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .expect("el destino quedó escrito: no es un error");
+        assert!(written.tmp_left);
+        assert_eq!(fs::read(&path).expect("leer"), b"nuevo");
+        // El reintento ve el destino: `AlreadyExists`, como siempre.
+        let e = write_new(&path, b"otro", FileAccess::Private).expect_err("existe");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn a_destination_created_before_the_link_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("config.toml");
+        // El gancho crea el destino entre el temporal escrito y el enlace.
+        let e = replace(
+            &path,
+            FileAccess::Private,
+            |file| file.write_all(b"nuevo"),
+            |_| fs::write(&path, b"ajeno"),
+            Some(remove_tmp),
+        )
+        .expect_err("ya existe");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).expect("leer"), b"ajeno");
         assert_eq!(fs::read_dir(dir.path()).expect("leer carpeta").count(), 1);
     }
 }

@@ -11,8 +11,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassW, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, RegisterClassW, WM_CLOSE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::notify::MessageLoop;
@@ -29,6 +29,11 @@ thread_local! {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Solo se para con `WM_QUIT` (`MessageLoop::stop`): un `WM_CLOSE` ajeno destruiría la ventana por
+    // `DefWindowProcW` y el vigilante seguiría vivo pero mudo (#116).
+    if msg == WM_CLOSE {
+        return 0;
+    }
     // `WM_SETTINGCHANGE` llega por muchos ajustes además de la barra de tareas: recolocar de más no cuesta.
     if matches!(msg, WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
         CALLBACK.with(|c| {
@@ -126,7 +131,7 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW, WM_NULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW, WM_CLOSE, WM_NULL};
 
     use super::*;
 
@@ -162,6 +167,43 @@ mod tests {
                 Err(e) => assert!(e.to_string().contains("CreateWindowExW"), "{i}: {e}"),
             }
         }
+    }
+
+    /// Un `WM_CLOSE` ajeno no destruye la ventana (#116): el vigilante se para solo con `WM_QUIT`. Texto
+    /// sobre el procedimiento de ventana, porque Wine sin pantalla no crea ventanas.
+    #[test]
+    fn the_wndproc_ignores_a_foreign_wm_close() {
+        let source = include_str!("work_area.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .expect("split da al menos un trozo");
+        assert!(
+            production.contains(concat!("msg == ", "WM_CLOSE")),
+            "falta tratar WM_CLOSE"
+        );
+    }
+
+    /// PC: un `WM_CLOSE` enviado a la ventana de verdad la deja viva, y el vigilante sigue avisando.
+    #[test]
+    #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
+    fn a_foreign_wm_close_leaves_the_window_alive() {
+        let (tx, rx) = mpsc::channel();
+        let (watcher, hwnd) = watch_window(move || {
+            tx.send(()).ok();
+        })
+        .expect("watch");
+        let hwnd = hwnd as HWND;
+        // SAFETY: el mensaje no lleva punteros; `SendMessageW` vuelve cuando el hilo lo atendió.
+        unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0) };
+        // SAFETY: `IsWindow` acepta cualquier HWND.
+        let alive = unsafe { IsWindow(hwnd) };
+        assert_ne!(alive, 0, "el WM_CLOSE destruyó la ventana");
+        while rx.try_recv().is_ok() {}
+        // SAFETY: igual que arriba.
+        unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0) };
+        assert_eq!(rx.try_recv(), Ok(()), "el vigilante dejó de avisar");
+        watcher.stop().expect("stop");
     }
 
     /// Los dos mensajes enviados a la ventana de verdad llegan a `on_change`. Al parar, la ventana

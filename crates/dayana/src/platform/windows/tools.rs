@@ -1,23 +1,30 @@
 //! Herramientas del PC en Windows (W-10b, ADR-70). Todo lo que toca Win32 pasa por [`Os`]: el demonio
 //! usa [`RealOs`] y las pruebas, un doble que nunca llama al sistema.
 
+use std::ffi::OsString;
 use std::fmt::Debug;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::exec::ToolOutput;
+use crate::policy::windows::process::Protected;
 use crate::tools::validate::clean_field;
 use crate::tools::{CANCELLED, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_win32::audio::{self, VolumeStep};
 use dayana_win32::media::{self as smtc, MediaOrder, MediaSession};
 use dayana_win32::power::{self, PowerStatus, SessionEnd};
-use dayana_win32::{BtDevice, RadioKind, WifiNetwork};
+use dayana_win32::process::{Process, ProcessEntry};
+use dayana_win32::{BtDevice, KnownFolder, RadioKind, WifiNetwork};
 use tokio_util::sync::CancellationToken;
 
+pub mod claude_code;
 pub mod media;
 pub mod net;
+pub mod process;
+pub(crate) mod screen;
 pub mod system;
 
 /// El sistema operativo visto por las herramientas: una función por cada llamada de `dayana-win32`.
@@ -58,6 +65,30 @@ pub trait Os: Debug + Send + Sync + 'static {
     fn bt_connect(&self, name: &str) -> io::Result<()>;
     /// Igual que [`Os::bt_connect`], para desconectar.
     fn bt_disconnect(&self, name: &str) -> io::Result<()>;
+    /// La instantánea de los procesos; el nombre es texto ajeno.
+    fn processes(&self) -> io::Result<Vec<ProcessEntry>>;
+    /// Abre el proceso una vez; con `to_kill`, también para terminarlo. `NotFound` si no existe y
+    /// `PermissionDenied` si no se deja.
+    fn process_open(&self, pid: u32, to_kill: bool) -> io::Result<Box<dyn ProcHandle>>;
+    /// Las carpetas cuyos procesos no se cierran.
+    fn protected(&self) -> io::Result<Protected>;
+    /// El monitor principal en PNG, en memoria. `Err`: no se llegó a capturar. `Ok(Err(_))`: la
+    /// pantalla se capturó, pero no se pudo hacer el PNG. `stop` se mira en cada espera.
+    fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>>;
+    /// `claude.exe` del perfil en una consola nueva, con `cwd` de directorio de trabajo; no lo espera.
+    /// `NotFound`: no está instalado.
+    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()>;
+}
+
+/// Un proceso abierto: se comprueba y se termina con el mismo (M6).
+pub trait ProcHandle {
+    /// El PID del proceso que se abrió.
+    fn pid(&self) -> io::Result<u32>;
+    /// La ruta de su imagen, ya normalizada (ADR-68).
+    fn image(&self) -> io::Result<String>;
+    /// Memoria residente en bytes.
+    fn memory(&self) -> io::Result<u64>;
+    fn terminate(&self) -> io::Result<()>;
 }
 
 /// El sistema de verdad, con `dayana-win32`.
@@ -119,6 +150,63 @@ impl Os for RealOs {
     fn bt_disconnect(&self, name: &str) -> io::Result<()> {
         dayana_win32::bt_disconnect(name)
     }
+    fn processes(&self) -> io::Result<Vec<ProcessEntry>> {
+        dayana_win32::process::processes()
+    }
+    fn process_open(&self, pid: u32, to_kill: bool) -> io::Result<Box<dyn ProcHandle>> {
+        let process = if to_kill {
+            Process::open_to_terminate(pid)?
+        } else {
+            Process::open(pid)?
+        };
+        Ok(Box::new(process))
+    }
+    fn protected(&self) -> io::Result<Protected> {
+        let exe = std::env::current_exe()?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| io::Error::other("el ejecutable no tiene carpeta"))?;
+        Protected::new(
+            &text(dayana_win32::system_dir()?)?,
+            &text(dayana_win32::known_folder(KnownFolder::ProgramFiles)?)?,
+            &text(dayana_win32::known_folder(KnownFolder::ProgramData)?)?,
+            &text(dayana_win32::final_path(dir)?)?,
+        )
+    }
+    fn screenshot(&self, stop: &dyn Fn() -> bool) -> io::Result<io::Result<Vec<u8>>> {
+        dayana_win32::capture::screen_png(stop)
+    }
+    fn claude_launch(&self, args: &[OsString], cwd: &Path) -> io::Result<()> {
+        dayana_win32::console::spawn_claude(args, cwd)
+    }
+}
+
+impl ProcHandle for Process {
+    fn pid(&self) -> io::Result<u32> {
+        Process::pid(self)
+    }
+    fn image(&self) -> io::Result<String> {
+        let raw = self.image_path()?;
+        // Una UNC no se abre (conecta por SMB y filtra NTLM): va tal cual y la política la rechaza.
+        if raw.as_os_str().as_encoded_bytes().starts_with(br"\\") {
+            text(raw)
+        } else {
+            text(dayana_win32::final_path(&raw)?)
+        }
+    }
+    fn memory(&self) -> io::Result<u64> {
+        self.working_set()
+    }
+    fn terminate(&self) -> io::Result<()> {
+        Process::terminate(self)
+    }
+}
+
+/// Una ruta que no es UTF-8 no se compara: error, nunca una conversión con pérdidas.
+fn text(path: PathBuf) -> io::Result<String> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "la ruta no es UTF-8"))
 }
 
 /// Una orden que pudo salir antes de cancelar: el modelo no debe darla por no hecha y repetirla.

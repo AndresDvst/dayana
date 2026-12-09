@@ -40,6 +40,10 @@ impl Source for dayana_voice::audio::capture::WasapiSource {
     fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
         dayana_voice::audio::capture::WasapiSource::wait_readable(self, timeout)
     }
+
+    fn dropped_samples(&self) -> u64 {
+        dayana_voice::audio::capture::WasapiSource::dropped_samples(self)
+    }
 }
 
 /// La carpeta `name` junto a `exe`; `None` si `exe` no tiene una carpeta absoluta.

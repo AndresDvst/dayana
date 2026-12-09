@@ -28,25 +28,7 @@ pub mod sudo_windows;
 pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};
 
 #[cfg(windows)]
-pub use crate::platform::windows::tools::{media, net, system};
-
-/// Claude Code en Windows: todavía no existe, así que `resolve` falla cerrado (RF-05).
-#[cfg(windows)]
-pub(crate) mod claude_code {
-    use super::Action;
-    use super::fs::PrepareError;
-    use crate::policy::risk::PolicyEnv;
-
-    /// Rechaza toda acción de Claude Code antes de preguntar al usuario; el resto pasa tal cual.
-    pub(crate) fn resolve(action: Action, _env: &PolicyEnv) -> Result<Action, PrepareError> {
-        match action {
-            Action::ClaudeCode(_) => Err(PrepareError::Refused(
-                "Claude Code aún no está disponible en Windows; no se ejecutó".to_owned(),
-            )),
-            other => Ok(other),
-        }
-    }
-}
+pub use crate::platform::windows::tools::{claude_code, media, net, system};
 
 #[cfg(any(target_os = "linux", windows))]
 use actions::fingerprint;

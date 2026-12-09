@@ -172,6 +172,19 @@ const UNVERIFIED: &[&str] = &[
     "msedge",
     "chrome",
     "firefox",
+    // Cerrar procesos o sesiones (#126): saltaría los protegidos de `process_kill` y CC-12.4, y de la
+    // línea no se sabe a quién cierra.
+    "taskkill",
+    "tskill",
+    "kill",
+    "pkill",
+    "killall",
+    "pskill",
+    "pskill64",
+    "spps",
+    "stop-process",
+    "reset",
+    "rwinsta",
     // Cliente de mantenimiento de monorepos de Git (equivalente a ejecutar código vía git).
     "scalar",
 ];
@@ -2084,10 +2097,60 @@ mod tests {
         );
     }
 
+    // #126: cerrar procesos o sesiones por `run_command` saltaría los protegidos de `process_kill`
+    // (ADR-70, M6) y las ráfagas de CC-12.4; como no se sabe a quién cierra, se pregunta siempre.
     #[test]
-    fn taskkill_queda_como_en_linux_sin_aprobacion() {
-        // ADR-70 no lo pone en ninguna tabla y en Linux cerrar apps no pide aprobación (CC-12.4).
-        assert_eq!(risk("taskkill /im notepad.exe"), Risk::Allow);
+    fn cerrar_procesos_por_run_command_pide_aprobacion() {
+        all(
+            &[
+                "taskkill /im notepad.exe",
+                "TaskKill /f /pid 500",
+                "TASKKILL.EXE /f /t /im explorer.exe",
+                r"C:\Windows\System32\taskkill.exe /im notepad.exe",
+                "c:/windows/SYSTEM32/TASKKILL.EXE /pid 500",
+                "tskill 500",
+                "TSKILL.exe notepad",
+                "kill 500",
+                "pkill notepad",
+                "killall notepad",
+                "pskill notepad",
+                "PsKill64.exe -t 500",
+                "spps -Id 500",
+                "Stop-Process -Name notepad",
+                "STOP-PROCESS -id 500",
+                "wmic process where name='x.exe' delete",
+                "wmic process 500 call terminate",
+                // Cerrar una sesión cierra todos sus procesos.
+                "rwinsta 1",
+                "reset session 1",
+                // Encadenados y por intérprete.
+                "tasklist & taskkill /im notepad.exe",
+                "tasklist && taskkill /f /pid 500",
+                "tasklist | taskkill /pid 500",
+                "echo x\ntaskkill /pid 500",
+                "cmd /c taskkill /im notepad.exe",
+                "powershell -c Stop-Process -Name notepad",
+                "pwsh -Command kill 500",
+                "start taskkill /pid 500",
+                "conhost taskkill /pid 500",
+                "forfiles /c taskkill",
+                "wsl kill 500",
+            ],
+            UNV,
+        );
+        // La imagen manda aunque el nombre escrito sea otro.
+        assert_eq!(
+            risk_img("git status", Some(r"C:\Windows\System32\taskkill.exe")),
+            UNV
+        );
+    }
+
+    #[test]
+    fn mirar_los_procesos_sigue_libre() {
+        all(
+            &["tasklist", "TASKLIST.EXE /v", "Get-Process", "qprocess"],
+            Risk::Allow,
+        );
     }
 
     // 2. Operandos que empiezan por `/`.

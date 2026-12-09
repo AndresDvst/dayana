@@ -58,12 +58,11 @@ mod supervise_win;
 #[cfg(windows)]
 pub use real_windows::RealRunner;
 
-#[cfg(target_os = "linux")]
 use crate::alerts::AlertStore;
 #[cfg(target_os = "linux")]
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
 #[cfg(windows)]
-use crate::platform::windows::tools::Os;
+use crate::platform::windows::tools::{Os, screen};
 #[cfg(windows)]
 use crate::tools::shell_windows::{self, ShellOpRunner};
 #[cfg(target_os = "linux")]
@@ -71,7 +70,7 @@ use crate::tools::{
     DesktopAction, FsAction, claude_code, desktop, fs, media, net, process, system,
 };
 #[cfg(windows)]
-use crate::tools::{DesktopAction, FsAction, fs, media, system};
+use crate::tools::{DesktopAction, FsAction, claude_code, fs, media, system};
 
 /// Cómo se recoge un proceso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,10 +220,8 @@ pub struct Executor<R: CommandRunner> {
     #[cfg(target_os = "linux")]
     screenshot: Option<Arc<dyn desktop::ScreenshotPortal>>,
     /// Donde va el aviso «Capturé la pantalla» (D-13).
-    #[cfg(target_os = "linux")]
     alerts: Option<Arc<AlertStore>>,
     /// Una sola captura en vuelo, contando su limpieza tardía (M9 de la G2).
-    #[cfg(target_os = "linux")]
     shot_in_flight: Arc<tokio::sync::Semaphore>,
     /// El sistema de Windows (música, volumen, batería, bloquear…). Sin él, esas herramientas dan
     /// `NotExecuted`: ninguna prueba toca el sistema real.
@@ -309,9 +306,7 @@ impl<R: CommandRunner> Executor<R> {
             elevator: None,
             #[cfg(target_os = "linux")]
             screenshot: None,
-            #[cfg(target_os = "linux")]
             alerts: None,
-            #[cfg(target_os = "linux")]
             shot_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
             recent: Mutex::new(RecentLog::default()),
         }
@@ -562,7 +557,6 @@ impl<R: CommandRunner> Executor<R> {
     }
 
     /// Donde se avisa de lo que hace el ejecutor (la captura, D-13).
-    #[cfg(target_os = "linux")]
     #[must_use]
     pub fn with_alerts(self, alerts: Arc<AlertStore>) -> Executor<R> {
         Executor {
@@ -714,7 +708,6 @@ impl<R: CommandRunner> Executor<R> {
                 },
             },
             // Da una imagen además del texto: el turno la pide por `run_screenshot` (F5-U06).
-            #[cfg(target_os = "linux")]
             Action::Desktop(DesktopAction::Screenshot) => {
                 tracing::error!("ejecutor: una captura llegó a `run`");
                 ToolOutput {
@@ -734,16 +727,20 @@ impl<R: CommandRunner> Executor<R> {
             #[cfg(windows)]
             Action::System(_) => system::run(self.os.as_ref(), &a, cancel).await,
             #[cfg(windows)]
+            Action::ClaudeCode(_) => claude_code::run(self.os.as_ref(), &a, cancel).await,
+            #[cfg(windows)]
             Action::Fs(FsAction::Trash { .. })
-            | Action::Desktop(DesktopAction::OpenPath { .. } | DesktopAction::OpenUrl { .. }) => {
-                shell_windows::run(self.shell_op.clone(), &a, cancel).await
-            }
+            | Action::Desktop(
+                DesktopAction::Wallpaper { .. }
+                | DesktopAction::OpenPath { .. }
+                | DesktopAction::OpenUrl { .. },
+            ) => shell_windows::run(self.shell_op.clone(), &a, cancel).await,
             // Todo `fs` menos la papelera; el propio módulo para lo que no deba ejecutarse.
             #[cfg(windows)]
             Action::Fs(_) => fs::run(&a, cancel).await,
             // Todo esto lanza procesos o toca el escritorio, y en Windows todavía no se puede.
             #[cfg(windows)]
-            Action::Desktop(_) | Action::ClaudeCode(_) => unavailable(),
+            Action::Desktop(_) => unavailable(),
         };
         self.note_recent(a.action(), &out);
         out
@@ -766,8 +763,7 @@ impl<R: CommandRunner> Executor<R> {
     }
 
     /// `screenshot` (F5-U06): el PNG para el turno siguiente, o lo que recibe el modelo si no se
-    /// pudo. El temporal del portal ya está borrado.
-    #[cfg(target_os = "linux")]
+    /// pudo. En Linux el temporal del portal ya está borrado; en Windows no toca el disco.
     pub async fn run_screenshot(
         &self,
         a: Authorized,
@@ -781,22 +777,18 @@ impl<R: CommandRunner> Executor<R> {
                 exit_code: None,
             });
         }
-        let (portal, alerts) = (self.screenshot.as_ref(), self.alerts.as_ref());
-        let png = desktop::capture(portal, alerts, &self.shot_in_flight, cancel).await?;
+        let alerts = self.alerts.as_ref();
+        #[cfg(target_os = "linux")]
+        let png = {
+            let portal = self.screenshot.as_ref();
+            desktop::capture(portal, alerts, &self.shot_in_flight, cancel).await?
+        };
+        #[cfg(windows)]
+        let png = screen::capture(self.os.as_ref(), alerts, &self.shot_in_flight, cancel).await?;
         Ok(Part::Image {
             mime: "image/png".to_owned(),
             data: Arc::from(png),
         })
-    }
-
-    /// En Windows todavía no hay capturas: falla cerrado y el modelo lo sabe.
-    #[cfg(windows)]
-    pub async fn run_screenshot(
-        &self,
-        _a: Authorized,
-        _cancel: &CancellationToken,
-    ) -> Result<Part, ToolOutput> {
-        Err(unavailable())
     }
 }
 

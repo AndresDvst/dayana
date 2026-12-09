@@ -12,6 +12,12 @@ pub trait Source: Read + Send {
         None
     }
 
+    /// Muestras que la cola de la fuente descartó por ir llena desde que se abrió (solo diagnóstico,
+    /// #151). Las fuentes sin cola no descartan nada: 0.
+    fn dropped_samples(&self) -> u64 {
+        0
+    }
+
     /// Espera hasta `timeout` a que haya datos o EOF: `Ok(true)` si los hay, `Ok(false)` si venció
     /// el plazo. Obligatorio y sin valor por defecto: uno que no espere haría girar el bucle.
     ///

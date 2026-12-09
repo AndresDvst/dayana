@@ -186,6 +186,83 @@ async fn without_the_child_connected_nothing_is_executed() {
     assert_eq!(out.outcome, Outcome::NotExecuted, "{out:?}");
 }
 
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\r";
+
+fn wallpaper(path: impl Into<std::path::PathBuf>) -> Action {
+    Action::Desktop(DesktopAction::Wallpaper { path: path.into() })
+}
+
+#[tokio::test]
+async fn a_free_image_is_set_as_wallpaper_by_the_child() {
+    let (dir, env) = setup();
+    let file = dir.path().join("a.png");
+    std::fs::write(&file, PNG).expect("imagen");
+    let rec = Arc::new(Rec::default());
+    let a = authorize(wallpaper(&file), &env, None).expect("libre");
+    let out = run(&rec, a).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+    assert_eq!(rec.ops(), vec![ShellOp::Wallpaper { path: text(&file) }]);
+}
+
+/// RF-05: una imagen en una ruta protegida no sale sin aprobación.
+#[tokio::test]
+async fn a_protected_image_needs_approval_before_reaching_the_child() {
+    let (dir, env) = setup();
+    let file = dir.path().join(".env.png");
+    std::fs::write(&file, PNG).expect("imagen");
+    let action = wallpaper(&file);
+    assert_eq!(
+        classify(&action, &env),
+        Risk::Confirm(Reason::ProtectedPath)
+    );
+    assert_eq!(
+        authorize(action.clone(), &env, None).expect_err("pide aprobación"),
+        Denied::NotAsked
+    );
+    let rec = Arc::new(Rec::default());
+    let out = run(&rec, approved(action, &env)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+    assert_eq!(rec.ops(), vec![ShellOp::Wallpaper { path: text(&file) }]);
+}
+
+#[test]
+fn a_unc_or_forbidden_wallpaper_is_not_authorized_even_with_approval() {
+    let (_dir, env) = setup();
+    let real = real_policy::install();
+    let secrets = real.paths.secrets_file.clone();
+    let gcloud = real.profile.join(r"AppData\Roaming\gcloud\a.png");
+    for path in [
+        std::path::PathBuf::from(r"\\srv\x\a.png"),
+        std::path::PathBuf::from("//srv/x/a.png"),
+        std::path::PathBuf::from(r"\\?\C:\a.png"),
+        secrets,
+        gcloud,
+    ] {
+        let denied = authorize(
+            wallpaper(&path),
+            &env,
+            common::approve::approved(ApprovedBy::Window),
+        );
+        assert!(
+            matches!(denied, Err(Denied::Forbidden(_))),
+            "{path:?}: {denied:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wallpaper_that_stopped_being_an_image_never_reaches_the_child() {
+    let (dir, env) = setup();
+    let file = dir.path().join("a.png");
+    std::fs::write(&file, PNG).expect("imagen");
+    let a = authorize(wallpaper(&file), &env, None).expect("libre");
+    std::fs::write(&file, "ya no").expect("cambiar");
+    let rec = Arc::new(Rec::default());
+    let out = run(&rec, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{out:?}");
+    assert!(rec.ops().is_empty(), "{:?}", rec.ops());
+}
+
 /// #131: `fs.read` y `fs.list` llegan al disco por `Executor::run`; lo protegido, solo aprobado.
 #[tokio::test]
 async fn fs_read_and_list_run_through_the_executor() {
