@@ -27,7 +27,7 @@ pub mod window_list;
 pub mod window_style;
 pub mod work_area;
 
-pub use com::keep_mta_alive;
+pub use com::{com_code_error, com_code_of, keep_mta_alive};
 pub use pipe::{
     Child, create_pipe_pool, disconnect_pipe, nonce_pipe, pipe_dacl_sddl, pipe_server_sddl,
     process_creation_time, process_id, same_image, spawn_child,

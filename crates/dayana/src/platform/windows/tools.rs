@@ -88,6 +88,10 @@ pub trait ProcHandle {
     fn image(&self) -> io::Result<String>;
     /// Memoria residente en bytes.
     fn memory(&self) -> io::Result<u64>;
+    /// Pide a sus ventanas que se cierren (`WM_CLOSE`) y da a cuántas avisó; no espera.
+    fn request_close(&self) -> io::Result<usize>;
+    /// Espera hasta `limit` a que el proceso salga; `true` si salió.
+    fn wait_exit(&self, limit: Duration) -> io::Result<bool>;
     fn terminate(&self) -> io::Result<()>;
 }
 
@@ -196,6 +200,12 @@ impl ProcHandle for Process {
     }
     fn memory(&self) -> io::Result<u64> {
         self.working_set()
+    }
+    fn request_close(&self) -> io::Result<usize> {
+        Process::request_close(self)
+    }
+    fn wait_exit(&self, limit: Duration) -> io::Result<bool> {
+        Process::wait_exit(self, limit)
     }
     fn terminate(&self) -> io::Result<()> {
         Process::terminate(self)
