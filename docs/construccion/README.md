@@ -383,3 +383,7 @@
 | W2-T3 | 2026-12-09 | Botón «Grabar "Dayana"» en Ajustes (W2) [RF-02] ([W2-T3](W2-T3.md), #110) |
 | PI-T5 | 2026-12-09 | `scripts/g1.sh` con mínimos de pruebas y tope por paso (P4) [CC-03] ([PI-T5](PI-T5.md), #152) |
 | PI-T8 | 2026-12-09 | Publicación: fuera las URL del repositorio viejo (P4) [CC-04] ([PI-T8](PI-T8.md), #96) |
+| D2-T12 | 2026-12-09 | El `.md` de Meet se puede leer mientras dura la reunión (decisión de Andrés); PC 1 + 1 (D2) [RF-11] ([D2-T12](D2-T12.md), #140) |
+| D2-T9 | 2026-12-09 | Frontera del PID de Meet en Windows; la prueba con altavoz, en la G3 con Andrés (D2) [RF-11] ([D2-T9](D2-T9.md), #101) |
+| D4-T14 | 2026-12-09 | `icon-ico.sh` y `setup_cli.rs` más robustos (D4) [CC-05] ([D4-T14](D4-T14.md), #93) |
+| PW-T5b | 2026-12-09 | Funciones puras de las sesiones de Claude Code en un módulo común (P3) [RF-07] ([PW-T5b](PW-T5b.md), #125) |
