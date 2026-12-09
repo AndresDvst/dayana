@@ -5,7 +5,10 @@
 use std::io;
 use std::num::NonZeroIsize;
 use std::ptr;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
+use crate::last_error;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SetLastError};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -18,9 +21,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
     HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetProcessDPIAware,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, SystemParametersInfoW,
 };
 /// Los bits de [`window_ex_style`] que mira la isla.
 pub use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -164,30 +167,63 @@ pub fn is_foreground(hwnd: NonZeroIsize) -> bool {
     foreground_window() == Some(hwnd)
 }
 
+/// Cuánto se espera, como mucho, a que una ventana restaurada deje de estar minimizada, y cada cuánto se mira.
+const RESTORE_WAIT: Duration = Duration::from_millis(500);
+const RESTORE_POLL: Duration = Duration::from_millis(10);
+
+/// Mira `done` cada `step` hasta que dé `true` (devuelve `true`) o pase `wait` (devuelve `false`).
+fn poll_until(wait: Duration, step: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(step);
+    }
+}
+
 /// Trae la ventana al frente: si está minimizada la restaura (`SW_RESTORE`), si quedó sin caber en el
 /// área de trabajo la ajusta ([`fit_to_work_area`], #122) y la activa (`SetForegroundWindow`). Un
-/// HWND inválido da `Err`. La restauración no falla con una ventana viva;
-/// si `SetForegroundWindow` devuelve 0 es porque Windows no le deja robar el foco (documentación de
-/// Microsoft), y se avisa con un error en vez de fingir que se hizo.
+/// HWND inválido da `Err`. Si falla la restauración o el ajuste, se intenta igualmente el primer plano y
+/// se devuelve el primer error al final. Si `SetForegroundWindow` devuelve 0 es porque Windows no le deja
+/// robar el foco (documentación de Microsoft), y se avisa con un error en vez de fingir que se hizo.
 pub fn bring_to_front(raw: NonZeroIsize) -> io::Result<()> {
     let hwnd = ensure_window(raw)?;
+    let mut restore_error = None;
     // SAFETY: `IsIconic` acepta cualquier HWND (con uno inválido devuelve 0).
     if unsafe { IsIconic(hwnd) } != 0 {
+        // Sin esperar a la otra ventana: quien llama (el demonio) tiene el candado de
+        // `WindowLauncher::open` y con `ShowWindow` una ventana colgada lo bloquearía (#100, #127).
         // SAFETY: la ventana ya está validada; `SW_RESTORE` no tiene más precondiciones.
-        unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        if unsafe { ShowWindowAsync(hwnd, SW_RESTORE) } == 0 {
+            restore_error = Some(last_error("ShowWindowAsync"));
+        } else if !poll_until(RESTORE_WAIT, RESTORE_POLL, || {
+            // SAFETY: `IsIconic` acepta cualquier HWND.
+            unsafe { IsIconic(hwnd) == 0 }
+        }) {
+            // Solo se lee un indicador de la ventana, así que esta espera no depende de su hilo. Sin
+            // restaurar, `fit_to_work_area_with` no la toca (#122).
+            tracing::warn!("la ventana siguió minimizada tras pedir su restauración; no se ajusta");
+        }
     }
     // Mínimo (0, 0): quien llama es otro proceso y el suyo lo impone la propia ventana.
     // shortcut: el demonio no declara su DPI y con escala trabaja en coordenadas virtualizadas
     // (±1 px); si se ve, declararlo en su manifiesto.
-    let fitted = fit_to_work_area(raw, (0, 0));
+    let fitted = fit_to_work_area_with(raw, (0, 0), SWP_ASYNCWINDOWPOS);
+    let problem = restore_error.or(fitted.err());
     // SAFETY: la ventana ya está validada; `SetForegroundWindow` no tiene más precondiciones.
     if unsafe { SetForegroundWindow(hwnd) } == 0 {
-        return Err(io::Error::other(match fitted {
-            Ok(()) => "no se pudo poner la ventana en primer plano".to_owned(),
-            Err(e) => format!("no se pudo poner la ventana en primer plano, ni ajustarla ({e})"),
+        return Err(io::Error::other(match problem {
+            None => "no se pudo poner la ventana en primer plano".to_owned(),
+            Some(e) => format!(
+                "no se pudo poner la ventana en primer plano, ni restaurarla o ajustarla ({e})"
+            ),
         }));
     }
-    fitted
+    problem.map_or(Ok(()), Err)
 }
 
 /// Cede al proceso `pid` (el demonio) el permiso de poner una ventana en primer plano
@@ -289,6 +325,10 @@ pub fn fit_rect(
     window: (i32, i32, i32, i32),
     min: (i32, i32),
 ) -> (i32, i32, i32, i32) {
+    // Un área vacía o invertida no se puede respetar (con min = 0 daría tamaño 0): la ventana se deja tal cual (#127).
+    if is_empty_area(work) {
+        return window;
+    }
     let axis = |low: i32, high: i32, start: i32, end: i32, min: i32| {
         let len = (end - start).min((high - low).max(min));
         let start = start.min(high - len).max(low);
@@ -297,6 +337,11 @@ pub fn fit_rect(
     let (left, right) = axis(work.0, work.2, window.0, window.2, min.0);
     let (top, bottom) = axis(work.1, work.3, window.1, window.3, min.1);
     (left, top, right, bottom)
+}
+
+/// ¿Un área de trabajo vacía o invertida? No se puede respetar.
+fn is_empty_area(work: (i32, i32, i32, i32)) -> bool {
+    work.2 <= work.0 || work.3 <= work.1
 }
 
 /// El área de trabajo (`rcWork`) del monitor donde está la ventana, o del más cercano si está fuera
@@ -321,6 +366,16 @@ pub fn window_work_area(hwnd: NonZeroIsize) -> io::Result<(i32, i32, i32, i32)> 
 // shortcut: una ventana acoplada (Aero Snap) sobresale por sus bordes invisibles y se ajusta esos
 // píxeles; si molesta, comparar con `DWMWA_EXTENDED_FRAME_BOUNDS`.
 pub fn fit_to_work_area(hwnd: NonZeroIsize, min: (i32, i32)) -> io::Result<()> {
+    fit_to_work_area_with(hwnd, min, 0)
+}
+
+/// [`fit_to_work_area`] con banderas de `SetWindowPos` de más: el demonio pasa `SWP_ASYNCWINDOWPOS` para no
+/// esperar a la ventana de otro proceso (con ella, un fallo del otro hilo ya no vuelve como `Err`).
+fn fit_to_work_area_with(
+    hwnd: NonZeroIsize,
+    min: (i32, i32),
+    extra: SET_WINDOW_POS_FLAGS,
+) -> io::Result<()> {
     let window = window_rect(hwnd)?;
     let raw = ensure_window(hwnd)?;
     // SAFETY: `IsZoomed` acepta cualquier HWND.
@@ -329,14 +384,22 @@ pub fn fit_to_work_area(hwnd: NonZeroIsize, min: (i32, i32)) -> io::Result<()> {
     if zoomed || unsafe { IsIconic(raw) } != 0 {
         return Ok(());
     }
-    let new = fit_rect(window_work_area(hwnd)?, window, min);
+    let work = window_work_area(hwnd)?;
+    if is_empty_area(work) {
+        tracing::warn!(
+            ?work,
+            "el área de trabajo está vacía: la ventana no se ajusta"
+        );
+        return Ok(());
+    }
+    let new = fit_rect(work, window, min);
     if new == window {
         return Ok(());
     }
     set_window_pos(
         raw,
         ptr::null_mut(),
-        SWP_NOZORDER | SWP_NOACTIVATE,
+        SWP_NOZORDER | SWP_NOACTIVATE | extra,
         (new.0, new.1),
         (new.2 - new.0, new.3 - new.1),
     )
@@ -547,6 +610,68 @@ mod tests {
         );
     }
 
+    /// Un área vacía o invertida (monitor desconectado a medias, `rcWork` a cero) no se puede respetar:
+    /// la ventana queda tal cual en vez de salir con tamaño 0 (#127).
+    #[test]
+    fn fit_rect_leaves_the_window_when_the_area_is_empty_or_inverted() {
+        let window = (130, 130, 586, 809);
+        for work in [
+            (0, 0, 0, 0),
+            (100, 100, 100, 700),
+            (0, 50, 800, 50),
+            (500, 500, 400, 400),
+        ] {
+            assert_eq!(fit_rect(work, window, (0, 0)), window, "{work:?}");
+            assert_eq!(fit_rect(work, window, (336, 399)), window, "{work:?}");
+        }
+    }
+
+    /// El camino del demonio (`bring_to_front`) no espera a otro proceso mientras tiene el candado de
+    /// `WindowLauncher::open` (#100, #127): restaura con `ShowWindowAsync` y recoloca con
+    /// `SWP_ASYNCWINDOWPOS`. Texto sobre el código de producción; `move_window` de la isla sigue síncrono.
+    #[test]
+    fn bring_to_front_never_waits_for_the_other_process() {
+        let source = include_str!("window_style.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .expect("split da al menos un trozo");
+        let body = |from: &str, to: &str| {
+            let start = production
+                .find(from)
+                .unwrap_or_else(|| panic!("falta `{from}`"));
+            let end = production[start..]
+                .find(to)
+                .unwrap_or_else(|| panic!("falta `{to}`"))
+                + start;
+            &production[start..end]
+        };
+        let bring = body(
+            concat!("pub fn bring_to_", "front("),
+            concat!("pub fn allow_set_", "foreground("),
+        );
+        assert!(
+            bring.contains(concat!("ShowWindow", "Async(")),
+            "restaurar sin esperar"
+        );
+        assert!(
+            !bring.contains(concat!("ShowWindow", "(hwnd")),
+            "ni rastro del ShowWindow síncrono"
+        );
+        assert!(
+            bring.contains(concat!("SWP_ASYNC", "WINDOWPOS")),
+            "recolocar sin esperar"
+        );
+        let mv = body(
+            concat!("pub fn move_", "window("),
+            concat!("fn set_window_", "pos("),
+        );
+        assert!(
+            !mv.contains(concat!("SWP_ASYNC", "WINDOWPOS")),
+            "la isla conserva el síncrono y su error"
+        );
+    }
+
     /// PC: una ventana mayor que el área y fuera de ella queda exactamente en `rcWork` (#122).
     #[test]
     #[ignore = "necesita ventana: Windows real (G3 en el PC con --include-ignored); Wine sin pantalla no puede crearlas"]
@@ -582,8 +707,8 @@ mod tests {
 
     use std::ptr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow,
-        WS_POPUP,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE,
+        SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow, WS_POPUP,
     };
 
     /// Una ventana `STATIC` invisible de 200×40 en (10, 20); se destruye al soltarla.
@@ -776,11 +901,54 @@ mod tests {
         }
     }
 
-    /// PC: una ventana minimizada vuelve a no estar minimizada tras `bring_to_front` (RF-06.2). La
-    /// parte de primer plano puede fallar sin que sea cosa nuestra (Windows no deja robar el foco): se
-    /// ignora SOLO ese error.
+    /// El sondeo devuelve `true` en cuanto la condición se cumple y `false` si vence el plazo.
     #[test]
-    #[ignore = "PC: abre y minimiza una ventana de prueba y comprueba que se restaura"]
+    fn poll_until_stops_when_done_and_gives_up_at_the_deadline() {
+        let step = Duration::from_millis(1);
+        let mut calls = 0;
+        assert!(poll_until(Duration::from_secs(5), step, || {
+            calls += 1;
+            calls == 3
+        }));
+        assert_eq!(calls, 3);
+        assert!(!poll_until(Duration::from_millis(20), step, || false));
+        assert!(
+            poll_until(Duration::ZERO, step, || true),
+            "una vez se mira siempre"
+        );
+    }
+
+    /// Reparte los mensajes del hilo de la ventana de prueba.
+    fn pump() {
+        // SAFETY: `MSG` son enteros y punteros: a cero es un valor válido.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: `msg` es válido y exclusivo; ventana nula = los mensajes de todo el hilo.
+        while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            // SAFETY: `msg` lo acaba de rellenar `PeekMessageW`.
+            unsafe { DispatchMessageW(&msg) };
+        }
+    }
+
+    /// Llama a `bring_to_front` desde otro hilo, como el demonio (otro proceso), mientras este reparte
+    /// los mensajes de la ventana; así la restauración y el ajuste asíncronos llegan. `Err` del primer
+    /// plano (sin código del sistema) se ignora: lo puede negar Windows, y restaurar no.
+    fn bring_from_another_thread(window: &TestWindow) {
+        let hwnd = window.0;
+        let caller = std::thread::spawn(move || bring_to_front(hwnd));
+        while !caller.is_finished() {
+            pump();
+            sleep(Duration::from_millis(5));
+        }
+        match caller.join().expect("el hilo de bring_to_front") {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error().is_none() => {}
+            Err(e) => panic!("bring_to_front falló: {e}"),
+        }
+    }
+
+    /// PC: una ventana minimizada vuelve a no estar minimizada tras `bring_to_front` (RF-06.2).
+    #[test]
+    #[ignore = "PC real: abre y minimiza una ventana de prueba y comprueba que se restaura (sin micro, cámara ni altavoz)"]
     fn bring_to_front_restores_a_minimized_window() {
         let window = TestWindow::new();
         window.show_without_activating();
@@ -788,14 +956,45 @@ mod tests {
         // SAFETY: la ventana es nuestra y sigue viva.
         let minimized = unsafe { IsIconic(window.0.get() as HWND) } != 0;
         assert!(minimized, "quedó minimizada");
-        match bring_to_front(window.0) {
-            Ok(()) => {}
-            // El primer plano lo puede negar el sistema; restaurar no.
-            Err(e) if e.raw_os_error().is_none() => {}
-            Err(e) => panic!("bring_to_front falló: {e}"),
-        }
-        // SAFETY: la ventana es nuestra y sigue viva.
-        let still_minimized = unsafe { IsIconic(window.0.get() as HWND) } != 0;
-        assert!(!still_minimized, "seguía minimizada tras traerla al frente");
+        bring_from_another_thread(&window);
+        let restored = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            pump();
+            // SAFETY: la ventana es nuestra y sigue viva.
+            unsafe { IsIconic(window.0.get() as HWND) == 0 }
+        });
+        assert!(restored, "seguía minimizada tras traerla al frente");
+    }
+
+    /// PC (#122, ALTO de D3-T4): minimizada y colgando bajo el área de trabajo, tras `bring_to_front` queda
+    /// entera dentro, con el ajuste asíncrono sondeado.
+    #[test]
+    #[ignore = "PC real: abre, desplaza y minimiza una ventana de prueba y comprueba que vuelve dentro del área (sin micro, cámara ni altavoz)"]
+    fn bring_to_front_fits_a_minimized_window_that_hangs_outside() {
+        let window = TestWindow::new();
+        window.show_without_activating();
+        let work = window_work_area(window.0).expect("área");
+        let hwnd = window.0.get() as HWND;
+        set_window_pos(
+            hwnd,
+            ptr::null_mut(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+            (work.0 + 50, work.3 - 20),
+            (300, 200),
+        )
+        .expect("sacar la ventana por abajo");
+        window.minimize();
+        bring_from_another_thread(&window);
+        let inside = |r: (i32, i32, i32, i32)| {
+            r.0 >= work.0 && r.1 >= work.1 && r.2 <= work.2 && r.3 <= work.3
+        };
+        let fitted = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            pump();
+            window_rect(window.0).is_ok_and(inside)
+        });
+        assert!(
+            fitted,
+            "la ventana sigue fuera del área: {:?} no cabe en {work:?}",
+            window_rect(window.0)
+        );
     }
 }

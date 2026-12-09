@@ -15,7 +15,7 @@ use dayana::pipe_server::os::Shared;
 use dayana::tray::{self, TrayAction};
 use dayana_win32::notify::{MessageLoop, show_toast};
 use dayana_win32::session_lock::{SessionLock, current_session_lock};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -127,8 +127,19 @@ fn on_event(shared: &Shared, island: &mpsc::Sender<IslandCommand>, event: &MenuE
         }
         // Sin esperar: la bandeja no se bloquea si el supervisor está ocupado o ya terminó.
         Some(TrayAction::OpenIsland) => {
-            if let Err(e) = island.try_send(IslandCommand::Open) {
-                tracing::warn!(error = %e, "la bandeja no pudo pedir la isla");
+            match island.try_send(IslandCommand::Open) {
+                Ok(()) => {}
+                // Hay órdenes sin atender: se descarta esta pulsación.
+                Err(TrySendError::Full(_)) => {
+                    tracing::warn!("la bandeja descartó «Abrir isla»: el supervisor está ocupado");
+                }
+                // El supervisor ya no existe: «Abrir isla» no volverá a funcionar hasta reiniciar Dayana.
+                // shortcut: solo se registra; reiniciar el supervisor o avisar al usuario, cuando haga falta.
+                Err(TrySendError::Closed(_)) => {
+                    tracing::error!(
+                        "el supervisor de la isla terminó: «Abrir isla» no funcionará hasta reiniciar Dayana"
+                    );
+                }
             }
         }
         Some(TrayAction::ToggleMute) => {

@@ -385,4 +385,32 @@ mod tests {
         assert!(shown.is_empty());
         assert_eq!(last, 9);
     }
+
+    /// «Abrir isla» distingue una cola llena (se descarta la pulsación, `warn`) de un supervisor muerto
+    /// (`error`, con otro texto): el menú no puede quedar mudo sin que se note. La bandeja solo se
+    /// compila en Windows, así que se lee su código de producción.
+    #[test]
+    fn open_island_tells_a_full_queue_from_a_dead_supervisor() {
+        let source = include_str!("main_windows_tray.rs");
+        let production = source
+            .split(concat!("#[cfg", "(test)]"))
+            .next()
+            .unwrap_or(source);
+        let full = production
+            .find(concat!("TrySendError::", "Full("))
+            .unwrap_or_else(|| panic!("falta la rama Full"));
+        let closed = production
+            .find(concat!("TrySendError::", "Closed("))
+            .unwrap_or_else(|| panic!("falta la rama Closed"));
+        assert!(full < closed, "la rama Full va antes que la Closed");
+        let (full_arm, closed_arm) = (&production[full..closed], &production[closed..]);
+        assert!(
+            full_arm.contains(concat!("tracing::", "warn!")),
+            "Full: warn"
+        );
+        assert!(
+            closed_arm.contains(concat!("tracing::", "error!")),
+            "Closed: error"
+        );
+    }
 }

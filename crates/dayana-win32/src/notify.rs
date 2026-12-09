@@ -153,8 +153,9 @@ fn run_loop(
             0 => return Ok(()),
             -1 => {
                 let e = io::Error::other(format!("GetMessageW: {}", io::Error::last_os_error()));
-                // Nadie más se entera hasta `stop`: la bandeja se queda sin bucle.
-                tracing::warn!(error = %e, "el bucle de mensajes de la bandeja murió");
+                // El error solo llega a quien llame a `stop`; mientras, el hilo (bandeja o vigilante) ya
+                // está muerto y nadie lo sabría (#116).
+                tracing::error!(error = %e, "el bucle de mensajes se paró: la bandeja o el vigilante ya no responden");
                 return Err(e);
             }
             _ => {
