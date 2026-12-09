@@ -1036,3 +1036,26 @@ fn the_windows_start_runs_its_security_steps_in_order() {
         "la primera sentencia de `main` debe ser harden_dll_search: {first}"
     );
 }
+
+/// Sin `.with_alerts(..)` la captura de pantalla de Windows no se hace nunca («no puedo avisarte», D-13):
+/// el ejecutor de producción lo lleva entre `with_os` y `with_elevator`. Mismo método que la prueba de
+/// arriba: solo producción y cadenas partidas con `concat!`, para que la prueba no se case a sí misma.
+#[test]
+fn the_windows_executor_is_built_with_its_alerts_store() {
+    let source = include_str!("../../src/main_windows.rs");
+    let production = source
+        .split(concat!("#[cfg", "(test)]"))
+        .next()
+        .expect("split da al menos un trozo");
+    let at = |needle: &str| {
+        production
+            .find(needle)
+            .unwrap_or_else(|| panic!("falta `{needle}` en main_windows.rs"))
+    };
+    let (os, alerts, elevator) = (
+        at(concat!(".with_", "os(")),
+        at(concat!(".with_", "alerts(")),
+        at(concat!(".with_", "elevator(")),
+    );
+    assert!(os < alerts && alerts < elevator, "{os} {alerts} {elevator}");
+}

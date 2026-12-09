@@ -185,6 +185,19 @@ const UNVERIFIED: &[&str] = &[
     "stop-process",
     "reset",
     "rwinsta",
+    // Congelar un proceso o enganchar un depurador (`-p`/`-pn` se adjuntan y pueden terminarlo, y
+    // sin ellos lanzan un programa): de la línea no se sabe a quién afectan. `psshutdown` apaga el
+    // equipo: va a `Power` en `by_name`.
+    "pssuspend",
+    "pssuspend64",
+    "cdb",
+    "ntsd",
+    "windbg",
+    "windbgx",
+    "kd",
+    // `-k` mata el proceso; también vuelca su memoria, que puede llevar secretos.
+    "procdump",
+    "procdump64",
     // Cliente de mantenimiento de monorepos de Git (equivalente a ejecutar código vía git).
     "scalar",
 ];
@@ -360,7 +373,8 @@ fn by_name(name: &str, args: &[&str]) -> Risk {
         "psexec" | "psexec64" if has(&["-s"]) => Risk::Confirm(Reason::Sudo),
         "git" => git(args),
         "gh" | "glab" => Risk::Confirm(Reason::GitForge),
-        "shutdown" | "logoff" | "slidetoshutdown" | "tsdiscon" => Risk::Confirm(Reason::Power),
+        "shutdown" | "logoff" | "slidetoshutdown" | "tsdiscon" | "psshutdown" | "psshutdown64"
+        | "pslogoff" => Risk::Confirm(Reason::Power),
         // `gpupdate` a secas solo refresca la directiva; con `/boot` reinicia y con `/logoff` cierra sesión.
         "gpupdate"
             if args.iter().any(|a| {
@@ -2135,8 +2149,32 @@ mod tests {
                 "conhost taskkill /pid 500",
                 "forfiles /c taskkill",
                 "wsl kill 500",
+                "pssuspend notepad",
+                "PsSuspend64.exe -r 500",
+                "cdb -p 500",
+                "CDB.EXE -pn notepad.exe -c q",
+                "ntsd -p 500",
+                r"C:\Windows\System32\ntsd.exe -pn notepad.exe",
+                "windbg -p 500",
+                "WinDbgX.exe -pn notepad.exe",
+                "kd -p 500",
+                "procdump -k notepad",
+                "ProcDump64.exe -ma 500",
             ],
             UNV,
+        );
+        // Apagar o reiniciar con las PsTools también es energía, no una orden sin verificar.
+        all(
+            &[
+                "psshutdown -s -t 0",
+                "PsShutdown64.exe -r",
+                "psshutdown -h",
+                "psshutdown -d",
+                r"C:\Tools\PsShutdown64.exe -s",
+                "pslogoff",
+                "PsLogoff.exe -x",
+            ],
+            Risk::Confirm(Reason::Power),
         );
         // La imagen manda aunque el nombre escrito sea otro.
         assert_eq!(
