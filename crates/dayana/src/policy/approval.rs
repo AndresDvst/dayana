@@ -477,6 +477,24 @@ impl Approvals {
         // Falla solo si se soltó `request` sin retirar la pendiente: entonces no resolvió nada.
         pending.reply.send(decision).is_ok()
     }
+
+    /// Anula la pendiente `id` (`Cancelled`): no se ejecuta lo que pedía. `true` solo si era ella.
+    ///
+    /// Como `answer`, pero sin `may_answer`: lo usa el demonio, no un cliente (#84, la tubería corta
+    /// al cliente que no lee y la tarjeta que había visto no puede quedar abierta para otro).
+    pub fn void(&self, id: ApprovalId) -> bool {
+        // Envenenado: falla cerrado; la pendiente caduca sola.
+        let Ok(mut inner) = self.inner.lock() else {
+            tracing::error!("candado de aprobaciones envenenado: no se anula la pendiente");
+            return false;
+        };
+        let Some(pending) = inner.pending.take_if(|p| p.id == id) else {
+            return false;
+        };
+        self.view.send_replace(None);
+        // Falla solo si se soltó `request` sin retirar la pendiente: entonces no anuló nada.
+        pending.reply.send(Decision::Cancelled).is_ok()
+    }
 }
 
 /// Un turno cancelado no ejecuta nada, aunque su aprobación llegue a la vez.
@@ -1351,6 +1369,86 @@ mod tests {
         let decision = approvals.request(text, &CancellationToken::new()).await;
         assert_eq!(decision, Decision::Cancelled);
         assert!(approvals.watch().borrow().is_none(), "no publica nada");
+    }
+
+    /// Publica una pendiente y devuelve la tarea que espera su decisión y su id.
+    async fn pend_ls(
+        approvals: &Arc<Approvals>,
+    ) -> (tokio::task::JoinHandle<Decision>, ApprovalId) {
+        let a = Arc::clone(approvals);
+        let ls = Action::Command(CommandLine {
+            command: "ls".into(),
+            why: String::new(),
+        });
+        let text = describe(&ls, &Risk::Confirm(Reason::UnverifiedCommand), "").expect("cabe");
+        let task = tokio::spawn(async move { a.request(text, &CancellationToken::new()).await });
+        let view = approvals
+            .watch()
+            .wait_for(Option::is_some)
+            .await
+            .expect("el emisor sigue vivo")
+            .clone()
+            .expect("hay pendiente");
+        (task, view.id)
+    }
+
+    /// #84, D1-T11: anular la pendiente correcta la resuelve como `Cancelled` y la retira de la vista.
+    #[tokio::test]
+    async fn void_cancels_the_pending_approval_with_that_id() {
+        let approvals = Approvals::new();
+        let (task, id) = pend_ls(&approvals).await;
+        assert!(approvals.void(id));
+        assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
+        assert!(approvals.watch().borrow().is_none());
+        // Ya no se puede aprobar ni anular otra vez.
+        assert!(!approvals.answer(id, ApprovedBy::Window, true));
+        assert!(!approvals.void(id));
+    }
+
+    #[tokio::test]
+    async fn void_with_another_id_leaves_the_approval_pending() {
+        let approvals = Approvals::new();
+        let (task, id) = pend_ls(&approvals).await;
+        let other = ApprovalId::new(id.get() + 1).expect("no es 0");
+        assert!(!approvals.void(other));
+        tokio::task::yield_now().await;
+        assert!(approvals.watch().borrow().is_some());
+        assert!(!task.is_finished());
+        // Sigue siendo aprobable por quien puede.
+        assert!(approvals.answer(id, ApprovedBy::Window, true));
+        assert!(matches!(
+            task.await.expect("la tarea"),
+            Decision::Approved(_)
+        ));
+    }
+
+    #[test]
+    fn void_with_nothing_pending_is_false() {
+        let approvals = Approvals::new();
+        assert!(!approvals.void(ApprovalId::new(1).expect("1 no es 0")));
+    }
+
+    #[tokio::test]
+    async fn void_after_an_answer_is_false_and_does_not_change_it() {
+        let approvals = Approvals::new();
+        let (task, id) = pend_ls(&approvals).await;
+        assert!(approvals.answer(id, ApprovedBy::Window, false));
+        assert!(!approvals.void(id));
+        assert_eq!(task.await.expect("la tarea"), Decision::Rejected);
+    }
+
+    /// Candado envenenado: falla cerrado, no anula nada.
+    #[test]
+    fn void_with_a_poisoned_lock_is_false() {
+        let approvals = Approvals::new();
+        let a = approvals.clone();
+        let joined = std::thread::spawn(move || {
+            let _held = a.inner.lock();
+            panic!("envenena el candado a propósito");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(!approvals.void(ApprovalId::new(1).expect("1 no es 0")));
     }
 
     /// `voice_ok` de un `run_command` con ese texto, sacado de `describe`.

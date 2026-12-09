@@ -364,7 +364,7 @@ impl Peer {
 
     /// El siguiente mensaje, sea cual sea.
     async fn recv_raw(&mut self) -> ServerMsg {
-        let bytes = tokio::time::timeout(Duration::from_secs(10), self.rx.recv())
+        let bytes = tokio::time::timeout(Duration::from_secs(11), self.rx.recv())
             .await
             .expect("el servidor tenía que contestar")
             .expect("el servidor cerró sin contestar");
@@ -1764,10 +1764,12 @@ fn every_close_is_debug_and_never_warns_by_itself() {
 // -- #84: plazo de escritura --
 
 /// Un cliente que manda su `Hello` y después no lee: cada escritura del servidor tarda `write_delay`
-/// (`None`: no termina nunca). `writes_done` cuenta las que sí terminaron.
+/// (`None`: no termina nunca). `writes_done` cuenta las que sí terminaron. Las primeras `ok_writes`
+/// escrituras terminan al instante (un cliente que lee un rato y luego se cuelga).
 struct SlowReader {
     hello: Option<Vec<u8>>,
     write_delay: Option<Duration>,
+    ok_writes: usize,
     writes_done: Arc<AtomicUsize>,
 }
 
@@ -1780,6 +1782,11 @@ impl Transport for SlowReader {
     }
 
     async fn write_line(&mut self, _line: &[u8]) -> io::Result<()> {
+        if self.ok_writes > 0 {
+            self.ok_writes -= 1;
+            self.writes_done.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
         match self.write_delay {
             Some(delay) => tokio::time::sleep(delay).await,
             None => std::future::pending().await,
@@ -1818,6 +1825,7 @@ fn slow_reader(env: &Env, write_delay: Option<Duration>) -> (SlowReader, Arc<Ato
     let conn = SlowReader {
         hello: Some(hello),
         write_delay,
+        ok_writes: 0,
         writes_done: Arc::clone(&writes_done),
     };
     (conn, writes_done)
@@ -2540,43 +2548,45 @@ async fn without_a_shutdown_it_fails_when_no_instance_is_left() {
     assert!(log.text().contains("terminó con pánico"), "{}", log.text());
 }
 
-/// #16 de D1-T5: el corte por `WRITE_LIMIT` de un cliente que no lee NO anula la aprobación pendiente:
-/// sigue pendiente hasta que caduca por su plazo (y después ya no se puede contestar).
-// decisión pendiente del mantenedor (#84): ¿debe anularse al cortar al cliente?
+/// #84, D1-T11 (decisión del mantenedor): cortar al cliente que no lee ANULA la aprobación pendiente
+/// en ese momento, sin esperar a los 120 s: lo que pedía no se ejecuta y queda `cancelada`.
 #[tokio::test(start_paused = true)]
-async fn cutting_a_slow_client_leaves_the_approval_pending_until_it_expires() {
+async fn cutting_a_slow_client_voids_the_pending_approval_at_once() {
     let env = Env::new();
     let (task, view) = env.pend().await;
     let (mut conn, _) = slow_reader(&env, None);
+    let started = tokio::time::Instant::now();
     let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
     assert_eq!(closed.ok(), Some(Closed::Eof));
-    env.assert_pending(&task).await;
-    // Nadie contesta: caduca, no se aprueba.
-    assert_eq!(task.await.expect("la tarea"), Decision::Expired);
+    // Resuelta ya, sin avanzar el reloj hasta la caducidad.
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "la aprobación seguía pendiente");
+    assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(120));
     assert!(env.approvals.watch().borrow().is_none());
     assert!(
         !env.approvals.answer(view.id, ApprovedBy::Window, true),
-        "tras caducar ya no es aprobable"
+        "anulada: ya no es aprobable"
     );
 }
 
-/// Tras cortar al cliente lento, una conexión de la ventana recién abierta recibe la aprobación
-/// pendiente y la contesta (aprobar o rechazar): la decisión llega a quien la espera.
+/// Tras anularla, una ventana recién abierta no recibe la tarjeta y no puede contestarla con la id
+/// vieja, ni aprobando ni rechazando.
 #[tokio::test(start_paused = true)]
-async fn after_cutting_a_slow_client_a_new_window_gets_the_pending_approval_and_can_answer_it() {
+async fn after_voiding_a_cut_clients_approval_a_new_window_does_not_get_it() {
     for approving in [true, false] {
         let env = Env::new();
         let (task, view) = env.pend().await;
         let (mut conn, _) = slow_reader(&env, None);
         let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
         assert_eq!(closed.ok(), Some(Closed::Eof));
-        env.assert_pending(&task).await;
+        assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
 
         let nonce = env.issue(NonceRole::Window);
         let closed = env
             .run(async |peer| {
                 peer.send(&hello(nonce));
-                assert_eq!(peer.recv().await, approval_prop(&view));
+                assert_eq!(peer.recv().await, no_approval());
                 if approving {
                     peer.send(&approve(1, view.id.get(), digest_of(&view)));
                 } else {
@@ -2587,22 +2597,94 @@ async fn after_cutting_a_slow_client_a_new_window_gets_the_pending_approval_and_
                         },
                     ));
                 }
-                let got = [peer.recv().await, peer.recv().await];
-                assert!(got.contains(&ok_reply(1)), "{got:?}");
-                assert!(got.contains(&no_approval()), "{got:?}");
+                let reply = loop {
+                    let msg = peer.recv().await;
+                    if matches!(msg, ServerMsg::Reply { .. }) {
+                        break msg;
+                    }
+                };
+                assert_eq!(
+                    reply,
+                    ServerMsg::Reply {
+                        id: 1,
+                        ok: false,
+                        error: Some("no está pendiente".to_owned()),
+                    },
+                    "aprobando={approving}"
+                );
                 peer.close();
             })
             .await;
         assert_eq!(closed, Closed::Eof);
-        match (approving, task.await.expect("la tarea")) {
-            (true, Decision::Approved(granted)) => {
-                assert_eq!(granted.by(), ApprovedBy::Window);
-                assert_eq!(granted.id(), view.id);
-            }
-            (false, Decision::Rejected) => {}
-            (_, other) => panic!("aprobando={approving}: salió {other:?}"),
-        }
     }
+}
+
+/// El corte por CUALQUIER envío (aquí el del estado, no el de la tarjeta) anula la aprobación que
+/// esa conexión había visto.
+#[tokio::test(start_paused = true)]
+async fn cutting_a_client_on_a_non_approval_send_also_voids_what_it_had_seen() {
+    let env = Env::new();
+    let (task, _view) = env.pend().await;
+    let (mut conn, writes_done) = slow_reader(&env, None);
+    // Lee la tarjeta, el estado, el acento y la posición (4 envíos) y se cuelga en el siguiente.
+    conn.ok_writes = 4;
+    let driver = async {
+        while writes_done.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+        env.set_state(TurnState::Thinking, VoiceState::Idle);
+    };
+    let (closed, ()) = tokio::join!(
+        serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)),
+        driver
+    );
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "la aprobación seguía pendiente");
+    assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
+}
+
+/// Un cliente que nunca vio una tarjeta no anula nada al cortarlo: la que aparece después sigue
+/// pendiente para otra ventana.
+#[tokio::test(start_paused = true)]
+async fn cutting_a_client_that_never_saw_a_card_voids_nothing() {
+    let env = Env::new();
+    let (mut conn, _) = slow_reader(&env, None);
+    let closed = serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5)).await;
+    assert_eq!(closed.ok(), Some(Closed::Eof));
+    // La aprobación llega después del corte.
+    let (task, _view) = env.pend().await;
+    env.assert_pending(&task).await;
+}
+
+/// Se anula para TODOS (decisión del mantenedor): aunque otra ventana también la viera, el corte del
+/// cliente lento la quita; la otra ve `None` y la acción no se ejecuta.
+#[tokio::test(start_paused = true)]
+async fn the_void_after_a_cut_is_for_everyone_not_only_for_the_slow_client() {
+    let env = Env::new();
+    let (task, _view) = env.pend().await;
+    let (mut slow, _) = slow_reader(&env, None);
+    let nonce = env.issue(NonceRole::Window);
+    let other = env.run(async |peer| {
+        peer.send(&hello(nonce));
+        // La ve, y después, cuando se corta al lento, la ve retirada.
+        let first = peer.recv().await;
+        assert!(
+            matches!(first, ServerMsg::Prop(Prop::Approval(Some(_)))),
+            "{first:?}"
+        );
+        loop {
+            if peer.recv().await == no_approval() {
+                break;
+            }
+        }
+        peer.close();
+    });
+    let cut = serve_window(&env, &mut slow, WRITE_LIMIT + Duration::from_secs(5));
+    let (closed, cut) = tokio::join!(other, cut);
+    assert_eq!(closed, Closed::Eof);
+    assert_eq!(cut.ok(), Some(Closed::Eof));
+    assert_eq!(task.await.expect("la tarea"), Decision::Cancelled);
 }
 
 #[test]
