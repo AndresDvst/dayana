@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dayana_common::pipe::{MAX_LINE, NonceRole};
 use dayana_common::shell_op::ShellOp;
@@ -201,6 +201,27 @@ impl ShellOpRunner for ShellOpSpawner {
 pub struct WindowLauncher {
     ui_exe: PathBuf,
     child: Mutex<Option<Child>>,
+    /// Lo que se espera a que un hijo vivo muestre su ventana antes de darlo por atascado (#148).
+    grace: Duration,
+}
+
+/// Plazo para que la interfaz recién lanzada muestre su ventana. Pasado, un hijo vivo sin ventana se
+/// olvida y se relanza; antes, relanzar duplicaría ventanas.
+const WINDOW_GRACE: Duration = Duration::from_secs(10);
+
+/// Segundos entre 1601 (origen de FILETIME) y 1970 (origen de Unix).
+const FILETIME_UNIX_SECS: u64 = 11_644_473_600;
+
+/// Edad de un proceso a partir de su hora de creación (FILETIME, en pasos de 100 ns).
+fn age_of(born: u64) -> Duration {
+    // shortcut: con el reloj antes de 1970 o retrasado, la edad sale 0 y el hijo cuenta como recién
+    // lanzado (no se relanza de más); mejorar si se ve un reloj inestable.
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let now =
+        (unix.as_secs() + FILETIME_UNIX_SECS) * 10_000_000 + u64::from(unix.subsec_nanos() / 100);
+    Duration::from_nanos(now.saturating_sub(born).saturating_mul(100))
 }
 
 impl WindowLauncher {
@@ -210,6 +231,7 @@ impl WindowLauncher {
         Self {
             ui_exe,
             child: Mutex::new(None),
+            grace: WINDOW_GRACE,
         }
     }
 
@@ -228,7 +250,23 @@ impl WindowLauncher {
             match child.wait(Duration::ZERO) {
                 // El hijo sigue vivo: si su ventana ya existe, se trae al frente (RF-06.2).
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    return bring_window_to_front(child.pid);
+                    if bring_window_to_front(child.pid)? || age_of(child.creation_time) < self.grace
+                    {
+                        return Ok(());
+                    }
+                    // #148: vivo pero sin ventana pasado el plazo. Se termina ese hijo (lo lanzamos
+                    // nosotros, con su handle) para no dejar procesos huérfanos, se suelta la ranura y se
+                    // lanza otra interfaz; antes se daba `Ok` sin hacer nada, para siempre.
+                    tracing::warn!(
+                        pid = child.pid,
+                        "ventana: la interfaz sigue viva sin ventana; se termina y se relanza"
+                    );
+                    if let Err(e) = child.terminate() {
+                        tracing::warn!(pid = child.pid, error = %e, "ventana: no se pudo terminar la interfaz atascada");
+                    }
+                    // shortcut: el nonce del hijo terminado queda en la tabla hasta que caduque (atado a su
+                    // PID y hora, nadie más lo canjea); añadir un retiro en NonceTable si crece.
+                    *slot = None;
                 }
                 Err(e) => return Err(e),
                 Ok(code) => {
@@ -253,14 +291,14 @@ impl WindowLauncher {
     }
 }
 
-/// Trae al frente la ventana del hijo `pid` si ya existe (RF-06.2). Si todavía no hay ninguna
-/// (la ventana aún arranca), no es un error: se devuelve `Ok` y la próxima pulsación la traerá.
-fn bring_window_to_front(pid: u32) -> io::Result<()> {
+/// Trae al frente la ventana del hijo `pid` si ya existe (RF-06.2) y da `true`; `false` si todavía no
+/// hay ninguna (aún arranca o está atascado: lo decide quien llama según la edad del hijo).
+fn bring_window_to_front(pid: u32) -> io::Result<bool> {
     let windows = window_list::visible_windows()?;
     let Some(window) = windows.iter().find(|w| w.pid == pid) else {
-        return Ok(());
+        return Ok(false);
     };
-    window_style::bring_to_front(window.hwnd)
+    window_style::bring_to_front(window.hwnd).map(|()| true)
 }
 
 /// El lanzador real de la isla (`dayana-win-ui --island`) para [`crate::island::supervise`].
@@ -947,29 +985,157 @@ mod tests {
         assert_eq!(same, Some(pid), "open relanzó la ventana");
     }
 
-    /// W-10a: con un hijo vivo sin ventana, `open` da `Ok` dos veces y no relanza (el PID no cambia).
-    /// Corre en Wine: `cmd.exe /c ping` no necesita escritorio.
+    /// #148: con un hijo vivo pero sin ventana, `open` no puede dar `Ok` en silencio: olvida ese hijo e
+    /// intenta relanzar la interfaz. Aquí el exe no existe, así que el relanzado falla con error y la
+    /// ranura queda vacía (la próxima llamada podrá lanzar de nuevo). Corre en Wine: `cmd.exe /c ping`
+    /// no necesita escritorio.
     #[test]
-    fn open_with_a_live_child_that_has_no_window_is_ok_and_does_not_relaunch() {
+    fn open_with_a_live_child_that_has_no_window_forgets_it_and_tries_to_relaunch() {
+        let (log, _guard) = super::super::tests::capture_log();
+        let (mut launcher, pid) = launcher_with_windowless_child();
+        // Plazo de gracia 0: el hijo ya cuenta como atascado, sin esperar de verdad.
+        launcher.grace = Duration::ZERO;
+        let _kill = KillChild(&launcher);
+        // Segundo handle del mismo proceso: la ranura se vacía y ya no se puede preguntar por él.
+        let probe = {
+            let slot = lock_recovering(&launcher.child, "de la ventana lanzada");
+            let child = slot.as_ref().expect("hijo en la ranura");
+            Child {
+                handle: child.handle.try_clone().expect("duplicar el handle"),
+                pid: child.pid,
+                creation_time: child.creation_time,
+            }
+        };
+
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        assert!(
+            launcher.open(&nonces).is_err(),
+            "con el hijo vivo y sin ventana, open dio Ok sin lanzar nada (#148)"
+        );
+        let slot = lock_recovering(&launcher.child, "de la ventana lanzada")
+            .as_ref()
+            .map(|c| c.pid);
+        assert_ne!(slot, Some(pid), "la ranura sigue con el hijo sin ventana");
+        assert!(
+            log.text().contains("sigue viva sin ventana"),
+            "faltó la línea de registro:\n{}",
+            log.text()
+        );
+        // El hijo olvidado se terminó (no queda huérfano); espera acotada a que el sistema lo refleje.
+        assert!(
+            probe.wait(Duration::from_secs(5)).is_ok(),
+            "el hijo olvidado sigue vivo tras open (#148)"
+        );
+        // Sin hijo en la ranura, la 2.ª llamada vuelve a intentar el lanzamiento (no queda atascada).
+        assert!(launcher.open(&nonces).is_err(), "2.ª llamada");
+    }
+
+    /// #148: una interfaz recién lanzada aún no tiene ventana; dentro del plazo de gracia `open` no
+    /// relanza (duplicaría ventanas) ni toca la ranura.
+    #[test]
+    fn open_with_a_young_child_that_has_no_window_yet_does_not_relaunch() {
+        let (launcher, pid) = launcher_with_windowless_child();
+        let _kill = KillChild(&launcher);
+
+        let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
+        assert!(launcher.open(&nonces).is_ok(), "dentro del plazo de gracia");
+        let slot = lock_recovering(&launcher.child, "de la ventana lanzada")
+            .as_ref()
+            .map(|c| c.pid);
+        assert_eq!(slot, Some(pid), "se relanzó dentro del plazo de gracia");
+    }
+
+    /// Un lanzador con un exe inexistente y un hijo vivo sin ventana en la ranura. `ping` mantiene el
+    /// proceso vivo sin abrir ninguna ventana y no necesita escritorio (corre en Wine).
+    fn launcher_with_windowless_child() -> (WindowLauncher, u32) {
         let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
-        // `ping -n 30` mantiene el proceso vivo sin abrir ninguna ventana.
         let child = spawn_child(
             cmd,
-            &[OsString::from("/c"), OsString::from("ping -n 30 127.0.0.1")],
+            &[OsString::from("/c"), OsString::from("ping -n 20 127.0.0.1")],
             &[],
         )
         .expect("lanzar cmd");
         let pid = child.pid;
         let launcher = WindowLauncher::new(PathBuf::from(r"C:\no\existe\dayana-win-ui.exe"));
         *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(child);
+        (launcher, pid)
+    }
+
+    /// #148, PC real: tras lanzar `dayana-win-ui.exe --sudo 1` (sin *nonce*) tres veces, un hijo vivo sin
+    /// ventana en la ranura no atasca el lanzador: `open` lanza la interfaz de verdad (otro PID).
+    /// Necesita DAYANA_WIN_UI_EXE; no abre micrófono ni altavoz.
+    #[test]
+    #[ignore = "PC real: lanza dayana-win-ui.exe (--sudo 1 x3 y --window); necesita DAYANA_WIN_UI_EXE"]
+    fn after_sudo_without_nonce_the_window_still_opens() {
+        let exe =
+            PathBuf::from(std::env::var_os("DAYANA_WIN_UI_EXE").expect("falta DAYANA_WIN_UI_EXE"));
+        for n in 1..=3 {
+            let child = spawn_child(&exe, &[OsString::from("--sudo"), OsString::from("1")], &[])
+                .expect("lanzar --sudo 1");
+            let code = child
+                .wait(Duration::from_secs(30))
+                .expect("--sudo 1 termina");
+            assert_eq!(
+                code, 0,
+                "--sudo 1 (vuelta {n}) debe salir con 0 sin hacer nada"
+            );
+        }
+        // Un hijo vivo y sin ventana ocupa la ranura (el estado atascado de la G3).
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot en el entorno");
+        let ps = Path::new(&system_root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let stuck = spawn_child(
+            &ps,
+            &[
+                OsString::from("-NoProfile"),
+                OsString::from("-Command"),
+                OsString::from("Start-Sleep -Seconds 30"),
+            ],
+            &[],
+        )
+        .expect("lanzar PowerShell sin ventana");
+        let stuck_pid = stuck.pid;
+        // Segundo handle para terminar PowerShell al final si `open` no lo hizo.
+        let stuck_probe = Child {
+            handle: stuck.handle.try_clone().expect("duplicar el handle"),
+            pid: stuck.pid,
+            creation_time: stuck.creation_time,
+        };
+        let mut launcher = WindowLauncher::new(exe);
+        // PowerShell tiene menos de 1 s: con el plazo normal entraría en la gracia y no se relanzaría.
+        launcher.grace = Duration::ZERO;
+        *lock_recovering(&launcher.child, "de la ventana lanzada") = Some(stuck);
         let _kill = KillChild(&launcher);
 
         let nonces = Mutex::new(NonceTable::new(dayana_win32::random_bytes::<32>));
-        assert!(launcher.open(&nonces).is_ok(), "1.ª llamada");
-        assert!(launcher.open(&nonces).is_ok(), "2.ª llamada");
-        let same = lock_recovering(&launcher.child, "de la ventana lanzada")
+        launcher.open(&nonces).expect("open lanza la interfaz");
+        let now = lock_recovering(&launcher.child, "de la ventana lanzada")
             .as_ref()
             .map(|c| c.pid);
-        assert_eq!(same, Some(pid), "open relanzó con el hijo vivo");
+        assert!(
+            now.is_some_and(|p| p != stuck_pid),
+            "open no lanzó la interfaz: sigue el hijo sin ventana (#148)"
+        );
+        if stuck_probe.wait(Duration::ZERO).is_err()
+            && let Err(e) = stuck_probe.terminate()
+        {
+            eprintln!("no se pudo matar PowerShell (PID {stuck_pid}): {e}");
+        }
+    }
+
+    /// `age_of` (#148): un FILETIME de «hace 5 s» da unos 5 s; uno futuro, 0 (no se relanza de más).
+    #[test]
+    fn age_of_measures_the_age_and_clamps_the_future_to_zero() {
+        let now_ft = || {
+            let unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("reloj posterior a 1970");
+            (unix.as_secs() + FILETIME_UNIX_SECS) * 10_000_000
+        };
+        let age = age_of(now_ft() - 5 * 10_000_000);
+        assert!(
+            age >= Duration::from_secs(5) && age < Duration::from_secs(10),
+            "edad fuera de rango: {age:?}"
+        );
+        assert_eq!(age_of(now_ft() + 60 * 10_000_000), Duration::ZERO);
     }
 }
