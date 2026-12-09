@@ -18,19 +18,33 @@ const AUMID: &str = concat!("io.github.andresdvst", ".Dayana");
 /// Nombre del icono del paquete, armado aparte para no repetir el literal en cada aserción.
 const ICO: &str = concat!("dayana", ".ico");
 
-/// Las líneas de código: sin las que son solo un comentario (`#`), para que un nombre en un comentario
-/// o en un mensaje no haga pasar una aserción.
+/// Las líneas de código: sin las que son solo un comentario (`#`) ni las de un bloque `<# … #>` (la cabecera de
+/// install.ps1, que lista nombres y códigos), para que un nombre en un comentario o en un mensaje no haga pasar
+/// una aserción.
 fn code_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().filter(|l| !l.trim_start().starts_with('#'))
+    let mut in_block = false;
+    text.lines().filter(move |l| {
+        // El archivo empieza con BOM: no es un espacio para `trim_start`.
+        let t = l.trim_start_matches('\u{feff}').trim_start();
+        if in_block {
+            in_block = !t.contains("#>");
+            return false;
+        }
+        if t.starts_with("<#") {
+            in_block = !t.contains("#>");
+            return false;
+        }
+        !t.starts_with('#')
+    })
 }
 
 /// Cuerpo de `function <name>` hasta la siguiente función de primer nivel (o el final del archivo),
 /// sin sus líneas de comentario.
 fn function_body(src: &str, name: &str) -> String {
-    let head = format!("\nfunction {name} ");
+    let head = format!("\nfunction {name} {{");
     let start = src
         .find(&head)
-        .unwrap_or_else(|| panic!("install.ps1 no define `function {name}`"));
+        .unwrap_or_else(|| panic!("falta `function {name} {{` en install.ps1"));
     let rest = &src[start + 1..];
     let end = rest.find("\nfunction ").unwrap_or(rest.len());
     code_lines(&rest[..end]).collect::<Vec<_>>().join("\n")
@@ -156,6 +170,22 @@ fn phase_2_copies_and_verifies_the_icon() {
         &[&format!("Name = '{ICO}'"), "Sha = (& $decode $IcoShaB64)"],
     );
     assert_line("Invoke-Phase2", &["$files[2].Sha", "-cmatch"]);
+    // El índice 2 de `$files` es el icono: el tercer elemento de la lista, tras los dos exe.
+    let body = function_body(INSTALL_PS1, "Invoke-Phase2");
+    let list = body
+        .lines()
+        .find(|l| l.trim_start().starts_with("$files = @(@{"))
+        .expect("Invoke-Phase2 debe armar `$files = @(@{ Name = …`");
+    let names: Vec<_> = list
+        .split("Name = '")
+        .skip(1)
+        .map(|n| n.split('\'').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        ["dayana.exe", "dayana-win-ui.exe", ICO],
+        "`$files[2]` es el icono: el orden de `$files` debe ser exe, ventana, icono"
+    );
     // La suma se calcula sobre la copia ya protegida de cada archivo de `$files` (el icono incluido).
     assert_line("Invoke-Phase2", &["-ine $f.Sha", "return 14"]);
 }
@@ -189,10 +219,6 @@ fn build_removes_the_icon_with_rm_f() {
     let rm: Vec<_> = code_lines(BUILD_SH)
         .filter(|l| l.contains("rm -f"))
         .collect();
-    assert!(
-        rm.len() >= 2,
-        "build-windows.sh debe limpiar el paquete previo y en el `trap`: {rm:?}"
-    );
     for l in &rm {
         assert!(
             l.contains(ICO),
@@ -210,6 +236,12 @@ fn build_removes_the_icon_with_rm_f() {
         rm.iter()
             .any(|l| l.trim_start().starts_with("rm -f") && files.iter().all(|f| l.contains(f))),
         "la línea que borra el paquete previo debe nombrar {files:?}: {rm:?}"
+    );
+    // Y la limpieza del `trap` (un `for … do rm -f`) nombra los mismos cinco.
+    assert!(
+        rm.iter()
+            .any(|l| l.trim_start().starts_with("for ") && files.iter().all(|f| l.contains(f))),
+        "la limpieza del `trap` debe borrar {files:?}: {rm:?}"
     );
 }
 
@@ -294,16 +326,20 @@ const VAD_RS: &str = include_str!("../../../dayana-voice/src/vad/mod.rs");
 fn block(start: &str, end: &str) -> &'static str {
     let from = INSTALL_PS1
         .find(start)
-        .expect("falta el bloque en install.ps1");
+        .unwrap_or_else(|| panic!("falta en install.ps1 el bloque que empieza por `{start}`"));
     let rest = &INSTALL_PS1[from..];
-    let len = rest.find(&format!("\n{end}\n")).expect("bloque sin cierre");
+    let len = rest.find(&format!("\n{end}\n")).unwrap_or_else(|| {
+        panic!("el bloque `{start}` de install.ps1 no tiene una línea `{end}` que lo cierre")
+    });
     &rest[..len]
 }
 
 /// Lo que va entre la primera `'` después de `key` y la siguiente.
 fn quoted<'a>(text: &'a str, key: &str) -> &'a str {
     let rest = &text[text.find(key).unwrap_or_else(|| panic!("falta `{key}`")) + key.len()..];
-    rest.split('\'').nth(1).expect("valor entre comillas")
+    rest.split('\'')
+        .nth(1)
+        .unwrap_or_else(|| panic!("`{key}` no va seguido de un valor entre comillas simples"))
 }
 
 /// Las líneas `'nombre sha256'` de un trozo de `$ZipSources`.
@@ -415,9 +451,13 @@ fn the_installer_downloads_the_pinned_zips() {
     ];
     assert_eq!(table.matches("Zip = '").count(), zips.len());
     for (name, sha, url, size) in zips {
-        let entry = &table[table.find(&format!("Zip = '{name}'")).expect(name)..];
+        let entry = &table[table
+            .find(&format!("Zip = '{name}'"))
+            .unwrap_or_else(|| panic!("`Get-Zips` no tiene `Zip = '{name}'`"))..];
         assert_eq!(quoted(entry, "Sha = "), sha, "{name}");
-        let source = &sources[sources.find(&format!("'{name}' = @{{")).expect(name)..];
+        let source = &sources[sources
+            .find(&format!("'{name}' = @{{"))
+            .unwrap_or_else(|| panic!("`$ZipSources` no tiene `'{name}' = @{{`"))..];
         assert_eq!(quoted(source, "Url = "), url, "{name}");
         assert!(
             source.starts_with(&format!("'{name}' = @{{ Size = {size};")),
@@ -445,7 +485,9 @@ fn phase_2_carries_the_zip_functions() {
 /// El valor de la constante `&str` cuya declaración empieza por `decl` en un fuente de Rust.
 fn rust_str(src: &'static str, decl: &str) -> &'static str {
     let rest = &src[src.find(decl).unwrap_or_else(|| panic!("falta `{decl}`")) + decl.len()..];
-    rest.split('"').nth(1).expect("valor entre comillas")
+    rest.split('"')
+        .nth(1)
+        .unwrap_or_else(|| panic!("`{decl}` no va seguido de un valor entre comillas"))
 }
 
 /// Los nombres de la lista de binarios `decl` del demonio; `exe` resuelve el que va por constante.
@@ -511,10 +553,16 @@ fn each_zip_lands_where_the_daemon_looks() {
     let table = block("\nfunction Get-Zips {", "}");
     let sources = block("\n$ZipSources = @{", "}");
     for (zip, dir, need, mut names) in zips {
-        let entry = &table[table.find(&format!("Zip = '{zip}'")).expect(zip)..];
+        let entry = &table[table
+            .find(&format!("Zip = '{zip}'"))
+            .unwrap_or_else(|| panic!("`Get-Zips` no tiene `Zip = '{zip}'`"))..];
         assert_eq!(quoted(entry, "Dir = "), dir, "Dir de {zip}");
-        let source = &sources[sources.find(&format!("'{zip}' = @{{")).expect(zip)..];
-        let source = &source[..source.find("\n    ) }").expect("bloque de zip sin cierre")];
+        let source = &sources[sources
+            .find(&format!("'{zip}' = @{{"))
+            .unwrap_or_else(|| panic!("`$ZipSources` no tiene `'{zip}' = @{{`"))..];
+        let source = &source[..source
+            .find("\n    ) }")
+            .unwrap_or_else(|| panic!("el bloque de `{zip}` en `$ZipSources` no tiene cierre"))];
         assert_eq!(quoted(source, "Need = "), need, "Need de {zip}");
         let mut found: Vec<_> = zip_files(source).into_iter().map(|(n, _)| n).collect();
         found.sort_unstable();
@@ -590,10 +638,14 @@ fn data_roots_are_appdata_and_local_appdata() {
         .iter()
         .position(|l| {
             l.starts_with("if (")
+                && l.contains(" -or ") // con `-and` solo fallaría si faltaran las dos
+                && !l.contains(" -and ")
                 && l.contains("IsNullOrWhiteSpace($roaming)")
                 && l.contains("IsNullOrWhiteSpace($local)")
         })
-        .expect("Get-DataRoots debe comprobar las dos carpetas con IsNullOrWhiteSpace");
+        .expect(
+            "Get-DataRoots debe comprobar las dos carpetas con IsNullOrWhiteSpace unidas por `-or`",
+        );
     assert!(
         lines[guard + 1].starts_with("throw "),
         "la comprobación de Get-DataRoots debe terminar en `throw`"
@@ -808,12 +860,24 @@ fn vc_exe_is_locked_from_signature_check_until_it_has_run() {
 
 // --- #93 MEDIO 6: lo que `install.ps1` y el código de Rust tienen que acordar ---
 
-/// Los textos entre comillas simples de una línea de código de install.ps1 que empieza por `decl`.
+/// Los elementos de la lista `decl@('a', 'b', …)` de una línea de código de install.ps1, sin sus comillas.
 fn ps_quoted_list(decl: &str) -> Vec<&'static str> {
     let line = code_lines(INSTALL_PS1)
         .find(|l| l.starts_with(decl))
         .unwrap_or_else(|| panic!("falta la línea `{decl}…` en install.ps1"));
-    line.split('\'').skip(1).step_by(2).collect()
+    let items = line[decl.len()..]
+        .strip_prefix("@(")
+        .and_then(|l| l.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("`{decl}` debe ir seguido de `@(…)`: {line}"));
+    items
+        .split(',')
+        .map(|i| {
+            i.trim()
+                .strip_prefix('\'')
+                .and_then(|i| i.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("elemento sin comillas simples en `{line}`"))
+        })
+        .collect()
 }
 
 /// `$ok` de `ConvertTo-KeyBytes` son códigos de carácter (rangos `-ge/-le` y listas `-in`): los mismos que
@@ -866,14 +930,20 @@ fn the_provider_names_are_the_daemons() {
     }
 }
 
-/// `$Roots.<root>` más los componentes de `rel`, como los junta el instalador con `Join-Path`.
-fn ps_join(root: &str, rel: &std::path::Path) -> String {
-    rel.components().fold(format!("$Roots.{root}"), |acc, c| {
-        format!(
-            "(Join-Path {acc} '{}')",
-            c.as_os_str().to_str().expect("UTF-8")
+/// Los tramos de una expresión `Join-Path` (anidada o con una sola ruta): la raíz y cada componente, sin
+/// comillas. Así `(Join-Path (Join-Path $R 'a') 'b')` y `(Join-Path $R 'a\b')` dan lo mismo.
+/// shortcut: los tramos no pueden llevar espacios, mejorar si el instalador usa uno.
+fn ps_path_parts(expr: &str) -> Vec<String> {
+    expr.replace(['(', ')'], " ")
+        .split_whitespace()
+        .filter(|t| *t != "Join-Path")
+        .flat_map(
+            |t| match t.strip_prefix('\'').and_then(|q| q.strip_suffix('\'')) {
+                Some(q) => q.split(['\\', '/']).map(str::to_owned).collect(),
+                None => vec![t.to_owned()],
+            },
         )
-    })
+        .collect()
 }
 
 #[test]
@@ -884,19 +954,34 @@ fn the_installer_looks_for_the_files_where_the_daemon_writes_them() {
         std::path::Path::new("/L"),
     );
     let paths = dayana_common::paths::Paths::resolve_windows(home, roaming, local);
-    let rel = |p: &std::path::Path, root: &std::path::Path| {
-        p.strip_prefix(root).expect("cuelga de su raíz").to_owned()
+    let body = function_body(INSTALL_PS1, "Get-InstallAnswers");
+    // `var` se asigna con `Test-PathPresent <ruta>`; la ruta es la raíz de datos más lo que cuelga de ella.
+    let check = |var: &str, root_name: &str, file: &std::path::Path, root: &std::path::Path| {
+        let prefix = format!("{var} = Test-PathPresent ");
+        let expr = body
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("Get-InstallAnswers debe tener `{prefix}<ruta>`"));
+        let mut want = vec![format!("$Roots.{root_name}")];
+        want.extend(
+            file.strip_prefix(root)
+                .expect("cuelga de su raíz")
+                .components()
+                .map(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .expect("el nombre de la ruta de Paths no es UTF-8")
+                        .to_owned()
+                }),
+        );
+        assert_eq!(
+            ps_path_parts(expr),
+            want,
+            "`{var}` no mira donde escribe el demonio"
+        );
     };
-    let config = ps_join("Roaming", &rel(&paths.config_file, roaming));
-    let secrets = ps_join("Local", &rel(&paths.secrets_file, local));
-    assert_line(
-        "Get-InstallAnswers",
-        &["$configured = Test-PathPresent", &config],
-    );
-    assert_line(
-        "Get-InstallAnswers",
-        &["$hasKeys = Test-PathPresent", &secrets],
-    );
+    check("$configured", "Roaming", &paths.config_file, roaming);
+    check("$hasKeys", "Local", &paths.secrets_file, local);
 }
 
 /// El texto que arma `Get-InstallAnswers` (las plantillas están en install.ps1, aquí se rellenan) lo
@@ -912,10 +997,14 @@ fn the_init_config_text_is_what_the_daemon_parses() {
         ("ram_total_mb=$($Detected.RamTotalMb)", "ram_total_mb="),
     ];
     let body = function_body(INSTALL_PS1, "Get-InstallAnswers");
-    for (template, _) in templates {
+    for (template, key) in templates {
         assert!(
             body.contains(&format!("\"{template}\"")),
             "Get-InstallAnswers debe armar la línea \"{template}\""
+        );
+        assert!(
+            template.starts_with(key),
+            "la plantilla `{template}` debe empezar por la clave `{key}` que lee el demonio"
         );
     }
     let model = "deepseek-ai/deepseek-v4.1-flash-maas";
@@ -941,6 +1030,12 @@ fn the_init_config_text_is_what_the_daemon_parses() {
         !text.contains('$'),
         "quedó una variable sin rellenar: {text}"
     );
+    for (_, key) in templates {
+        assert!(
+            text.lines().any(|l| l.starts_with(key)),
+            "el texto armado no tiene ninguna línea `{key}…`: {text}"
+        );
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = dayana_common::paths::Paths::resolve(dir.path(), None, None);
     std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
@@ -1017,26 +1112,42 @@ fn line_pos(lines: &[String], prefix: &str) -> usize {
         .unwrap_or_else(|| panic!("falta una línea que empiece por `{prefix}`"))
 }
 
+/// Las funciones que `Invoke-ElevatedPhase` copia al proceso elevado (la lista del `foreach ($name in …)`).
+fn elevated_function_names() -> Vec<String> {
+    let body = function_body(INSTALL_PS1, "Invoke-ElevatedPhase");
+    let names = body
+        .lines()
+        .find(|l| l.trim_start().starts_with("foreach ($name in ") && l.contains('\''))
+        .expect("Invoke-ElevatedPhase debe recorrer una lista de funciones entre comillas");
+    let names: Vec<_> = names
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+    assert!(names.iter().any(|n| n == "Invoke-Phase2"), "{names:?}");
+    names
+}
+
 /// Largo del argumento `-EncodedCommand` que arma `Invoke-ElevatedPhase`: el mismo recorte (sin comentarios ni
 /// sangrías, `[System.` → `[`), las mismas funciones y la llamada con argumentos en base64 de `path_bytes`
 /// bytes por ruta. Sin PowerShell, así que `ScriptBlock.ToString()` se aproxima por el texto entre llaves.
 fn elevated_command_len(path_bytes: usize) -> usize {
     let b64 = |n: usize| 4 * n.div_ceil(3);
-    let list = function_body(INSTALL_PS1, "Invoke-ElevatedPhase");
-    let names = list
-        .lines()
-        .find(|l| l.trim_start().starts_with("foreach ($name in "))
-        .expect("Invoke-ElevatedPhase debe recorrer la lista de funciones");
-    let names: Vec<_> = names.split('\'').skip(1).step_by(2).collect();
-    assert!(names.contains(&"Invoke-Phase2"), "{names:?}");
+    let names = elevated_function_names();
     let mut text = String::from(
         "$env:PSModulePath = Join-Path $PSHOME 'Modules'\n$ErrorActionPreference = 'Stop'\nSet-StrictMode -Version Latest\n",
     );
     for name in names {
         let head = format!("\nfunction {name} {{\n");
-        let from = INSTALL_PS1.find(&head).expect(name) + head.len();
+        let from = INSTALL_PS1
+            .find(&head)
+            .unwrap_or_else(|| panic!("falta `function {name} {{` en install.ps1"))
+            + head.len();
         let rest = &INSTALL_PS1[from..];
-        let body = &rest[..rest.find("\n}").expect("función sin cierre")];
+        let body = &rest[..rest
+            .find("\n}")
+            .unwrap_or_else(|| panic!("`function {name}` no tiene `}}` en la columna 0"))];
         text.push_str(&format!("function {name} {{\n"));
         for line in code_lines(body) {
             text.push_str(
@@ -1048,7 +1159,9 @@ fn elevated_command_len(path_bytes: usize) -> usize {
         }
         text.push_str("}\n");
     }
-    // Modo más largo («uninstall»), las tres sumas de 64 caracteres y dos rutas.
+    // Modo más largo («uninstall»), las tres sumas de 64 caracteres y dos rutas, más el texto fijo de la llamada
+    // (`$r = @(Invoke-Phase2 -ModeB64 '' …)` y el `exit`, unos 130 caracteres). El relleno es aproximado: la
+    // prueba que lo usa deja un 5 % de margen.
     let args = b64(9) + 3 * b64(64) + 2 * b64(path_bytes);
     text.push_str(&"x".repeat(args + 130));
     b64(text.encode_utf16().count() * 2)
@@ -1065,9 +1178,10 @@ fn the_elevated_command_fits_the_command_line() {
         .and_then(|l| l.split(')').next())
         .and_then(|n| n.parse().ok())
         .expect("Invoke-ElevatedPhase debe comparar `$encoded.Length -gt <tope>`");
-    assert!(
-        guard <= 32_000,
-        "la guarda ({guard}) pasa de lo que admite Windows"
+    // 30 000 es lo más largo medido en el PC (pasa; 37 104 falla): subir la guarda exige medirlo de nuevo.
+    assert_eq!(
+        guard, 30_000,
+        "la guarda de Invoke-ElevatedPhase ({guard}) debe ser 30 000, lo máximo medido en el PC"
     );
     // Rutas de 100 bytes (usuario con acentos incluido); más largas las frena la guarda con su mensaje.
     let len = elevated_command_len(100);
@@ -1075,10 +1189,89 @@ fn the_elevated_command_fits_the_command_line() {
         len > 10_000,
         "la construcción no está midiendo las funciones ({len})"
     );
+    // La medida es aproximada (sin PowerShell): se exige un 5 % de margen bajo la guarda.
     assert!(
-        len <= guard,
-        "el comando elevado mide {len} caracteres y la guarda lo corta en {guard}: acortar las funciones copiadas a la fase 2"
+        len + len / 20 <= guard,
+        "el comando elevado mide ~{len} caracteres (+5 % de margen) y la guarda lo corta en {guard}: acortar las funciones copiadas a la fase 2"
     );
+}
+
+/// Una función nueva llamada desde las que viajan a la fase 2 compilaría y fallaría solo en el PC elevado
+/// («no se reconoce el término»): toda función de install.ps1 que nombren sus cuerpos tiene que ir en la lista.
+/// shortcut: sensible a mayúsculas, no ve llamadas indirectas (`& $nombre`) y solo reconoce `function` en la
+/// columna 0; mejorar si install.ps1 cambia de estilo.
+#[test]
+fn phase_2_functions_only_call_functions_that_travel() {
+    let travel = elevated_function_names();
+    let defined: Vec<_> = INSTALL_PS1
+        .lines()
+        .filter_map(|l| l.strip_prefix("function ")?.split(' ').next())
+        .collect();
+    assert!(defined.len() > travel.len(), "no se leyeron las funciones");
+    for name in &travel {
+        let body = function_body(INSTALL_PS1, name);
+        for other in defined.iter().filter(|d| !travel.iter().any(|t| t == *d)) {
+            assert!(
+                !mentions(&body, other),
+                "`{name}` viaja a la fase 2 y llama a `{other}`, que no está en la lista de Invoke-ElevatedPhase"
+            );
+        }
+    }
+}
+
+/// `token` aparece en `body` como palabra entera (sin letras, cifras ni `-` pegadas a los lados).
+fn mentions(body: &str, token: &str) -> bool {
+    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    body.match_indices(token).any(|(i, _)| {
+        !body[..i].ends_with(is_name_char) && !body[i + token.len()..].starts_with(is_name_char)
+    })
+}
+
+/// Las funciones copiadas van como texto a otro proceso: no ven las variables del script (ni `$script:` ni
+/// `$PSCmdlet`) y con StrictMode fallarían solo en el PC elevado. Las variables de nivel de script se leen del
+/// propio install.ps1 (líneas `$Nombre = …` en la columna 0), más `$Roots`, que es un parámetro del script.
+#[test]
+fn phase_2_functions_do_not_use_script_variables() {
+    let script_vars: Vec<_> = code_lines(INSTALL_PS1)
+        .filter_map(|l| {
+            let rest = l.strip_prefix('$')?;
+            let name = rest.split([' ', '=']).next()?;
+            let ok = rest[name.len()..].trim_start().starts_with('=')
+                && !name.contains(':')
+                && name != "ErrorActionPreference"; // el texto elevado lo fija él mismo
+            ok.then_some(name)
+        })
+        .collect();
+    assert!(
+        script_vars.contains(&"ZipSources") && script_vars.contains(&"RunKey"),
+        "no se leyeron las variables del script: {script_vars:?}"
+    );
+    for name in elevated_function_names() {
+        let body = function_body(INSTALL_PS1, &name);
+        for forbidden in ["$script:", "$PSCmdlet"] {
+            assert!(
+                !body.contains(forbidden),
+                "`{name}` viaja a la fase 2 y usa `{forbidden}`, que allí no existe"
+            );
+        }
+        for var in script_vars.iter().chain(&["Roots"]) {
+            assert!(
+                !mentions(&body, &format!("${var}")),
+                "`{name}` viaja a la fase 2 y usa la variable del script `${var}`, que allí no existe"
+            );
+        }
+    }
+}
+
+/// `code_lines` no se vacía por error (p. ej. un `<#` sin cierre se lo comería todo): sigue viendo el código.
+#[test]
+fn code_lines_still_see_the_code() {
+    for f in ["function Invoke-Phase2", "function Uninstall-Dayana"] {
+        assert!(
+            code_lines(INSTALL_PS1).any(|l| l.starts_with(f)),
+            "`code_lines` no ve `{f}` en install.ps1 (¿un `<#` sin cerrar?)"
+        );
+    }
 }
 
 /// Cada descarga se compara con su sha256 ANTES de recibir su nombre definitivo, y se baja con el que fija la tabla.
@@ -1097,12 +1290,15 @@ fn downloads_are_verified_before_they_are_used() {
         "Install-Models comprueba el sha256 de la copia antes de moverla"
     );
     let all = trimmed_lines("Save-Downloads");
+    let call = "Save-Download $d.Url (Join-Path $Stage $d.Name) $d.Size $d.Sha";
     assert!(
-        all.contains(&"Save-Download $d.Url (Join-Path $Stage $d.Name) $d.Size $d.Sha".to_owned())
+        all.contains(&call.to_owned()),
+        "Save-Downloads debe bajar con el tamaño y el sha de la tabla: `{call}`"
     );
     assert!(
         all.iter()
-            .any(|l| l.starts_with("$needed += @{ Name = $p.Zip;") && l.contains("Sha = $p.Sha;"))
+            .any(|l| l.starts_with("$needed += @{ Name = $p.Zip;") && l.contains("Sha = $p.Sha;")),
+        "Save-Downloads debe pasar el sha de cada zip de `Get-Zips` (`$needed += @{{ Name = $p.Zip; … Sha = $p.Sha; …`)"
     );
 }
 
@@ -1118,9 +1314,13 @@ fn the_download_size_is_capped() {
     );
     assert!(
         recv.iter()
-            .any(|l| l.starts_with("if (-not $AtMost -and ($total -ne $Size)) { throw"))
+            .any(|l| l.starts_with("if (-not $AtMost -and ($total -ne $Size)) { throw")),
+        "Receive-File debe rechazar un archivo más corto que el tamaño fijado, salvo con `-AtMost` (`if (-not $AtMost -and ($total -ne $Size)) {{ throw`)"
     );
-    assert!(trimmed_lines("Save-Download").contains(&"Receive-File $Url $part $Size".to_owned()));
+    assert!(
+        trimmed_lines("Save-Download").contains(&"Receive-File $Url $part $Size".to_owned()),
+        "Save-Download debe bajar con el tamaño de la tabla: `Receive-File $Url $part $Size`"
+    );
 }
 
 /// Solo HTTPS: la solicitud usa TLS 1.2, se rechaza una redirección fuera de HTTPS antes de leer el cuerpo y
@@ -1130,7 +1330,8 @@ fn downloads_only_use_https() {
     let recv = trimmed_lines("Receive-File");
     assert!(
         recv.iter()
-            .any(|l| l.contains("SecurityProtocolType]::Tls12"))
+            .any(|l| l.contains("SecurityProtocolType]::Tls12")),
+        "Receive-File debe fijar TLS 1.2 (`SecurityProtocolType]::Tls12`)"
     );
     assert!(
         line_pos(
@@ -1139,7 +1340,10 @@ fn downloads_only_use_https() {
         ) < line_pos(&recv, "$source = $response.GetResponseStream()"),
         "se comprueba el esquema antes de leer"
     );
-    assert!(code_lines(INSTALL_PS1).all(|l| !l.contains("http://")));
+    assert!(
+        code_lines(INSTALL_PS1).all(|l| !l.contains("http://")),
+        "install.ps1 no debe tener ninguna URL `http://`"
+    );
     let urls: Vec<_> = code_lines(INSTALL_PS1)
         .filter(|l| !l.starts_with("$VcRedistUrl")) // el VC++ de Microsoft tiene su prueba `vc_*`
         .filter_map(|l| l.split_once("Url = ").map(|(_, u)| u))
@@ -1152,7 +1356,10 @@ fn downloads_only_use_https() {
             "URL sin HTTPS: {u}"
         );
     }
-    assert!(code_lines(INSTALL_PS1).any(|l| l.starts_with("$Voices = 'https://")));
+    assert!(
+        code_lines(INSTALL_PS1).any(|l| l.starts_with("$Voices = 'https://")),
+        "`$Voices` debe empezar por `https://`"
+    );
 }
 
 fn is_revision(s: &str) -> bool {
@@ -1195,10 +1402,10 @@ fn model_urls_are_pinned_and_match_their_names() {
             let url = m
                 .split("Url = ")
                 .nth(1)
-                .expect("Url")
+                .unwrap_or_else(|| panic!("el modelo `{name}` de `$Models` no tiene `Url = `"))
                 .split(" }")
                 .next()
-                .expect("Url");
+                .unwrap_or_default();
             (
                 name,
                 url.trim_matches(['\'', '"']).replace("$Voices", voices),
@@ -1209,14 +1416,19 @@ fn model_urls_are_pinned_and_match_their_names() {
     for (name, url) in &urls {
         assert!(url.ends_with(&format!("/{name}")), "{name}: {url}");
     }
-    let whisper = &urls[0].1;
+    let url_of = |name: &str| {
+        urls.iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, u)| u)
+            .unwrap_or_else(|| panic!("`$Models` no tiene el modelo `{name}`"))
+    };
+    let whisper = url_of(config.whisper_model());
     let rev = whisper
         .strip_prefix("https://huggingface.co/ggerganov/whisper.cpp/resolve/")
         .and_then(|r| r.split('/').next())
         .expect("el modelo de Whisper sale de ggerganov/whisper.cpp");
     assert!(is_revision(rev), "revisión de Whisper sin fijar: {rev}");
-    let tag = urls[1]
-        .1
+    let tag = url_of(dayana_voice::vad::SILERO_MODEL)
         .strip_prefix("https://github.com/snakers4/silero-vad/raw/")
         .and_then(|r| r.split('/').next())
         .expect("Silero sale de snakers4/silero-vad");
@@ -1231,10 +1443,17 @@ fn model_urls_are_pinned_and_match_their_names() {
 #[test]
 fn zip_entries_cannot_escape_the_folder() {
     let lines = trimmed_lines("Expand-Zip");
-    let check = lines
+    // El patrón es el de la comprobación DENTRO del `foreach ($part in $parts)` (hasta su `}`), no cualquier otro.
+    let from = line_pos(&lines, "foreach ($part in $parts)");
+    let block = &lines[from + 1..];
+    let block = &block[..block
         .iter()
-        .find(|l| l.contains("-cnotmatch '"))
-        .expect("Expand-Zip debe validar cada tramo con -cnotmatch");
+        .position(|l| l == "}")
+        .unwrap_or_else(|| panic!("el foreach de Expand-Zip no tiene `}}` de cierre"))];
+    let check = block
+        .iter()
+        .find(|l| l.starts_with("if ($part -cnotmatch '") && l.contains("{ throw"))
+        .expect("el foreach de Expand-Zip debe tener `if ($part -cnotmatch '…') { throw …`");
     let pattern = check
         .split("-cnotmatch '")
         .nth(1)
