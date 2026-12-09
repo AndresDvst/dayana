@@ -36,7 +36,7 @@ pub use pipe::{
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem::offset_of;
 use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -50,8 +50,9 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileFsDeviceInformation, NtCreateFile, NtQueryVolumeInformationFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT, FileFsDeviceInformation,
+    FileRenameInformation, NtCreateFile, NtQueryVolumeInformationFile, NtSetInformationFile,
 };
 use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
@@ -59,7 +60,9 @@ use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     LocalFree, SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_FILE_IS_A_DIRECTORY, UNICODE_STRING,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
@@ -92,7 +95,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, VS_FIXEDFILEINFO, VerQueryValueW, WRITE_DAC,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_TAG_INFO, FILE_LIST_DIRECTORY, FileAttributeTagInfo, SYNCHRONIZE,
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
+    FILE_LIST_DIRECTORY, FILE_RENAME_INFO, FILE_TRAVERSE, FileAttributeTagInfo,
+    FileDispositionInfo, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -136,10 +141,10 @@ use windows_sys::Win32::System::Threading::{
     THREAD_ALL_ACCESS, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
-    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramData,
-    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT,
-    SHGetKnownFolderPath,
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_RoamingAppData,
+    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 mod bt;
@@ -418,6 +423,12 @@ fn final_of(file: &impl AsRawHandle) -> io::Result<PathBuf> {
     Ok(stable_form(&buf))
 }
 
+/// `path` empieza por dos barras (UNC o prefijo `\\?\`): `\/srv\x` y `/\srv\x` también, porque Win32
+/// trata las dos barras igual. Abrirla conecta por SMB y filtra NTLM.
+fn is_unc(path: &Path) -> bool {
+    path.to_string_lossy().replace('/', r"\").starts_with(r"\\")
+}
+
 /// Abre `path` UNA vez y devuelve el *handle* abierto para leer, la ruta final y el número de enlaces
 /// (ADR-68 M2, W-07a): `check_input_path`, `CreateFileW` con `GENERIC_READ`, `FILE_FLAG_BACKUP_SEMANTICS` y
 /// todo compartido, `GetFinalPathNameByHandleW` SOBRE ESE *handle* (con `stable_form`) y
@@ -430,9 +441,7 @@ fn final_of(file: &impl AsRawHandle) -> io::Result<PathBuf> {
 /// El *handle* es de SOLO LECTURA (`GENERIC_READ`). Escribir con el mismo *handle* necesitará una
 /// variante con acceso de escritura, que llegará en W-07b.
 pub fn open_final(path: &Path) -> io::Result<(File, PathBuf, u32)> {
-    // `\/srv\x` y `/\srv\x` también son UNC: Win32 trata las dos barras igual.
-    let text = path.to_string_lossy().replace('/', r"\");
-    if text.starts_with(r"\\") {
+    if is_unc(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ruta rechazada: una UNC no se abre (conecta por SMB y filtra NTLM)",
@@ -879,6 +888,10 @@ pub enum KnownFolder {
     Pictures,
     Music,
     Videos,
+    /// El menú Inicio del usuario (`...\Start Menu\Programs`; P2-T2, #123).
+    Programs,
+    /// El menú Inicio de todos los usuarios (`%ProgramData%\...\Start Menu\Programs`; P2-T2).
+    CommonPrograms,
 }
 
 /// La memoria que reservó el shell: se libera con `CoTaskMemFree`, también si la llamada falló.
@@ -909,6 +922,8 @@ pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
         KnownFolder::Pictures => FOLDERID_Pictures,
         KnownFolder::Music => FOLDERID_Music,
         KnownFolder::Videos => FOLDERID_Videos,
+        KnownFolder::Programs => FOLDERID_Programs,
+        KnownFolder::CommonPrograms => FOLDERID_CommonPrograms,
     };
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del
@@ -1824,6 +1839,140 @@ fn parse_dir_batch(
     }
 }
 
+/// Todo compartido: lo que se abre relativo a una carpeta no impide que otros la usen.
+const ALL_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// Lo que hace falta de una carpeta para crear, mover y escribir dentro de ella ([`reopen_for_write`]).
+const FOLDER_WRITE: u32 = FILE_LIST_DIRECTORY
+    | FILE_ADD_FILE
+    | FILE_ADD_SUBDIRECTORY
+    | FILE_TRAVERSE
+    | FILE_READ_ATTRIBUTES
+    | SYNCHRONIZE;
+
+/// El único flujo alternativo que se copia: la marca de «descargado de Internet».
+const ZONE_STREAM: &str = ":Zone.Identifier";
+
+/// Lo más que mide un flujo `Zone.Identifier` para copiarlo (suelen ser decenas de bytes).
+const ZONE_CAP: u64 = 64 * 1024;
+
+/// Cómo abre [`open_relative`].
+struct Open {
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    /// `OBJ_CASE_INSENSITIVE`: `A.TXT` es `a.txt`. Lo que da la propia carpeta (recorrer) va exacto.
+    ignore_case: bool,
+}
+
+fn invalid_name() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "ruta rechazada: no es un solo nombre",
+    )
+}
+
+/// `name` como UTF-16, tomado tal cual (sin la normalización de Win32): un solo componente. Vacío, `.`,
+/// `..`, con `\`, `/`, `:` o NUL, o que no quepa en un `UNICODE_STRING`, da `InvalidInput`.
+fn component(name: &OsStr) -> io::Result<Vec<u16>> {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let separator = |c: &u16| ['\0', '\\', '/', ':'].map(|s| s as u16).contains(c);
+    if wide.is_empty() || name == "." || name == ".." || wide.iter().any(separator) {
+        return Err(invalid_name());
+    }
+    // En bytes; un nombre largo no se recorta.
+    u16::try_from(wide.len() * 2).map_err(|_| invalid_name())?;
+    Ok(wide)
+}
+
+/// El error de Win32 de un NTSTATUS. Una carpeta donde se pidió un archivo (`FILE_NON_DIRECTORY_FILE`)
+/// da `IsADirectory`: `RtlNtStatusToDosError` lo convertiría en «acceso denegado».
+fn nt_error(api: &str, status: i32) -> io::Error {
+    if status == STATUS_FILE_IS_A_DIRECTORY {
+        return io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("{api}: es una carpeta"),
+        );
+    }
+    // SAFETY: solo traduce un número.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    with_api(api, io::Error::from_raw_os_error(code.cast_signed()))
+}
+
+/// `NtCreateFile` con `name` RELATIVO al *handle* `root` (nunca por ruta). `name` es un solo componente
+/// ya validado ([`component`]) o el flujo fijo de [`ZONE_STREAM`].
+fn open_relative(root: &File, name: &mut [u16], how: &Open) -> io::Result<OwnedHandle> {
+    // En bytes; un nombre que no quepa en `UNICODE_STRING` no se recorta.
+    let bytes = u16::try_from(name.len() * 2).map_err(|_| invalid_name())?;
+    let object_name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: to_u32(size_of::<OBJECT_ATTRIBUTES>())?,
+        RootDirectory: root.as_raw_handle(),
+        ObjectName: &object_name,
+        Attributes: if how.ignore_case {
+            OBJ_CASE_INSENSITIVE
+        } else {
+            0
+        },
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut raw: HANDLE = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `raw` y `status_block` son propios y escribibles; `attributes`, `object_name` y `name`
+    // viven durante la llamada y `root` es un handle abierto; sin tamaño inicial ni atributos
+    // extendidos (nulos con longitud 0).
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            how.access | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            how.share,
+            how.disposition,
+            how.options | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error("NtCreateFile", status));
+    }
+    owned_handle(raw)
+}
+
+/// Un enlace o una unión no se sigue nunca: si `handle` es uno, se rechaza con `kind`.
+fn reject_link(handle: &OwnedHandle, kind: io::ErrorKind) -> io::Result<()> {
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    let size = to_u32(size_of::<FILE_ATTRIBUTE_TAG_INFO>())?;
+    // SAFETY: `handle` es un handle abierto y `tag` es una estructura propia del tamaño que se dice.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut tag).cast(),
+            size,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetFileInformationByHandleEx"));
+    }
+    if is_name_surrogate(tag.FileAttributes, tag.ReparseTag) {
+        return Err(io::Error::new(
+            kind,
+            "es un enlace o una unión; no se sigue",
+        ));
+    }
+    Ok(())
+}
+
 /// Abre la subcarpeta `name` de la carpeta abierta en `parent`, RELATIVA a ese *handle* (nunca por
 /// ruta), de solo lectura y lista para [`list_dir`]. Devuelve el *handle* y su ruta final, que quien
 /// llama debe clasificar antes de recorrerla.
@@ -1834,82 +1983,355 @@ fn parse_dir_batch(
 // shortcut: un punto de reanálisis que no es un enlace (carpeta de OneDrive o de otro filtro) se abre
 // tal cual, sin pasar por su filtro; si en el PC alguna sale incompleta, anunciarla o poblarla.
 pub fn open_child_dir(parent: &File, name: &OsStr) -> io::Result<(File, PathBuf)> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ruta rechazada: no es un solo nombre",
-        )
-    };
-    let mut wide: Vec<u16> = name.encode_wide().collect();
-    let separator = |c: &u16| ['\0', '\\', '/', ':'].map(|s| s as u16).contains(c);
-    if wide.is_empty() || name == "." || name == ".." || wide.iter().any(separator) {
-        return Err(invalid());
+    let mut wide = component(name)?;
+    let child = open_relative(
+        parent,
+        &mut wide,
+        &Open {
+            access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            share: ALL_SHARE,
+            disposition: FILE_OPEN,
+            options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            ignore_case: false,
+        },
+    )?;
+    // La carpeta pudo pasar a ser un enlace después de listarla.
+    reject_link(&child, io::ErrorKind::NotADirectory)?;
+    let real = final_of(&child)?;
+    Ok((File::from(child), real))
+}
+
+/// Abre para leer el archivo `name` de la carpeta abierta en `dir`, relativo al *handle* y sin seguir
+/// enlaces. Devuelve el *handle*, su ruta final y su número de enlaces. Las reglas del nombre son las de
+/// [`open_child_dir`]. Falta: `NotFound`; una carpeta: `IsADirectory`; un enlace o una unión:
+/// `InvalidInput`.
+// shortcut: un punto de reanálisis que no es un enlace (archivo de OneDrive solo en la nube) se abre
+// tal cual, sin pasar por su filtro; si en el PC alguno sale vacío, anunciarlo.
+pub fn open_child_file(dir: &File, name: &OsStr) -> io::Result<(File, PathBuf, u32)> {
+    let mut wide = component(name)?;
+    let child = open_relative(
+        dir,
+        &mut wide,
+        &Open {
+            access: GENERIC_READ,
+            share: ALL_SHARE,
+            disposition: FILE_OPEN,
+            options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            ignore_case: true,
+        },
+    )?;
+    reject_link(&child, io::ErrorKind::InvalidInput)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `child` es un handle abierto e `info` es una estructura propia, escribible y viva durante
+    // la llamada.
+    if unsafe { GetFileInformationByHandle(child.as_raw_handle(), &mut info) } == 0 {
+        return Err(last_error("GetFileInformationByHandle"));
     }
-    // En bytes; un nombre que no quepa en `UNICODE_STRING` no se recorta.
-    let bytes = u16::try_from(wide.len() * 2).map_err(|_| invalid())?;
-    let object_name = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: wide.as_mut_ptr(),
+    let real = final_of(&child)?;
+    Ok((File::from(child), real, info.nNumberOfLinks))
+}
+
+/// Abre de nuevo el MISMO objeto de `file` (una carpeta) con permiso para añadir archivos y carpetas,
+/// borrar y escribir. Los *handles* que da `open_final` y el resolutor de la política son de solo lectura,
+/// y [`create_in`] y [`rename_in`] necesitan este (TOCTOU: lo que se clasificó es lo que se modifica).
+///
+/// No usa `ReOpenFile`: medido en un Windows 11 real (#131), da «acceso denegado» (5) sobre un *handle*
+/// de carpeta con TODAS las combinaciones de acceso, incluso pidiendo el mismo con el que se abrió.
+/// En su lugar: la ruta final del *handle* recibido, `CreateFileW` por esa ruta con `FOLDER_WRITE`, y la
+/// comprobación de que el *handle* nuevo es el mismo objeto (volumen + FileId) y tiene la misma ruta final.
+/// Si otro cambió la carpeta entre una cosa y otra (renombrada, sustituida o hecha una unión), no
+/// coinciden y falla cerrado: sin `NotFound`, y sin rutas en el mensaje.
+// shortcut: el FileId es el de 64 bits (`GetFileInformationByHandle`), no el de 128 de ReFS (`FileIdInfo`);
+// con el volumen y la ruta final iguales basta en NTFS, y si hace falta ReFS, pasar a `FileIdInfo`.
+pub fn reopen_for_write(file: &File) -> io::Result<File> {
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no es una carpeta",
+        ));
+    }
+    let path = final_of(file)?;
+    // Como `open_final`: una UNC no se abre desde aquí (conecta por SMB y filtra NTLM).
+    if is_unc(&path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ruta rechazada: una UNC no se abre",
+        ));
+    }
+    let writable = File::from(open_disk(&path, FOLDER_WRITE)?);
+    if same_object(file, &writable)? && final_of(&writable)? == path {
+        return Ok(writable);
+    }
+    Err(io::Error::other(
+        "la carpeta cambió mientras se abría para escribir; no se escribe",
+    ))
+}
+
+/// Dos *handles* abiertos son el mismo objeto del disco: mismo volumen y mismo FileId.
+fn same_object(a: &File, b: &File) -> io::Result<bool> {
+    let (a, b) = (file_stamp(a)?, file_stamp(b)?);
+    Ok(a.volume == b.volume && a.id == b.id)
+}
+
+/// Qué crea [`create_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewKind {
+    Dir,
+    File,
+}
+
+/// Crea `name` dentro de la carpeta abierta en `dir`, RELATIVO a ese *handle* (nunca por ruta), y
+/// devuelve el *handle* abierto para escribir y su ruta final. Nunca abre ni pisa lo que ya existe:
+/// `FILE_CREATE` con `FILE_OPEN_REPARSE_POINT` (sin la marca, sobre una unión colgante crea en su
+/// destino; con ella da 183, sonda del #131). Ya existe, también como enlace: `AlreadyExists`.
+/// `dir` viene de [`reopen_for_write`]. `name` es un solo componente, con las reglas de
+/// [`open_child_dir`] (`InvalidInput`). El archivo nuevo se abre también con permiso para borrarlo
+/// ([`mark_for_deletion`]); la carpeta, con el de crear dentro de ella.
+pub fn create_in(dir: &File, name: &OsStr, kind: NewKind) -> io::Result<(File, PathBuf)> {
+    let mut wide = component(name)?;
+    let (access, share, options) = match kind {
+        NewKind::Dir => (FOLDER_WRITE, ALL_SHARE, FILE_DIRECTORY_FILE),
+        NewKind::File => (
+            GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+            FILE_NON_DIRECTORY_FILE,
+        ),
     };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: to_u32(size_of::<OBJECT_ATTRIBUTES>())?,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &object_name,
-        // Sin `OBJ_CASE_INSENSITIVE`: el nombre es el que dio la propia carpeta.
-        Attributes: 0,
-        SecurityDescriptor: ptr::null(),
-        SecurityQualityOfService: ptr::null(),
-    };
-    let mut raw: HANDLE = ptr::null_mut();
+    let created = open_relative(
+        dir,
+        &mut wide,
+        &Open {
+            access,
+            share,
+            disposition: FILE_CREATE,
+            options: options | FILE_OPEN_REPARSE_POINT,
+            ignore_case: true,
+        },
+    )
+    // Medido en el PC (#131): con `FILE_NON_DIRECTORY_FILE`, lo que ya existe como carpeta o unión
+    // (colgante o no) da STATUS_FILE_IS_A_DIRECTORY y no OBJECT_NAME_COLLISION; para quien llama es lo mismo.
+    .map_err(|e| match (kind, e.kind()) {
+        (NewKind::File, io::ErrorKind::IsADirectory) => io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "NtCreateFile: ya existe (es una carpeta)",
+        ),
+        _ => e,
+    })?;
+    let real = final_of(&created)?;
+    Ok((File::from(created), real))
+}
+
+/// Mueve `src_name` de `src_dir` a `dest_name` de `dest_dir` (ambos *handles* de carpeta): abre el
+/// origen con [`open_for_rename`] y lo mueve con [`rename_open`]. Quien necesite clasificar lo abierto
+/// antes de moverlo (ruta final y enlaces) usa las dos por separado.
+pub fn rename_in(
+    src_dir: &File,
+    src_name: &OsStr,
+    dest_dir: &File,
+    dest_name: &OsStr,
+) -> io::Result<()> {
+    let (source, _, _) = open_for_rename(src_dir, src_name)?;
+    rename_open(&source, dest_dir, dest_name)
+}
+
+/// Abre `name` de la carpeta abierta en `dir` para moverlo, RELATIVO a ese *handle* y sin seguir enlaces
+/// (se abre el enlace mismo). Devuelve el *handle* (con DELETE), su ruta final y su número de enlaces: la
+/// ruta final es la que hay que clasificar, porque `name` puede ser un alias 8.3 (`SSH~1`) de otro nombre.
+/// `dir` viene de [`reopen_for_write`]; `name` sigue las reglas de [`open_child_dir`].
+pub fn open_for_rename(dir: &File, name: &OsStr) -> io::Result<(File, PathBuf, u32)> {
+    let mut src = component(name)?;
+    let source = open_relative(
+        dir,
+        &mut src,
+        &Open {
+            access: DELETE | FILE_READ_ATTRIBUTES,
+            share: ALL_SHARE,
+            disposition: FILE_OPEN,
+            options: FILE_OPEN_REPARSE_POINT,
+            ignore_case: true,
+        },
+    )?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `source` es un handle abierto e `info` es una estructura propia, escribible y viva durante
+    // la llamada.
+    if unsafe { GetFileInformationByHandle(source.as_raw_handle(), &mut info) } == 0 {
+        return Err(last_error("GetFileInformationByHandle"));
+    }
+    let real = final_of(&source)?;
+    Ok((File::from(source), real, info.nNumberOfLinks))
+}
+
+/// Mueve el elemento ya abierto en `source` (de [`open_for_rename`]) a `dest_name` de `dest_dir`, por
+/// `NtSetInformationFile(FileRenameInformation)` sobre ese *handle*: se mueve el enlace, no su destino.
+/// `dest_dir` viene de [`reopen_for_write`]. Nunca pisa: destino ocupado, también por un enlace, da
+/// `AlreadyExists`. `dest_name` sigue las reglas de [`open_child_dir`].
+pub fn rename_open(source: &File, dest_dir: &File, dest_name: &OsStr) -> io::Result<()> {
+    let target = component(dest_name)?;
+    let name_bytes = target.len() * 2;
+    let mut bytes = vec![0u8; size_of::<FILE_RENAME_INFO>() + name_bytes];
+    // `ReplaceIfExists` y `Flags` se quedan a 0: nunca se pisa.
+    let mut put = |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+    put(
+        offset_of!(FILE_RENAME_INFO, RootDirectory),
+        &dest_dir.as_raw_handle().addr().to_ne_bytes(),
+    );
+    put(
+        offset_of!(FILE_RENAME_INFO, FileNameLength),
+        &to_u32(name_bytes)?.to_ne_bytes(),
+    );
+    for (i, unit) in target.iter().enumerate() {
+        put(
+            offset_of!(FILE_RENAME_INFO, FileName) + i * 2,
+            &unit.to_ne_bytes(),
+        );
+    }
+    // El sistema pide el búfer alineado a 8.
+    let aligned: Vec<u64> = bytes
+        .chunks(8)
+        .map(|chunk| {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_ne_bytes(word)
+        })
+        .collect();
+    let len = to_u32(bytes.len())?;
     let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: `raw` y `status_block` son propios y escribibles; `attributes`, `object_name` y `wide`
-    // viven durante la llamada y `parent` es un handle abierto; sin tamaño inicial ni atributos
-    // extendidos (nulos con longitud 0). `FILE_OPEN` no crea nada.
+    // SAFETY: `source` es un handle abierto con DELETE; `aligned` está alineado a 8 y tiene al menos
+    // `len` bytes con una `FILE_RENAME_INFORMATION` completa (`RootDirectory` es `dest_dir`, abierto y
+    // vivo durante la llamada); `status_block` es propio y escribible y el handle es síncrono.
     let status = unsafe {
-        NtCreateFile(
-            &mut raw,
-            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            &attributes,
+        NtSetInformationFile(
+            source.as_raw_handle(),
             &mut status_block,
-            ptr::null(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            ptr::null(),
-            0,
+            aligned.as_ptr().cast(),
+            len,
+            FileRenameInformation,
         )
     };
     if status < 0 {
-        // SAFETY: solo traduce un número.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        let err = io::Error::from_raw_os_error(code.cast_signed());
-        return Err(with_api("NtCreateFile", err));
+        return Err(nt_error("NtSetInformationFile", status));
     }
-    let child = owned_handle(raw)?;
-    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: `child` es un handle abierto y `tag` es una estructura propia del tamaño que se dice.
+    Ok(())
+}
+
+/// Abre para escribir el archivo existente `name` de `dir`, relativo al *handle* y sin seguir enlaces:
+/// quien llama trunca y escribe sobre ese mismo *handle*, que conserva la DACL, los atributos,
+/// `Zone.Identifier`, el FileId y los enlaces duros. Falta: `NotFound` (no se crea); una carpeta:
+/// `IsADirectory`; un enlace o una unión (aunque esté colgante): error, no se sigue ni se crea nada.
+// shortcut: un punto de reanálisis que no es un enlace (archivo de OneDrive) se escribe tal cual, sin
+// pasar por su filtro; negarlo si en el PC se ve que corrompe archivos de la nube.
+pub fn open_child_for_write(dir: &File, name: &OsStr) -> io::Result<(File, PathBuf)> {
+    let mut wide = component(name)?;
+    let child = open_relative(
+        dir,
+        &mut wide,
+        &Open {
+            access: GENERIC_READ | GENERIC_WRITE,
+            share: FILE_SHARE_READ,
+            disposition: FILE_OPEN,
+            options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            ignore_case: true,
+        },
+    )?;
+    reject_link(&child, io::ErrorKind::InvalidInput)?;
+    let real = final_of(&child)?;
+    Ok((File::from(child), real))
+}
+
+/// Copia el flujo `:Zone.Identifier` de `src` en `dest` (ambos *handles* de archivo, el flujo se abre
+/// relativo a cada uno). `src` sin flujo: `Ok(())` y `dest` queda igual.
+pub fn copy_zone_identifier(src: &File, dest: &File) -> io::Result<()> {
+    let stream = |disposition, access, share| Open {
+        access,
+        share,
+        disposition,
+        options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        ignore_case: true,
+    };
+    let mut name: Vec<u16> = ZONE_STREAM.encode_utf16().collect();
+    let input = match open_relative(src, &mut name, &stream(FILE_OPEN, GENERIC_READ, ALL_SHARE)) {
+        Ok(input) => File::from(input),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut data = Vec::new();
+    input.take(ZONE_CAP + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > ZONE_CAP {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "el flujo Zone.Identifier es demasiado grande",
+        ));
+    }
+    // `FILE_OVERWRITE_IF`: si la copia ya llevaba el flujo, queda el del origen.
+    // Se comparte todo: el *handle* de `create_in` lleva DELETE y, medido en el PC (#131), un flujo
+    // abierto con share READ choca con él (error 32). Es seguro: el flujo se abre RELATIVO a `dest`, el
+    // archivo nuevo de la propia copia, que solo tiene el *handle* de quien llama (ningún otro lo ha
+    // abierto aún: `create_in` lo creó con share READ, sin escritura ajena); compartir no da a nadie
+    // más un *handle* de escritura, solo no choca con los que ya hay.
+    let mut name: Vec<u16> = ZONE_STREAM.encode_utf16().collect();
+    let mut output = File::from(open_relative(
+        dest,
+        &mut name,
+        &stream(FILE_OVERWRITE_IF, GENERIC_WRITE, ALL_SHARE),
+    )?);
+    output.write_all(&data)
+}
+
+/// Marca `file` para borrarlo al cerrar el último *handle*. Sirve para quitar lo que [`create_in`] creó
+/// y no se pudo llenar; el *handle* debe haberse abierto con permiso para borrar (el de un archivo
+/// nuevo lo tiene).
+pub fn mark_for_deletion(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = to_u32(size_of::<FILE_DISPOSITION_INFO>())?;
+    // SAFETY: `file` es un handle abierto con DELETE e `info` es una estructura propia del tamaño que se
+    // dice, viva durante la llamada.
     let ok = unsafe {
-        GetFileInformationByHandleEx(
-            child.as_raw_handle(),
-            FileAttributeTagInfo,
-            (&raw mut tag).cast(),
-            to_u32(size_of::<FILE_ATTRIBUTE_TAG_INFO>())?,
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size,
         )
     };
     if ok == 0 {
-        return Err(last_error("GetFileInformationByHandleEx"));
+        return Err(last_error("SetFileInformationByHandle"));
     }
-    // La carpeta pudo pasar a ser un enlace después de listarla.
-    if is_name_surrogate(tag.FileAttributes, tag.ReparseTag) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            "es un enlace o una unión; no se sigue",
-        ));
+    Ok(())
+}
+
+/// Lo que identifica y fecha un archivo abierto: si al escribir no es el mismo que al preparar, otro lo
+/// cambió (R-19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub volume: u32,
+    /// El FileId de 64 bits.
+    pub id: u64,
+    pub size: u64,
+    /// `LastWriteTime`, en intervalos de 100 ns desde 1601.
+    pub written: i64,
+    pub links: u32,
+}
+
+/// El [`FileStamp`] de un *handle* abierto.
+pub fn file_stamp(file: &File) -> io::Result<FileStamp> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` es un handle abierto e `info` es una estructura propia, escribible y viva durante la
+    // llamada.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(last_error("GetFileInformationByHandle"));
     }
-    let real = final_of(&child)?;
-    Ok((File::from(child), real))
+    let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Ok(FileStamp {
+        volume: info.dwVolumeSerialNumber,
+        id: join(info.nFileIndexHigh, info.nFileIndexLow),
+        size: join(info.nFileSizeHigh, info.nFileSizeLow),
+        written: join(
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+        )
+        .cast_signed(),
+        links: info.nNumberOfLinks,
+    })
 }
 
 /// `%SystemRoot%\System32\cmd.exe` por `GetSystemDirectoryW`: nunca `%COMSPEC%` ni el PATH. Fallo cerrado
@@ -4458,6 +4880,504 @@ mod tests {
                 });
             }
         });
+    }
+
+    // --- escritura relativa al handle (#131, tanda 3) ---
+
+    /// La carpeta `path` abierta para escribir en ella, como la dejará el resolutor + `reopen_for_write`.
+    fn writable_dir(path: &Path) -> File {
+        let (read_only, _, _) = open_final(path).expect("open_final");
+        reopen_for_write(&read_only).expect("reopen_for_write")
+    }
+
+    fn read_all(path: &Path) -> String {
+        std::fs::read_to_string(path).expect("leer")
+    }
+
+    /// Es el mismo objeto, no otro abierto por la ruta: la carpeta que se mueve se lleva lo creado.
+    #[test]
+    fn reopen_for_write_gives_the_same_folder_with_permission_to_add() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (read_only, _, _) = open_final(dir.path()).expect("open_final");
+        let writable = reopen_for_write(&read_only).expect("reopen_for_write");
+        create_in(&writable, OsStr::new("dentro.txt"), NewKind::File).expect("create_in");
+        assert!(dir.path().join("dentro.txt").exists());
+    }
+
+    /// El FileId y el volumen distinguen carpetas con el mismo nombre en distinto momento.
+    #[test]
+    fn same_object_tells_the_same_folder_from_another_with_the_same_name() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let first = base.path().join("x");
+        std::fs::create_dir(&first).expect("crear");
+        let a = open_final(&first).expect("open_final").0;
+        let again = open_final(&first).expect("open_final").0;
+        assert!(same_object(&a, &again).expect("same_object"));
+        let other = base.path().join("y");
+        std::fs::create_dir(&other).expect("crear");
+        let b = open_final(&other).expect("open_final").0;
+        assert!(!same_object(&a, &b).expect("same_object"));
+        // Se borra y se crea otra con el mismo nombre: no es el mismo objeto.
+        drop((a, again));
+        std::fs::remove_dir(&first).expect("borrar");
+        let held = open_final(&other).expect("open_final").0;
+        std::fs::create_dir(&first).expect("recrear");
+        let reborn = open_final(&first).expect("open_final").0;
+        assert!(!same_object(&held, &reborn).expect("same_object"));
+    }
+
+    /// El rechazo de UNC de `open_final` y `reopen_for_write`, sin disco.
+    #[test]
+    fn is_unc_catches_every_double_slash_form() {
+        for unc in [
+            r"\\srv\share\x",
+            "//srv/share/x",
+            r"\/srv\x",
+            r"/\srv\x",
+            r"\\?\C:\x",
+        ] {
+            assert!(is_unc(Path::new(unc)), "{unc}");
+        }
+        for local in [r"C:\x", r"C:\x\y", "x", r"\x", "/x"] {
+            assert!(!is_unc(Path::new(local)), "{local}");
+        }
+    }
+
+    #[test]
+    fn reopen_for_write_refuses_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"x").expect("write");
+        let (file, _, _) = open_final(&path).expect("open_final");
+        let err = reopen_for_write(&file).expect_err("un archivo no es una carpeta");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// Lo medido en un Windows 11 real: `ReOpenFile` daba 5 sobre carpetas; por ruta con
+    /// `FILE_FLAG_BACKUP_SEMANTICS` funciona en el tempdir, en `%TEMP%` y en `C:\Users\Public`.
+    #[test]
+    #[ignore = "PC real: reabrir carpetas para escribir (ReOpenFile daba 5)"]
+    fn reopen_for_write_works_on_real_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = std::env::temp_dir();
+        for path in [dir.path(), temp.as_path(), Path::new(r"C:\Users\Public")] {
+            for _ in 0..3 {
+                let (read_only, _, _) = open_final(path).expect("open_final");
+                let writable = reopen_for_write(&read_only)
+                    .unwrap_or_else(|e| panic!("reopen_for_write en {path:?}: {e}"));
+                assert!(same_object(&read_only, &writable).expect("same_object"));
+            }
+        }
+        let writable = writable_dir(dir.path());
+        create_in(&writable, OsStr::new("dentro.txt"), NewKind::File).expect("create_in");
+        assert!(dir.path().join("dentro.txt").exists());
+    }
+
+    #[test]
+    fn create_in_makes_a_file_that_can_be_written_and_reports_its_final_path() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = writable_dir(dir.path());
+        for name in ["año ñ.txt", "b.txt"] {
+            let (mut file, real) =
+                create_in(&parent, OsStr::new(name), NewKind::File).expect("crear");
+            file.write_all(b"hola").expect("escribir");
+            drop(file);
+            assert_eq!(
+                real,
+                final_path(&dir.path().join(name)).expect("final_path")
+            );
+            assert_eq!(read_all(&dir.path().join(name)), "hola");
+        }
+    }
+
+    #[test]
+    fn create_in_makes_a_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = writable_dir(dir.path());
+        let (_, real) = create_in(&parent, OsStr::new("nueva"), NewKind::Dir).expect("crear");
+        assert!(dir.path().join("nueva").is_dir());
+        assert_eq!(
+            real,
+            final_path(&dir.path().join("nueva")).expect("final_path")
+        );
+    }
+
+    /// `FILE_CREATE`: lo que ya existe no se pisa ni se reabre, sea del tipo que sea.
+    #[test]
+    fn create_in_never_overwrites_what_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"original").expect("write");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        std::fs::write(dir.path().join("carpeta").join("dentro"), b"x").expect("write");
+        let parent = writable_dir(dir.path());
+        for name in ["a.txt", "carpeta", "A.TXT"] {
+            for kind in [NewKind::File, NewKind::Dir] {
+                let err = create_in(&parent, OsStr::new(name), kind).expect_err(name);
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists,
+                    "{name} {kind:?}: {err}"
+                );
+            }
+        }
+        assert_eq!(read_all(&dir.path().join("a.txt")), "original");
+        assert!(dir.path().join("carpeta").join("dentro").exists());
+    }
+
+    /// El flujo se copia hacia un destino de `create_in` (con DELETE y share READ): en el PC, con share
+    /// READ en el flujo daba el error 32.
+    #[test]
+    #[ignore = "PC real: flujo alternativo de NTFS hacia un destino de create_in"]
+    fn copy_zone_identifier_reaches_a_destination_made_by_create_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        let src = dir.path().join("origen.exe");
+        std::fs::write(&src, b"MZ").expect("write");
+        std::fs::write(format!("{}:Zone.Identifier", src.display()), zone).expect("flujo");
+        let parent = writable_dir(dir.path());
+        let (dest, _) = create_in(&parent, OsStr::new("copia.exe"), NewKind::File).expect("crear");
+        let source = open_final(&src).expect("open_final").0;
+        for _ in 0..3 {
+            copy_zone_identifier(&source, &dest).expect("copiar el flujo");
+        }
+        drop(dest);
+        let copy = dir.path().join("copia.exe");
+        assert_eq!(
+            read_all(Path::new(&format!("{}:Zone.Identifier", copy.display()))),
+            zone
+        );
+    }
+
+    #[test]
+    fn create_in_takes_one_component_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("a")).expect("mkdir");
+        let parent = writable_dir(dir.path());
+        let long = "n".repeat(40_000);
+        for name in [
+            "",
+            ".",
+            "..",
+            r"a\b",
+            "a/b",
+            r"..\x",
+            r"\x",
+            "x:s",
+            "x::$DATA",
+            "C:",
+            "x\0",
+            long.as_str(),
+        ] {
+            for kind in [NewKind::File, NewKind::Dir] {
+                let err = create_in(&parent, OsStr::new(name), kind).expect_err(name);
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}: {err}");
+            }
+        }
+        // Nada se creó, ni dentro de `a` ni fuera.
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("a"))
+                .expect("dir")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn rename_in_moves_a_file_and_a_folder_between_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (dir.path().join("origen"), dir.path().join("destino"));
+        std::fs::create_dir_all(from.join("carpeta").join("sub")).expect("mkdir");
+        std::fs::create_dir(&to).expect("mkdir");
+        std::fs::write(from.join("a.txt"), b"contenido").expect("write");
+        std::fs::write(from.join("carpeta").join("sub").join("b"), b"hondo").expect("write");
+        let (src, dest) = (writable_dir(&from), writable_dir(&to));
+        rename_in(&src, OsStr::new("a.txt"), &dest, OsStr::new("año.txt")).expect("mover archivo");
+        rename_in(&src, OsStr::new("carpeta"), &dest, OsStr::new("c")).expect("mover carpeta");
+        assert!(!from.join("a.txt").exists() && !from.join("carpeta").exists());
+        assert_eq!(read_all(&to.join("año.txt")), "contenido");
+        assert_eq!(read_all(&to.join("c").join("sub").join("b")), "hondo");
+        // También dentro de la misma carpeta: un cambio de nombre.
+        rename_in(&dest, OsStr::new("año.txt"), &dest, OsStr::new("otro.txt")).expect("renombrar");
+        assert_eq!(read_all(&to.join("otro.txt")), "contenido");
+    }
+
+    /// El destino ocupado da 183 y no se pisa (sonda del #131).
+    #[test]
+    fn rename_in_never_overwrites_an_occupied_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"origen").expect("write");
+        std::fs::write(dir.path().join("ocupado.txt"), b"destino").expect("write");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let d = writable_dir(dir.path());
+        for target in ["ocupado.txt", "OCUPADO.TXT", "carpeta"] {
+            let err = rename_in(&d, OsStr::new("a.txt"), &d, OsStr::new(target)).expect_err(target);
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{target}: {err}");
+        }
+        assert_eq!(read_all(&dir.path().join("a.txt")), "origen");
+        assert_eq!(read_all(&dir.path().join("ocupado.txt")), "destino");
+    }
+
+    #[test]
+    fn rename_in_takes_one_component_in_each_name_and_tells_a_missing_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"x").expect("write");
+        let d = writable_dir(dir.path());
+        for bad in ["", ".", "..", r"a\b", "a/b", "a:s", "a\0"] {
+            for (s, t) in [("a.txt", bad), (bad, "b.txt")] {
+                let err = rename_in(&d, OsStr::new(s), &d, OsStr::new(t)).expect_err(bad);
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "{s:?} -> {t:?}: {err}"
+                );
+            }
+        }
+        let err = rename_in(&d, OsStr::new("no-esta"), &d, OsStr::new("b.txt")).expect_err("falta");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(dir.path().join("a.txt").exists() && !dir.path().join("b.txt").exists());
+    }
+
+    /// Lo que se abre para mover trae su ruta final y sus enlaces, y se mueve sobre ese mismo *handle*.
+    #[test]
+    fn open_for_rename_gives_the_final_path_and_links_and_rename_open_moves_that_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"x").expect("write");
+        std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("dos.txt")).expect("enlace");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let d = writable_dir(dir.path());
+        let (file, real, links) = open_for_rename(&d, OsStr::new("A.TXT")).expect("abrir");
+        assert_eq!(links, 2);
+        assert!(
+            real.to_string_lossy().to_lowercase().ends_with("a.txt"),
+            "{real:?}"
+        );
+        let (_, _, links) = open_for_rename(&d, OsStr::new("carpeta")).expect("carpeta");
+        assert_eq!(links, 1);
+        for bad in ["", "..", r"a\b", "a:s"] {
+            let err = open_for_rename(&d, OsStr::new(bad)).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+        let err = open_for_rename(&d, OsStr::new("no-esta")).expect_err("falta");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        rename_open(&file, &d, OsStr::new("b.txt")).expect("mover");
+        assert!(!dir.path().join("a.txt").exists());
+        assert_eq!(read_all(&dir.path().join("b.txt")), "x");
+        std::fs::write(dir.path().join("otro.txt"), b"y").expect("write");
+        let err = rename_open(&file, &d, OsStr::new("otro.txt")).expect_err("ocupado");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+    }
+
+    #[test]
+    fn open_child_for_write_truncates_and_writes_on_the_same_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"contenido largo anterior").expect("write");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        let (mut file, real) = open_child_for_write(&parent, OsStr::new("a.txt")).expect("abrir");
+        assert_eq!(
+            real,
+            final_path(&dir.path().join("a.txt")).expect("final_path")
+        );
+        file.set_len(0).expect("truncar");
+        file.write_all(b"nuevo").expect("escribir");
+        drop(file);
+        assert_eq!(read_all(&dir.path().join("a.txt")), "nuevo");
+    }
+
+    #[test]
+    fn open_child_for_write_never_creates_and_refuses_a_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        let missing = open_child_for_write(&parent, OsStr::new("no-esta")).expect_err("falta");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+        let folder = open_child_for_write(&parent, OsStr::new("carpeta")).expect_err("carpeta");
+        assert_eq!(folder.kind(), io::ErrorKind::IsADirectory, "{folder}");
+        for bad in ["", "..", r"a\b", "a:s"] {
+            let err = open_child_for_write(&parent, OsStr::new(bad)).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+        assert!(!dir.path().join("no-esta").exists());
+    }
+
+    #[test]
+    fn open_child_file_reads_one_file_and_tells_its_links() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"hola").expect("write");
+        std::fs::create_dir(dir.path().join("carpeta")).expect("mkdir");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        let (mut file, real, links) = open_child_file(&parent, OsStr::new("A.TXT")).expect("abrir");
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("leer");
+        assert_eq!((text.as_str(), links), ("hola", 1));
+        assert_eq!(
+            real,
+            final_path(&dir.path().join("a.txt")).expect("final_path")
+        );
+        std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("b.txt")).expect("enlace");
+        assert_eq!(
+            open_child_file(&parent, OsStr::new("a.txt"))
+                .expect("abrir")
+                .2,
+            2
+        );
+        let missing = open_child_file(&parent, OsStr::new("no-esta")).expect_err("falta");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+        let folder = open_child_file(&parent, OsStr::new("carpeta")).expect_err("carpeta");
+        assert_eq!(folder.kind(), io::ErrorKind::IsADirectory, "{folder}");
+        for bad in ["", "..", r"a\b", "a:s"] {
+            let err = open_child_file(&parent, OsStr::new(bad)).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+    }
+
+    /// El sello cambia cuando otro escribe en el archivo y no cuando solo se mira.
+    #[test]
+    fn file_stamp_changes_when_the_file_is_written_and_not_when_it_is_only_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"uno").expect("write");
+        let (file, _, _) = open_final(&path).expect("open_final");
+        let before = file_stamp(&file).expect("sello");
+        assert_eq!(before, file_stamp(&file).expect("sello"));
+        assert_eq!((before.size, before.links), (3, 1));
+        std::fs::write(&path, b"dos y mas").expect("write");
+        let after = file_stamp(&file).expect("sello");
+        assert_ne!(before, after);
+        assert_eq!((after.id, after.volume), (before.id, before.volume));
+    }
+
+    #[test]
+    fn mark_for_deletion_removes_what_create_in_made() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = writable_dir(dir.path());
+        let (mut file, _) =
+            create_in(&parent, OsStr::new("a medias.txt"), NewKind::File).expect("crear");
+        file.write_all(b"parcial").expect("escribir");
+        mark_for_deletion(&file).expect("marcar");
+        drop(file);
+        assert!(!dir.path().join("a medias.txt").exists());
+    }
+
+    // --- PC: solo sobre carpetas temporales propias ---
+
+    #[allow(clippy::disallowed_methods)] // preparación de la prueba
+    fn junction_to(at: &Path, to: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(at)
+            .arg(to)
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J falló");
+    }
+
+    /// Sin `FILE_OPEN_REPARSE_POINT`, `FILE_CREATE` sobre una unión colgante la sigue y crea en su destino.
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn create_in_does_not_follow_a_dangling_junction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hole = dir.path().join("hueco");
+        std::fs::create_dir(&hole).expect("mkdir");
+        junction_to(&dir.path().join("union"), &hole);
+        std::fs::remove_dir(&hole).expect("quitar el destino: la unión queda colgante");
+        let parent = writable_dir(dir.path());
+        for kind in [NewKind::Dir, NewKind::File] {
+            for _ in 0..3 {
+                let err = create_in(&parent, OsStr::new("union"), kind).expect_err("unión");
+                assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{kind:?}: {err}");
+                assert!(!hole.exists(), "se creó en el destino de la unión");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn rename_in_does_not_follow_a_junction_at_the_destination_and_moves_a_source_junction_itself()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::fs::write(real.join("dato"), b"x").expect("write");
+        std::fs::write(dir.path().join("a.txt"), b"origen").expect("write");
+        junction_to(&dir.path().join("union"), &real);
+        let d = writable_dir(dir.path());
+        let err = rename_in(&d, OsStr::new("a.txt"), &d, OsStr::new("union")).expect_err("ocupado");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!real.join("a.txt").exists());
+        // Mover la unión mueve la unión: lo que cuelga de su destino no se toca.
+        rename_in(&d, OsStr::new("union"), &d, OsStr::new("union2")).expect("mover la unión");
+        assert!(dir.path().join("union2").join("dato").exists() && real.join("dato").exists());
+    }
+
+    #[test]
+    #[ignore = "PC real: `mklink /J` falla en Wine 10"]
+    fn open_child_for_write_refuses_a_junction_even_when_dangling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hole = dir.path().join("hueco");
+        std::fs::create_dir(&hole).expect("mkdir");
+        junction_to(&dir.path().join("union"), &hole);
+        std::fs::remove_dir(&hole).expect("quitar el destino");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        for _ in 0..3 {
+            open_child_for_write(&parent, OsStr::new("union")).expect_err("unión");
+            assert!(!hole.exists());
+        }
+    }
+
+    /// Sonda del #131: truncar y escribir sobre el mismo *handle* conserva enlaces duros y flujos.
+    #[test]
+    #[ignore = "PC real: enlace duro y flujo alternativo de NTFS"]
+    fn open_child_for_write_keeps_hard_links_and_the_zone_stream() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, b"viejo").expect("write");
+        std::fs::hard_link(&a, dir.path().join("enlace.txt")).expect("enlace duro");
+        let stream = format!("{}:Zone.Identifier", a.display());
+        std::fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("flujo");
+        let (parent, _, _) = open_final(dir.path()).expect("open_final");
+        for round in 0..3 {
+            let (mut file, _) = open_child_for_write(&parent, OsStr::new("a.txt")).expect("abrir");
+            file.set_len(0).expect("truncar");
+            file.write_all(format!("nuevo {round}").as_bytes())
+                .expect("escribir");
+        }
+        assert_eq!(read_all(&dir.path().join("enlace.txt")), "nuevo 2");
+        assert!(read_all(Path::new(&stream)).contains("ZoneId=3"));
+    }
+
+    #[test]
+    #[ignore = "PC real: flujo alternativo de NTFS"]
+    fn copy_zone_identifier_copies_the_stream_and_tolerates_a_source_without_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (with, without, copy) = (
+            dir.path().join("zona.txt"),
+            dir.path().join("sin.txt"),
+            dir.path().join("copia.txt"),
+        );
+        std::fs::write(&with, b"x").expect("write");
+        std::fs::write(&without, b"x").expect("write");
+        std::fs::write(&copy, b"x").expect("write");
+        std::fs::write(
+            format!("{}:Zone.Identifier", with.display()),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .expect("flujo");
+        let open = |p: &Path| open_final(p).expect("open_final").0;
+        copy_zone_identifier(&open(&without), &open(&copy)).expect("sin flujo");
+        assert!(std::fs::read(format!("{}:Zone.Identifier", copy.display())).is_err());
+        for _ in 0..3 {
+            copy_zone_identifier(&open(&with), &open(&copy)).expect("con flujo");
+            assert_eq!(
+                read_all(Path::new(&format!("{}:Zone.Identifier", copy.display()))),
+                "[ZoneTransfer]\r\nZoneId=3\r\n"
+            );
+        }
     }
 
     // --- open_final ---
@@ -8586,6 +9506,8 @@ mod tests {
             KnownFolder::Pictures,
             KnownFolder::Music,
             KnownFolder::Videos,
+            KnownFolder::Programs,
+            KnownFolder::CommonPrograms,
         ];
         let paths: Vec<PathBuf> = all
             .into_iter()

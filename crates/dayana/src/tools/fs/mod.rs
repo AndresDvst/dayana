@@ -4,9 +4,9 @@
 //! El trabajo de disco completo es el de Linux (`linux.rs`: `openat`, descriptores, `/proc/self/fd`).
 //! Aquí viven los tipos que el código común necesita en las dos plataformas, `text.rs`, el texto y
 //! el formato de `read` y `list`, y `search.rs`, los topes y el texto de `search`. Windows tiene de
-//! momento `list`, `read` y `search` (`windows.rs`, ADR-68: se clasifica y se lee con el mismo
-//! *handle*), el PDF adjunto (`pdf_windows.rs`) y, para lo demás, *stubs* que **fallan cerrado**
-//! (`unsupported.rs`).
+//! momento `list`, `read`, `search`, `mkdir`, `move`, `copy` y `write` (`windows.rs` y `windows/write.rs`,
+//! ADR-68: se clasifica y se lee o se escribe con el mismo *handle*, relativo a la carpeta madre), el
+//! PDF adjunto (`pdf_windows.rs`) y, para lo demás, *stubs* que **fallan cerrado** (`unsupported.rs`).
 //!
 //! En Linux:
 //!
@@ -81,6 +81,8 @@ pub(crate) const WRITE_CAP: usize = 256 * 1024;
 /// Sello del original de un `write` al prepararlo: `(dev, ino, tamaño, mtime, ctime, modo, enlaces,
 /// grupo)`.
 /// Si al escribir no es el mismo, otro lo cambió (R-19). `ctime` no lo puede fijar el usuario.
+/// En Windows (`windows/write.rs`, `seal_of`) se rellena con el volumen, el FileId, el tamaño, el
+/// `LastWriteTime` y los enlaces (en `gid`); el resto, a 0.
 // De `statx` y no de `Stat`: sus tipos no cambian con la arquitectura y el sello queda pequeño.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Seal {

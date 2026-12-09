@@ -33,6 +33,7 @@ mod dbus;
 mod desktop;
 mod detect;
 mod exec;
+mod get_ps1_contract;
 mod history;
 mod icon;
 mod installer_contract;

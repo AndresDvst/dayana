@@ -145,21 +145,24 @@ fn run_command_without_the_installed_windows_policy_is_denied_even_if_approved()
 }
 
 #[test]
-fn preparing_a_write_or_an_upload_is_refused_and_a_read_passes_unchanged() {
+fn preparing_an_upload_is_refused_a_write_fails_closed_without_policy_and_a_read_passes_unchanged()
+{
     let (_dir, env) = env();
-    for (tool, args) in [
-        (
-            "fs",
-            json!({ "action": "write", "path": "~/a.txt", "content": "x" }),
-        ),
-        ("drive", json!({ "action": "upload", "path": "~/a.txt" })),
-    ] {
-        let got = fs::prepare(parse(tool, args.clone(), &env), &env);
-        assert!(
-            matches!(got, Err(PrepareError::Refused(_))),
-            "{tool} {args}: {got:?}"
-        );
-    }
+    let upload = parse(
+        "drive",
+        json!({ "action": "upload", "path": "~/a.txt" }),
+        &env,
+    );
+    let got = fs::prepare(upload, &env);
+    assert!(matches!(got, Err(PrepareError::Refused(_))), "{got:?}");
+    // Un `write` se prepara con la política de rutas; aquí nadie la instala y falla cerrado.
+    let write = parse(
+        "fs",
+        json!({ "action": "write", "path": "~/a.txt", "content": "x" }),
+        &env,
+    );
+    let got = fs::prepare(write, &env);
+    assert!(matches!(got, Err(PrepareError::Failed(_))), "{got:?}");
     let read = parse("fs", json!({ "action": "read", "path": "~/a.txt" }), &env);
     assert_eq!(fs::prepare(read.clone(), &env), Ok(read));
 }

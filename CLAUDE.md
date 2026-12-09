@@ -253,7 +253,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 
 **Bucle de arreglos:**
 - Un hallazgo **CRÍTICO o ALTO bloquea**. Lo arregla el implementador y se repiten G1 y el revisor que lo encontró.
-- **MEDIO y BAJO no bloquean** (regla del mantenedor, 2026-12-04): no se arreglan dentro de la unidad. Se anotan como **subtareas (`- [ ]`) en el issue de la unidad**, con archivo:línea, y se trabajan más adelante. Desde el 2026-12-09 no se abre un issue aparte (§13).
+- **MEDIO y BAJO no bloquean** (regla del mantenedor, 2026-12-04): no se arreglan dentro de la unidad. Desde el 2026-12-09 (tarde) **van a la lista de deuda de su área** («Deuda MEDIO/BAJO · <área>», un issue por área), con archivo:línea, y **se trabajan después de cerrar Windows**. En el issue de la unidad solo quedan los CRÍTICO y ALTO (§13).
 - **Máximo 3 rondas.** Si sigue bloqueado, se lo escalo al usuario.
 
 **G3 · Comprobaciones de requisitos:**
@@ -372,7 +372,7 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
 - **Se cierra al fusionarlo en `main`**, con `Closes #n` (decisión del usuario).
   - Si hay que probarlo en el equipo real, lleva además `needs real test`.
   - Si la G3 falla, el fallo se anota como subtarea en el issue de la unidad.
-- **Hallazgos de las puertas:** los que se arreglan dentro de la unidad van como comentario en su issue. Los que se aplazan van como subtareas en ese mismo issue.
+- **Hallazgos de las puertas:** los que se arreglan dentro de la unidad van como comentario en su issue. Los CRÍTICO y ALTO que se aplazan van como subtareas en ese mismo issue; los MEDIO y BAJO, a la lista de deuda de su área (§7). Un issue se cierra cuando su trabajo está en `main` y probado.
 - **Un error nuevo que sale de otro issue no abre issue (regla del mantenedor, 2026-12-09):** se anota como subtarea (`- [ ] …`, con archivo:línea) en el issue del que sale. El issue se cierra cuando todas sus subtareas están hechas o descartadas con su motivo.
 - **Etiquetas** (en inglés, decisión del usuario):
   - `type:` bug, feature, design, docs, security, performance, chore, accessibility;
