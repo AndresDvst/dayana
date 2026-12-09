@@ -140,10 +140,10 @@ use windows_sys::Win32::System::Threading::{
     THREAD_ALL_ACCESS, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
-    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramData,
-    FOLDERID_ProgramFiles, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT,
-    SHGetKnownFolderPath,
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_RoamingAppData,
+    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 
 mod bt;
@@ -887,6 +887,10 @@ pub enum KnownFolder {
     Pictures,
     Music,
     Videos,
+    /// El menú Inicio del usuario (`...\Start Menu\Programs`; P2-T2, #123).
+    Programs,
+    /// El menú Inicio de todos los usuarios (`%ProgramData%\...\Start Menu\Programs`; P2-T2).
+    CommonPrograms,
 }
 
 /// La memoria que reservó el shell: se libera con `CoTaskMemFree`, también si la llamada falló.
@@ -917,6 +921,8 @@ pub fn known_folder(folder: KnownFolder) -> io::Result<PathBuf> {
         KnownFolder::Pictures => FOLDERID_Pictures,
         KnownFolder::Music => FOLDERID_Music,
         KnownFolder::Videos => FOLDERID_Videos,
+        KnownFolder::Programs => FOLDERID_Programs,
+        KnownFolder::CommonPrograms => FOLDERID_CommonPrograms,
     };
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `id` es un GUID válido que vive durante la llamada; el token nulo es el del usuario del
@@ -9499,6 +9505,8 @@ mod tests {
             KnownFolder::Pictures,
             KnownFolder::Music,
             KnownFolder::Videos,
+            KnownFolder::Programs,
+            KnownFolder::CommonPrograms,
         ];
         let paths: Vec<PathBuf> = all
             .into_iter()

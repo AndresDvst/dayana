@@ -29,7 +29,7 @@ pub mod sudo_windows;
 pub use crate::platform::linux::tools::{claude_code, desktop, media, net, system};
 
 #[cfg(windows)]
-pub use crate::platform::windows::tools::{claude_code, media, net, system};
+pub use crate::platform::windows::tools::{apps, claude_code, media, net, system};
 
 #[cfg(any(target_os = "linux", windows))]
 use actions::fingerprint;

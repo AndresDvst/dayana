@@ -65,12 +65,12 @@ use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
 use crate::platform::windows::tools::{Os, screen};
 #[cfg(windows)]
 use crate::tools::shell_windows::{self, ShellOpRunner};
+#[cfg(windows)]
+use crate::tools::{DesktopAction, FsAction, apps, claude_code, fs, media, system};
 #[cfg(target_os = "linux")]
 use crate::tools::{
     DesktopAction, FsAction, claude_code, desktop, fs, media, net, process, system,
 };
-#[cfg(windows)]
-use crate::tools::{DesktopAction, FsAction, claude_code, fs, media, system};
 
 /// Cómo se recoge un proceso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -740,6 +740,10 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaPrev
                 | DesktopAction::MediaStatus,
             ) => media::run(self.os.as_ref(), &a, cancel).await,
+            #[cfg(windows)]
+            Action::Desktop(DesktopAction::ListApps | DesktopAction::OpenApp { .. }) => {
+                apps::run(self.os.as_ref(), self.shell_op.clone(), &a, cancel).await
+            }
             #[cfg(windows)]
             Action::System(_) => system::run(self.os.as_ref(), &a, cancel).await,
             #[cfg(windows)]
