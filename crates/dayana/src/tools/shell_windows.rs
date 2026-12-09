@@ -506,6 +506,28 @@ mod tests {
         assert!(rec.ops().is_empty());
     }
 
+    /// Lo que se le dice al modelo por cada error de la comprobación de la imagen, incluidos los que en
+    /// Linux no se dan (`PermissionDenied`: punto de reanálisis) y el resto (`_`).
+    #[test]
+    fn each_image_check_error_has_its_own_text_for_the_model() {
+        for (kind, text) in [
+            (
+                io::ErrorKind::InvalidData,
+                "el archivo no es una imagen (PNG, JPEG, WebP, GIF o BMP)",
+            ),
+            (io::ErrorKind::NotFound, "la imagen no existe"),
+            (io::ErrorKind::InvalidInput, "no es una ruta local válida"),
+            (
+                io::ErrorKind::PermissionDenied,
+                "la imagen pasa por un enlace o una unión, o no se puede leer",
+            ),
+            (io::ErrorKind::TimedOut, "no se pudo comprobar la imagen"),
+            (io::ErrorKind::Other, "no se pudo comprobar la imagen"),
+        ] {
+            assert_eq!(not_usable_image(kind), text, "{kind:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_wallpaper_whose_risk_changed_never_calls() {
         let dir = tempfile::tempdir().expect("tempdir");
