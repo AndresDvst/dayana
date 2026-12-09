@@ -669,13 +669,18 @@ mod tests {
                 replied: Arc::default(),
             },
         )
+        .0
     }
 
-    /// Lo mismo con el `ReloadControl` que se le dé.
-    fn shared_with(shutdown: &CancellationToken, reload: ReloadControl) -> Arc<Shared> {
+    /// Lo mismo con el `ReloadControl` que se le dé. Devuelve también el emisor del estado: si se suelta,
+    /// `state.changed()` da `Err` y `serve_connection` cierra a la ventana con `Closed::Eof` al instante.
+    fn shared_with(
+        shutdown: &CancellationToken,
+        reload: ReloadControl,
+    ) -> (Arc<Shared>, watch::Sender<State>) {
         let (requests, _rx) = mpsc::channel(1);
-        let (_state_tx, state) = watch::channel(State::Idle);
-        Arc::new(Shared {
+        let (state_tx, state) = watch::channel(State::Idle);
+        let shared = Arc::new(Shared {
             nonces: Arc::new(Mutex::new(NonceTable::new(
                 dayana_win32::random_bytes::<32>,
             ))),
@@ -699,7 +704,151 @@ mod tests {
                 off: false,
             },
             reload,
-        })
+        });
+        (shared, state_tx)
+    }
+
+    /// Un `Transport` que delega y registra lo que pasa (diagnóstico T9). No imprime lo leído (lleva el
+    /// *nonce*): solo su tamaño. Lo escrito sí, ya interpretado: son `ServerMsg`, sin secretos.
+    struct DiagTransport<'a> {
+        inner: &'a mut PipeTransport,
+    }
+
+    impl Transport for DiagTransport<'_> {
+        async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+            let read = self.inner.read_line().await;
+            match &read {
+                Ok(Some(line)) => {
+                    eprintln!("[T9diag] servidor: leída una línea de {} bytes", line.len())
+                }
+                Ok(None) => {
+                    eprintln!("[T9diag] servidor: read_line -> None (cierre limpio del cliente)")
+                }
+                Err(e) => eprintln!(
+                    "[T9diag] servidor: read_line error kind={:?} raw={:?}",
+                    e.kind(),
+                    e.raw_os_error()
+                ),
+            }
+            read
+        }
+
+        async fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+            let shown =
+                dayana_common::pipe::parse_server_msg(line.strip_suffix(b"\n").unwrap_or(line));
+            let written = self.inner.write_line(line).await;
+            match &written {
+                Ok(()) => eprintln!("[T9diag] servidor: escrito {shown:?}"),
+                Err(e) => eprintln!(
+                    "[T9diag] servidor: write_line error kind={:?} raw={:?} ({shown:?})",
+                    e.kind(),
+                    e.raw_os_error()
+                ),
+            }
+            written
+        }
+    }
+
+    fn io_diag(step: &str, e: &io::Error) -> String {
+        format!("{step}: kind={:?} raw={:?} {e}", e.kind(), e.raw_os_error())
+    }
+
+    /// Una carpeta de datos con un `config.toml` válido y sin `secrets.bin` (arranque degradado: no
+    /// depende de DPAPI).
+    fn reload_paths(root: &Path) -> dayana_common::paths::Paths {
+        let paths = dayana_common::paths::Paths::resolve_windows(
+            root,
+            &root.join("Roaming"),
+            &root.join("Local"),
+        );
+        std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+        std::fs::create_dir_all(&paths.data_dir).expect("data_dir");
+        std::fs::write(
+            &paths.config_file,
+            "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n",
+        )
+        .expect("config.toml");
+        paths
+    }
+
+    /// El cliente de las pruebas de `ReloadConfig`: dice `Hello` y pide `ReloadConfig`. Con `gate`, no
+    /// lee hasta que el servidor suelta la tubería (el caso difícil: el `CloseHandle` con la respuesta
+    /// aún sin leer). Cada paso se imprime y cualquier fallo vuelve como `Err` con su paso, nunca como
+    /// un `panic` que mate el hilo sin mensaje.
+    fn diag_client(
+        file: File,
+        nonce: [u8; 32],
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> Result<dayana_common::pipe::ServerMsg, String> {
+        use dayana_common::pipe::{
+            Call, CallKind, Opening, ServerMsg, encode_line, parse_server_msg,
+        };
+        use std::io::BufRead;
+
+        let fail = |msg: String| {
+            eprintln!("[T9diag] cliente: FALLO {msg}");
+            msg
+        };
+        eprintln!("[T9diag] cliente: conectado");
+        let mut lines = encode_line(&Opening::Hello { nonce })
+            .map_err(|e| fail(format!("codificar Hello: {e}")))?;
+        let ask = Call {
+            id: 1,
+            call: CallKind::ReloadConfig,
+        };
+        lines.extend(encode_line(&ask).map_err(|e| fail(format!("codificar llamada: {e}")))?);
+        (&file)
+            .write_all(&lines)
+            .map_err(|e| fail(io_diag("escribir Hello+ReloadConfig", &e)))?;
+        eprintln!(
+            "[T9diag] cliente: Hello y ReloadConfig escritos ({} bytes)",
+            lines.len()
+        );
+        if let Some(gate) = gate {
+            eprintln!("[T9diag] cliente: esperando soltado (hasta 10 s)");
+            match gate.recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => eprintln!("[T9diag] cliente: soltado recibido"),
+                Err(e) => {
+                    return Err(fail(format!(
+                        "soltado no recibido (timeout o emisor caído): {e:?}"
+                    )));
+                }
+            }
+        }
+        let mut reader = std::io::BufReader::new(file);
+        loop {
+            let mut line = Vec::new();
+            reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| fail(io_diag("leer línea", &e)))?;
+            if !line.ends_with(b"\n") {
+                return Err(fail(format!(
+                    "línea truncada o cierre: {} bytes",
+                    line.len()
+                )));
+            }
+            let parsed = parse_server_msg(&line[..line.len() - 1]);
+            eprintln!("[T9diag] cliente: leído {parsed:?}");
+            match parsed {
+                Ok(reply @ ServerMsg::Reply { .. }) => return Ok(reply),
+                Ok(_prop) => {}
+                Err(e) => return Err(fail(format!("mensaje ilegible: {e}"))),
+            }
+        }
+    }
+
+    /// Lo que se sabe del servidor al fallar: la bandera y si `replied` guardaba permiso.
+    async fn diag_server_state(shared: &Shared) {
+        let permit = tokio::time::timeout(Duration::ZERO, shared.reload.replied.notified())
+            .await
+            .is_ok();
+        eprintln!(
+            "[T9diag] servidor: reloading={} replied_tenía_permiso={permit}",
+            shared
+                .reload
+                .reloading
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     /// #117 T9: con la tubería de verdad, la respuesta `Ok` de `ReloadConfig` llega ENTERA al cliente
@@ -709,29 +858,17 @@ mod tests {
     #[tokio::test]
     #[ignore = "PC real: tubería nombrada de verdad, sin micrófono ni ventanas"]
     async fn twenty_reload_config_replies_arrive_whole_when_the_pipe_is_dropped_on_the_signal() {
-        use dayana_common::pipe::{
-            Call, CallKind, Opening, ServerMsg, encode_line, parse_server_msg,
-        };
-        use std::io::BufRead;
+        use dayana_common::pipe::ServerMsg;
 
         let dir = tempfile::tempdir().expect("carpeta");
-        let paths = dayana_common::paths::Paths::resolve_windows(
-            dir.path(),
-            &dir.path().join("Roaming"),
-            &dir.path().join("Local"),
-        );
-        std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
-        std::fs::create_dir_all(&paths.data_dir).expect("data_dir");
-        // Sin `secrets.bin`: vale (arranque degradado) y no depende de DPAPI.
-        std::fs::write(
-            &paths.config_file,
-            "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n",
-        )
-        .expect("config.toml");
+        let paths = reload_paths(dir.path());
         for i in 0..20 {
+            eprintln!("[T9diag] --- vuelta {i}");
             let (tx, _restarts) = mpsc::channel(1);
             let shutdown = CancellationToken::new();
-            let shared = shared_with(
+            // El emisor del estado tiene que seguir vivo: soltado, `state.changed()` da `Err` y la
+            // conexión de la ventana se cierra con `Eof` antes de leer nada.
+            let (shared, _state_tx) = shared_with(
                 &shutdown,
                 ReloadControl {
                     paths: paths.clone(),
@@ -743,35 +880,9 @@ mod tests {
             let nonce = lock_recovering(&shared.nonces, "de la prueba")
                 .issue(NonceRole::Window, 4242, 1)
                 .expect("nonce");
-            // El cliente no lee hasta que el servidor ha soltado la tubería: es el caso difícil (el
-            // `CloseHandle` con la respuesta aún sin leer), y evita que su cierre gane a la señal.
             let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
             let (mut transport, client) = connected(&format!("recarga{i}"), move |file| {
-                let mut lines = encode_line(&Opening::Hello { nonce }).expect("hello");
-                let ask = Call {
-                    id: 1,
-                    call: CallKind::ReloadConfig,
-                };
-                lines.extend(encode_line(&ask).expect("llamada"));
-                (&file).write_all(&lines).expect("escribir");
-                dropped_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(|e| format!("el servidor no soltó la tubería: {e}"))?;
-                let mut reader = std::io::BufReader::new(file);
-                loop {
-                    let mut line = Vec::new();
-                    reader
-                        .read_until(b'\n', &mut line)
-                        .map_err(|e| e.to_string())?;
-                    if !line.ends_with(b"\n") {
-                        return Err(format!("línea truncada o cierre: {line:?}"));
-                    }
-                    match parse_server_msg(&line[..line.len() - 1]) {
-                        Ok(reply @ ServerMsg::Reply { .. }) => return Ok(reply),
-                        Ok(_prop) => {}
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
+                diag_client(file, nonce, Some(dropped_rx))
             })
             .await;
             let info = ClientInfo::Verified {
@@ -793,14 +904,28 @@ mod tests {
                 open_window: &open,
             };
             let signalled = shared.reload.replied.clone();
+            let mut diag = DiagTransport {
+                inner: &mut transport,
+            };
             // `biased`: el permiso de `notify_one` se guarda, así que la señal manda sobre el cierre.
-            tokio::select! {
+            let early = tokio::select! {
                 biased;
-                () = signalled.notified() => {}
-                closed = handle_connection(&mut transport, info, &ctx) => {
-                    panic!("{i}: la conexión se cerró antes de avisar: {closed:?}");
-                }
+                () = signalled.notified() => None,
+                closed = handle_connection(&mut diag, info, &ctx) => Some(closed),
+            };
+            if let Some(closed) = early {
+                eprintln!("[T9diag] servidor: handle_connection terminó SIN aviso: {closed:?}");
+                diag_server_state(&shared).await;
+                eprintln!(
+                    "[T9diag] servidor: el cliente sigue vivo: {}",
+                    !client.is_finished()
+                );
+                drop(dropped_tx);
+                drop(transport);
+                eprintln!("[T9diag] cliente terminó con: {:?}", client.join());
+                panic!("{i}: la conexión se cerró antes de avisar: {closed:?}");
             }
+            eprintln!("[T9diag] servidor: aviso recibido; se suelta la tubería");
             // Lo que hace `serve` al recibir el aviso: soltar la tubería ya.
             drop(transport);
             dropped_tx.send(()).expect("el cliente espera");
@@ -815,6 +940,82 @@ mod tests {
                 "{i}: la respuesta no llegó entera"
             );
         }
+    }
+
+    /// #117 T9, diagnóstico de UNA vuelta y sin soltar la tubería a la señal: el cliente lee la
+    /// respuesta como lo hace la ventana y se imprime todo. Dice si `request_reload` contesta `Ok` o
+    /// rechaza (y con qué texto) y si la conexión funciona de punta a punta en Windows real.
+    #[tokio::test]
+    #[ignore = "PC real: diagnóstico T9"]
+    async fn reload_config_diag_once() {
+        use dayana_common::pipe::ServerMsg;
+
+        let dir = tempfile::tempdir().expect("carpeta");
+        let paths = reload_paths(dir.path());
+        let (tx, mut restarts) = mpsc::channel(1);
+        let shutdown = CancellationToken::new();
+        let (shared, _state_tx) = shared_with(
+            &shutdown,
+            ReloadControl {
+                paths,
+                tx,
+                reloading: std::sync::atomic::AtomicBool::new(false),
+                replied: Arc::default(),
+            },
+        );
+        let nonce = lock_recovering(&shared.nonces, "de la prueba")
+            .issue(NonceRole::Window, 4242, 1)
+            .expect("nonce");
+        let (mut transport, client) =
+            connected("diagnostico", move |file| diag_client(file, nonce, None)).await;
+        let info = ClientInfo::Verified {
+            pid: 4242,
+            creation_time: 1,
+        };
+        let open = || -> io::Result<()> { Ok(()) };
+        let ctx = Ctx {
+            nonces: &shared.nonces,
+            approvals: &shared.approvals,
+            requests: &shared.requests,
+            shutdown: &shared.shutdown,
+            slot: &shared.slot,
+            voice: &shared.voice,
+            state: &shared.state,
+            ui: &shared.ui,
+            meet: &shared.meet,
+            reload: &shared.reload,
+            open_window: &open,
+        };
+        let waiter = tokio::task::spawn_blocking(move || client.join());
+        let mut diag = DiagTransport {
+            inner: &mut transport,
+        };
+        // Al volver el cliente (con su respuesta) suelta su extremo y `handle_connection` acaba.
+        let both = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(handle_connection(&mut diag, info, &ctx), waiter)
+        })
+        .await;
+        let Ok((closed, joined)) = both else {
+            eprintln!("[T9diag] TIMEOUT de 15 s: la conexión no terminó");
+            drop(transport);
+            panic!("diagnóstico sin terminar");
+        };
+        eprintln!("[T9diag] servidor: handle_connection terminó con {closed:?}");
+        diag_server_state(&shared).await;
+        eprintln!(
+            "[T9diag] servidor: ReloadRequest recibida por el bucle principal: {:?}",
+            restarts.try_recv()
+        );
+        let got = joined.expect("spawn_blocking").expect("el cliente termina");
+        eprintln!("[T9diag] cliente terminó con: {got:?}");
+        assert_eq!(
+            got,
+            Ok(ServerMsg::Reply {
+                id: 1,
+                ok: true,
+                error: None
+            })
+        );
     }
 
     /// El nombre fijo de la sonda de abajo: no lleva el PID porque el hijo no es quien lo eligió.
