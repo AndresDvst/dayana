@@ -4,7 +4,7 @@
 
 use dayana_common::ui_text::TRAY_OPEN_ISLAND;
 
-use crate::alerts::Alert;
+use crate::alerts::{Alert, SCREEN_TAKEN};
 
 /// Lo único que la bandeja puede pedir. Sin Meet, sin aprobar y sin nada crítico (RF-05, M10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,15 +98,16 @@ pub fn toast_text(locked: Option<bool>, alert_text: &str) -> String {
 }
 
 /// Qué avisos toca mostrar y el último id ya tratado. Muestra una vez cada aviso con `id > last_shown`
-/// (por orden de id). Con `muted` no muestra ninguno, pero el id avanza igual: al quitar el silencio
-/// no salen de golpe los viejos.
+/// (por orden de id). Con `muted` solo muestra el de la captura de pantalla, pero el id avanza igual:
+/// al quitar el silencio no salen de golpe los viejos.
 #[must_use]
 pub fn pending_toasts(alerts: &[Alert], last_shown: u64, muted: bool) -> (Vec<&Alert>, u64) {
     let mut fresh: Vec<&Alert> = alerts.iter().filter(|a| a.id > last_shown).collect();
     fresh.sort_by_key(|a| a.id);
     let last = fresh.last().map_or(last_shown, |a| a.id);
     if muted {
-        fresh.clear();
+        // D-13: el aviso de la captura no se silencia; en Windows el *toast* es donde se ve.
+        fresh.retain(|a| a.text == SCREEN_TAKEN);
     }
     (fresh, last)
 }
@@ -208,6 +209,15 @@ mod tests {
         for banned in ["<actions", "activationType", "launch", "<action "] {
             assert!(!xml.contains(banned), "{banned}: {xml}");
         }
+    }
+
+    /// D-13: el aviso de la captura de pantalla sale aunque Dayana esté silenciada.
+    #[test]
+    fn the_screen_capture_notice_shows_even_when_muted() {
+        let rows = [alert(1, "otra cosa"), alert(2, "Capturé la pantalla")];
+        let (shown, last) = pending_toasts(&rows, 0, true);
+        let texts: Vec<&str> = shown.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!((texts, last), (vec!["Capturé la pantalla"], 2));
     }
 
     /// Un texto hostil no añade etiquetas, atributos ni comillas sin escapar: el XML tiene las mismas

@@ -1,4 +1,5 @@
-//! Papelera y `open` en Windows (W-08a, parte 3, #38; RF-05, RF-08.3, ADR-66 y ADR-70): de una
+//! Papelera, `open` y fondo de pantalla en Windows (W-08a, #38, y W-10c, #45; RF-05, RF-08.3, ADR-66
+//! y ADR-70): de una
 //! `Authorized` a la orden de un solo uso que ejecuta el hijo `dayana-win-ui --shell-op`. Sin `cfg`:
 //! las pruebas corren en Linux con un doble; el [`ShellOpRunner`] real está en `pipe_server::os`.
 //!
@@ -14,6 +15,7 @@ use crate::policy::windows::wiring;
 use crate::tools::validate::normalize_url;
 use crate::tools::{Action, CANCELLED, DesktopAction, FsAction, Halted, blocking, done};
 use dayana_common::db::Outcome;
+use dayana_common::image::check_image_file;
 use dayana_common::shell_op::{EXIT_OK, ShellOp};
 use std::fmt;
 use std::io;
@@ -27,7 +29,8 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lo que se espera tras un «para» a saber qué hizo el hijo: puede haber borrado o abierto ya.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
-const NO_RUNNER: &str = "no hay proceso auxiliar para abrir ni mandar a la papelera; no se ejecutó";
+const NO_RUNNER: &str =
+    "no hay proceso auxiliar para abrir, mandar a la papelera o cambiar el fondo; no se ejecutó";
 const NOT_APPROVED: &str = "no está aprobado; no se ejecutó";
 const UNKNOWN_END: &str = "no se sabe si llegó a hacerse";
 const NO_EXTENSION: &str = "el archivo no tiene extensión (o la tiene con espacios) y Windows podría abrir otro con el mismo \
@@ -43,7 +46,7 @@ pub trait ShellOpRunner: Send + Sync + fmt::Debug {
     fn run(&self, op: &ShellOp, timeout: Duration) -> io::Result<u32>;
 }
 
-/// Ejecuta la papelera o el `open` autorizados.
+/// Ejecuta la papelera, el `open` o el fondo autorizados.
 pub async fn run(
     runner: Option<Arc<dyn ShellOpRunner>>,
     a: &Authorized,
@@ -146,7 +149,34 @@ fn order(action: &Action) -> Result<ShellOp, &'static str> {
             };
             Ok(ShellOp::Open { target })
         }
-        _ => Err("no es una acción de abrir ni de papelera"),
+        Action::Desktop(DesktopAction::Wallpaper { path }) => {
+            let text = utf8(path)?;
+            // shortcut: entre esta comprobación, la del hijo y la lectura del shell el archivo o un
+            // antepasado puede cambiar (TOCTOU; `IDesktopWallpaper` solo admite una ruta): otro
+            // archivo de fondo o, con un enlace a una UNC, una conexión SMB. Si llega a importar,
+            // poner de fondo una copia en una carpeta de Dayana.
+            check_image_file(path).map_err(|e| {
+                tracing::warn!(kind = ?e.kind(), "fondo: la imagen no pasó la comprobación");
+                not_usable_image(e.kind())
+            })?;
+            Ok(ShellOp::Wallpaper {
+                path: text.to_owned(),
+            })
+        }
+        _ => Err("no es una acción de abrir, de papelera ni de fondo"),
+    }
+}
+
+/// Lo que recibe el modelo si [`check_image_file`] rechaza el fondo.
+fn not_usable_image(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::InvalidData => "el archivo no es una imagen (PNG, JPEG, WebP, GIF o BMP)",
+        io::ErrorKind::NotFound => "la imagen no existe",
+        io::ErrorKind::InvalidInput => "no es una ruta local válida",
+        io::ErrorKind::PermissionDenied => {
+            "la imagen pasa por un enlace o una unión, o no se puede leer"
+        }
+        _ => "no se pudo comprobar la imagen",
     }
 }
 
@@ -163,6 +193,7 @@ fn report(op: &ShellOp, ran: io::Result<u32>) -> ToolOutput {
                 let ok = match op {
                     ShellOp::Trash { .. } => "movido a la papelera",
                     ShellOp::Open { .. } => "pedí a Windows abrirlo; no compruebo qué muestra",
+                    ShellOp::Wallpaper { .. } => "fondo de pantalla cambiado",
                 };
                 (Outcome::Ok, ok.to_owned())
             } else {
@@ -429,6 +460,62 @@ mod tests {
         let out = go(&rec, open(&link), risk, risk).await;
         assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
         assert_eq!(rec.ops().len(), 1);
+    }
+
+    fn wallpaper(path: impl Into<PathBuf>) -> Action {
+        Action::Desktop(DesktopAction::Wallpaper { path: path.into() })
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\r";
+
+    #[tokio::test]
+    async fn a_wallpaper_image_reaches_the_runner_with_its_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, PNG).expect("imagen");
+        let protected = Risk::Confirm(Reason::ProtectedPath);
+        for risk in [Risk::Allow, protected] {
+            let rec = Rec::new(Ok(0));
+            let out = go(&rec, wallpaper(&file), risk, risk).await;
+            assert_eq!(out.outcome, Outcome::Ok, "{out:?}");
+            assert_eq!(out.content, "fondo de pantalla cambiado");
+            let want = ShellOp::Wallpaper {
+                path: file.to_str().expect("UTF-8").to_owned(),
+            };
+            assert_eq!(rec.ops(), vec![want]);
+        }
+    }
+
+    /// Aunque la reclasificación lo dejara pasar: solo un archivo regular con cabecera de imagen.
+    #[tokio::test]
+    async fn what_is_not_a_local_image_never_reaches_the_runner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = dir.path().join("a.png");
+        std::fs::write(&fake, "texto").expect("archivo");
+        let rec = Rec::new(Ok(0));
+        for (path, why) in [
+            (fake, "no es una imagen"),
+            (dir.path().to_path_buf(), "no es una imagen"),
+            (dir.path().join("no-existe.png"), "no existe"),
+            (PathBuf::from(r"\\srv\x\a.png"), "no es una ruta local"),
+        ] {
+            let out = go(&rec, wallpaper(&path), Risk::Allow, Risk::Allow).await;
+            assert_eq!(out.outcome, Outcome::Error, "{path:?}: {out:?}");
+            assert!(out.content.contains(why), "{path:?}: {}", out.content);
+        }
+        assert!(rec.ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wallpaper_whose_risk_changed_never_calls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, PNG).expect("imagen");
+        let rec = Rec::new(Ok(0));
+        let protected = Risk::Confirm(Reason::ProtectedPath);
+        let out = go(&rec, wallpaper(&file), Risk::Allow, protected).await;
+        assert_eq!(out.content, wiring::RISK_CHANGED, "{out:?}");
+        assert!(rec.ops().is_empty());
     }
 
     #[tokio::test]

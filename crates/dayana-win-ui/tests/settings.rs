@@ -440,8 +440,10 @@ fn the_apps_of_windows() {
         WINDOWS_APPS.to_vec(),
         [
             App::Music,
+            App::Screen,
             App::WifiBluetooth,
             App::Terminal,
+            App::ClaudeCode,
             App::Github,
             App::Gitlab
         ]
