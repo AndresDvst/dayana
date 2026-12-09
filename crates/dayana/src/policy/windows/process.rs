@@ -15,6 +15,43 @@ pub const UNKNOWN: &str = "no se pudo comprobar qué proceso es; no se cerró";
 pub const ANCESTOR: &str = "Dayana depende de ese proceso; no se cierra";
 pub const CHAIN_UNKNOWN: &str = "no se pudo comprobar de qué procesos depende Dayana; no se cerró";
 
+/// Procesos que `close_app` nunca cierra aunque vivan en `System32`, `SysWOW64` o `SystemApps` (ADR-70 M6:
+/// lista cerrada de nombres, comparada por la ruta de la imagen). En minúsculas y sin `.exe`. El resto de
+/// esos árboles (`notepad`, `mspaint`, `calc`…) sí se cierra con `WM_CLOSE`.
+pub const CLOSE_NEVER: [&str; 30] = [
+    "lsass",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "smss",
+    "svchost",
+    "sihost",
+    "dwm",
+    "consent",
+    "ctfmon",
+    "textinputhost",
+    "shellexperiencehost",
+    "startmenuexperiencehost",
+    "searchhost",
+    "searchapp",
+    "runtimebroker",
+    "fontdrvhost",
+    "lsm",
+    "spoolsv",
+    "taskhostw",
+    "backgroundtaskhost",
+    "applicationframehost",
+    "wmiprvse",
+    "dllhost",
+    "msmpeng",
+    "securityhealthservice",
+    "securityhealthsystray",
+    // Añadido: el host de Seguridad de Windows (hoy lo cubre la prueba de `System32\SecurityHealth`).
+    "securityhealthhost",
+    "explorer",
+];
+
 /// Las carpetas cuyos procesos no se cierran, ya normalizadas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Protected {
@@ -24,6 +61,9 @@ pub struct Protected {
     explorer: Vec<String>,
     /// Donde están los `dayana*.exe`.
     daemon_dir: Vec<String>,
+    /// `System32`, `SysWOW64` y `%windir%\SystemApps`: solo `refusal_for_close` los usa, y ahí se
+    /// rechazan por nombre (`CLOSE_NEVER`) en vez de enteros.
+    close_trees: Vec<Vec<String>>,
 }
 
 impl Protected {
@@ -55,7 +95,13 @@ impl Protected {
             format!(r"{program_data}\Microsoft\Windows Defender"),
             format!(r"{program_data}\Microsoft\Windows Defender Advanced Threat Protection"),
         ];
+        let close_trees = [
+            system32.to_owned(),
+            format!(r"{windows}\SysWOW64"),
+            format!(r"{windows}\SystemApps"),
+        ];
         Ok(Self {
+            close_trees: close_trees.iter().map(|t| norm(t)).collect(),
             trees: trees.iter().map(|t| norm(t)).collect(),
             explorer: norm(&format!(r"{windows}\explorer.exe")),
             daemon_dir: norm(daemon_dir),
@@ -82,6 +128,32 @@ impl Protected {
             ));
         }
         None
+    }
+
+    /// Como `refusal`, pero para CERRAR UNA APP con `WM_CLOSE` (`close_app`): en `System32`, `SysWOW64` y
+    /// `SystemApps` solo se rechazan los nombres de `CLOSE_NEVER`; Defender, `explorer`, los `dayana*.exe` y
+    /// la ruta no comparable siguen como en `refusal`. `process_kill` sigue usando `refusal`.
+    pub fn refusal_for_close(&self, image: &str) -> Option<String> {
+        let refused = self.refusal(image);
+        // Ruta no comparable o un `dayana*.exe`: igual que `refusal`.
+        if matches!(refused.as_deref(), Some(UNKNOWN | MYSELF)) {
+            return refused;
+        }
+        let comps = norm(image);
+        let Some((name, _)) = comps.split_last() else {
+            return Some(UNKNOWN.to_owned());
+        };
+        if self.close_trees.iter().any(|t| comps.starts_with(t)) {
+            let stem = name.strip_suffix(".exe").unwrap_or(name);
+            return CLOSE_NEVER.contains(&stem).then(|| {
+                format!(
+                    "es un proceso del sistema ({}); no se cierra",
+                    clean_field(name)
+                )
+            });
+        }
+        // Defender y `%windir%\explorer.exe`.
+        refused
     }
 }
 
@@ -285,5 +357,132 @@ mod tests {
     fn sin_el_demonio_en_la_instantanea_no_se_sabe() {
         assert_eq!(ancestors(100, &[(200, 300)]), None);
         assert_eq!(ancestors(100, &[]), None);
+    }
+
+    // ---- `refusal_for_close`: cerrar una app con `WM_CLOSE` (P2-T3b, #123) ----
+
+    #[track_caller]
+    fn close_system(image: &str) {
+        let why = protected().refusal_for_close(image);
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.starts_with("es un proceso del sistema")),
+            "{image}: {why:?}"
+        );
+    }
+
+    #[test]
+    fn las_apps_clasicas_de_system32_y_syswow64_si_se_pueden_cerrar() {
+        for name in [
+            "notepad", "mspaint", "calc", "charmap", "winver", "mstsc", "taskmgr",
+        ] {
+            for image in [
+                format!(r"C:\Windows\System32\{name}.exe"),
+                format!(r"C:\Windows\SysWOW64\{name}.exe"),
+                format!(r"c:\WINDOWS\system32\{}.EXE", name.to_uppercase()),
+                format!("C:/Windows/System32/{name}.exe"),
+            ] {
+                assert_eq!(protected().refusal_for_close(&image), None, "{image}");
+            }
+        }
+    }
+
+    #[test]
+    fn los_criticos_de_la_lista_cerrada_no_se_cierran_en_ningun_arbol_ni_con_mayusculas() {
+        for name in CLOSE_NEVER {
+            close_system(&format!(r"C:\Windows\System32\{name}.exe"));
+            close_system(&format!(r"C:\Windows\SysWOW64\{name}.exe"));
+            close_system(&format!(r"c:\windows\SYSTEM32\{}.EXE", name.to_uppercase()));
+        }
+        for image in [
+            r"C:\Windows\System32\lsass.exe",
+            r"C:\Windows\System32\dwm.exe",
+            r"C:\Windows\System32\svchost.exe",
+            r"C:\Windows\System32\sihost.exe",
+            r"C:\Windows\System32\ctfmon.exe",
+            r"C:\Windows\System32\wbem\WmiPrvSE.exe",
+            r"C:\Windows\System32\SecurityHealth\10.0\SecurityHealthHost.exe",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
+            r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+            r"c:\windows\systemapps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\STARTMENUEXPERIENCEHOST.EXE",
+            r"C:\Windows\explorer.exe",
+            r"c:\WINDOWS\Explorer.EXE",
+            r"C:\Windows\System32\..\System32\lsass.exe",
+        ] {
+            close_system(image);
+        }
+    }
+
+    #[test]
+    fn defender_y_los_dayana_se_rechazan_para_cerrar_igual_que_siempre() {
+        for image in [
+            r"C:\Program Files\Windows Defender\MsMpEng.exe",
+            r"C:\Program Files\Windows Defender\algo-que-no-esta-en-la-lista.exe",
+            r"C:\Program Files\Windows Defender Advanced Threat Protection\MsSense.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.1-0\MsMpEng.exe",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.1-0\otra-cosa.exe",
+        ] {
+            close_system(image);
+        }
+        for image in [
+            r"C:\Program Files\Dayana\dayana.exe",
+            r"c:\program files\DAYANA\Dayana-Win-UI.EXE",
+        ] {
+            assert_eq!(
+                protected().refusal_for_close(image).as_deref(),
+                Some(MYSELF),
+                "{image}"
+            );
+        }
+    }
+
+    #[test]
+    fn para_cerrar_una_ruta_que_no_se_puede_comparar_sigue_siendo_desconocida() {
+        for image in [
+            "",
+            "notepad.exe",
+            r"Windows\System32\notepad.exe",
+            r"\\srv\share\notepad.exe",
+            r"\\?\C:\Windows\System32\notepad.exe",
+            r"C:\Windows\System32 \notepad.exe",
+            r"C:\Temp\x.exe:flujo",
+        ] {
+            assert_eq!(
+                protected().refusal_for_close(image).as_deref(),
+                Some(UNKNOWN),
+                "{image:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn para_cerrar_un_critico_fuera_de_los_arboles_del_sistema_no_esta_protegido_por_nombre() {
+        for image in [
+            r"C:\Temp\lsass.exe",
+            r"C:\Temp\LSASS.EXE",
+            r"C:\Temp\dwm.exe",
+            r"C:\Windows\Temp\svchost.exe",
+            r"C:\Windows\System32x\lsass.exe",
+            r"D:\Windows\System32\lsass.exe",
+            r"C:\Program Files\Navegador\navegador.exe",
+        ] {
+            assert_eq!(protected().refusal_for_close(image), None, "{image}");
+        }
+    }
+
+    #[test]
+    fn la_regla_de_matar_y_listar_no_cambia_system32_entero_sigue_protegido() {
+        for image in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\SysWOW64\mspaint.exe",
+            r"C:\Windows\System32\calc.exe",
+        ] {
+            let why = protected().refusal(image);
+            assert!(
+                why.as_deref()
+                    .is_some_and(|w| w.starts_with("es un proceso del sistema")),
+                "{image}: {why:?}"
+            );
+        }
     }
 }

@@ -5345,6 +5345,105 @@ async fn close_app_decides_per_process_when_two_share_a_name() {
     assert_never_forced(&os);
 }
 
+// P2-T3b (#123): «cierra el Bloc de notas» no hacía nada porque `System32\notepad.exe` (el clásico real
+// en Windows 11 LTSC) caía en «todo System32 es del sistema». Para CERRAR APPS solo cuenta la lista cerrada
+// de nombres críticos; `process_kill` sigue protegiendo todo `System32`.
+
+const NOTEPAD_SYS32: &str = r"C:\Windows\System32\notepad.exe";
+
+#[tokio::test]
+async fn close_app_closes_the_classic_notepad_that_lives_in_system32_and_syswow64() {
+    for image in [NOTEPAD_SYS32, r"C:\WINDOWS\SysWOW64\Notepad.EXE"] {
+        let os = os_closing(
+            vec![proc(540, EXPLORER, image)],
+            vec![win(540, 51, "Sin título - Bloc de notas")],
+        );
+        let ex = executor(&os);
+        let out = run_free(&ex, close_app("notepad")).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{image}: {}", out.content);
+        assert_eq!(posted(&os), ["post_close(540, 51)"], "{image}");
+        assert_never_forced(&os);
+        assert_eq!(
+            ex.recent().kills_last_minute,
+            1,
+            "{image}: cuenta en la ráfaga"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_app_still_refuses_the_critical_system_processes_even_with_a_window() {
+    for (query, image) in [
+        ("dwm", r"C:\Windows\System32\dwm.exe"),
+        ("svchost", r"C:\Windows\System32\svchost.exe"),
+        ("sihost", r"C:\Windows\System32\sihost.exe"),
+        ("ctfmon", r"C:\Windows\System32\ctfmon.exe"),
+        (
+            "textinputhost",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
+        ),
+        (
+            "ShellExperienceHost.exe",
+            r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+        ),
+    ] {
+        let os = os_closing(
+            vec![proc(540, EXPLORER, image)],
+            vec![win(540, 51, "ventana")],
+        );
+        let ex = executor(&os);
+        let out = run_free(&ex, close_app(query)).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{query}: {}",
+            out.content
+        );
+        assert!(
+            out.content.starts_with("es un proceso del sistema"),
+            "{query}: {}",
+            out.content
+        );
+        assert!(posted(&os).is_empty(), "{query}: {:?}", os.calls());
+        assert_eq!(
+            ex.recent().kills_last_minute,
+            0,
+            "{query}: lo rechazado no cuenta"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_app_with_a_critical_and_a_closable_process_of_the_same_name_only_closes_the_second()
+{
+    // Un `dwm.exe` de System32 (rechazado) y otro de una carpeta de usuario (se cierra, como `lsass` en Temp).
+    let os = os_closing(
+        vec![
+            proc(540, EXPLORER, r"C:\Windows\System32\dwm.exe"),
+            proc(544, EXPLORER, r"C:\Users\prueba\app\dwm.exe"),
+        ],
+        vec![win(540, 51, "sistema"), win(544, 52, "libre")],
+    );
+    let out = run_free(&executor(&os), close_app("dwm")).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(posted(&os), ["post_close(544, 52)"]);
+}
+
+#[tokio::test]
+async fn process_kill_keeps_refusing_the_whole_of_system32_notepad_included() {
+    let mut procs = table();
+    procs.push(proc(540, EXPLORER, NOTEPAD_SYS32));
+    let os = with_table(procs);
+    let out = run_free(&executor(&os), sys(kill(540))).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        out.content.starts_with("es un proceso del sistema"),
+        "{}",
+        out.content
+    );
+    assert!(terminated(&os).is_empty(), "{:?}", os.calls());
+}
+
 #[tokio::test]
 async fn close_app_fails_closed_when_it_cannot_tell_what_is_protected() {
     let windows = vec![win(516, 11, "x")];
@@ -5597,6 +5696,79 @@ async fn the_real_os_closes_its_own_notepad_with_wm_close() {
     assert!(exited, "la copia no se cerró con WM_CLOSE en 10 s");
 }
 
+/// El Bloc de notas clásico REAL de `System32` (no una copia) se cierra con `WM_CLOSE` (P2-T3b, #123).
+/// Falla sin cerrar nada si el usuario ya tiene algún `notepad` con ventana visible: `close_app("notepad")`
+/// los cerraría a todos. Sin micrófono, cámara ni altavoz.
+#[tokio::test]
+#[ignore = "PC real: cierra el Bloc de notas clásico de System32"]
+#[allow(clippy::disallowed_methods)] // un hijo de prueba: se mata siempre (`KillOnDrop`)
+async fn the_real_system32_notepad_closes_with_wm_close() {
+    let is_notepad = |pid: u32| {
+        RealOs
+            .process_open(pid, false)
+            .and_then(|h| h.image())
+            .is_ok_and(|image| {
+                image
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("notepad.exe"))
+            })
+    };
+    let before: Vec<u32> = RealOs
+        .visible_windows()
+        .expect("listar las ventanas")
+        .iter()
+        .map(|w| w.pid)
+        .filter(|pid| is_notepad(*pid))
+        .collect();
+    assert!(
+        before.is_empty(),
+        "ya hay un Bloc de notas con ventana visible (PID {before:?}): ciérralo (con sus cambios guardados) \
+         y repite; esta prueba no cierra nada ajeno"
+    );
+    let notepad = dayana_win32::system_dir()
+        .expect("System32")
+        .join("notepad.exe");
+    let mut child = KillOnDrop(
+        std::process::Command::new(notepad)
+            .spawn()
+            .expect("lanzar System32\\notepad.exe"),
+    );
+    let pid = child.0.id();
+    let mut shown = false;
+    for _ in 0..100 {
+        if RealOs
+            .visible_windows()
+            .expect("listar las ventanas")
+            .iter()
+            .any(|w| w.pid == pid)
+        {
+            shown = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(shown, "el Bloc de notas no mostró ventana en 10 s");
+    let ex = Executor::new(FakeRunner::default()).with_os(Arc::new(RealOs));
+    let env = PolicyEnv {
+        recent: ex.recent(),
+        ..env_at("C:/prueba", std::process::id())
+    };
+    let auth = authorize(close_app("notepad"), &env, None).expect("libre");
+    let out = ex.run(auth, &CancellationToken::new()).await;
+    let mut exited = false;
+    for _ in 0..100 {
+        if child.0.try_wait().expect("estado del hijo").is_some() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Si no salió, `KillOnDrop` lo mata al terminar la prueba.
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(exited, "el Bloc de notas no se cerró con WM_CLOSE en 10 s");
+}
+
 /// SONDA de solo lectura: qué vería `close_app("notepad")` en este PC (p. ej. si el Bloc de notas de la
 /// Store, `Notepad.exe` bajo `WindowsApps`, se encuentra por nombre y no lo rechaza `Protected::refusal`).
 /// Una línea por proceso con ventana visible: imagen (solo el nombre), PID, nº de ventanas y veredicto.
@@ -5639,7 +5811,7 @@ fn probe_what_close_app_would_see() {
                 Ok(image) => {
                     let verdict = pid_refusal(pid, daemon_pid)
                         .map(str::to_owned)
-                        .or_else(|| protected.refusal(&image))
+                        .or_else(|| protected.refusal_for_close(&image))
                         .or_else(|| chain.contains(&pid).then(|| ANCESTOR.to_owned()))
                         .unwrap_or_else(|| "se cerraría".to_owned());
                     if stem(&image) == "notepad" {

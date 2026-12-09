@@ -228,7 +228,7 @@ fn close_now(os: &dyn Os, query: &str, daemon_pid: u32, stop: &CancellationToken
     for (pid, _, image) in &matches {
         let why = pid_refusal(*pid, daemon_pid)
             .map(str::to_owned)
-            .or_else(|| protected.refusal(image))
+            .or_else(|| protected.refusal_for_close(image))
             .or_else(|| chain.contains(pid).then(|| ANCESTOR.to_owned()));
         match why {
             Some(why) => {
