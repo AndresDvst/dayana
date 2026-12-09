@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Heard, SttError, Transcriber, acquire_slot, check_ram, request_timeout, understood};
 pub use crate::voice::helper::{HelperChild, Launcher, Request};
-use crate::voice::helper::{KillGuard, drain};
+use crate::voice::helper::{KillGuard, drain, run_detached};
 use crate::voice::verified::{PINNED, Pinned, Verified, VerifyError, check_bin_dir, verify};
 
 /// El ejecutable de whisper.cpp.
@@ -152,13 +152,23 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
             let launcher = Arc::clone(&self.launcher);
             // Verificar y lanzar en un hilo bloqueante: el permiso entra y vuelve con el hijo, así
             // nunca hay dos Whisper (la verificación y el `CreateProcess` bloquean).
-            let (mut child, _held, permit) = tokio::task::spawn_blocking(move || {
+            let deadline = request_timeout(audio.len());
+            let launching = run_detached(move || {
                 let held = verify_files(&files)?;
                 let child = launcher.launch(&request).map_err(helper_from_io)?;
                 Ok::<_, SttError>((child, held, permit))
-            })
-            .await
-            .map_err(|e| SttError::Helper(format!("el lanzador no terminó: {e}")))??;
+            });
+            // shortcut: si se cancela o vence durante el lanzamiento, el hilo sigue y retiene la
+            // ranura hasta acabar (su hijo, si llega a lanzarse, se suelta sin guardia); mejorarlo
+            // con un lanzador cancelable.
+            let launched = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(SttError::Cancelled),
+                () = tokio::time::sleep(deadline) => return Err(SttError::Timeout),
+                r = launching => r,
+            };
+            let (mut child, _held, permit) = launched
+                .map_err(|e| SttError::Helper(format!("el lanzador no terminó: {e}")))??;
             let (stdin, stdout, stderr) =
                 (child.take_stdin(), child.take_stdout(), child.take_stderr());
             let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
@@ -172,14 +182,22 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
             // Tuberías a la vez: escribir stdin, vaciar stderr y leer stdout. Con una sola, el hijo
             // se bloquearía escribiendo en la otra.
             let stdin_thread = std::thread::spawn(move || write_wav(stdin, wav));
-            let stderr_thread = std::thread::spawn(move || {
-                if let Some(stderr) = stderr {
-                    drain(stderr);
+            let stderr_thread = std::thread::spawn(move || stderr.map(drain).unwrap_or_default());
+            // El desborde avisa al momento para matar al hijo sin esperar a su plazo.
+            let (overflow_tx, mut overflow_rx) = tokio::sync::oneshot::channel();
+            let stdout_thread = std::thread::spawn(move || {
+                let read = read_capped(stdout);
+                if matches!(read, Ok((_, true))) {
+                    // El receptor ya no existe si la petición acabó: no hay nadie a quien avisar.
+                    if overflow_tx.send(()).is_err() {
+                        tracing::debug!(
+                            "voz: el desborde de Whisper llegó con la petición ya acabada"
+                        );
+                    }
                 }
+                read
             });
-            let stdout_thread = std::thread::spawn(move || read_capped(stdout));
 
-            let deadline = request_timeout(audio.len());
             let mut wait = {
                 let child = Arc::clone(&child);
                 tokio::task::spawn_blocking(move || child.wait(deadline))
@@ -188,31 +206,57 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
                 biased;
                 () = cancel.cancelled() => Outcome::Cancelled,
                 () = tokio::time::sleep(deadline) => Outcome::Timeout,
+                Ok(()) = &mut overflow_rx => Outcome::Overflow,
                 r = &mut wait => Outcome::Exited(r),
             };
             // Tras `wait`: matar el árbol ANTES de unir a los lectores (un nieto puede retener las
             // tuberías). El error de `kill` se registra, no se traga.
             if let Err(e) = child.kill() {
                 tracing::warn!("voz: no se pudo matar el hijo de Whisper: {e}");
+                // Si el hijo ya había terminado solo, su resultado es válido: solo se registra.
+                // shortcut: un nieto podría retener las tuberías y colgar los `join`; mejorarlo con
+                // un plazo en los `join`.
+                if !matches!(outcome, Outcome::Exited(Ok(Ok(_)))) {
+                    // Sin `kill` no hay garantía de que `wait` ni los lectores vuelvan: se sueltan en
+                    // vez de colgar la petición (el guardia lo reintenta al soltarse).
+                    // shortcut: la ranura se libera con el hijo posiblemente vivo, mejorarlo con un
+                    // reintento del `kill` en segundo plano que retenga el permiso.
+                    return Err(match outcome {
+                        Outcome::Cancelled => SttError::Cancelled,
+                        Outcome::Timeout => SttError::Timeout,
+                        _ => helper_from_io(e),
+                    });
+                }
             }
-            let (exit, timed_out, cancelled) = match outcome {
-                Outcome::Exited(r) => (r, false, false),
-                Outcome::Timeout => (wait.await, true, false),
-                Outcome::Cancelled => (wait.await, false, true),
+            let (exit, timed_out, cancelled, overflowed) = match outcome {
+                Outcome::Exited(r) => (r, false, false, false),
+                Outcome::Timeout => (wait.await, true, false, false),
+                Outcome::Cancelled => (wait.await, false, true, false),
+                Outcome::Overflow => (wait.await, false, false, true),
             };
             // El permiso se retiene hasta aquí, con el hijo ya muerto: nunca dos Whisper.
             let _ = &permit;
-            join_thread(stdin_thread, "escribir el audio");
-            join_thread(stderr_thread, "vaciar el stderr");
-            let (out_buf, overflow) = join_thread(stdout_thread, "leer el stdout");
+            let stdin_joined = join_thread(stdin_thread, "escribir el audio");
+            let stderr_joined = join_thread(stderr_thread, "vaciar el stderr");
+            let stdout_joined = join_thread(stdout_thread, "leer el stdout");
             if cancelled {
                 return Err(SttError::Cancelled);
             }
             if timed_out {
                 return Err(SttError::Timeout);
             }
+            stdin_joined?;
+            let stderr_tail = stderr_joined?;
+            if overflowed {
+                return Err(overflow_error());
+            }
+            let (out_buf, overflow) = stdout_joined?.map_err(|e| {
+                SttError::Helper(format!("no se pudo leer el stdout de Whisper: {e}"))
+            })?;
             let code = match exit {
                 Ok(Ok(code)) => code,
+                // El plazo de `wait` vence a la vez que el de la petición.
+                Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => return Err(SttError::Timeout),
                 Ok(Err(e)) => return Err(helper_from_io(e)),
                 Err(e) => {
                     return Err(SttError::Helper(format!(
@@ -221,11 +265,13 @@ impl<L: Launcher> Transcriber for CliTranscriber<L> {
                 }
             };
             if overflow {
-                return Err(SttError::Helper(
-                    "el hijo de Whisper escribió más de lo permitido en stdout".into(),
-                ));
+                return Err(overflow_error());
             }
             if code != 0 {
+                tracing::warn!(
+                    "voz: stderr de Whisper: {:?}",
+                    String::from_utf8_lossy(&stderr_tail)
+                );
                 return Err(SttError::Helper(format!(
                     "el hijo de Whisper terminó con código {code}"
                 )));
@@ -252,6 +298,12 @@ enum Outcome {
     Exited(Result<io::Result<u32>, tokio::task::JoinError>),
     Timeout,
     Cancelled,
+    /// stdout pasó de [`STDOUT_CAP`].
+    Overflow,
+}
+
+fn overflow_error() -> SttError {
+    SttError::Helper("el hijo de Whisper escribió más de lo permitido en stdout".into())
 }
 
 /// Los argumentos fijos de `whisper-cli.exe`: modelo, español, hilos y sin adornos. El audio entra
@@ -317,33 +369,33 @@ fn write_wav(mut stdin: Box<dyn Write + Send>, wav: Vec<u8>) {
 }
 
 /// Lee stdout con tope: por encima de [`STDOUT_CAP`] deja de leer y marca el desborde; el hijo
-/// desbocado lo mata quien llama. Una E/S rota (el hijo murió) es fin de lectura.
-fn read_capped(mut stdout: Box<dyn Read + Send>) -> (Vec<u8>, bool) {
+/// desbocado lo mata quien llama. Un error de lectura no es el fin de la salida y se propaga, salvo
+/// `BrokenPipe`, que es el EOF de una tubería cuyo extremo de escritura se cerró.
+fn read_capped(mut stdout: Box<dyn Read + Send>) -> io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         match stdout.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            // En Windows, el cierre normal de una tubería propia llega como `BrokenPipe` (109).
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(e) => return Err(e),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() > STDOUT_CAP {
-                    return (buf, true);
+                    return Ok((buf, true));
                 }
             }
         }
     }
-    (buf, false)
+    Ok((buf, false))
 }
 
-/// Une un hilo de E/S del hijo; un pánico se registra y no tumba la petición.
-fn join_thread<T: Default>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
-    match handle.join() {
-        Ok(value) => value,
-        Err(_) => {
-            tracing::warn!("voz: un hilo del hijo de Whisper falló al {what}");
-            T::default()
-        }
-    }
+/// Une un hilo de E/S del hijo; un pánico es un fallo del ayudante, no «no se entendió».
+fn join_thread<T>(handle: std::thread::JoinHandle<T>, what: &str) -> Result<T, SttError> {
+    handle
+        .join()
+        .map_err(|_| SttError::Helper(format!("un hilo del hijo de Whisper falló al {what}")))
 }
 
 #[cfg(test)]
@@ -389,6 +441,21 @@ mod tests {
         Lingering(Vec<u8>),
         /// La barrera falla.
         NoBarrier,
+        /// Responde bien, pero stdout se rompe (error de lectura, no EOF) tras los bytes dados.
+        ReadFails(Vec<u8>),
+        /// Responde bien, sale solo y `kill` falla (el hijo ya había terminado).
+        ExitsKillFails(Vec<u8>),
+        /// Responde, pero el hilo que lee stdout entra en pánico.
+        ReaderPanics,
+        /// No contesta, `kill` falla y las tuberías no se liberan hasta `STUCK`.
+        Stuck,
+        /// No contesta y `wait` da `TimedOut` al momento (el plazo de `wait` y el de la petición
+        /// vencen a la vez).
+        WaitTimesOut,
+        /// El lanzamiento tarda `Duration` y después va como `Hang`.
+        SlowLaunch(Duration),
+        /// El lanzamiento no vuelve hasta `STUCK` y entonces falla.
+        HangLaunch,
     }
 
     fn reply(text: &str) -> Script {
@@ -444,7 +511,10 @@ mod tests {
         fn answered(&self, s: &State) -> bool {
             match self.script {
                 Script::Reply { stderr, .. } => s.stdin_closed && (stderr == 0 || s.stderr_done),
-                Script::Lingering(_) => s.stdin_closed,
+                Script::Lingering(_)
+                | Script::ReadFails(_)
+                | Script::ReaderPanics
+                | Script::ExitsKillFails(_) => s.stdin_closed,
                 _ => false,
             }
         }
@@ -459,7 +529,7 @@ mod tests {
     impl Write for FakeStdin {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.0.update(|s| s.busy = true);
-            if matches!(self.0.script, Script::Deaf) {
+            if matches!(self.0.script, Script::Deaf | Script::Stuck) {
                 self.0.until(STUCK, |s| s.killed)?;
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
@@ -488,7 +558,9 @@ mod tests {
             let proc = Arc::clone(&self.proc);
             proc.update(|s| s.busy = true);
             let n = match &proc.script {
-                Script::Reply { stdout, .. } | Script::Lingering(stdout) => {
+                Script::Reply { stdout, .. }
+                | Script::Lingering(stdout)
+                | Script::ExitsKillFails(stdout) => {
                     proc.until(STUCK, |s| s.killed || proc.answered(s))?;
                     // Lo ya escrito en la tubería se sigue leyendo aunque se mate al hijo.
                     if !proc.answered(&proc.state.lock().unwrap()) {
@@ -501,6 +573,23 @@ mod tests {
                     let n = left.len().min(buf.len());
                     buf[..n].copy_from_slice(&left[..n]);
                     n
+                }
+                Script::ReadFails(stdout) => {
+                    proc.until(STUCK, |s| s.killed || proc.answered(s))?;
+                    if !proc.answered(&proc.state.lock().unwrap()) {
+                        return Ok(0);
+                    }
+                    let left = &stdout[self.sent..];
+                    if left.is_empty() {
+                        return Err(io::Error::other("tubería rota"));
+                    }
+                    let n = left.len().min(buf.len());
+                    buf[..n].copy_from_slice(&left[..n]);
+                    n
+                }
+                Script::ReaderPanics => {
+                    proc.until(STUCK, |s| s.killed || proc.answered(s))?;
+                    panic!("el lector de stdout se rompió");
                 }
                 Script::Endless => {
                     if proc.killed() {
@@ -567,6 +656,9 @@ mod tests {
         }
 
         fn wait(&self, timeout: Duration) -> io::Result<u32> {
+            if matches!(self.0.script, Script::WaitTimesOut) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             let open = open_files();
             self.0.update(|s| {
                 s.busy = true;
@@ -577,13 +669,23 @@ mod tests {
             let state = self.0.state.lock().unwrap();
             Ok(match self.0.script {
                 Script::Reply { code, .. } if self.0.answered(&state) => code,
-                Script::Lingering(_) if self.0.answered(&state) => 0,
+                Script::Lingering(_)
+                | Script::ReadFails(_)
+                | Script::ReaderPanics
+                | Script::ExitsKillFails(_)
+                    if self.0.answered(&state) =>
+                {
+                    0
+                }
                 // Muerto por `kill`: `TerminateJobObject` da 1.
                 _ => 1,
             })
         }
 
         fn kill(&self) -> io::Result<()> {
+            if matches!(self.0.script, Script::Stuck | Script::ExitsKillFails(_)) {
+                return Err(io::Error::other("TerminateJobObject falló"));
+            }
             self.0.update(|s| s.killed = true);
             Ok(())
         }
@@ -645,8 +747,19 @@ mod tests {
             if matches!(self.script, Script::NoBarrier) {
                 return Err(io::Error::other("CreateRestrictedToken falló"));
             }
+            let script = match &self.script {
+                Script::SlowLaunch(delay) => {
+                    std::thread::sleep(*delay);
+                    Script::Hang
+                }
+                Script::HangLaunch => {
+                    std::thread::sleep(STUCK);
+                    return Err(io::Error::other("el lanzamiento se colgó"));
+                }
+                other => other.clone(),
+            };
             let proc = Arc::new(Proc {
-                script: self.script.clone(),
+                script,
                 state: Mutex::default(),
                 changed: Condvar::new(),
             });
@@ -1122,6 +1235,163 @@ mod tests {
             .await;
         assert_eq!(heard, Err(SttError::Cancelled));
         assert_eq!(rig.log.attempts(), 0);
+    }
+
+    // ---- #112: lo que faltaba ----
+
+    /// Cuánto puede tardar en volver algo que no debe esperar a nada del hijo (lejos de `STUCK`).
+    const PROMPT: Duration = Duration::from_millis(2_000);
+
+    /// #112: un error de lectura de stdout no es el fin de la salida: no se da por bueno un texto
+    /// escrito a medias.
+    /// Falla hoy porque `read_capped` trata el `Err` como EOF y devuelve «hola».
+    #[tokio::test]
+    async fn un_error_de_lectura_de_stdout_no_es_fin_de_salida() {
+        let rig = Rig::new();
+        let message = helper_message(rig.run(Script::ReadFails(b"hola".to_vec())).await);
+        assert!(message.contains("stdout"), "{message}");
+        rig.slot_is_free().await;
+    }
+
+    /// Un lector que da `data` y luego un error de tipo `kind`.
+    struct ThenErr(Vec<u8>, io::ErrorKind);
+
+    impl Read for ThenErr {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(self.1.into());
+            }
+            let n = self.0.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// #112: `BrokenPipe` tras los datos es el EOF (cierre normal en Windows); otro error se propaga.
+    #[test]
+    fn broken_pipe_es_eof_y_otro_error_se_propaga() {
+        let ok = read_capped(Box::new(ThenErr(
+            b"hola".to_vec(),
+            io::ErrorKind::BrokenPipe,
+        )));
+        assert_eq!(ok.expect("BrokenPipe es EOF"), (b"hola".to_vec(), false));
+        let err = read_capped(Box::new(ThenErr(b"hola".to_vec(), io::ErrorKind::Other)));
+        assert!(err.is_err());
+    }
+
+    /// #112: si el hijo terminó solo y `kill` falla, el texto es válido (el fallo solo se registra).
+    #[tokio::test]
+    async fn kill_fallido_con_el_hijo_ya_terminado_da_el_resultado() {
+        let rig = Rig::new();
+        let heard = rig.run(Script::ExitsKillFails(b"hola".to_vec())).await;
+        assert_eq!(heard.expect("resultado válido").text, "hola");
+    }
+
+    /// #112: el pánico del hilo lector es un fallo del ayudante, no «no se entendió».
+    /// Falla hoy porque `join_thread` devuelve el valor por defecto y sale `Empty`.
+    #[tokio::test]
+    async fn un_panico_del_lector_no_es_no_se_entendio() {
+        let rig = Rig::new();
+        let heard = rig.run(Script::ReaderPanics).await;
+        assert!(matches!(heard, Err(SttError::Helper(_))), "{heard:?}");
+    }
+
+    /// #112: tras un `kill` fallido, cancelar no cuelga el futuro esperando a los hilos de E/S
+    /// (que siguen bloqueados): se devuelve en un plazo corto.
+    /// Falla hoy porque `wait.await` y los `join` no tienen plazo y tardan hasta `STUCK` (5 s).
+    #[tokio::test]
+    async fn tras_un_kill_fallido_cancelar_no_cuelga() {
+        let rig = Rig::new();
+        let mut stt = rig.stt(Script::Stuck, 2, plenty);
+        let cancel = CancellationToken::new();
+        let mut work = stt.transcribe(&AUDIO, &cancel);
+        tokio::select! {
+            biased;
+            r = &mut work => panic!("acabó sin usar el hijo: {r:?}"),
+            () = rig.log.running() => {}
+        }
+        cancel.cancel();
+        let start = std::time::Instant::now();
+        assert_eq!(work.await, Err(SttError::Cancelled));
+        assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
+    }
+
+    /// #112: una verificación o un lanzamiento lentos atienden `cancel`.
+    /// Falla hoy porque el `spawn_blocking` se espera sin `select` con `cancel` (1,5 s aquí).
+    #[tokio::test]
+    async fn cancelar_durante_el_lanzamiento_no_espera_a_que_acabe() {
+        let rig = Rig::new();
+        let mut stt = rig.stt(Script::SlowLaunch(Duration::from_millis(1_500)), 2, plenty);
+        let cancel = CancellationToken::new();
+        let mut work = stt.transcribe(&AUDIO, &cancel);
+        let start = std::time::Instant::now();
+        tokio::select! {
+            biased;
+            r = &mut work => panic!("acabó antes de lanzar: {r:?}"),
+            () = async { while rig.log.attempts() == 0 { tokio::task::yield_now().await } } => {}
+        }
+        cancel.cancel();
+        assert_eq!(work.await, Err(SttError::Cancelled));
+        assert!(
+            start.elapsed() < Duration::from_millis(1_000),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// #112: un lanzamiento que no vuelve vence con el plazo de la petición (`Timeout`).
+    /// Falla hoy porque no hay plazo: tarda `STUCK` reales y acaba en `Helper`.
+    #[tokio::test(start_paused = true)]
+    async fn un_lanzamiento_colgado_vence_con_el_plazo() {
+        let rig = Rig::new();
+        let start = std::time::Instant::now();
+        assert_eq!(rig.run(Script::HangLaunch).await, Err(SttError::Timeout));
+        assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
+    }
+
+    /// #112: el desborde de stdout mata al hijo en el acto y se informa como desborde, no como
+    /// `Timeout` ni como el error de un `wait` que acaba por su cuenta.
+    /// Falla hoy porque nadie reacciona al desborde: el hijo vive hasta que `wait` se rinde
+    /// (`STUCK`) y el mensaje es el de ese `wait`.
+    #[tokio::test]
+    async fn el_desborde_de_stdout_mata_al_hijo_y_no_es_timeout() {
+        let rig = Rig::new();
+        let start = std::time::Instant::now();
+        let message = helper_message(rig.run(Script::Endless).await);
+        assert!(message.contains("más de lo permitido"), "{message}");
+        assert!(start.elapsed() < PROMPT, "tardó {:?}", start.elapsed());
+        assert!(rig.log.child(0).killed());
+        rig.slot_is_free().await;
+    }
+
+    /// #112: si `wait` agota su plazo a la vez que la petición, sale `Timeout`, no `Helper`.
+    /// Falla hoy porque el `Err(TimedOut)` de `wait` gana a `sleep` y se informa como `Helper`.
+    #[tokio::test]
+    async fn el_timedout_de_wait_es_timeout_de_la_peticion() {
+        let rig = Rig::new();
+        assert_eq!(rig.run(Script::WaitTimesOut).await, Err(SttError::Timeout));
+    }
+
+    /// #112: el final del stderr de whisper va al registro (recortado) cuando falla.
+    /// Falla hoy porque `drain` lo descarta y no se registra nada.
+    #[tokio::test]
+    async fn el_stderr_de_whisper_va_al_registro_recortado() {
+        let (log, _guard) = crate::voice::helper::test_log::capture_log();
+        let rig = Rig::new();
+        let script = Script::Reply {
+            stdout: Vec::new(),
+            stderr: 5_000,
+            code: 3,
+        };
+        helper_message(rig.run(script).await);
+        let text = log.text();
+        assert!(text.contains("WARN") && text.contains("stderr"), "{text}");
+        assert!(text.contains(&"e".repeat(100)), "sin el stderr: {text}");
+        assert!(
+            !text.contains(&"e".repeat(crate::voice::helper::STDERR_TAIL + 1)),
+            "sin recortar"
+        );
     }
 
     // ---- PC real ----
