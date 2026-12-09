@@ -242,4 +242,4 @@ Va en serie: todas las unidades tocan `pipe.rs`, `pipe_server.rs`, `callers.rs` 
 - D3: **pedir aprobación** (no la recomendación). La revocación por red, sin decidir: se propone no comprobarla.
 - D4: T8 y T9 antes de cerrar Windows; T10-T12 después (subtareas en el #117).
 - D5: aceptado, el 4.º cierre en 60 s pregunta también en Linux.
-- Falta el visto bueno para empezar a implementar.
+- **G0 aprobado (2026-12-09).** Se implementa en sesiones nuevas que da Andrés.

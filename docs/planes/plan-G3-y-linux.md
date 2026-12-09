@@ -237,3 +237,5 @@
 - D1 y D2: decididos (ver la tabla).
 - D3: el equipo de Linux se decide después de cerrar Windows.
 - D4 y D5: sin decidir todavía.
+
+- **G0 aprobado (2026-12-09).** El guion de la sección 1 se hace con Andrés delante.

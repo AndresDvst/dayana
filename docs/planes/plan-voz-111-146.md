@@ -176,4 +176,4 @@ Sin código de producción.
 - D3: las grabaciones del usuario **sustituyen** a las de serie.
 - D4: **sí**, «solo clic» y «Apruébalo en la isla».
 - D2 se decide con la tabla de T0. D5 va con T1 (REQUERIMIENTOS v0.44 ya lo recoge).
-- Falta el visto bueno para empezar a implementar.
+- **G0 aprobado (2026-12-09).** Se implementa en sesiones nuevas que da Andrés.

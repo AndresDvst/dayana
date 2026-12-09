@@ -209,4 +209,4 @@ Con la fase 6, `install.sh` (#57) copiará el mismo flujo. Solo se le añade una
 - D3: solo modelos con herramientas.
 - D4: «corregir» pide de nuevo las claves.
 - D5: el #96 y el #99 se cierran sin esperar a la consulta legal.
-- Falta el visto bueno para empezar a implementar.
+- **G0 aprobado (2026-12-09).** Se implementa en sesiones nuevas que da Andrés.
