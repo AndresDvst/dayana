@@ -7,7 +7,7 @@
 //! CONTRATO que fijan estas pruebas (para `gan-generator`), en `crate::pipe_server`
 //! (`#[cfg(any(windows, test))]`; todo `pub`). Los mensajes son los de `dayana_common::pipe`:
 //!
-//! - `enum ClientInfo { Unverified, Verified { pid, creation_time } }` (`Debug`, `Clone`, `Copy`):
+//! - `enum ClientInfo { Unverified { pid }, Verified { pid, creation_time } }` (`Debug`, `Clone`, `Copy`):
 //!   lo que `pipe_client_exe`, `same_image` y `process_creation_time` dicen del cliente.
 //! - `trait Transport` con `async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>>` (una línea
 //!   SIN el `\n`; `None` = el otro lado cerró; `Err` = línea de más de 1 MiB o fallo de E/S; tiene que
@@ -94,7 +94,7 @@ use super::{
     MAX_CONNECTIONS, MeetControl, NonceTable, Rejection, ReloadControl, ReloadRequest,
     SudoNonceSpawner, SudoUiChild, SudoUiLauncher, Transport, UiPrefs, UiSource, WRITE_LIMIT,
     accept_client, connect_failure_level, digest_matches, drain_instances, handle_connection,
-    log_closed, next_backoff, should_log_failure, supervise_instances,
+    next_backoff, should_log_failure, supervise_instances,
 };
 use crate::agent::{SessionId, TurnChannel, TurnError};
 use crate::daemon::{Request, State, TurnSlot, TurnState, VoiceLink, VoiceState, combined};
@@ -668,7 +668,7 @@ async fn without_a_nonce_only_open_window_goes_through_and_it_ends_the_connectio
 async fn an_unknown_exe_is_rejected_and_opens_nothing() {
     let env = Env::new();
     let (task, _view) = env.pend().await;
-    let unknown = ClientInfo::Unverified;
+    let unknown = ClientInfo::Unverified { pid: None };
     let nonce = env.issue(NonceRole::Window);
     let closed = env
         .run_as(unknown, async |peer| peer.send(&hello(nonce)))
@@ -1769,29 +1769,142 @@ pub(in crate::pipe_server) fn capture_log() -> (Log, tracing::subscriber::Defaul
     (log, tracing::subscriber::set_default(sub))
 }
 
-/// El cierre de la conexión se anota siempre con `debug!`: el `warn!` de `Rejected` y `Protocol` lo deja
-/// `handle_connection`, limitado (W1-T9). Nunca se registra lo recibido.
-#[test]
-fn every_close_is_debug_and_never_warns_by_itself() {
+/// Para las pruebas del PC con tareas en otros hilos: el mismo registro, pero como suscriptor GLOBAL (el
+/// de `capture_log` solo vale para el hilo que lo instala). Solo la usa una prueba `#[ignore]`.
+#[cfg(windows)]
+pub(in crate::pipe_server) fn install_global_log() -> Log {
+    let log = Log::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(sub).expect("ya había un suscriptor global");
+    log
+}
+
+/// #148: toda conexión deja UNA línea `info!` al cerrarse, con el cierre, el motivo, la clase, el PID y las
+/// conexiones que siguen activas, y nada de lo recibido (ni el *nonce*).
+fn close_line(log: &Log) -> String {
+    let lines: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|l| l.contains("conexión cerrada"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 1, "una línea por conexión:\n{}", log.text());
+    assert!(lines[0].contains("INFO"), "{}", lines[0]);
+    lines[0].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_close_leaves_one_info_line_with_reason_class_and_pid() {
+    // Sin verificar: motivo del rechazo y PID si se conocía.
     let (log, _guard) = capture_log();
-    for closed in [Closed::Rejected, Closed::Protocol] {
-        log.0.lock().expect("candado").clear();
-        log_closed(closed);
-        let text = log.text();
-        assert!(
-            text.contains("DEBUG") && !text.contains("WARN"),
-            "{closed:?} debía ser solo debug, salió:\n{text}"
-        );
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    let info = ClientInfo::Unverified { pid: Some(4242) };
+    env.run_as(info, async |p| p.send(&hello(nonce))).await;
+    let line = close_line(&log);
+    for want in ["Rejected", Rejection::Exe.as_str(), "pid=4242"] {
+        assert!(line.contains(want), "falta {want}: {line}");
     }
-    for closed in [Closed::Done, Closed::Eof, Closed::Idle] {
-        log.0.lock().expect("candado").clear();
-        log_closed(closed);
-        let text = log.text();
-        assert!(
-            text.contains("DEBUG") && !text.contains("WARN"),
-            "{closed:?} debía ser solo debug, salió:\n{text}"
-        );
+    assert!(
+        !line.contains("clase="),
+        "sin clasificar no hay clase: {line}"
+    );
+    assert!(!log.text().contains(&format!("{:02x}", nonce[0]).repeat(32)));
+
+    // Una ventana que cierra: su clase, su PID y que ya no queda ninguna activa.
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let nonce = env.issue(NonceRole::Window);
+    env.run(async |p| {
+        p.send(&hello(nonce));
+        p.close();
+    })
+    .await;
+    let line = close_line(&log);
+    for want in [
+        "Eof",
+        "el cliente cerró o falló la lectura",
+        "clase=\"ventana\"",
+        &format!("pid={PID}"),
+        "activas=Some({})",
+    ] {
+        assert!(line.contains(want), "falta {want}: {line}");
     }
+
+    // Una línea que no se entiende, y OpenWindow.
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    env.run(async |p| p.send_raw(b"MARCA-RARA-no-es-json"))
+        .await;
+    let line = close_line(&log);
+    assert!(line.contains("primera línea no válida"), "{line}");
+    assert!(!line.contains("MARCA-RARA"), "{line}");
+    let (log, _guard) = capture_log();
+    env.run(async |p| p.send(&Opening::OpenWindow)).await;
+    assert!(close_line(&log).contains("OpenWindow atendido"));
+
+    // Un nonce que no existe: la clase del rechazo.
+    let (log, _guard) = capture_log();
+    env.run(async |p| p.send(&hello([0xEE; 32]))).await;
+    assert!(close_line(&log).contains(Rejection::Nonce.as_str()));
+
+    // Mudo hasta el plazo.
+    let (log, _guard) = capture_log();
+    env.run(async |_peer| ()).await;
+    assert!(close_line(&log).contains("plazo sin saludo vencido"));
+}
+
+/// #148: el plazo de escritura queda dicho en la línea de cierre, con el tipo del error de E/S.
+#[tokio::test(start_paused = true)]
+async fn a_write_timeout_is_named_in_the_close_line() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let (mut conn, _) = slow_reader(&env, None);
+    serve_window(&env, &mut conn, WRITE_LIMIT + Duration::from_secs(5))
+        .await
+        .expect("cierra");
+    let line = close_line(&log);
+    assert!(line.contains("plazo de escritura vencido"), "{line}");
+    assert!(line.contains("io=Some(TimedOut)"), "{line}");
+}
+
+/// #148: la cuenta de conexiones activas sube al clasificar, baja al cerrar y no baja de cero.
+#[test]
+fn active_connections_are_counted_per_class() {
+    let mut table = counter_rng();
+    table.conn_enter("ventana");
+    table.conn_enter("ventana");
+    table.conn_enter("isla");
+    assert_eq!(
+        table.conn_leave("ventana"),
+        [("isla", 1), ("ventana", 1)].into()
+    );
+    assert_eq!(table.conn_leave("isla"), [("ventana", 1)].into());
+    assert_eq!(table.conn_leave("ventana"), [].into());
+    assert_eq!(table.conn_leave("ventana"), [].into(), "sin pasar de cero");
+}
+
+/// #148: una instancia que deja de escuchar por el apagado lo dice en el registro.
+#[tokio::test(start_paused = true)]
+async fn an_instance_that_stops_listening_says_so() {
+    let (log, _guard) = capture_log();
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let (mut failures, mut pause) = (0, Duration::ZERO);
+    let got = accept_client(
+        std::future::pending(),
+        || Ok(()),
+        &shutdown,
+        &mut failures,
+        &mut pause,
+    )
+    .await;
+    assert_eq!(got, Accept::Stop);
+    assert!(log.text().contains("deja de escuchar"), "{}", log.text());
 }
 
 // -- #84: plazo de escritura --
@@ -2768,7 +2881,7 @@ async fn each_rejection_logs_its_own_fixed_reason_without_client_data() {
         let env = Env::new();
         let nonce = env.issue(NonceRole::Window);
         let (info, sent) = match cause {
-            Rejection::Exe => (ClientInfo::Unverified, nonce),
+            Rejection::Exe => (ClientInfo::Unverified { pid: None }, nonce),
             Rejection::Nonce => (client(), [0xEE; 32]),
             Rejection::Pid => (
                 ClientInfo::Verified {
@@ -2788,7 +2901,9 @@ async fn each_rejection_logs_its_own_fixed_reason_without_client_data() {
         };
         let closed = env.run_as(info, async |p| p.send(&hello(sent))).await;
         assert_eq!(closed, Closed::Rejected, "{cause:?}");
-        let text = log.text();
+        // El `warn!` del rechazo no lleva el PID; la línea `info!` del cierre sí (#148), por eso aquí
+        // se mira solo el `WARN`.
+        let text = warns(&log).join("\n");
         for (j, reason) in reasons.iter().enumerate() {
             assert_eq!(
                 text.matches(reason).count(),
@@ -2805,9 +2920,57 @@ async fn each_rejection_logs_its_own_fixed_reason_without_client_data() {
             BORN.to_string(),
         ] {
             assert!(
-                !text.contains(&secret),
+                !text.contains(&secret) && !log.text().contains(&hex(&nonce)),
                 "{cause:?} registra {secret}: {text}"
             );
         }
     }
+}
+
+/// Una conexión de un cliente sin verificar (`Rejection::Exe`: salió antes de comprobarlo o no es la
+/// interfaz), con una línea cualquiera.
+async fn unverified_rejection(env: &Env) {
+    let closed = env
+        .run_as(ClientInfo::Unverified { pid: None }, async |p| {
+            p.send(&hello([0xEE; 32]));
+        })
+        .await;
+    assert_eq!(closed, Closed::Rejected);
+}
+
+/// #148 (H3): un cliente sin verificar no se esconde en la cuenta de «1.º y uno de cada diez»: separados
+/// por más de un segundo, cada rechazo deja su `warn!` con el motivo; en el mismo instante, solo el
+/// primero (con los saltados en el siguiente), para no inundar el registro.
+#[tokio::test(start_paused = true)]
+async fn each_unverified_client_leaves_a_warn_line_but_a_flood_is_throttled_by_time() {
+    let (log, _guard) = capture_log();
+    let env = Env::new();
+    let reason = Rejection::Exe.as_str();
+    for _ in 0..4 {
+        unverified_rejection(&env).await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+    }
+    let lines = warns(&log);
+    assert_eq!(
+        lines.len(),
+        4,
+        "cada rechazo separado debía dejar su línea:\n{}",
+        log.text()
+    );
+    assert!(lines.iter().all(|l| l.contains(reason)), "{lines:?}");
+
+    log.0.lock().expect("candado").clear();
+    for _ in 0..30 {
+        unverified_rejection(&env).await;
+    }
+    assert_eq!(warns(&log).len(), 1, "una ráfaga escribe una sola línea");
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    unverified_rejection(&env).await;
+    let lines = warns(&log);
+    assert_eq!(lines.len(), 2, "{}", log.text());
+    assert!(
+        lines[1].contains("omitidos=29"),
+        "dice cuántos saltó: {}",
+        lines[1]
+    );
 }

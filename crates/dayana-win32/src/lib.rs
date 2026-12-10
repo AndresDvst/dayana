@@ -1533,6 +1533,7 @@ fn pipe_client_pid(server: &NamedPipeServer) -> io::Result<u32> {
     if pid == 0 {
         return Err(io::Error::other("la tubería no tiene un proceso cliente"));
     }
+    tracing::info!(pid, "tubería: PID del cliente leído");
     Ok(pid)
 }
 
