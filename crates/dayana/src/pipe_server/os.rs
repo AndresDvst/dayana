@@ -38,6 +38,8 @@ use crate::tools::shell_windows::ShellOpRunner;
 pub struct PipeTransport {
     pipe: NamedPipeServer,
     buf: Vec<u8>,
+    /// #148: la instancia ya atendió a otro cliente; ver `read_line`.
+    reused: bool,
 }
 
 impl PipeTransport {
@@ -45,7 +47,15 @@ impl PipeTransport {
         Self {
             pipe,
             buf: Vec::new(),
+            reused: false,
         }
+    }
+
+    /// Marca la instancia como reutilizada (ya atendió a otro cliente).
+    #[must_use]
+    pub fn reused(mut self) -> Self {
+        self.reused = true;
+        self
     }
 
     /// Devuelve la instancia (lo leído y no entregado se descarta) para desconectarla y reutilizarla.
@@ -75,7 +85,25 @@ impl Transport for PipeTransport {
             from = self.buf.len();
             let mut chunk = [0u8; 4096];
             let want = room.min(chunk.len());
-            let n = self.pipe.read(&mut chunk[..want]).await?;
+            let read = self.pipe.read(&mut chunk[..want]).await;
+            // #148: `mio` no programa una lectura nueva en `connect` si queda anotado el resultado de la
+            // conexión anterior (un `Eof` o un error de tubería), y la 1.ª lectura de una instancia
+            // reutilizada lo devuelve antes que los bytes del cliente nuevo, que ya están escritos. No se
+            // puede crear otra instancia en su lugar (la DACL de ADR-65 no da `FILE_CREATE_PIPE_INSTANCE`) ni
+            // limpiar el resultado antes de `connect` (en Wine la instancia desconectada lo vuelve a
+            // anotar siempre). Así que esa 1.ª lectura vacía se descarta una vez y se lee de nuevo: si el
+            // cliente cerró de verdad, la segunda también da `Eof`, así que solo cuesta una lectura.
+            if self.reused && self.buf.is_empty() {
+                self.reused = false;
+                if matches!(read, Ok(0) | Err(_)) {
+                    tracing::debug!(
+                        ?read,
+                        "tubería: resultado viejo de la conexión anterior; se descarta"
+                    );
+                    continue;
+                }
+            }
+            let n = read?;
             if n == 0 {
                 return if self.buf.is_empty() {
                     Ok(None)
@@ -579,6 +607,9 @@ async fn serve_instance(index: usize, mut pipe: NamedPipeServer, shared: Arc<Sha
         );
         let info = client_info(&pipe, shared.launcher.ui_exe());
         let mut transport = PipeTransport::new(pipe);
+        if served > 1 {
+            transport = transport.reused();
+        }
         let open = || shared.launcher.open(&shared.nonces);
         let ctx = Ctx {
             nonces: &shared.nonces,
@@ -1854,6 +1885,111 @@ mod tests {
         shutdown.cancel();
         let done = tokio::time::timeout(Duration::from_secs(3), serving).await;
         assert!(done.is_ok(), "serve_pipe no terminó al apagar");
+    }
+
+    /// #148: `connections` clientes SECUENCIALES (cada uno abre, manda una línea que no es un saludo y lee
+    /// hasta que el servidor corta) contra `serve_pipe` con `pool` instancias y el cliente verificado (este
+    /// mismo proceso). El cliente número `silent` (0 = ninguno) cierra sin escribir. Devuelve el registro del servidor. No abre ninguna ventana ni el micrófono.
+    async fn run_sequential_clients(
+        tag: &str,
+        pool: usize,
+        connections: usize,
+        silent: usize,
+    ) -> String {
+        let name = pipe_name(tag);
+        let servers = create_pipe_pool(&name, pool).expect("conjunto");
+        let (log, _guard) = super::super::tests::capture_log();
+        let shutdown = CancellationToken::new();
+        let me = dayana_win32::final_path(&std::env::current_exe().expect("current_exe"))
+            .expect("final_path");
+        let reload = ReloadControl {
+            paths: dayana_common::paths::Paths::resolve_windows(
+                Path::new(r"C:\no\existe"),
+                Path::new(r"C:\no\existe\Roaming"),
+                Path::new(r"C:\no\existe\Local"),
+            ),
+            tx: mpsc::channel(1).0,
+            reloading: std::sync::atomic::AtomicBool::new(false),
+            replied: Arc::default(),
+        };
+        let (shared, _state_tx) = shared_with_launcher(&shutdown, reload, WindowLauncher::new(me));
+        let serving = tokio::spawn(serve_pipe(servers, shared));
+        let client = tokio::task::spawn_blocking(move || {
+            for n in 1..=connections {
+                // Con todas las instancias aún sin volver a escuchar, el sistema da PIPE_BUSY (231).
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut file = loop {
+                    match open_client(&name) {
+                        Ok(file) => break file,
+                        Err(e) => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "cliente {n}: no pudo abrir la tubería: {e}"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                };
+                if n == silent {
+                    continue; // cierra sin escribir nada
+                }
+                file.write_all(b"no es un saludo\n").expect("escribir");
+                // El servidor corta al cliente: Ok(0) o un error de tubería rota; da igual cuál.
+                let mut sink = [0u8; 64];
+                while matches!(file.read(&mut sink), Ok(n) if n > 0) {}
+            }
+        });
+        // Un tope por si el servidor no corta nunca (el hilo del cliente no se puede abortar).
+        tokio::time::timeout(Duration::from_secs(60), client)
+            .await
+            .expect("el cliente no terminó")
+            .expect("el hilo del cliente no entra en pánico");
+        shutdown.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(3), serving).await;
+        assert!(done.is_ok(), "serve_pipe no terminó al apagar");
+        log.text()
+    }
+
+    /// #148, RED: seis clientes seguidos contra UNA instancia. Todos deben ser atendidos (el servidor lee
+    /// su línea y la rechaza por no ser un saludo); ninguno puede encontrarse un `Eof` antes del saludo.
+    /// En el PC, la 3.ª conexión sobre una instancia reutilizada daba `Eof` inmediato (la 1.ª lectura
+    /// tras `disconnect` + `connect` devuelve un resultado viejo). Wine puede no reproducirlo: Wine no es
+    /// Windows; la versión del PC es `every_connection_on_a_reused_instance_is_served_on_the_pc`.
+    #[tokio::test]
+    async fn six_sequential_clients_on_one_instance_are_all_served() {
+        let text = run_sequential_clients("secuencial", 1, 6, 0).await;
+        let closes: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("conexión cerrada"))
+            .collect();
+        let served = closes
+            .iter()
+            .filter(|l| l.contains("primera línea no válida"))
+            .count();
+        assert_eq!(
+            served,
+            6,
+            "todas las conexiones debían llegar a leerse; cierres:\n{}",
+            closes.join("\n")
+        );
+        assert!(
+            !text.contains("antes del saludo"),
+            "una conexión se cerró con Eof antes del saludo:\n{text}"
+        );
+    }
+
+    /// #148: un cliente que cierra de verdad sin escribir, sobre una instancia reutilizada, sigue dando
+    /// `Eof` (el descarte del resultado viejo no lo esconde ni cuelga la conexión) y la siguiente se atiende.
+    #[tokio::test]
+    async fn a_real_early_close_on_a_reused_instance_still_ends_and_the_next_is_served() {
+        let text = run_sequential_clients("cierre-real", 1, 4, 3).await;
+        let closes = |what: &str| {
+            text.lines()
+                .filter(|l| l.contains("conexión cerrada") && l.contains(what))
+                .count()
+        };
+        assert_eq!(closes("primera línea no válida"), 3, "{text}");
+        assert_eq!(closes("antes del saludo"), 1, "{text}");
     }
 
     /// `age_of` (#148): un FILETIME de «hace 5 s» da unos 5 s; uno futuro, 0 (no se relanza de más).
